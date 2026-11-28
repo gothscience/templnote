@@ -41,10 +41,11 @@
                 IsHitTestVisible="False" Opacity="0.35" Visibility="Collapsed" />
         <!-- Dedicated drag strip: without it, the extended title bar is a
              drag region and swallows mouse input on the navigation pane. -->
-        <Grid x:Name="AppTitleBar" Height="32" Margin="0,0,140,0" Background="Transparent">
+        <Grid x:Name="AppTitleBar" Height="32" Margin="0,0,140,0" Background="Transparent"
+              ColumnDefinitions="Auto,*,Auto">
             <!-- The toggles live at the far left of the caption bar,
                  on the same line as the window buttons. -->
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" Margin="10,0,0,0" Spacing="2">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Left" Margin="10,0,0,0" Spacing="2">
                 <Button x:Name="NavToggleButton" Style="{StaticResource NavToggleButtonStyle}"
                         Click="OnToggleNavPane"
                         AutomationProperties.Name="Collapse navigation"
@@ -58,6 +59,20 @@
                     <Image x:Name="ExplorerToggleIcon" Width="16" Height="16" />
                 </Button>
             </StackPanel>
+            <TextBlock x:Name="CaptionFileNameText" Grid.Column="1"
+                       VerticalAlignment="Center" HorizontalAlignment="Left"
+                       Margin="14,0,12,0" FontSize="12" Opacity="0.78"
+                       TextTrimming="CharacterEllipsis"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       IsHitTestVisible="False"
+                       AutomationProperties.Name="Document path" />
+            <TextBlock x:Name="CaptionSavedStatusText" Grid.Column="2"
+                       VerticalAlignment="Center" HorizontalAlignment="Right"
+                       Margin="0,0,12,0" FontSize="11" Opacity="0.7"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       IsHitTestVisible="False"
+                       AutomationProperties.Name="Editor status"
+                       AutomationProperties.LiveSetting="Polite" />
         </Grid>
 
         <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,*">

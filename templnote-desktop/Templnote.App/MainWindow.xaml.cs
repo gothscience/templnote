@@ -61,8 +61,14 @@ public sealed partial class MainWindow : Window
 
         App.ViewModel.PropertyChanged += (_, e) =>
         {
-            if (e.PropertyName is nameof(MainViewModel.IsDirty) or nameof(MainViewModel.CurrentTitle))
+            if (e.PropertyName is nameof(MainViewModel.IsDirty)
+                or nameof(MainViewModel.HasUnsavedChanges)
+                or nameof(MainViewModel.CurrentTitle)
+                or nameof(MainViewModel.CurrentRelativePath)
+                or nameof(MainViewModel.LastSavedStatus))
+            {
                 UpdateTitle();
+            }
         };
         if (AppWindow is not null) AppWindow.Closing += OnAppWindowClosing;
         foreach (var button in NavButtons)
@@ -291,6 +297,23 @@ public sealed partial class MainWindow : Window
         var name = App.ViewModel.CurrentTitle;
         var suffix = App.ViewModel.HasUnsavedChanges ? " •" : string.Empty;
         Title = string.IsNullOrEmpty(name) ? "Templnote" : $"Templnote — {name}{suffix}";
+
+        var isEditor = ContentFrame.CurrentSourcePageType == typeof(EditorPage);
+        var rel = App.ViewModel.CurrentRelativePath;
+        if (isEditor && !string.IsNullOrEmpty(rel))
+        {
+            CaptionFileNameText.Text = rel + suffix;
+            CaptionSavedStatusText.Text = App.ViewModel.LastSavedStatus;
+            CaptionFileNameText.Visibility = Visibility.Visible;
+            CaptionSavedStatusText.Visibility = string.IsNullOrEmpty(App.ViewModel.LastSavedStatus)
+                ? Visibility.Collapsed
+                : Visibility.Visible;
+        }
+        else
+        {
+            CaptionFileNameText.Visibility = Visibility.Collapsed;
+            CaptionSavedStatusText.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void OnSaveAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
@@ -522,7 +545,7 @@ public sealed partial class MainWindow : Window
 
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_closeConfirmed || !App.ViewModel.HasUnsavedChanges) return;
+        if (_closeConfirmed || !App.ViewModel.HasAnyUnsavedChanges) return;
         args.Cancel = true;
         _ = ConfirmCloseAsync();
     }
@@ -532,8 +555,8 @@ public sealed partial class MainWindow : Window
         var dialog = new ContentDialog
         {
             Title = "Unsaved changes",
-            Content = $"“{App.ViewModel.CurrentTitle}” has changes that have not been saved.",
-            PrimaryButtonText = "Save",
+            Content = "One or more open notes have changes that have not been saved.",
+            PrimaryButtonText = "Save all",
             SecondaryButtonText = "Don't save",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
@@ -542,14 +565,14 @@ public sealed partial class MainWindow : Window
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary)
         {
-            App.ViewModel.Save();
-            if (App.ViewModel.HasUnsavedChanges)
+            App.ViewModel.SaveAll();
+            if (App.ViewModel.HasAnyUnsavedChanges)
             {
                 App.ViewModel.Status = "Save failed — the note was not closed.";
                 return;
             }
         }
-        else if (result == ContentDialogResult.Secondary) App.ViewModel.DiscardChanges();
+        else if (result == ContentDialogResult.Secondary) App.ViewModel.DiscardAllChanges();
         else return;
 
         _closeConfirmed = true;
@@ -650,6 +673,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 ContentFrame.Navigate(page);
+                UpdateTitle();
                 Diagnostics.Info("Navigated to " + page.Name);
             }
             catch (Exception ex)

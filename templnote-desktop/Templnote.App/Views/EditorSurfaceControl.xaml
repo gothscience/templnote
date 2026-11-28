@@ -1,0 +1,758 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="Templnote.App.Views.EditorSurfaceControl"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Templnote.App"
+    xmlns:vm="using:Templnote.App.ViewModels"
+    Background="Transparent">
+
+    <UserControl.Resources>
+        <local:BoolToVisibilityConverter x:Key="TrueVisible" />
+        <local:InvertedBoolToVisibilityConverter x:Key="NotVisible" />
+        <local:StringToImageSourceConverter x:Key="StringToImage" />
+        <SolidColorBrush x:Key="Templnote.SyntaxMuted" Color="#7AA2F7" Opacity="0.65" />
+        <SolidColorBrush x:Key="Templnote.SelectionTint" Color="#7AA2F7" Opacity="0.35" />
+        <ThemeShadow x:Key="CommandMenuShadow" />
+        <ItemsPanelTemplate x:Key="VirtualizedBlocks">
+            <ItemsStackPanel />
+        </ItemsPanelTemplate>
+        <ItemsPanelTemplate x:Key="AllBlocks">
+            <StackPanel />
+        </ItemsPanelTemplate>
+
+        <!-- A text box with no chrome at all: no border, no fill, no focus
+             rectangle. A focused block is marked in the gutter instead. -->
+        <Style x:Key="InlineTextBoxStyle" TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0,4" />
+            <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TextBox">
+                        <Grid Background="Transparent">
+                            <ScrollViewer x:Name="ContentElement"
+                                          Margin="0"
+                                          Padding="0"
+                                          HorizontalScrollMode="Disabled"
+                                          VerticalScrollMode="Disabled"
+                                          HorizontalScrollBarVisibility="Disabled"
+                                          VerticalScrollBarVisibility="Disabled" />
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Table cells stay visually quiet: one hairline separator, no box. -->
+        <Style x:Key="TableCellStyle" TargetType="TextBox">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0,0,1,0" />
+            <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+            <Setter Property="Padding" Value="6,4" />
+            <Setter Property="Width" Value="160" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+        </Style>
+
+        <!-- Toolbar/command buttons are transparent so the editor surface
+             behind them keeps showing through. -->
+        <Style x:Key="ToolButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="8,5" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+            <Setter Property="local:FocusVisuals.Enabled" Value="True" />
+        </Style>
+        <Style x:Key="ToolToggleStyle" TargetType="ToggleButton" BasedOn="{StaticResource DefaultToggleButtonStyle}">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <!-- 20px icons need a 20px content box inside the 32x28 button. -->
+            <Setter Property="Padding" Value="4,2" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+            <Setter Property="local:FocusVisuals.Enabled" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Grid x:Name="RootGrid" Background="{TemplateBinding Background}"
+                              CornerRadius="{ThemeResource ControlCornerRadius}">
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualState x:Name="Normal" />
+                                    <VisualState x:Name="PointerOver">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Pressed">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Disabled" />
+                                    <!-- Active uses the same grey as hover, with a bottom
+                                         pill as the only selection cue. -->
+                                    <VisualState x:Name="Checked">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                            <Setter Target="ActivePill.Visibility" Value="Visible" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="CheckedPointerOver">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                            <Setter Target="ActivePill.Visibility" Value="Visible" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="CheckedPressed">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                            <Setter Target="ActivePill.Visibility" Value="Visible" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="CheckedDisabled">
+                                        <VisualState.Setters>
+                                            <Setter Target="ActivePill.Visibility" Value="Visible" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Indeterminate" />
+                                    <VisualState x:Name="IndeterminatePointerOver">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="IndeterminatePressed">
+                                        <VisualState.Setters>
+                                            <Setter Target="RootGrid.Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="IndeterminateDisabled" />
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                            <ContentPresenter x:Name="ContentPresenter"
+                                              Content="{TemplateBinding Content}"
+                                              ContentTemplate="{TemplateBinding ContentTemplate}"
+                                              ContentTransitions="{TemplateBinding ContentTransitions}"
+                                              Padding="{TemplateBinding Padding}"
+                                              Foreground="{TemplateBinding Foreground}"
+                                              FontFamily="{TemplateBinding FontFamily}"
+                                              FontSize="{TemplateBinding FontSize}"
+                                              FontStyle="{TemplateBinding FontStyle}"
+                                              FontWeight="{TemplateBinding FontWeight}"
+                                              HorizontalContentAlignment="Center"
+                                              VerticalContentAlignment="Center"
+                                              AutomationProperties.AccessibilityView="Raw" />
+                            <Border x:Name="ActivePill" Width="16" Height="2" Margin="0,0,0,2"
+                                    HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                                    CornerRadius="1" IsHitTestVisible="False" Visibility="Collapsed"
+                                    Background="{ThemeResource Templnote.Accent}" />
+                        </Grid>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- Explicit size keeps the native checkbox from clipping its glyph. -->
+        <Style x:Key="TodoCheckBoxStyle" TargetType="CheckBox">
+            <Setter Property="Width" Value="20" />
+            <Setter Property="Height" Value="20" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+        </Style>
+    </UserControl.Resources>
+
+    <!-- Overlay grid: every control sits on top of the scrolling paper, so
+         showing the toolbar or status never reflows the document. -->
+    <Grid x:Name="EditorRoot" Background="Transparent"
+          KeyboardAcceleratorPlacementMode="Hidden"
+          PointerPressed="OnEditorRootPointerPressed" KeyDown="OnEditorRootKeyDown">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="B" Modifiers="Control" Invoked="OnAccelBold" />
+            <KeyboardAccelerator Key="I" Modifiers="Control" Invoked="OnAccelItalic" />
+            <KeyboardAccelerator Key="U" Modifiers="Control" Invoked="OnAccelUnderline" />
+            <KeyboardAccelerator Key="E" Modifiers="Control" Invoked="OnAccelCode" />
+            <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="OnAccelLink" />
+            <KeyboardAccelerator Key="E" Modifiers="Control,Shift" Invoked="OnExportMarkdown" />
+            <KeyboardAccelerator Key="Z" Modifiers="Control" Invoked="OnAccelUndo" />
+            <KeyboardAccelerator Key="Y" Modifiers="Control" Invoked="OnAccelRedo" />
+            <KeyboardAccelerator Key="Z" Modifiers="Control,Shift" Invoked="OnAccelRedo" />
+        </Grid.KeyboardAccelerators>
+
+        <Border Background="{ThemeResource LayerFillColorDefaultBrush}"
+                CornerRadius="8,0,0,0"
+                BorderThickness="1,1,0,0"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+        <Grid>
+        <ScrollViewer x:Name="EditorScroll" Background="Transparent"
+                      HorizontalScrollMode="Disabled" VerticalScrollBarVisibility="Auto"
+                      SizeChanged="OnScrollSizeChanged" ViewChanged="OnEditorScrollChanged">
+            <Border x:Name="PaperBorder" HorizontalAlignment="Center" MinHeight="700"
+                    Background="Transparent" Padding="13,48,56,64" Margin="0,24,0,48">
+                <ListView x:Name="BlocksList"
+                          Background="Transparent"
+                          ItemsSource="{Binding Blocks}"
+                          ItemsPanel="{StaticResource VirtualizedBlocks}"
+                          SelectionMode="None"
+                          CanDragItems="False"
+                          CanReorderItems="False"
+                          AllowDrop="False"
+                          PointerMoved="OnBlocksPointerMoved"
+                          PointerReleased="OnBlocksPointerReleased"
+                          PointerCanceled="OnBlocksPointerCanceled">
+                    <!-- Default content/reposition transitions fade whole rows
+                         when the collection reorders, which reads as a screen
+                         flash on drop. Our own displacement animation is the
+                         only transition we want. -->
+                    <ListView.ItemContainerTransitions>
+                        <TransitionCollection />
+                    </ListView.ItemContainerTransitions>
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="VerticalContentAlignment" Value="Stretch" />
+                            <Setter Property="Padding" Value="0" />
+                            <Setter Property="MinHeight" Value="0" />
+                            <Setter Property="BorderThickness" Value="0" />
+                            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListViewItem">
+                                        <Grid x:Name="RootGrid" Background="Transparent">
+                                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                                        </Grid>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <Grid x:Name="BlockRoot" ColumnDefinitions="3,40,*" Margin="{Binding BlockSpacing}"
+                                  Background="Transparent"
+                                  Opacity="{Binding ChildOpacity}"
+                                  PointerEntered="OnBlockPointerEntered" PointerExited="OnBlockPointerExited"
+                                  SizeChanged="OnBlockSizeChanged">
+                                <!-- Focus cue: an accent rule, not a background fill. -->
+                                <Border Grid.Column="0" Width="3" VerticalAlignment="Stretch"
+                                        Background="{ThemeResource Templnote.Accent}"
+                                        Visibility="{Binding FocusAccentVisible, Converter={StaticResource TrueVisible}}" />
+
+                                <Grid Grid.Column="1" Width="40" Height="{Binding FirstLineHeight}" VerticalAlignment="Top">
+                                    <Border x:Name="GripArea" Width="18" Height="28" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                            AutomationProperties.AutomationId="GripArea"
+                                            AutomationProperties.Name="Drag handle — hold to drag, or use Alt+Up and Alt+Down"
+                                            Opacity="0" Background="Transparent"
+                                            PointerPressed="OnGripPressed"
+                                            ToolTipService.ToolTip="Hold to drag · Alt+↑/↓ to reorder">
+                                        <Border.OpacityTransition>
+                                            <ScalarTransition Duration="0:0:0.15" />
+                                        </Border.OpacityTransition>
+                                        <PathIcon Width="16" Height="16" Data="M6 5C6.55228 5 7 4.55228 7 4C7 3.44772 6.55228 3 6 3C5.44772 3 5 3.44772 5 4C5 4.55228 5.44772 5 6 5ZM6 9C6.55228 9 7 8.55228 7 8C7 7.44772 6.55228 7 6 7C5.44772 7 5 7.44772 5 8C5 8.55228 5.44772 9 6 9ZM7 12C7 12.5523 6.55228 13 6 13C5.44772 13 5 12.5523 5 12C5 11.4477 5.44772 11 6 11C6.55228 11 7 11.4477 7 12ZM10 5C10.5523 5 11 4.55228 11 4C11 3.44772 10.5523 3 10 3C9.44772 3 9 3.44772 9 4C9 4.55228 9.44772 5 10 5ZM11 8C11 8.55228 10.5523 9 10 9C9.44772 9 9 8.55228 9 8C9 7.44772 9.44772 7 10 7C10.5523 7 11 7.44772 11 8ZM10 13C10.5523 13 11 12.5523 11 12C11 11.4477 10.5523 11 10 11C9.44772 11 9 11.4477 9 12C9 12.5523 9.44772 13 10 13Z"
+                                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    </Border>
+                                    <!-- Structural blocks have no caret, so Backspace in a
+                                         neighbour cannot reach them. This is their delete key. -->
+                                    <Button Width="20" Height="20" Padding="0" HorizontalAlignment="Right"
+                                            VerticalAlignment="Center" Background="Transparent" BorderThickness="0"
+                                            Content="×" FontSize="16" Tag="{Binding Id}" Click="OnDeleteBlock"
+                                            Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                            ToolTipService.ToolTip="Delete block"
+                                            AutomationProperties.Name="Delete block"
+                                            Visibility="{Binding IsStructural, Converter={StaticResource TrueVisible}}" />
+                                </Grid>
+
+                                <!-- Markers and text belong to the block: both move
+                                     right with list indentation, unlike the fixed grip.
+                                     Applying the margin once to this flexible column
+                                     keeps the marker from being clipped. -->
+                                <Grid Grid.Column="2" Margin="{Binding BlockIndent}">
+                                    <Grid ColumnDefinitions="Auto,*" VerticalAlignment="Top">
+                                    <Grid MinWidth="28" Height="{Binding FirstLineHeight}" VerticalAlignment="Top">
+                                    <Button Width="20" Height="20" Padding="0" Background="Transparent"
+                                            BorderThickness="0" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                            Click="OnTodoToggle" AutomationProperties.Name="To-do complete"
+                                            Visibility="{Binding IsTodo, Converter={StaticResource TrueVisible}}">
+                                        <FontIcon Glyph="{Binding TodoGlyph}" FontSize="16"
+                                                  Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Button>
+                                    <TextBlock MinWidth="22" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                               TextAlignment="Right"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               FontSize="{Binding FontSize}" Text="{Binding DisplayMarker}"
+                                               Visibility="{Binding ShowMarker, Converter={StaticResource TrueVisible}}" />
+                                    <Border Width="3" Height="18" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                            Background="{ThemeResource Templnote.Accent}"
+                                            Visibility="{Binding IsQuote, Converter={StaticResource TrueVisible}}" />
+                                    <Button Width="20" Height="20" Padding="0" Background="Transparent" BorderThickness="0"
+                                            HorizontalAlignment="Left" VerticalAlignment="Center" Click="OnToggleCollapse"
+                                            Tag="{Binding Id}" AutomationProperties.Name="Expand or collapse toggle"
+                                            Visibility="{Binding IsToggle, Converter={StaticResource TrueVisible}}">
+                                        <Grid>
+                                            <FontIcon Glyph="&#xE70D;" FontSize="14"
+                                                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                      Visibility="{Binding IsCollapsed, Converter={StaticResource NotVisible}}" />
+                                            <FontIcon Glyph="&#xE76B;" FontSize="14"
+                                                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                      Visibility="{Binding IsCollapsed, Converter={StaticResource TrueVisible}}" />
+                                        </Grid>
+                                    </Button>
+                                </Grid>
+
+                                <!-- Content: meta row, editable text, table/structure row.
+                                     Keeping these in separate rows stops labels and
+                                     images from sitting underneath the caret. -->
+                                <!-- Text shares the marker's indentation, with a
+                                     generous gap so it never covers the checkbox. -->
+                                <Grid Grid.Column="1" RowDefinitions="Auto,Auto,Auto" Padding="10,0,0,0"
+                                      VerticalAlignment="Center" MinHeight="{Binding FirstLineHeight}">
+                                    <Border Grid.Row="1" Height="1" VerticalAlignment="Center"
+                                            Background="{ThemeResource CardStrokeColorDefaultBrush}"
+                                            Visibility="{Binding IsDivider, Converter={StaticResource TrueVisible}}" />
+                                    <Image Grid.Row="0" Source="{Binding ImageSource, Converter={StaticResource StringToImage}}" Stretch="Uniform"
+                                           MaxWidth="{Binding ImageMaxWidth}" HorizontalAlignment="Left"
+                                           Visibility="{Binding IsImage, Converter={StaticResource TrueVisible}}" />
+                                    <TextBlock Grid.Row="0" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                               FontSize="11" Opacity="0.6" Text="{Binding CodeLanguage}"
+                                               Visibility="{Binding HasCodeLanguage, Converter={StaticResource TrueVisible}}" />
+                                    <TextBlock Grid.Row="0" HorizontalAlignment="Left" VerticalAlignment="Top"
+                                               FontSize="11" FontWeight="SemiBold" Text="{Binding CalloutType}"
+                                               Visibility="{Binding IsCallout, Converter={StaticResource TrueVisible}}" />
+                                    <TextBlock Grid.Row="0" HorizontalAlignment="Left" VerticalAlignment="Top"
+                                               FontSize="11" Opacity="0.6" Text="{Binding DataLabel}"
+                                               Visibility="{Binding HasDataLabel, Converter={StaticResource TrueVisible}}" />
+                                    <Button Grid.Row="0" HorizontalAlignment="Right" VerticalAlignment="Top"
+                                            Width="24" Height="20" Padding="0" Background="Transparent"
+                                            BorderThickness="0" Content="⋯" FontSize="12" Tag="{Binding Id}"
+                                            ToolTipService.ToolTip="Image options"
+                                            Visibility="{Binding IsImage, Converter={StaticResource TrueVisible}}">
+                                        <Button.Flyout>
+                                            <MenuFlyout Opened="OnImageMenuOpened">
+                                                <MenuFlyoutItem Text="Change image…" Click="OnChangeImage" Tag="{Binding Id}" />
+                                                <MenuFlyoutItem Text="From URL…" Click="OnSetImageUrl" Tag="{Binding Id}" />
+                                                <MenuFlyoutSeparator />
+                                                <MenuFlyoutItem Text="100%" Tag="1.0" Click="OnImageWidth" />
+                                                <MenuFlyoutItem Text="75%" Tag="0.75" Click="OnImageWidth" />
+                                                <MenuFlyoutItem Text="50%" Tag="0.5" Click="OnImageWidth" />
+                                                <MenuFlyoutItem Text="25%" Tag="0.25" Click="OnImageWidth" />
+                                            </MenuFlyout>
+                                        </Button.Flyout>
+                                    </Button>
+                                    <TextBlock Grid.Row="1" FontSize="11" Opacity="0.6" Text="{Binding BlockLabel}"
+                                               VerticalAlignment="Center"
+                                               Visibility="{Binding IsEditable, Converter={StaticResource NotVisible}}" />
+
+                                    <Border x:Name="SelectionHighlight" Grid.Row="1"
+                                            HorizontalAlignment="Left" VerticalAlignment="Top"
+                                            Background="{StaticResource Templnote.SelectionTint}"
+                                            IsHitTestVisible="False" Visibility="Collapsed">
+                                        <Border.RenderTransform>
+                                            <TranslateTransform x:Name="SelectionHighlightTransform" />
+                                        </Border.RenderTransform>
+                                    </Border>
+
+                                    <!-- Rendered live-preview layer. The code-behind
+                                         fills its inlines from the inline model; syntax
+                                         characters are painted in the muted accent. -->
+                                    <TextBlock x:Name="RenderedText" Grid.Row="1"
+                                               FontSize="{Binding FontSize}"
+                                               FontWeight="{Binding FontWeight}"
+                                               FontFamily="{Binding FontFamily}"
+                                               TextAlignment="{Binding TextAlignment}"
+                                               TextWrapping="Wrap" Padding="0,4"
+                                               IsTextSelectionEnabled="False"
+                                               Loaded="OnRenderedLoaded" SizeChanged="OnContentSizeChanged"
+                                               Visibility="{Binding IsEditable, Converter={StaticResource TrueVisible}}">
+                                        <TextBlock.RenderTransform>
+                                            <TranslateTransform x:Name="RenderedTextTransform" />
+                                        </TextBlock.RenderTransform>
+                                    </TextBlock>
+
+                                    <!-- Transparent edit layer: caret and selection sit
+                                         exactly over the rendered text. -->
+                                    <TextBox x:Name="BlockTextBox" Grid.Row="1" Tag="{Binding Id}"
+                                             Style="{StaticResource InlineTextBoxStyle}"
+                                             Foreground="Transparent" Opacity="0"
+                                             Text="{Binding DisplayText, Mode=OneWay}"
+                                             TextAlignment="{Binding TextAlignment}"
+                                             FontSize="{Binding FontSize}"
+                                             FontWeight="{Binding FontWeight}"
+                                             FontFamily="{Binding FontFamily}"
+                                             AcceptsReturn="True" TextWrapping="Wrap"
+                                             AutomationProperties.Name="Block text"
+                                             PreviewKeyDown="OnBlockKeyDown"
+                                             Paste="OnBlockPaste"
+                                             TextChanging="OnBlockTextChanging"
+                                             SelectionChanged="OnSelectionChanged"
+                                             GotFocus="OnBlockGotFocus"
+                                             LostFocus="OnBlockLostFocus" SizeChanged="OnContentSizeChanged"
+                                             Visibility="{Binding IsEditable, Converter={StaticResource TrueVisible}}">
+                                        <TextBox.RenderTransform>
+                                            <TranslateTransform x:Name="BlockTextBoxTransform" />
+                                        </TextBox.RenderTransform>
+                                    </TextBox>
+
+                                    <!-- The transparent edit layer hides the native
+                                         caret, so draw one at the rendered text position. -->
+                                    <Border x:Name="CaretIndicator" Grid.Row="1" Width="1"
+                                            HorizontalAlignment="Left" VerticalAlignment="Top"
+                                            Background="{ThemeResource Templnote.Accent}"
+                                            IsHitTestVisible="False" Visibility="Collapsed" />
+
+                                    <Border Grid.Row="2" BorderThickness="0,0,0,1"
+                                            Margin="0,6,0,10" Visibility="{Binding HasTable, Converter={StaticResource TrueVisible}}">
+                                        <StackPanel>
+                                            <Border Padding="6">
+                                                <ItemsControl ItemsSource="{Binding TableColumns}">
+                                                    <ItemsControl.ItemsPanel>
+                                                        <ItemsPanelTemplate>
+                                                            <StackPanel Orientation="Horizontal" />
+                                                        </ItemsPanelTemplate>
+                                                    </ItemsControl.ItemsPanel>
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding}" Width="160" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </Border>
+                                            <ItemsControl ItemsSource="{Binding TableRows}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <ItemsControl ItemsSource="{Binding Cells}">
+                                                            <ItemsControl.ItemsPanel>
+                                                                <ItemsPanelTemplate>
+                                                                    <StackPanel Orientation="Horizontal" />
+                                                                </ItemsPanelTemplate>
+                                                            </ItemsControl.ItemsPanel>
+                                                            <ItemsControl.ItemTemplate>
+                                                                <DataTemplate>
+                                                                    <TextBox Style="{StaticResource TableCellStyle}"
+                                                                             Text="{Binding Text, Mode=OneWay}"
+                                                                             Tag="{Binding Key}"
+                                                                             LostFocus="OnTableCellLostFocus"
+                                                                             KeyDown="OnTableCellKeyDown" />
+                                                                </DataTemplate>
+                                                            </ItemsControl.ItemTemplate>
+                                                        </ItemsControl>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="6,2,0,4">
+                                                <Button Content="+ Row" FontSize="11" Padding="6,3"
+                                                        Background="Transparent" BorderThickness="0"
+                                                        Tag="{Binding Id}" Click="OnAddTableRow" />
+                                                <Button Content="+ Column" FontSize="11" Padding="6,3"
+                                                        Background="Transparent" BorderThickness="0"
+                                                        Tag="{Binding Id}" Click="OnAddTableColumn" />
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                    <!-- Columns layout: a quiet set of headers. Child
+                                         blocks stay in the list and indent under them. -->
+                                    <Border Grid.Row="2" Margin="0,6,0,10"
+                                            Visibility="{Binding HasColumns, Converter={StaticResource TrueVisible}}">
+                                        <ItemsControl ItemsSource="{Binding ColumnGroups}">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <StackPanel Orientation="Horizontal" />
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Width="{Binding Width}" Height="26"
+                                                            BorderThickness="0,0,1,0"
+                                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                                        <TextBlock Text="{Binding Label}" FontSize="11" Opacity="0.7"
+                                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Border>
+                                </Grid>
+                                    </Grid>
+                                </Grid>
+
+                                <!-- Debug-only overlays, driven by Settings.
+                                     Red = idle block, blue = focused block. -->
+                                <Border Grid.ColumnSpan="3" BorderThickness="1"
+                                        BorderBrush="{Binding DebugBorderBrush}" IsHitTestVisible="False"
+                                        Visibility="{Binding DebugBorderVisible, Converter={StaticResource TrueVisible}}" />
+                                <Border Grid.Column="1" Width="1" HorizontalAlignment="Right"
+                                        VerticalAlignment="Stretch" Background="{Binding DebugBorderBrush}"
+                                        IsHitTestVisible="False"
+                                        Visibility="{Binding DebugBorderVisible, Converter={StaticResource TrueVisible}}" />
+                                <TextBlock Grid.ColumnSpan="3" Text="{Binding HeightLabel}" FontSize="10"
+                                           HorizontalAlignment="Right" VerticalAlignment="Top"
+                                           Foreground="{Binding DebugBorderBrush}" IsHitTestVisible="False"
+                                           Visibility="{Binding DebugBorderVisible, Converter={StaticResource TrueVisible}}" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </Border>
+        </ScrollViewer>
+
+        <!-- Formatting toolbar. Shown only while text is selected and placed
+             next to the selection, using the same translucent surface as the
+             command menu. -->
+        <Border x:Name="SelectionToolbar" HorizontalAlignment="Left" VerticalAlignment="Top"
+                Padding="6" CornerRadius="6" Opacity="0"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                Shadow="{StaticResource CommandMenuShadow}" Translation="0,0,16"
+                Visibility="Collapsed">
+            <Border.Resources>
+                <!-- Same grey as the navigation rail for every hovered/pressed
+                     toolbar action, including the plain Clear button. -->
+                <StaticResource x:Key="ButtonBackgroundPointerOver" ResourceKey="SubtleFillColorSecondaryBrush" />
+                <StaticResource x:Key="ButtonBackgroundPressed" ResourceKey="SubtleFillColorSecondaryBrush" />
+            </Border.Resources>
+            <Border.Background>
+                <!-- Tint is refreshed from the themed card brush by the page
+                     so it follows light/dark mode like the rest of the app. -->
+                <AcrylicBrush x:Name="SelectionToolbarAcrylic" TintColor="#24283B"
+                              TintOpacity="0.75" FallbackColor="#24283B" />
+            </Border.Background>
+            <Border.RenderTransform>
+                <TransformGroup>
+                    <!-- Position glides with the selection; the second
+                         transform handles the show/hide slide. -->
+                    <TranslateTransform x:Name="SelectionToolbarPosition" />
+                    <TranslateTransform x:Name="SelectionToolbarTransform" Y="6" />
+                </TransformGroup>
+            </Border.RenderTransform>
+            <StackPanel Orientation="Horizontal" Spacing="4">
+                <!-- Items come from BlockCatalog, the same source as the slash menu. -->
+                <ComboBox x:Name="BlockTypeBox" Width="130" SelectionChanged="OnBlockTypeChanged"
+                          AutomationProperties.Name="Block type" />
+                <!-- Active state is assigned explicitly by UpdateToolbarStates:
+                     a ToggleButton click overwrites a one-way IsChecked binding. -->
+                <ToggleButton x:Name="AlignLeftButton" Width="32" Height="28" Style="{StaticResource ToolToggleStyle}"
+                              Click="OnAlignLeft" AutomationProperties.Name="Align left"
+                              AllowFocusOnInteraction="False"
+                              ToolTipService.ToolTip="Align left">
+                    <Image x:Name="AlignLeftIcon" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="AlignCenterButton" Width="32" Height="28" Style="{StaticResource ToolToggleStyle}"
+                              Click="OnAlignCenter" AutomationProperties.Name="Align center"
+                              AllowFocusOnInteraction="False"
+                              ToolTipService.ToolTip="Align center">
+                    <Image x:Name="AlignCenterIcon" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="AlignRightButton" Width="32" Height="28" Style="{StaticResource ToolToggleStyle}"
+                              Click="OnAlignRight" AutomationProperties.Name="Align right"
+                              AllowFocusOnInteraction="False"
+                              ToolTipService.ToolTip="Align right">
+                    <Image x:Name="AlignRightIcon" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="BoldButton"
+                              Style="{StaticResource ToolToggleStyle}" Click="OnBold"
+                              AllowFocusOnInteraction="False"
+                              AutomationProperties.Name="Bold" ToolTipService.ToolTip="Bold (Ctrl+B)">
+                    <Image Source="ms-appx:///Assets/ic_fluent_text_bold_16_regular.svg" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="ItalicButton"
+                              Style="{StaticResource ToolToggleStyle}" Click="OnItalic"
+                              AllowFocusOnInteraction="False"
+                              AutomationProperties.Name="Italic" ToolTipService.ToolTip="Italic (Ctrl+I)">
+                    <Image Source="ms-appx:///Assets/ic_fluent_text_italic_16_regular.svg" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="UnderlineButton"
+                              Style="{StaticResource ToolToggleStyle}" Click="OnUnderline"
+                              AllowFocusOnInteraction="False"
+                              AutomationProperties.Name="Underline" ToolTipService.ToolTip="Underline (Ctrl+U)">
+                    <Image Source="ms-appx:///Assets/ic_fluent_text_underline_16_regular.svg" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="StrikeButton"
+                              Style="{StaticResource ToolToggleStyle}" Click="OnStrike"
+                              AllowFocusOnInteraction="False"
+                              AutomationProperties.Name="Strikethrough" ToolTipService.ToolTip="Strikethrough">
+                    <Image Source="ms-appx:///Assets/ic_fluent_text_strikethrough_16_regular.svg" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="SubscriptButton"
+                              Style="{StaticResource ToolToggleStyle}" Click="OnSubscript"
+                              AllowFocusOnInteraction="False"
+                              AutomationProperties.Name="Subscript" ToolTipService.ToolTip="Subscript">
+                    <Image Source="ms-appx:///Assets/ic_fluent_text_subscript_16_regular.svg" Width="16" Height="16" />
+                </ToggleButton>
+                <ToggleButton x:Name="SuperscriptButton"
+                              Style="{StaticResource ToolToggleStyle}" Click="OnSuperscript"
+                              AllowFocusOnInteraction="False"
+                              AutomationProperties.Name="Superscript" ToolTipService.ToolTip="Superscript">
+                    <Image Source="ms-appx:///Assets/ic_fluent_text_superscript_16_regular.svg" Width="16" Height="16" />
+                </ToggleButton>
+                <Button x:Name="CodeButton" Content="&lt;/&gt;" Style="{StaticResource ToolButtonStyle}"
+                        Click="OnCodeButton" AutomationProperties.Name="Inline code"
+                        AllowFocusOnInteraction="False"
+                        ToolTipService.ToolTip="Inline code (Ctrl+E)" />
+                <Button x:Name="LinkButton" Content="Link" Style="{StaticResource ToolButtonStyle}"
+                        Click="OnLinkButton" AutomationProperties.Name="Insert link"
+                        AllowFocusOnInteraction="False"
+                        ToolTipService.ToolTip="Insert link (Ctrl+K)" />
+                <Button x:Name="ClearFormatButton" Content="Clear" Style="{StaticResource ToolButtonStyle}"
+                        FontSize="12" Click="OnClearFormat" IsEnabled="False"
+                        AllowFocusOnInteraction="False"
+                        AutomationProperties.Name="Clear formatting in selection"
+                        ToolTipService.ToolTip="Clear formatting in selection" />
+                <TextBlock x:Name="SelectionCountText" Margin="6,0,2,0" FontSize="11" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                           AutomationProperties.Name="Selection length" />
+            </StackPanel>
+        </Border>
+
+        <!-- Slash command menu. Lives in the overlay grid so opening it never
+             reflows the paper. Colours and surfaces all come from theme
+             resources, so bundled themes restyle it automatically. -->
+        <Border x:Name="CommandMenu" HorizontalAlignment="Left" VerticalAlignment="Top"
+                Width="320" MaxHeight="380" Padding="0" CornerRadius="8"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                Shadow="{StaticResource CommandMenuShadow}" Translation="0,0,16"
+                Visibility="Collapsed">
+            <Grid RowDefinitions="Auto,*,Auto">
+                <TextBox x:Name="CommandSearchBox" Grid.Row="0" PlaceholderText="Type to search"
+                         Margin="12,10,12,8" FontSize="12" BorderThickness="0"
+                         TextChanged="OnCommandSearchChanged" KeyDown="OnCommandSearchKeyDown"
+                         AutomationProperties.Name="Search blocks" />
+                <TextBlock x:Name="CommandEmptyState" Grid.Row="1" Text="No blocks found"
+                           HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="12"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                           Visibility="Collapsed" />
+                <ScrollViewer x:Name="CommandListScroll" Grid.Row="1"
+                              HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+                              VerticalScrollBarVisibility="Auto"
+                              ViewChanged="OnCommandListScrollChanged">
+                    <Grid x:Name="CommandListContent">
+                        <ItemsControl x:Name="CommandList">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="vm:CommandMenuItemViewModel">
+                                    <Grid>
+                                        <TextBlock Text="{Binding Header}" Margin="12,10,10,4"
+                                                   FontSize="11"
+                                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                                   Visibility="{Binding IsHeader, Converter={StaticResource TrueVisible}}" />
+                                        <Grid ColumnDefinitions="3,28,*,Auto" MinHeight="32"
+                                              Padding="10,0,12,0"
+                                              PointerEntered="OnCommandItemPointerEntered"
+                                              PointerExited="OnCommandItemPointerExited"
+                                              Tapped="OnCommandItemTapped"
+                                              Visibility="{Binding IsHeader, Converter={StaticResource NotVisible}}">
+                                            <!-- Same active colour as the navigation pane:
+                                                 hover and selected are indistinguishable,
+                                                 the pill is what marks selection. -->
+                                            <Border Grid.ColumnSpan="4" IsHitTestVisible="False"
+                                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                    Visibility="{Binding IsHovered, Converter={StaticResource TrueVisible}}" />
+                                            <Border Grid.ColumnSpan="4" IsHitTestVisible="False"
+                                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                    Visibility="{Binding IsSelected, Converter={StaticResource TrueVisible}}" />
+                                            <Border Grid.Column="0" Width="3" Height="20"
+                                                    CornerRadius="0,2,2,0" VerticalAlignment="Center"
+                                                    IsHitTestVisible="False"
+                                                    Background="{ThemeResource Templnote.Accent}"
+                                                    Visibility="{Binding IsSelected, Converter={StaticResource TrueVisible}}" />
+                                            <TextBlock Grid.Column="1" Text="{Binding Marker}" FontSize="12"
+                                                       VerticalAlignment="Center" TextAlignment="Center"
+                                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                       IsHitTestVisible="False" />
+                                            <TextBlock Grid.Column="2" Text="{Binding Label}" FontSize="12"
+                                                       VerticalAlignment="Center"
+                                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                       IsHitTestVisible="False" />
+                                            <TextBlock Grid.Column="3" Text="{Binding Shortcut}" FontSize="11"
+                                                       VerticalAlignment="Center" Margin="12,0,0,0"
+                                                       Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                                       IsHitTestVisible="False" />
+                                        </Grid>
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </Grid>
+                </ScrollViewer>
+                <!-- Sticky category header, shown only once the real one scrolls away. -->
+                <Border x:Name="CommandStickyHeader" Grid.Row="1" Height="28"
+                        HorizontalAlignment="Stretch" VerticalAlignment="Top" Padding="12,7,10,3"
+                        IsHitTestVisible="False" Visibility="Collapsed"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}">
+                    <TextBlock x:Name="CommandStickyHeaderText" FontSize="11"
+                               Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                </Border>
+                <!-- Keyboard affordances, always visible so the shortcuts are discoverable. -->
+                <Border Grid.Row="2" Padding="12,6,12,8" BorderThickness="0,1,0,0"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock Text="↑↓ Navigate" FontSize="11"
+                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <TextBlock Text="↵ Select" FontSize="11"
+                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                        <TextBlock Text="esc Close" FontSize="11"
+                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- [[wiki link]] authoring: suggestions track the caret like the
+             slash menu, but never steal focus from the block being edited. -->
+        <Border x:Name="LinkSuggestions" HorizontalAlignment="Left" VerticalAlignment="Top"
+                Width="240" MaxHeight="200" Padding="0" CornerRadius="6"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                Shadow="{StaticResource CommandMenuShadow}" Translation="0,0,12"
+                Visibility="Collapsed">
+            <ListView x:Name="LinkSuggestionList" SelectionMode="Single"
+                      IsItemClickEnabled="True" ItemClick="OnLinkSuggestionClicked">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem">
+                        <Setter Property="MinHeight" Value="0" />
+                        <Setter Property="Padding" Value="8,4" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding}" FontSize="12" TextTrimming="CharacterEllipsis" />
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+        </Border>
+
+        <!-- Empty document: a prompt, not a blank sheet with no way forward. -->
+        <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Spacing="12" Visibility="{Binding HasBlocks, Converter={StaticResource NotVisible}}">
+            <TextBlock Text="Start writing…" FontSize="16" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                       HorizontalAlignment="Center" />
+            <Button Content="Add a paragraph" HorizontalAlignment="Center" Click="OnInsertParagraph" />
+        </StackPanel>
+
+        <!-- Drop line for reorder. Draws only during a drag. -->
+        <Canvas x:Name="DragOverlay" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                IsHitTestVisible="False">
+            <Border x:Name="DropIndicator" Height="2" Width="0" Visibility="Collapsed"
+                    Background="{ThemeResource Templnote.Accent}" />
+        </Canvas>
+        </Grid>
+        </Border>
+    </Grid>
+</UserControl>

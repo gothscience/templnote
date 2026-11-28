@@ -11,7 +11,7 @@ namespace Templnote.App.Views;
 
 /// <summary>Slash-triggered block command menu: detection, positioning,
 /// wrap-around navigation and application of the chosen block type.</summary>
-public sealed partial class EditorPage
+public sealed partial class EditorSurfaceControl
 {
     private readonly CommandMenuViewModel _commandMenu = new();
     private string _menuBlockId = string.Empty;

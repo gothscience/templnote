@@ -76,7 +76,7 @@ public sealed partial class SearchPage : Page
         if (File.Exists(result.DocumentPath))
         {
             ViewModel.LoadDocument(result.DocumentPath);
-            if (result.BlockId.Length > 0) ViewModel.RequestFocus(result.BlockId, -1);
+            if (result.BlockId.Length > 0) ViewModel.ActiveDocument?.RequestFocus(result.BlockId, -1);
             MainWindow.NavigateFromPage(typeof(EditorPage));
         }
     }
