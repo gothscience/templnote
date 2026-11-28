@@ -1,0 +1,218 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Templnote.App.Views.SettingsPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Templnote.App"
+    Background="Transparent">
+
+    <Page.Resources>
+        <StaticResource x:Key="ButtonBackgroundPointerOver" ResourceKey="SubtleFillColorSecondaryBrush" />
+        <StaticResource x:Key="ButtonBackgroundPressed" ResourceKey="SubtleFillColorSecondaryBrush" />
+
+        <Style x:Key="SettingsNavButtonStyle" TargetType="Button">
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="CornerRadius" Value="{ThemeResource ControlCornerRadius}" />
+            <Setter Property="Padding" Value="12,8" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+            <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+            <Setter Property="local:FocusVisuals.Enabled" Value="True" />
+        </Style>
+    </Page.Resources>
+
+    <Grid ColumnDefinitions="190,*" Padding="16,12,24,24">
+        <!-- Left Sidebar -->
+        <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,28,0">
+            <Button x:Name="BackButton"
+                    Style="{StaticResource SettingsNavButtonStyle}"
+                    Click="OnBackToAppClicked"
+                    Margin="0,0,0,12">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <FontIcon Glyph="&#xE72B;" FontSize="12" />
+                    <TextBlock Text="Back to app" />
+                </StackPanel>
+            </Button>
+
+            <TextBox x:Name="SearchBox"
+                     PlaceholderText="Search"
+                     TextChanged="OnSearchChanged"
+                     Margin="0,0,0,8" />
+
+            <Button x:Name="PreferencesNavButton"
+                    Tag="Preferences"
+                    Style="{StaticResource SettingsNavButtonStyle}"
+                    Click="OnSectionNavClicked">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <FontIcon Glyph="&#xE713;" FontSize="12" />
+                    <TextBlock Text="Preferences" />
+                </StackPanel>
+            </Button>
+
+            <Button x:Name="AppearanceNavButton"
+                    Tag="Appearance"
+                    Style="{StaticResource SettingsNavButtonStyle}"
+                    Click="OnSectionNavClicked">
+                <StackPanel Orientation="Horizontal" Spacing="10">
+                    <FontIcon Glyph="&#xE790;" FontSize="12" />
+                    <TextBlock Text="Appearance" />
+                </StackPanel>
+            </Button>
+        </StackPanel>
+
+        <!-- Right Content Area -->
+        <ScrollViewer Grid.Column="1" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <StackPanel Spacing="16" HorizontalAlignment="Stretch">
+                <StackPanel Spacing="4">
+                    <TextBlock x:Name="SectionTitle" Text="Appearance" FontSize="16" FontWeight="SemiBold" />
+                    <TextBlock x:Name="SectionSubtitle"
+                               Text="Customize theme and fonts"
+                               FontSize="11"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+
+                <Border CornerRadius="8"
+                        BorderThickness="1"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                        Padding="18,4">
+                    <StackPanel>
+                        <!-- Appearance Rows -->
+                        <Grid x:Name="RowTheme" ColumnDefinitions="*,Auto" Padding="0,14">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Theme" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Customize how Templnote is themed"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <ComboBox x:Name="ThemeBox" Grid.Column="1" Width="180" VerticalAlignment="Center" />
+                        </Grid>
+
+                        <Border x:Name="DividerTheme" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Grid x:Name="RowSansFont" ColumnDefinitions="*,Auto" Padding="0,14">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Sans font" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Customize the sans-serif font used in the editor"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <TextBox x:Name="SansFontBox"
+                                     Grid.Column="1"
+                                     Width="180"
+                                     PlaceholderText="Geist"
+                                     VerticalAlignment="Center"
+                                     TextChanged="OnSansFontChanged" />
+                        </Grid>
+
+                        <Border x:Name="DividerSansFont" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Grid x:Name="RowSerifFont" ColumnDefinitions="*,Auto" Padding="0,14">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Serif font" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Customize the serif font used in the editor"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <TextBox x:Name="SerifFontBox"
+                                     Grid.Column="1"
+                                     Width="180"
+                                     PlaceholderText="Merriweather"
+                                     VerticalAlignment="Center"
+                                     TextChanged="OnSerifFontChanged" />
+                        </Grid>
+
+                        <Border x:Name="DividerSerifFont" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Grid x:Name="RowCodeFont" ColumnDefinitions="*,Auto" Padding="0,14">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Code font" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Customize the font used in code blocks"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <TextBox x:Name="CodeFontBox"
+                                     Grid.Column="1"
+                                     Width="180"
+                                     PlaceholderText="Cascadia Code"
+                                     VerticalAlignment="Center"
+                                     TextChanged="OnCodeFontChanged" />
+                        </Grid>
+
+                        <Border x:Name="DividerCodeFont" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Grid x:Name="RowLineWidth" ColumnDefinitions="*,Auto" Padding="0,14">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Line width" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Choose between narrow or wide reading width"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <ComboBox x:Name="WidthBox" Grid.Column="1" Width="180" VerticalAlignment="Center" SelectionChanged="OnLineWidthChanged">
+                                <ComboBoxItem Content="Narrow" Tag="Narrow" />
+                                <ComboBoxItem Content="Wide" Tag="Wide" />
+                            </ComboBox>
+                        </Grid>
+
+                        <Border x:Name="DividerLineWidth" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                        <Grid x:Name="RowColumns" ColumnDefinitions="*,Auto" Padding="0,14">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Columns" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Number of columns in multi-column layout"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <NumberBox x:Name="ColumnsBox"
+                                       Grid.Column="1"
+                                       Minimum="2"
+                                       Maximum="5"
+                                       SpinButtonPlacementMode="Compact"
+                                       Width="120"
+                                       VerticalAlignment="Center"
+                                       ValueChanged="OnColumnCountChanged" />
+                        </Grid>
+
+                        <!-- Preferences Rows -->
+                        <Grid x:Name="RowRestore" ColumnDefinitions="*,Auto" Padding="0,14" Visibility="Collapsed">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Restore last document" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Automatically reopen your last document on startup"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="RestoreSwitch"
+                                          Grid.Column="1"
+                                          OnContent=""
+                                          OffContent=""
+                                          MinWidth="0"
+                                          VerticalAlignment="Center"
+                                          Toggled="OnRestoreToggled" />
+                        </Grid>
+
+                        <Border x:Name="DividerRestore" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" Visibility="Collapsed" />
+
+                        <Grid x:Name="RowDebugBorders" ColumnDefinitions="*,Auto" Padding="0,14" Visibility="Collapsed">
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Show block borders and heights (debug)" FontSize="12" FontWeight="SemiBold" />
+                                <TextBlock Text="Display visual debug borders around editor blocks"
+                                           FontSize="11"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="DebugBordersSwitch"
+                                          Grid.Column="1"
+                                          OnContent=""
+                                          OffContent=""
+                                          MinWidth="0"
+                                          VerticalAlignment="Center"
+                                          Toggled="OnDebugBordersToggled" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</Page>

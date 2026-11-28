@@ -1,0 +1,207 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
+using Templnote.Engine;
+
+namespace Templnote.Core;
+
+/// <summary>
+/// Behavioural preferences ported from qml/Preferences.qml. Persisted in the
+/// app config directory and applied at startup.
+/// </summary>
+public sealed class Preferences : INotifyPropertyChanged
+{
+    private static readonly string PathValue = System.IO.Path.Combine(
+        AppPaths.ConfigDirectory(), "preferences.json");
+
+    public static Preferences Instance { get; } = Load();
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public event Action? Changed;
+
+    private string _fontFamily = "Sans";
+    private string _sansFont = string.Empty;
+    private string _serifFont = string.Empty;
+    private string _codeFont = string.Empty;
+    private string _lineWidth = "Narrow";
+    private int _columnCount = 2;
+    private bool _restoreLastSession = true;
+    private string _lastDocumentPath = string.Empty;
+    private bool _expandExplorerOnLaunch = true;
+    private string _settingsActiveSection = string.Empty;
+    private bool _showBlockDebugBorders;
+    private string _theme = string.Empty;
+    private bool _navPaneCollapsed;
+
+    public string FontFamily
+    {
+        get => _fontFamily;
+        set => Set(ref _fontFamily, NormalizeFont(value));
+    }
+
+    public string SansFont
+    {
+        get => _sansFont;
+        set => Set(ref _sansFont, value?.Trim() ?? string.Empty);
+    }
+
+    public string SerifFont
+    {
+        get => _serifFont;
+        set => Set(ref _serifFont, value?.Trim() ?? string.Empty);
+    }
+
+    public string CodeFont
+    {
+        get => _codeFont;
+        set => Set(ref _codeFont, value?.Trim() ?? string.Empty);
+    }
+
+    public const string SansFontDefault = "ms-appx:///Assets/Fonts/Geist-Regular.ttf#Geist";
+    public const string SerifFontDefault = "ms-appx:///Assets/Fonts/Merriweather-Regular.ttf#Merriweather 48pt";
+    public const string CodeFontDefault = "ms-appx:///Assets/Fonts/CascadiaCode-Regular.otf#Cascadia Code";
+
+    public string ResolveFontFamily(string choice) => choice switch
+    {
+        "Mono" => ResolveCodeFont(),
+        "Serif" => !string.IsNullOrWhiteSpace(_serifFont) ? _serifFont : SerifFontDefault,
+        _ => !string.IsNullOrWhiteSpace(_sansFont) ? _sansFont : SansFontDefault
+    };
+
+    public string ResolveCodeFont() =>
+        !string.IsNullOrWhiteSpace(_codeFont) ? _codeFont : CodeFontDefault;
+
+    public string LineWidth
+    {
+        get => _lineWidth;
+        set => Set(ref _lineWidth, value == "Wide" ? "Wide" : "Narrow");
+    }
+
+    public int ColumnCount
+    {
+        get => _columnCount;
+        set => Set(ref _columnCount, Math.Clamp(value, 2, 5));
+    }
+
+    public bool RestoreLastSession
+    {
+        get => _restoreLastSession;
+        set => Set(ref _restoreLastSession, value);
+    }
+
+    public string LastDocumentPath
+    {
+        get => _lastDocumentPath;
+        set => Set(ref _lastDocumentPath, value ?? string.Empty);
+    }
+
+    public bool ExpandExplorerOnLaunch
+    {
+        get => _expandExplorerOnLaunch;
+        set => Set(ref _expandExplorerOnLaunch, value);
+    }
+
+    public string SettingsActiveSection
+    {
+        get => _settingsActiveSection;
+        set => Set(ref _settingsActiveSection, value ?? string.Empty);
+    }
+
+    /// <summary>Debug-only: draw a border around the currently focused block.</summary>
+    public bool ShowBlockDebugBorders
+    {
+        get => _showBlockDebugBorders;
+        set => Set(ref _showBlockDebugBorders, value);
+    }
+
+    /// <summary>Active theme scheme key; empty means the Fluent default.</summary>
+    public string Theme
+    {
+        get => _theme;
+        set => Set(ref _theme, value ?? string.Empty);
+    }
+
+    /// <summary>Whether the navigation rail is collapsed into the caption bar.</summary>
+    public bool NavPaneCollapsed
+    {
+        get => _navPaneCollapsed;
+        set => Set(ref _navPaneCollapsed, value);
+    }
+
+    public static string ResolveFont(string preference) => preference switch
+    {
+        "Mono" => CodeFontDefault,
+        "Serif" => SerifFontDefault,
+        _ => SansFontDefault
+    };
+
+    private void Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value)) return;
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        Changed?.Invoke();
+        Save();
+    }
+
+    private static Preferences Load()
+    {
+        var result = new Preferences();
+        try
+        {
+            if (!File.Exists(PathValue)) return result;
+            var node = Json.Parse(File.ReadAllText(PathValue)) as JsonObject;
+            if (node is null) return result;
+            string Str(string key, string fallback)
+            {
+                var value = Json.Str(Json.Get(node, key));
+                return value.Length == 0 ? fallback : value;
+            }
+            result._fontFamily = NormalizeFont(Str("fontFamily", "Sans"));
+            result._lineWidth = Str("lineWidth", "Narrow") == "Wide" ? "Wide" : "Narrow";
+            result._columnCount = Math.Clamp(Json.Int(Json.Get(node, "columnCount"), 2), 2, 5);
+            result._restoreLastSession = Json.Bool(Json.Get(node, "restoreLastSession")) || !node.ContainsKey("restoreLastSession");
+            result._lastDocumentPath = Json.Str(Json.Get(node, "lastDocumentPath"));
+            result._expandExplorerOnLaunch = Json.Bool(Json.Get(node, "expandExplorerOnLaunch")) || !node.ContainsKey("expandExplorerOnLaunch");
+            result._settingsActiveSection = Json.Str(Json.Get(node, "settingsActiveSection"));
+            result._showBlockDebugBorders = Json.Bool(Json.Get(node, "showBlockDebugBorders"));
+            result._theme = Json.Str(Json.Get(node, "theme"));
+            result._navPaneCollapsed = Json.Bool(Json.Get(node, "navPaneCollapsed"));
+        }
+        catch { /* corrupt preferences are ignored and rewritten on next change */ }
+        return result;
+    }
+
+    private static string NormalizeFont(string value) => value switch
+    {
+        // "System" is accepted only for old preference files and maps to the
+        // app default — no code path falls back to a system font any more.
+        "Mono" or "Serif" => value,
+        _ => "Sans"
+    };
+
+    private void Save()
+    {
+        try
+        {
+            var node = new JsonObject
+            {
+                ["fontFamily"] = _fontFamily,
+                ["sansFont"] = _sansFont,
+                ["serifFont"] = _serifFont,
+                ["codeFont"] = _codeFont,
+                ["lineWidth"] = _lineWidth,
+                ["columnCount"] = _columnCount,
+                ["restoreLastSession"] = _restoreLastSession,
+                ["lastDocumentPath"] = _lastDocumentPath,
+                ["expandExplorerOnLaunch"] = _expandExplorerOnLaunch,
+                ["settingsActiveSection"] = _settingsActiveSection,
+                ["showBlockDebugBorders"] = _showBlockDebugBorders,
+                ["theme"] = _theme,
+                ["navPaneCollapsed"] = _navPaneCollapsed
+            };
+            File.WriteAllText(PathValue, node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { /* preferences are best-effort */ }
+    }
+}

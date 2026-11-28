@@ -1,0 +1,38 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <RootNamespace>Templnote.App</RootNamespace>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>Assets\logo\logo.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="Assets\ic_fluent_panel_left_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_align_left_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_align_center_vertical_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_align_right_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_home_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_document_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_search_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_flow_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_settings_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_chevron_right_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\Geist-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\Merriweather-Regular.ttf" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\Fonts\CascadiaCode-Regular.otf" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\logo\logo.ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Templnote.Core\Templnote.Core.csproj" />
+    <ProjectReference Include="..\..\templnote-editor\Templnote.Engine\Templnote.Engine.csproj" />
+    <ProjectReference Include="..\..\templnote-plugins\Templnote.Plugins\Templnote.Plugins.csproj" />
+  </ItemGroup>
+</Project>
+

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Page
+    x:Class="Templnote.App.Views.GraphPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="Transparent">
+
+    <Border Margin="0,40,0,0" Padding="16"
+            Background="{ThemeResource LayerFillColorDefaultBrush}"
+            CornerRadius="8,0,0,0"
+            BorderThickness="1,1,0,0"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+    <Grid RowDefinitions="Auto,*">
+        <TextBlock Grid.Row="0" Text="Knowledge graph" FontSize="16" FontWeight="SemiBold" Margin="4,4,0,12" />
+        <Grid Grid.Row="1" ColumnDefinitions="*,300">
+            <Grid Grid.Column="0">
+                <Border Style="{StaticResource Templnote.CardStyle}">
+                    <Canvas x:Name="GraphCanvas" SizeChanged="OnCanvasSizeChanged" PointerPressed="OnCanvasPressed" />
+                </Border>
+                <TextBlock x:Name="EmptyState" Text="No linked notes yet. Add [[links]] inside a note to build a graph."
+                           HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Style="{StaticResource Templnote.MetaTextStyle}" Visibility="Collapsed" />
+            </Grid>
+            <StackPanel Grid.Column="1" Margin="16,0,0,0" Spacing="12">
+                <TextBlock Text="Documents" FontWeight="SemiBold" />
+                <ListView x:Name="NodeList" SelectionChanged="OnNodeSelected" />
+                <TextBlock Text="Backlinks" FontWeight="SemiBold" Margin="0,12,0,0" />
+                <ListView x:Name="BacklinkList" SelectionChanged="OnBacklinkSelected">
+                    <ListView.ItemTemplate>
+                        <DataTemplate>
+                            <StackPanel Padding="6">
+                                <TextBlock Text="{Binding Title}" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding Snippet}" TextWrapping="Wrap"
+                                           Style="{StaticResource Templnote.MetaTextStyle}" />
+                            </StackPanel>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                </ListView>
+            </StackPanel>
+        </Grid>
+    </Grid>
+    </Border>
+</Page>

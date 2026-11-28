@@ -1,0 +1,420 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Channels;
+using System.Text.Json.Nodes;
+using Templnote.Engine;
+
+namespace Templnote.Core;
+
+public sealed class ControlServer : IDisposable
+{
+    private const int MaxLineBytes = 1024 * 1024;
+    private const int FlushIntervalMs = 60;
+    private const int ImmediateFlushBytes = 4096;
+
+    private sealed class Client
+    {
+        public TcpClient Tcp { get; init; } = new();
+        public bool Subscribed { get; set; }
+        public bool SubscribeAfterReply { get; set; }
+        public Channel<JsonObject> Outbound { get; } = Channel.CreateUnbounded<JsonObject>();
+        public CancellationTokenSource Cancellation { get; } = new();
+    }
+
+    private readonly EditorHost _host;
+    private readonly string _configDir;
+    private TcpListener? _listener;
+    private CancellationTokenSource? _cancellation;
+    private readonly List<Client> _clients = new();
+    private readonly object _gate = new();
+    private string _token = string.Empty;
+    private Timer? _flushTimer;
+    private readonly object _streamGate = new();
+    private bool _streaming;
+    private bool _autoCommitBeforeStream = true;
+    private string _streamBlockId = string.Empty;
+    private int _streamPosition;
+    private readonly StringBuilder _streamBuffer = new();
+
+    public bool IsRunning => _listener is not null;
+    public int Port { get; private set; }
+    public string Token => _token;
+    public string EndpointPath => Path.Combine(_configDir, "ai-control.json");
+
+    public event Action<string>? ErrorOccurred;
+
+    public ControlServer(EditorHost host, string configDir)
+    {
+        _host = host;
+        _configDir = configDir;
+        _host.PatchApplied += patch => PublishPatch(patch.ToJson());
+    }
+
+    public bool Start(ushort requestedPort, out string error)
+    {
+        error = string.Empty;
+        if (_listener is not null) return true;
+        Directory.CreateDirectory(_configDir);
+        var requested = requestedPort == 0 ? 47519 : (int)requestedPort;
+        if (File.Exists(EndpointPath))
+        {
+            try
+            {
+                var saved = Json.Parse(File.ReadAllText(EndpointPath)) as JsonObject;
+                var token = Json.Str(Json.Get(saved, "token"));
+                var port = Json.Int(Json.Get(saved, "port"));
+                if (token.Length > 0) _token = token;
+                if (requestedPort == 0 && port > 0) requested = port;
+            }
+            catch { /* corrupt descriptor is ignored */ }
+        }
+        if (_token.Length == 0) _token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+
+        try
+        {
+            _listener = new TcpListener(IPAddress.Loopback, requested);
+            _listener.Start();
+        }
+        catch (SocketException) when (requestedPort == 0)
+        {
+            try { _listener = new TcpListener(IPAddress.Loopback, 0); _listener.Start(); }
+            catch (Exception ex) { error = ex.Message; return false; }
+        }
+        catch (Exception ex) { error = ex.Message; return false; }
+
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        var descriptor = new JsonObject
+        {
+            ["port"] = Port,
+            ["token"] = _token,
+            ["host"] = "127.0.0.1"
+        };
+        File.WriteAllText(EndpointPath, descriptor.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        _cancellation = new CancellationTokenSource();
+        _ = Task.Run(() => AcceptLoop(_listener, _cancellation.Token));
+        return true;
+    }
+
+    private async Task AcceptLoop(TcpListener listener, CancellationToken token)
+    {
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                var client = await listener.AcceptTcpClientAsync(token);
+                var entry = new Client { Tcp = client };
+                lock (_gate) _clients.Add(entry);
+                _ = Task.Run(() => ReceiveLoop(entry));
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { ErrorOccurred?.Invoke(ex.Message); }
+    }
+
+    private async Task ReceiveLoop(Client client)
+    {
+        try
+        {
+            // Single writer per client keeps replies and patch events ordered.
+            _ = Task.Run(async () =>
+            {
+                await foreach (var message in client.Outbound.Reader.ReadAllAsync(client.Cancellation.Token))
+                    WriteSocket(client, message);
+            });
+            using var reader = new StreamReader(client.Tcp.GetStream(), Encoding.UTF8, false, 1024, leaveOpen: true);
+            while (!client.Cancellation.IsCancellationRequested)
+            {
+                var line = await reader.ReadLineAsync(client.Cancellation.Token);
+                if (line is null) break;
+                if (Encoding.UTF8.GetByteCount(line) > MaxLineBytes)
+                {
+                    Send(client, new JsonObject { ["ok"] = false, ["error"] = "request too large" });
+                    break;
+                }
+                var request = Json.Parse(line) as JsonObject;
+                if (request is null)
+                {
+                    Send(client, new JsonObject { ["ok"] = false, ["error"] = "invalid JSON" });
+                    continue;
+                }
+                var reply = Handle(client, request);
+                Send(client, reply);
+                if (client.SubscribeAfterReply)
+                {
+                    client.Subscribed = Json.Bool(Json.Get(reply, "ok"));
+                    client.SubscribeAfterReply = false;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { ErrorOccurred?.Invoke(ex.Message); }
+        finally
+        {
+            client.Outbound.Writer.TryComplete();
+            lock (_gate) _clients.Remove(client);
+            client.Cancellation.Cancel();
+            client.Tcp.Close();
+        }
+    }
+
+    private static void Send(Client client, JsonObject message)
+        => client.Outbound.Writer.TryWrite(message);
+
+    private static void WriteSocket(Client client, JsonObject message)
+    {
+        try
+        {
+            if (!client.Tcp.Connected) return;
+            var bytes = Encoding.UTF8.GetBytes(Json.Serialize(message) + "\n");
+            var stream = client.Tcp.GetStream();
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        }
+        catch { /* disconnected clients are ignored */ }
+    }
+
+    private void PublishPatch(JsonObject patch)
+    {
+        Client[] subscribers;
+        lock (_gate) subscribers = _clients.Where(c => c.Subscribed).ToArray();
+        if (subscribers.Length == 0) return;
+        // Enqueue to each client's ordered outbound channel; socket writes
+        // happen on that client's writer task, never on the UI thread.
+        for (var i = 0; i < subscribers.Length; ++i)
+        {
+            var node = i == 0 ? patch : patch.DeepClone();
+            var payload = new JsonObject { ["event"] = "patch", ["patch"] = node };
+            Send(subscribers[i], payload);
+        }
+    }
+
+    private static readonly Actor AgentActor = new()
+    {
+        Id = "mini-harness",
+        Kind = Actor.ActorKind.Agent,
+        DisplayName = "Harness Agent"
+    };
+
+    private JsonObject Handle(Client client, JsonObject request)
+    {
+        var id = Json.Get(request, "id")?.DeepClone() ?? JsonValue.Create((string?)null);
+        JsonObject Reply(bool ok, JsonObject result, string error)
+        {
+            var reply = new JsonObject { ["id"] = id?.DeepClone(), ["ok"] = ok };
+            if (ok) reply["result"] = result;
+            else reply["error"] = error;
+            return reply;
+        }
+
+        var providedToken = Json.Str(Json.Get(request, "token"));
+        if (_token.Length == 0 || !CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(providedToken),
+                Encoding.UTF8.GetBytes(_token)))
+            return Reply(false, new JsonObject(), "unauthorized");
+        var method = Json.Str(Json.Get(request, "method"));
+        var parameters = Json.Get(request, "params") as JsonObject ?? new JsonObject();
+        var mutating = method is "apply" or "cancel" or "import_markdown" || method.StartsWith("stream_", StringComparison.Ordinal);
+        if (mutating && _host.DocumentPath is null) return Reply(false, new JsonObject(), "no document is open");
+
+        switch (method)
+        {
+            case "ping": return Reply(true, new JsonObject { ["pong"] = true }, string.Empty);
+            case "context": return Reply(true, _host.Context(), string.Empty);
+            case "create":
+            {
+                var path = _host.CreateDocument(Json.Str(Json.Get(parameters, "title")));
+                return path is null
+                    ? Reply(false, new JsonObject(), "could not create document")
+                    : Reply(true, new JsonObject
+                    {
+                        ["path"] = path, ["revision"] = _host.LoadedRevision, ["open"] = true
+                    }, string.Empty);
+            }
+            case "subscribe":
+                // Enable broadcasts only after the acknowledgement is queued so
+                // a waiting subscriber cannot mistake a patch event for the ack.
+                client.SubscribeAfterReply = true;
+                return Reply(true, new JsonObject { ["subscribed"] = true }, string.Empty);
+            case "apply":
+                if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                if (!_host.ApplyCommands(Commands(parameters), "harness-apply", AgentActor, out var applyError))
+                    return Reply(false, new JsonObject(), applyError);
+                return Reply(true, new JsonObject { ["revision"] = _host.LoadedRevision }, string.Empty);
+            case "import_markdown":
+                if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                var markdown = Json.Str(Json.Get(parameters, "markdown"));
+                var mode = Json.Str(Json.Get(parameters, "mode"));
+                if (mode.Length == 0) mode = "replace";
+                var parsed = MarkdownParser.Parse(markdown);
+                var blocks = parsed["blocks"] as JsonArray ?? new JsonArray();
+                if (mode == "append")
+                {
+                    var combined = new JsonArray();
+                    if (_host.Session.ToJson()["blocks"] is JsonArray existing)
+                        foreach (var block in existing) if (block is not null) combined.Add(block.DeepClone());
+                    foreach (var block in blocks) if (block is not null) combined.Add(block.DeepClone());
+                    parsed["blocks"] = combined;
+                }
+                var command = new JsonObject
+                {
+                    ["type"] = "applyJson",
+                    ["text"] = Json.Serialize(parsed),
+                    ["actor"] = AgentActor.ToJson()
+                };
+                if (!_host.ApplyCommands(new[] { command }, "harness-import", AgentActor, out var importError))
+                    return Reply(false, new JsonObject(), importError);
+                return Reply(true, new JsonObject
+                {
+                    ["revision"] = _host.LoadedRevision,
+                    ["blocks"] = ((JsonArray)parsed["blocks"]!).Count
+                }, string.Empty);
+            case "stream_start":
+                return StartStream(id);
+            case "stream_delta":
+                lock (_streamGate)
+                {
+                    if (!_streaming) return Reply(false, new JsonObject(), "no active stream");
+                    var delta = Json.Str(Json.Get(parameters, "text"));
+                    if (delta.Length > 0)
+                    {
+                        _streamBuffer.Append(delta);
+                        if (_streamBuffer.Length >= MaxLineBytes || _streamBuffer.Length >= ImmediateFlushBytes)
+                        {
+                            if (!FlushStream()) return Reply(false, new JsonObject(), "stream insert failed");
+                        }
+                        else _flushTimer ??= new Timer(_ =>
+                        {
+                            lock (_streamGate) FlushStream();
+                        }, null, FlushIntervalMs, Timeout.Infinite);
+                    }
+                    return Reply(true, new JsonObject { ["buffered"] = _streamBuffer.Length }, string.Empty);
+                }
+            case "stream_end":
+                lock (_streamGate)
+                {
+                    if (!_streaming) return Reply(false, new JsonObject(), "no active stream");
+                    if (!FlushStream())
+                    {
+                        TeardownStream();
+                        return Reply(false, new JsonObject(), "stream insert failed");
+                    }
+                    _host.AutoCommit = _autoCommitBeforeStream;
+                    if (!_host.CommitPending("harness-stream"))
+                    {
+                        TeardownStream();
+                        return Reply(false, new JsonObject(), "commit failed");
+                    }
+                    _streaming = false;
+                    _flushTimer?.Dispose();
+                    _flushTimer = null;
+                    _streamBuffer.Clear();
+                }
+                return Reply(true, new JsonObject
+                {
+                    ["revision"] = _host.LoadedRevision, ["blockId"] = _streamBlockId
+                }, string.Empty);
+            case "cancel":
+                TeardownStream();
+                if (!_host.CancelPending()) return Reply(false, new JsonObject(), "could not revert stream");
+                return Reply(true, new JsonObject { ["revision"] = _host.LoadedRevision }, string.Empty);
+            default:
+                return Reply(false, new JsonObject(), "unknown method: " + method);
+        }
+    }
+
+    private static IEnumerable<JsonObject> Commands(JsonObject parameters)
+        => (Json.Get(parameters, "commands") as JsonArray ?? new JsonArray())
+            .OfType<JsonObject>().Select(o => (JsonObject)o.DeepClone());
+
+    private void TeardownStream()
+    {
+        lock (_streamGate)
+        {
+            _flushTimer?.Dispose();
+            _flushTimer = null;
+            _streamBuffer.Clear();
+            _streaming = false;
+            _host.AutoCommit = _autoCommitBeforeStream;
+        }
+    }
+
+    private JsonObject StartStream(JsonNode? id)
+    {
+        lock (_streamGate)
+        {
+        if (_streaming)
+        {
+            TeardownStream();
+            _host.CancelPending();
+        }
+        _flushTimer?.Dispose();
+        _flushTimer = null;
+        _streamBuffer.Clear();
+        var lastId = string.Empty;
+        if (_host.Session.ToJson()["blocks"] is JsonArray blocks && blocks.Count > 0)
+            lastId = Json.Str(Json.Get(blocks[^1] as JsonObject, "id"));
+        var command = new JsonObject
+        {
+            ["type"] = "insertBlock",
+            ["afterId"] = lastId,
+            ["blockType"] = 0,
+            ["text"] = string.Empty,
+            ["actor"] = AgentActor.ToJson()
+        };
+        var previous = _host.AutoCommit;
+        _host.AutoCommit = false;
+        if (!_host.ApplyCommand(command))
+        {
+            _host.AutoCommit = previous;
+            return new JsonObject { ["id"] = id?.DeepClone(), ["ok"] = false, ["error"] = "could not create stream block" };
+        }
+        if (_host.Session.ToJson()["blocks"] is JsonArray after && after.Count > 0)
+            _streamBlockId = Json.Str(Json.Get(after[^1] as JsonObject, "id"));
+        _streamPosition = 0;
+        _autoCommitBeforeStream = previous;
+        _streaming = true;
+        return new JsonObject
+        {
+            ["id"] = id?.DeepClone(),
+            ["ok"] = true,
+            ["result"] = new JsonObject { ["blockId"] = _streamBlockId, ["revision"] = _host.LoadedRevision }
+        };
+        }
+    }
+
+    private bool FlushStream()
+    {
+        if (!_streaming || _streamBuffer.Length == 0) return true;
+        // The timer is one-shot; clear it so the next small delta re-arms it.
+        _flushTimer?.Dispose();
+        _flushTimer = null;
+        var text = _streamBuffer.ToString();
+        _streamBuffer.Clear();
+        var command = new JsonObject
+        {
+            ["type"] = "insertText",
+            ["blockId"] = _streamBlockId,
+            ["position"] = _streamPosition,
+            ["text"] = text,
+            ["actor"] = AgentActor.ToJson()
+        };
+        if (!_host.ApplyCommand(command)) { _flushTimer?.Dispose(); ErrorOccurred?.Invoke("stream insert failed"); return false; }
+        _streamPosition += text.Length;
+        return true;
+    }
+
+    public void Stop()
+    {
+        _flushTimer?.Dispose();
+        _cancellation?.Cancel();
+        _listener?.Stop();
+        _listener = null;
+        Client[] clients;
+        lock (_gate) { clients = _clients.ToArray(); _clients.Clear(); }
+        foreach (var client in clients) client.Tcp.Close();
+    }
+
+    public void Dispose() => Stop();
+}

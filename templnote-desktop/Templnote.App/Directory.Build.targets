@@ -1,0 +1,11 @@
+<Project>
+  <!--
+    The .NET 10 SDK does not ship the VS AppxPackage MSBuild tasks that
+    Microsoft.WindowsAppSDK 1.6 expects. 2.7 uses the new XAML compiler and
+    does not need them, so pin asset selection to 2.7 even when another
+    version is restored transitively.
+  -->
+  <ItemGroup>
+    <PackageReference Update="Microsoft.WindowsAppSDK" Version="2.7.0" />
+  </ItemGroup>
+</Project>

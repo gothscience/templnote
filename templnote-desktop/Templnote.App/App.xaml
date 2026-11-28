@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="Templnote.App.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Templnote.App">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+            <SolidColorBrush x:Key="Templnote.AccentBrush" Color="#7AA2F7" />
+            <SolidColorBrush x:Key="Templnote.Background" Color="#1A1B26" />
+            <SolidColorBrush x:Key="Templnote.Surface" Color="#24283B" />
+            <SolidColorBrush x:Key="Templnote.Text" Color="#C0CAF5" />
+            <SolidColorBrush x:Key="Templnote.Accent" Color="#7AA2F7" />
+
+            <!-- Shared surfaces and metadata text so every page uses the same
+                 quiet card and the same 11px secondary type as the editor. -->
+            <Style x:Key="Templnote.CardStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+            </Style>
+            <Style x:Key="Templnote.MetaTextStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="11" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+            </Style>
+
+            <!-- Geist is the app's default font, including UI chrome. Overriding
+                 the WinUI resource covers every control that does not set a
+                 font explicitly; the root grid covers inherited text. -->
+            <FontFamily x:Key="Templnote.UiFontFamily">ms-appx:///Assets/Fonts/Geist-Regular.ttf#Geist</FontFamily>
+            <StaticResource x:Key="ContentControlThemeFontFamily" ResourceKey="Templnote.UiFontFamily" />
+            <!-- Compact UI: 12px controls, with explicit 11px metadata below. -->
+            <x:Double x:Key="ControlContentThemeFontSize">12</x:Double>
+
+            <!-- Consistent focus visuals everywhere: hover background, no
+                 focus rectangle, selection pill only for the active item. -->
+            <Style TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="local:FocusVisuals.Enabled" Value="True" />
+            </Style>
+            <Style TargetType="AppBarButton" BasedOn="{StaticResource DefaultAppBarButtonStyle}">
+                <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="local:FocusVisuals.Enabled" Value="True" />
+            </Style>
+            <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="local:FocusVisuals.Enabled" Value="True" />
+            </Style>
+            <Style TargetType="ComboBox" BasedOn="{StaticResource DefaultComboBoxStyle}">
+                <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+            </Style>
+            <Style TargetType="ToggleSwitch" BasedOn="{StaticResource DefaultToggleSwitchStyle}">
+                <Setter Property="FocusVisualPrimaryThickness" Value="0" />
+                <Setter Property="FocusVisualSecondaryThickness" Value="0" />
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

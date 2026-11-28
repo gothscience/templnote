@@ -1,0 +1,470 @@
+using System.Text;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using Templnote.Engine;
+
+namespace Templnote.Core;
+
+public static partial class MarkdownParser
+{
+    [GeneratedRegex(@"^(-{3,}|\*{3,}|_{3,})$")]
+    private static partial Regex DividerRegex();
+    [GeneratedRegex(@"^\s*:?-{3,}:?\s*$")]
+    private static partial Regex SeparatorRegex();
+    [GeneratedRegex(@"^(={3,}|-{3,})$")]
+    private static partial Regex SetextRegex();
+    [GeneratedRegex(@"^\s*(?<left>:)?-{3,}(?<right>:)?\s*$")]
+    private static partial Regex AlignmentRegex();
+    [GeneratedRegex(@"^(#{1,6})\s+(.*)$")]
+    private static partial Regex HeadingRegex();
+    [GeneratedRegex(@"^>\s*\[!(\w+)\]\s*(.*)$")]
+    private static partial Regex CalloutRegex();
+    [GeneratedRegex(@"^\s*[-*+]\s+\[([ xX])\]\s+(.*)$")]
+    private static partial Regex TodoRegex();
+    [GeneratedRegex(@"^\s*[-*+]\s+(.*)$")]
+    private static partial Regex BulletRegex();
+    [GeneratedRegex(@"^\s*\d+\.\s+(.*)$")]
+    private static partial Regex NumberedRegex();
+    [GeneratedRegex(@"^\s*-\s*\[\+\]\s+(.*)$")]
+    private static partial Regex ToggleRegex();
+    [GeneratedRegex(@"^!\[([^\]]*)\]\(([^)]+)\)$")]
+    private static partial Regex ImageRegex();
+    [GeneratedRegex(@"^:::columns(?:\s+(\d+))?")]
+    private static partial Regex ColumnsRegex();
+    [GeneratedRegex(@"\*[^*\r\n]+?\*")]
+    private static partial Regex StarEmphasisRegex();
+    [GeneratedRegex(@"_[^_\r\n]+?_")]
+    private static partial Regex UnderscoreEmphasisRegex();
+    [GeneratedRegex(@"`[^`\r\n]+`")]
+    private static partial Regex BacktickRegex();
+    [GeneratedRegex(@"!?\[[^\]\r\n]*\]\([^)\r\n]+\)")]
+    private static partial Regex LinkRegex();
+    [GeneratedRegex(@"<(?:u|sub|sup|code)(?:\s[^>]*)?>", RegexOptions.IgnoreCase)]
+    private static partial Regex InlineTagRegex();
+
+    private static JsonObject MakeBlock(string type, string text, int headingLevel = 0,
+        Dictionary<string, object?>? metadata = null, string parentId = "")
+    {
+        var block = new JsonObject
+        {
+            ["id"] = Guid.NewGuid().ToString("D"),
+            ["parentId"] = parentId,
+            ["type"] = type,
+            ["text"] = text
+        };
+        if (headingLevel > 0) block["headingLevel"] = headingLevel;
+        if (metadata is { Count: > 0 }) block["metadata"] = Json.FromVariant(metadata)?.DeepClone();
+        return block;
+    }
+
+    private static bool IsDivider(string line) => DividerRegex().IsMatch(line.Trim());
+
+    private static List<string> TableCells(string line)
+    {
+        var trimmed = line.Trim();
+        if (trimmed.StartsWith('|')) trimmed = trimmed[1..];
+        if (trimmed.EndsWith('|') && !trimmed.EndsWith("\\|", StringComparison.Ordinal))
+            trimmed = trimmed[..^1];
+        var cells = new List<string>();
+        var cell = new StringBuilder();
+        for (var i = 0; i < trimmed.Length; ++i)
+        {
+            if (trimmed[i] == '\\' && i + 1 < trimmed.Length && trimmed[i + 1] == '|')
+            {
+                cell.Append('|');
+                ++i;
+            }
+            else if (trimmed[i] == '|')
+            {
+                cells.Add(cell.ToString());
+                cell.Clear();
+            }
+            else cell.Append(trimmed[i]);
+        }
+        cells.Add(cell.ToString());
+        return cells;
+    }
+
+    private static bool IsSeparatorRow(List<string> cells)
+        => cells.Count > 0 && cells.All(SeparatorRegex().IsMatch);
+
+    private static string AlignmentOf(string cell)
+    {
+        var match = AlignmentRegex().Match(cell);
+        if (!match.Success) return "left";
+        var left = match.Groups["left"].Success;
+        var right = match.Groups["right"].Success;
+        if (left && right) return "center";
+        return left ? "left" : right ? "right" : "left";
+    }
+
+    private static JsonObject TableBlock(List<string> header, List<List<string>> rows,
+        List<string>? aligns = null, string parentId = "")
+    {
+        var columns = new JsonArray();
+        var alignValues = new JsonArray();
+        var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
+        for (var i = 0; i < header.Count; ++i)
+        {
+            var id = "c" + (i + 1);
+            var align = aligns is not null && i < aligns.Count ? aligns[i] : "left";
+            columns.Add(new JsonObject { ["id"] = id, ["width"] = 160, ["align"] = align });
+            alignValues.Add(align);
+            cells[id] = header[i].Trim();
+        }
+        var rowList = new JsonArray
+        {
+            new JsonObject { ["id"] = "r1", ["cells"] = Json.FromVariant(cells)?.DeepClone() }
+        };
+        for (var r = 0; r < rows.Count; ++r)
+        {
+            var rowCells = new Dictionary<string, object?>(StringComparer.Ordinal);
+            for (var c = 0; c < header.Count; ++c)
+                rowCells["c" + (c + 1)] = c < rows[r].Count ? rows[r][c].Trim() : string.Empty;
+            rowList.Add(new JsonObject
+            {
+                ["id"] = "r" + (r + 2),
+                ["cells"] = Json.FromVariant(rowCells)?.DeepClone()
+            });
+        }
+        var plain = new List<string> { string.Join(" | ", header) };
+        plain.AddRange(rows.Select(row => string.Join(" | ", row)));
+        var metadata = new Dictionary<string, object?>
+        {
+            ["table"] = Json.ToVariant(new JsonObject
+            {
+                ["columns"] = columns,
+                ["rows"] = rowList,
+                ["align"] = alignValues
+            })!,
+            ["plainText"] = string.Join('\n', plain)
+        };
+        return MakeBlock("table", string.Empty, 0, metadata, parentId);
+    }
+
+    public static JsonArray Blocks(string markdown)
+    {
+        var blocks = new JsonArray();
+        var lines = markdown.Split('\n');
+        var paragraph = new List<string>();
+        var columnsId = string.Empty;
+        var currentColumnId = string.Empty;
+        var parent = string.Empty;
+
+        void FlushParagraph()
+        {
+            if (paragraph.Count == 0) return;
+            blocks.Add(MakeBlock("paragraph", string.Join('\n', paragraph), 0, null, parent));
+            paragraph.Clear();
+        }
+
+        for (var i = 0; i < lines.Length; ++i)
+        {
+            parent = columnsId.Length > 0 ? currentColumnId : string.Empty;
+            var line = lines[i];
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0) { FlushParagraph(); continue; }
+
+            if (trimmed.StartsWith(":::columns", StringComparison.Ordinal))
+            {
+                FlushParagraph();
+                var match = ColumnsRegex().Match(trimmed);
+                var count = match.Success && int.TryParse(match.Groups[1].Value, out var parsed) && parsed > 0
+                    ? parsed
+                    : 2;
+                currentColumnId = string.Empty;
+                var columnsBlock = MakeBlock("columns", string.Empty, 0,
+                    new Dictionary<string, object?> { ["columns"] = count });
+                columnsId = Json.Str(Json.Get(columnsBlock, "id"));
+                blocks.Add(columnsBlock);
+                continue;
+            }
+
+            if (trimmed.StartsWith(":::column", StringComparison.Ordinal))
+            {
+                FlushParagraph();
+                if (columnsId.Length > 0)
+                {
+                    var columnBlock = MakeBlock("column", string.Empty, 0, null, columnsId);
+                    currentColumnId = Json.Str(Json.Get(columnBlock, "id"));
+                    blocks.Add(columnBlock);
+                }
+                else blocks.Add(MakeBlock("paragraph", line, 0, null, parent));
+                continue;
+            }
+
+            if (trimmed.StartsWith(":::", StringComparison.Ordinal))
+            {
+                FlushParagraph();
+                if (columnsId.Length > 0)
+                {
+                    columnsId = string.Empty;
+                    currentColumnId = string.Empty;
+                }
+                else blocks.Add(MakeBlock("paragraph", line, 0, null, parent));
+                continue;
+            }
+
+            if (trimmed.StartsWith("```", StringComparison.Ordinal)
+                || trimmed.StartsWith("~~~", StringComparison.Ordinal))
+            {
+                FlushParagraph();
+                var marker = trimmed.StartsWith("```", StringComparison.Ordinal) ? "```" : "~~~";
+                var language = trimmed[marker.Length..].Trim();
+                var code = new List<string>();
+                ++i;
+                while (i < lines.Length && !lines[i].Trim().StartsWith(marker, StringComparison.Ordinal))
+                    code.Add(lines[i++]);
+                var body = string.Join('\n', code);
+                if (language.Equals("mermaid", StringComparison.OrdinalIgnoreCase))
+                    blocks.Add(MakeBlock("diagram", body, 0, null, parent));
+                else if (language.Equals("chart", StringComparison.OrdinalIgnoreCase))
+                    blocks.Add(MakeBlock("chart", body, 0, null, parent));
+                else
+                {
+                    var metadata = language.Length > 0
+                        ? new Dictionary<string, object?> { ["codeLanguage"] = language }
+                        : null;
+                    blocks.Add(MakeBlock("code", body, 0, metadata, parent));
+                }
+                continue;
+            }
+
+            if (trimmed.StartsWith("$$", StringComparison.Ordinal))
+            {
+                FlushParagraph();
+                var original = new List<string> { trimmed };
+                var first = trimmed[2..];
+                var close = first.IndexOf("$$", StringComparison.Ordinal);
+                if (close >= 0)
+                {
+                    blocks.Add(MakeBlock("math", first[..close].Trim(), 0, null, parent));
+                    continue;
+                }
+                var inner = new List<string> { first };
+                var closed = false;
+                while (i + 1 < lines.Length)
+                {
+                    ++i;
+                    var next = lines[i].Trim();
+                    original.Add(next);
+                    var end = next.IndexOf("$$", StringComparison.Ordinal);
+                    if (end >= 0)
+                    {
+                        inner.Add(next[..end]);
+                        closed = true;
+                        break;
+                    }
+                    inner.Add(next);
+                }
+                blocks.Add(closed
+                    ? MakeBlock("math", string.Join('\n', inner).Trim(), 0, null, parent)
+                    : MakeBlock("paragraph", string.Join('\n', original), 0, null, parent));
+                continue;
+            }
+
+            if (IsDivider(trimmed))
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("divider", string.Empty, 0, null, parent));
+                continue;
+            }
+
+            if (trimmed.StartsWith('|'))
+            {
+                FlushParagraph();
+                var tableLines = new List<List<string>>();
+                while (i < lines.Length && lines[i].Trim().StartsWith('|'))
+                    tableLines.Add(TableCells(lines[i++]));
+                --i;
+                if (tableLines.Count > 0)
+                {
+                    var header = tableLines[0];
+                    var aligns = new List<string>();
+                    var rows = new List<List<string>>();
+                    foreach (var cells in tableLines.Skip(1))
+                    {
+                        if (IsSeparatorRow(cells))
+                        {
+                            if (aligns.Count == 0) aligns.AddRange(cells.Select(AlignmentOf));
+                        }
+                        else rows.Add(cells);
+                    }
+                    blocks.Add(TableBlock(header, rows, aligns, parent));
+                }
+                continue;
+            }
+
+            var heading = HeadingRegex().Match(trimmed);
+            if (heading.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("heading", heading.Groups[2].Value, heading.Groups[1].Value.Length,
+                    null, parent));
+                continue;
+            }
+
+            var callout = CalloutRegex().Match(trimmed);
+            if (callout.Success)
+            {
+                FlushParagraph();
+                var text = callout.Groups[2].Value.Trim();
+                if (text.Length == 0 && i + 1 < lines.Length && lines[i + 1].Trim().StartsWith('>'))
+                {
+                    var quoted = lines[++i].Trim()[1..];
+                    if (quoted.StartsWith(' ')) quoted = quoted[1..];
+                    text = quoted;
+                }
+                blocks.Add(MakeBlock("callout", text, 0,
+                    new Dictionary<string, object?> { ["calloutType"] = callout.Groups[1].Value }, parent));
+                continue;
+            }
+
+            if (trimmed.StartsWith('>'))
+            {
+                FlushParagraph();
+                var quote = new List<string>();
+                while (i < lines.Length && lines[i].Trim().StartsWith('>'))
+                {
+                    var quoted = lines[i].Trim()[1..];
+                    if (quoted.StartsWith(' ')) quoted = quoted[1..];
+                    quote.Add(quoted);
+                    ++i;
+                }
+                --i;
+                blocks.Add(MakeBlock("quote", string.Join('\n', quote), 0, null, parent));
+                continue;
+            }
+
+            var toggle = ToggleRegex().Match(line);
+            if (toggle.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("toggle", toggle.Groups[1].Value.Trim(), 0,
+                    new Dictionary<string, object?> { ["collapsed"] = true }, parent));
+                continue;
+            }
+
+            if (trimmed.StartsWith("<details", StringComparison.OrdinalIgnoreCase))
+            {
+                FlushParagraph();
+                var open = trimmed.IndexOf('>');
+                if (open >= 0)
+                {
+                    var afterOpen = trimmed[(open + 1)..];
+                    const string closeTag = "</details>";
+                    var close = afterOpen.IndexOf(closeTag, StringComparison.OrdinalIgnoreCase);
+                    if (close >= 0)
+                    {
+                        blocks.Add(MakeBlock("toggle", afterOpen[..close].Trim(), 0,
+                            new Dictionary<string, object?> { ["collapsed"] = true }, parent));
+                        continue;
+                    }
+                    var inner = new List<string>();
+                    var found = false;
+                    for (var j = i + 1; j < lines.Length; ++j)
+                    {
+                        var candidate = lines[j].Trim();
+                        var end = candidate.IndexOf(closeTag, StringComparison.OrdinalIgnoreCase);
+                        if (end >= 0)
+                        {
+                            inner.Add(candidate[..end]);
+                            i = j;
+                            found = true;
+                            break;
+                        }
+                        inner.Add(candidate);
+                    }
+                    if (found)
+                    {
+                        blocks.Add(MakeBlock("toggle", string.Join('\n', inner).Trim(), 0,
+                            new Dictionary<string, object?> { ["collapsed"] = true }, parent));
+                        continue;
+                    }
+                }
+                blocks.Add(MakeBlock("paragraph", line, 0, null, parent));
+                continue;
+            }
+
+            var todo = TodoRegex().Match(line);
+            if (todo.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("todo", todo.Groups[2].Value, 0, new Dictionary<string, object?>
+                {
+                    ["listIndent"] = 0,
+                    ["checked"] = todo.Groups[1].Value.Equals("x", StringComparison.OrdinalIgnoreCase)
+                }, parent));
+                continue;
+            }
+
+            var bullet = BulletRegex().Match(line);
+            if (bullet.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("bullet", bullet.Groups[1].Value, 0, null, parent));
+                continue;
+            }
+
+            var numbered = NumberedRegex().Match(line);
+            if (numbered.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("numberedList", numbered.Groups[1].Value, 0, null, parent));
+                continue;
+            }
+
+            var image = ImageRegex().Match(trimmed);
+            if (image.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("image", image.Groups[1].Value.Trim(), 0,
+                    new Dictionary<string, object?> { ["imageSource"] = image.Groups[2].Value.Trim() }, parent));
+                continue;
+            }
+
+            if (i + 1 < lines.Length && SetextRegex().IsMatch(lines[i + 1].Trim()))
+            {
+                FlushParagraph();
+                var level = lines[i + 1].Trim().StartsWith('=') ? 1 : 2;
+                blocks.Add(MakeBlock("heading", trimmed, level, null, parent));
+                ++i;
+                continue;
+            }
+
+            paragraph.Add(line);
+        }
+        FlushParagraph();
+        return blocks;
+    }
+
+    public static JsonObject Parse(string markdown) => new()
+    {
+        ["format"] = "templnote",
+        ["version"] = 1,
+        ["blocks"] = Blocks(markdown)
+    };
+
+    public static bool LooksLikeMarkdown(string text)
+        => text.Split('\n').Any(line =>
+        {
+            var trimmed = line.Trim();
+            return HeadingRegex().IsMatch(trimmed)
+                || TodoRegex().IsMatch(line)
+                || BulletRegex().IsMatch(line)
+                || NumberedRegex().IsMatch(line)
+                || trimmed.StartsWith('>')
+                || trimmed.StartsWith("```", StringComparison.Ordinal)
+                || trimmed.StartsWith("~~~", StringComparison.Ordinal)
+                || (trimmed.StartsWith('|') && trimmed.EndsWith('|'))
+                || DividerRegex().IsMatch(trimmed)
+                || SetextRegex().IsMatch(trimmed)
+                || trimmed.Contains("**", StringComparison.Ordinal)
+                || trimmed.Contains("~~", StringComparison.Ordinal)
+                || StarEmphasisRegex().IsMatch(trimmed)
+                || UnderscoreEmphasisRegex().IsMatch(trimmed)
+                || BacktickRegex().IsMatch(trimmed)
+                || LinkRegex().IsMatch(trimmed)
+                || InlineTagRegex().IsMatch(trimmed);
+        });
+}

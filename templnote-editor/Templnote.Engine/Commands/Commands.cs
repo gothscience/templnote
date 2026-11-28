@@ -1,0 +1,460 @@
+using System.Text.Json.Nodes;
+using static Templnote.Engine.Command;
+using static Templnote.Engine.Op;
+
+namespace Templnote.Engine;
+
+public static partial class Commands
+{
+    public static string Validate(Document document, Command command)
+    {
+        var needsBlock = command.Type is not CommandType.InsertBlock and not CommandType.ApplyJson;
+        if (needsBlock && command.BlockId.Length == 0) return "Missing blockId.";
+        var block = needsBlock ? document.FindBlock(command.BlockId) : null;
+        if (needsBlock && block is null) return "Block not found.";
+        var len = block?.Text.Length ?? 0;
+
+        switch (command.Type)
+        {
+            case CommandType.InsertText:
+                if (command.Position < 0 || command.Position > len) return "Insert position out of range.";
+                if (command.Text.Length == 0) return "Nothing to insert.";
+                break;
+            case CommandType.DeleteRange:
+            case CommandType.ReplaceRange:
+                if (command.Start < 0 || command.End < command.Start || command.End > len) return "Invalid range.";
+                break;
+            case CommandType.ToggleFormat:
+                if (command.Start < 0 || command.End < command.Start || command.End > len) return "Invalid format range.";
+                if (command.Format.Length == 0) return "Missing format name.";
+                break;
+            case CommandType.SplitBlock:
+                if (command.Position < 0 || command.Position > len) return "Split position out of range.";
+                break;
+            case CommandType.SetBlockType:
+                if (!BlockTypes.IsValid(command.BlockType)) return "Invalid block type.";
+                if (command.HeadingLevel < 0 || command.HeadingLevel > 6) return "Heading level out of range.";
+                break;
+            case CommandType.InsertBlock:
+                if (command.AfterId.Length > 0 && document.FindBlock(command.AfterId) is null) return "Reference block not found.";
+                if (!BlockTypes.IsValid(command.BlockType)) return "Invalid block type.";
+                break;
+            case CommandType.MergeWithPrevious:
+                if (document.IndexOf(command.BlockId) <= 0) return "No previous block to merge with.";
+                break;
+            case CommandType.MoveBlock:
+                if (command.Destination < 0 || command.Destination >= document.Count) return "Move destination out of range.";
+                break;
+            case CommandType.MoveBlockToParent:
+                if (command.Destination < 0) return "Move destination out of range.";
+                if (command.AfterId.Length > 0 && document.FindBlock(command.AfterId) is null)
+                    return "Parent block not found.";
+                break;
+            case CommandType.ApplyJson:
+                if (command.Text.Length == 0) return "Missing document JSON.";
+                break;
+            case CommandType.SetImageWidthRatio:
+                if (command.ImageWidthRatio <= 0.0) return "Width ratio must be positive.";
+                break;
+        }
+        return string.Empty;
+    }
+
+    public static ApplyResult Apply(Document document, Command command)
+    {
+        var result = new ApplyResult();
+
+        Op MakeOp(OpType type)
+            => new()
+            {
+                Type = type,
+                Actor = command.Actor.Clone(),
+                Lamport = command.Lamport
+            };
+
+        switch (command.Type)
+        {
+            case CommandType.InsertText:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var old = block.Text;
+                if (command.Position < 0 || command.Position > old.Length) { result.Error = "Insert position out of range."; return result; }
+                var next = old.Insert(command.Position, command.Text);
+                document.UpdateBlockText(command.BlockId, next);
+                var op = MakeOp(OpType.InsertText);
+                op.BlockId = command.BlockId;
+                op.Position = command.Position;
+                op.Text = command.Text;
+                op.FullText = next;
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.DeleteRange:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var old = block.Text;
+                if (command.Start < 0 || command.End < command.Start || command.End > old.Length) { result.Error = "Invalid range."; return result; }
+                var removed = old.Substring(command.Start, command.End - command.Start);
+                var next = old.Remove(command.Start, command.End - command.Start);
+                document.UpdateBlockText(command.BlockId, next);
+                var op = MakeOp(OpType.DeleteRange);
+                op.BlockId = command.BlockId;
+                op.Position = command.Start;
+                op.Length = command.End - command.Start;
+                op.FullText = next;
+                op.Payload = JsonValue.Create(removed);
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.ReplaceRange:
+            case CommandType.SetText:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var old = block.Text;
+                var start = command.Type == CommandType.SetText ? 0 : command.Start;
+                var end = command.Type == CommandType.SetText ? old.Length : command.End;
+                if (start < 0 || end < start || end > old.Length) { result.Error = "Invalid range."; return result; }
+                var removed = old.Substring(start, end - start);
+                var next = old.Remove(start, end - start).Insert(start, command.Text);
+                document.UpdateBlockText(command.BlockId, next);
+                var op = MakeOp(OpType.ReplaceRange);
+                op.BlockId = command.BlockId;
+                op.Position = start;
+                op.Length = end - start;
+                op.Text = command.Text;
+                op.FullText = next;
+                op.Payload = JsonValue.Create(removed);
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.ToggleFormat:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var old = block.Text;
+                var formatted = ToggleFormat(old, command.Start, command.End, command.Format);
+                if (!formatted.Ok) { result.Error = "Unsupported format: " + command.Format; return result; }
+                document.UpdateBlockText(command.BlockId, formatted.Text!);
+                var op = MakeOp(OpType.ReplaceRange);
+                op.BlockId = command.BlockId;
+                op.Position = 0;
+                op.Length = old.Length;
+                op.Text = formatted.Text!;
+                op.FullText = formatted.Text!;
+                op.Payload = JsonValue.Create(old);
+                op.Key = command.Format;
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.SetBlockType:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var oldType = (int)block.Type;
+                var oldLevel = block.HeadingLevel;
+                document.UpdateBlockType(command.BlockId, (BlockType)command.BlockType, command.HeadingLevel);
+                var op = MakeOp(OpType.SetBlockType);
+                op.BlockId = command.BlockId;
+                op.BlockType = command.BlockType;
+                op.HeadingLevel = command.HeadingLevel;
+                op.Payload = JsonValue.Create(oldType);
+                result.Ops.Add(op);
+                if (oldLevel != command.HeadingLevel)
+                {
+                    var levelOp = MakeOp(OpType.SetHeadingLevel);
+                    levelOp.BlockId = command.BlockId;
+                    levelOp.BlockType = command.BlockType;
+                    levelOp.HeadingLevel = command.HeadingLevel;
+                    levelOp.Payload = JsonValue.Create(oldLevel);
+                    result.Ops.Add(levelOp);
+                }
+                break;
+            }
+            case CommandType.SetAlignment:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var old = block.Metadata.TryGetValue("align", out var value) ? value as string ?? "left" : "left";
+                block.Metadata["align"] = command.Alignment;
+                var op = MakeOp(OpType.SetAlignment);
+                op.BlockId = command.BlockId;
+                op.Text = command.Alignment;
+                op.Payload = JsonValue.Create(old);
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.SetMetadata:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                if (command.Metadata.Count == 1 && command.Metadata.TryGetValue("parentId", out var parent))
+                {
+                    var parentId = parent as string ?? string.Empty;
+                    document.UpdateBlockParent(command.BlockId, parentId);
+                    var parentOp = MakeOp(OpType.SetMetadata);
+                    parentOp.BlockId = command.BlockId;
+                    parentOp.Payload = new JsonObject { ["parentId"] = parentId };
+                    result.Ops.Add(parentOp);
+                    break;
+                }
+                document.UpdateBlockMetadata(command.BlockId, command.Metadata);
+                var op = MakeOp(OpType.SetMetadata);
+                op.BlockId = command.BlockId;
+                // The C++ implementation takes this payload from the (already
+                // mutated) block, so the new metadata map is intentional.
+                op.Payload = Json.FromVariant(block.Metadata)?.DeepClone();
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.SetChecked:
+                MetadataOp(document, command, result, "checked", d => d.UpdateBlockChecked(command.BlockId, command.Checked));
+                break;
+            case CommandType.SetCalloutType:
+                MetadataOp(document, command, result, "calloutType", d => d.UpdateBlockCalloutType(command.BlockId, command.CalloutType));
+                break;
+            case CommandType.SetCodeLanguage:
+                MetadataOp(document, command, result, "codeLanguage", d => d.UpdateBlockCodeLanguage(command.BlockId, command.Language));
+                break;
+            case CommandType.SetImageSource:
+                MetadataOp(document, command, result, "imageSource", d => d.UpdateBlockImageSource(command.BlockId, command.ImageSource));
+                break;
+            case CommandType.SetImageWidthRatio:
+                MetadataOp(document, command, result, "imageWidthRatio", d => d.UpdateBlockImageWidthRatio(command.BlockId, command.ImageWidthRatio));
+                break;
+            case CommandType.InsertBlock:
+            {
+                var created = Block.Create((BlockType)command.BlockType, command.Text);
+                if (command.BlockId.Length > 0) created.Id = command.BlockId;
+                var metadata = new Dictionary<string, object?>(command.Metadata, StringComparer.Ordinal);
+                if (metadata.TryGetValue("parentId", out var parent))
+                {
+                    created.ParentId = parent as string ?? string.Empty;
+                    metadata.Remove("parentId");
+                }
+                created.Metadata = metadata;
+                if (created.Type == BlockType.Heading)
+                    created.HeadingLevel = command.HeadingLevel > 0 ? command.HeadingLevel : 1;
+
+                int row;
+                if (command.Position >= 0 && command.Position <= document.Count) row = command.Position;
+                else if (command.AfterId.Length == 0) row = document.Count;
+                else row = document.IndexOf(command.AfterId) + 1;
+                document.InsertBlock(row, created);
+
+                var op = MakeOp(OpType.InsertBlock);
+                op.BlockId = created.Id;
+                op.AfterId = command.AfterId;
+                op.ParentId = created.ParentId;
+                op.BlockType = (int)created.Type;
+                op.HeadingLevel = created.HeadingLevel;
+                op.Text = command.Text;
+                op.FullText = command.Text;
+                var payload = new JsonObject { ["id"] = created.Id };
+                if (created.Metadata.Count > 0)
+                    payload["metadata"] = Json.FromVariant(created.Metadata)?.DeepClone();
+                op.Payload = payload;
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.RemoveBlock:
+            {
+                var row = document.IndexOf(command.BlockId);
+                var block = row >= 0 ? document.BlockAt(row) : null;
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var json = block.ToJson();
+                document.RemoveBlock(command.BlockId);
+                var op = MakeOp(OpType.RemoveBlock);
+                op.BlockId = command.BlockId;
+                op.Position = row;
+                op.Payload = json;
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.SplitBlock:
+            {
+                var source = document.FindBlock(command.BlockId);
+                var originalText = source?.Text ?? string.Empty;
+                var newId = document.SplitBlock(command.BlockId, command.Position);
+                if (newId.Length == 0) { result.Error = "Split failed."; return result; }
+                var created = document.FindBlock(newId)!;
+                // The source block is truncated locally; emit that change too so
+                // remote replicas and CRDT replay do not keep the original text.
+                var truncate = MakeOp(OpType.ReplaceRange);
+                truncate.BlockId = command.BlockId;
+                truncate.Position = 0;
+                truncate.Length = originalText.Length;
+                truncate.Text = source!.Text;
+                truncate.FullText = source.Text;
+                truncate.Payload = JsonValue.Create(originalText);
+                result.Ops.Add(truncate);
+
+                var op = MakeOp(OpType.InsertBlock);
+                op.BlockId = newId;
+                op.AfterId = command.BlockId;
+                op.ParentId = created.ParentId;
+                op.Position = command.Position;
+                op.Text = created.Text;
+                op.FullText = created.Text;
+                var payload = new JsonObject { ["id"] = newId };
+                if (created.Metadata.Count > 0)
+                    payload["metadata"] = Json.FromVariant(created.Metadata)?.DeepClone();
+                op.Payload = payload;
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.MergeWithPrevious:
+            {
+                var row = document.IndexOf(command.BlockId);
+                var block = row >= 0 ? document.BlockAt(row) : null;
+                var previous = row > 0 ? document.BlockAt(row - 1) : null;
+                var previousText = previous?.Text ?? string.Empty;
+                var mergedText = previousText + (block?.Text ?? string.Empty);
+                if (block is null || previous is null || !document.MergeWithPrevious(command.BlockId))
+                {
+                    result.Error = "Merge failed.";
+                    return result;
+                }
+                // Remote replicas need the appended text as well as the removal.
+                var textOp = MakeOp(OpType.ReplaceRange);
+                textOp.BlockId = previous.Id;
+                textOp.Position = 0;
+                textOp.Length = previousText.Length;
+                textOp.Text = mergedText;
+                textOp.FullText = mergedText;
+                textOp.Payload = JsonValue.Create(previousText);
+                result.Ops.Add(textOp);
+
+                var op = MakeOp(OpType.RemoveBlock);
+                op.BlockId = command.BlockId;
+                op.Position = row;
+                op.Payload = block.ToJson();
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.MoveBlock:
+            {
+                var row = document.IndexOf(command.BlockId);
+                if (row < 0) { result.Error = "Block not found."; return result; }
+                // Express the destination relative to a surviving neighbour:
+                // an absolute row is meaningless on a replica with different
+                // concurrent inserts.
+                var others = document.Blocks.Where(b => b.Id != command.BlockId).ToList();
+                var anchor = command.Destination > 0 && others.Count > 0
+                    ? others[Math.Min(command.Destination - 1, others.Count - 1)].Id
+                    : string.Empty;
+                document.MoveBlock(command.BlockId, command.Destination);
+                var op = MakeOp(OpType.MoveBlock);
+                op.BlockId = command.BlockId;
+                op.Destination = command.Destination;
+                op.AfterId = anchor;
+                result.Ops.Add(op);
+                break;
+            }
+            case CommandType.MoveBlockToParent:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var parentId = command.AfterId;
+                if (parentId.Length > 0)
+                {
+                    var parent = document.FindBlock(parentId);
+                    if (parent is null) { result.Error = "Parent block not found."; return result; }
+                    var ancestor = parent.ParentId;
+                    while (ancestor.Length > 0)
+                    {
+                        if (string.Equals(ancestor, command.BlockId, StringComparison.Ordinal))
+                        {
+                            result.Error = "Cannot move a block into its own descendant.";
+                            return result;
+                        }
+                        ancestor = document.FindBlock(ancestor)?.ParentId ?? string.Empty;
+                    }
+                }
+
+                var copy = block.Clone();
+                var oldRow = document.IndexOf(command.BlockId);
+                document.RemoveBlock(command.BlockId);
+
+                var siblings = document.Blocks.Where(b => string.Equals(b.ParentId, parentId, StringComparison.Ordinal)).ToList();
+                var destination = Math.Clamp(command.Destination, 0, siblings.Count);
+                int insertRow;
+                if (siblings.Count == 0)
+                {
+                    if (parentId.Length == 0) insertRow = document.Count;
+                    else
+                    {
+                        var parentRow = document.IndexOf(parentId);
+                        insertRow = parentRow < 0 ? document.Count : parentRow + 1;
+                    }
+                }
+                else if (destination >= siblings.Count)
+                    insertRow = document.IndexOf(siblings[^1].Id) + 1;
+                else
+                    insertRow = document.IndexOf(siblings[destination].Id);
+
+                copy.ParentId = parentId;
+                document.InsertBlock(insertRow, copy);
+
+                var moveOp = MakeOp(OpType.MoveBlock);
+                moveOp.BlockId = command.BlockId;
+                moveOp.Destination = insertRow;
+                // An absolute row is not portable; carry the preceding sibling
+                // so replicas resolve the same position after concurrent edits.
+                moveOp.AfterId = destination > 0 && siblings.Count > 0
+                    ? siblings[Math.Min(destination - 1, siblings.Count - 1)].Id
+                    : string.Empty;
+                result.Ops.Add(moveOp);
+                if (parentId.Length > 0)
+                {
+                    var parentOp = MakeOp(OpType.SetParent);
+                    parentOp.BlockId = command.BlockId;
+                    parentOp.AfterId = parentId;
+                    result.Ops.Add(parentOp);
+                }
+                break;
+            }
+            case CommandType.ApplyJson:
+            {
+                var parsed = Json.Parse(command.Text);
+                if (parsed is not JsonObject obj) { result.Error = "Invalid document JSON"; return result; }
+                var replacement = new Document();
+                if (!replacement.FromJson(obj, out var error)) { result.Error = error; return result; }
+                document.Restore(replacement.Snapshot());
+                var op = MakeOp(OpType.ApplySnapshot);
+                op.FullText = command.Text;
+                op.Payload = obj.DeepClone();
+                result.Ops.Add(op);
+                break;
+            }
+            default:
+                result.Error = "Unsupported command.";
+                break;
+        }
+        return result;
+    }
+
+    private static void MetadataOp(Document document, Command command, ApplyResult result,
+        string key, Action<Document> mutate)
+    {
+        var block = document.FindBlock(command.BlockId);
+        if (block is null) { result.Error = "Block not found."; return; }
+        mutate(document);
+        // Replay must write the NEW value (null means "remove the key").
+        // Writing the old value made every metadata toggle a no-op remotely.
+        block.Metadata.TryGetValue(key, out var newValue);
+        var op = new Op
+        {
+            Type = OpType.SetMetadata,
+            BlockId = command.BlockId,
+            Key = key,
+            Actor = command.Actor.Clone(),
+            Lamport = command.Lamport,
+            Payload = Json.FromVariant(newValue)
+        };
+        result.Ops.Add(op);
+    }
+}
+
