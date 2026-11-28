@@ -31,6 +31,8 @@ public sealed class Preferences : INotifyPropertyChanged
     private string _settingsActiveSection = string.Empty;
     private bool _showBlockDebugBorders;
     private string _theme = string.Empty;
+    private string _wallpaperPath = string.Empty;
+    private string _backgroundGradient = string.Empty;
     private bool _navPaneCollapsed;
 
     public string FontFamily
@@ -121,6 +123,20 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _theme, value ?? string.Empty);
     }
 
+    /// <summary>Optional path to a custom wallpaper image on the main surface.</summary>
+    public string WallpaperPath
+    {
+        get => _wallpaperPath;
+        set => Set(ref _wallpaperPath, value ?? string.Empty);
+    }
+
+    /// <summary>Optional preset key for a translucent gradient on the main surface.</summary>
+    public string BackgroundGradient
+    {
+        get => _backgroundGradient;
+        set => Set(ref _backgroundGradient, value ?? string.Empty);
+    }
+
     /// <summary>Whether the navigation rail is collapsed into the caption bar.</summary>
     public bool NavPaneCollapsed
     {
@@ -166,6 +182,8 @@ public sealed class Preferences : INotifyPropertyChanged
             result._settingsActiveSection = Json.Str(Json.Get(node, "settingsActiveSection"));
             result._showBlockDebugBorders = Json.Bool(Json.Get(node, "showBlockDebugBorders"));
             result._theme = Json.Str(Json.Get(node, "theme"));
+            result._wallpaperPath = Json.Str(Json.Get(node, "wallpaperPath"));
+            result._backgroundGradient = Json.Str(Json.Get(node, "backgroundGradient"));
             result._navPaneCollapsed = Json.Bool(Json.Get(node, "navPaneCollapsed"));
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
@@ -198,6 +216,8 @@ public sealed class Preferences : INotifyPropertyChanged
                 ["settingsActiveSection"] = _settingsActiveSection,
                 ["showBlockDebugBorders"] = _showBlockDebugBorders,
                 ["theme"] = _theme,
+                ["wallpaperPath"] = _wallpaperPath,
+                ["backgroundGradient"] = _backgroundGradient,
                 ["navPaneCollapsed"] = _navPaneCollapsed
             };
             File.WriteAllText(PathValue, node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));

@@ -17,8 +17,11 @@ namespace Templnote.App;
 public sealed partial class MainWindow : Window
 {
     private const double ExpandedNavWidth = 48;
+    private const double ExpandedExplorerWidth = 190;
     private bool _navCollapsed;
+    private bool _explorerCollapsed;
     private Storyboard? _navStoryboard;
+    private Storyboard? _explorerStoryboard;
 
     public MainWindow()
     {
@@ -33,7 +36,10 @@ public sealed partial class MainWindow : Window
         if (File.Exists(iconPath))
             AppWindow.SetIcon(iconPath);
         _navCollapsed = Templnote.Core.Preferences.Instance.NavPaneCollapsed;
+        _explorerCollapsed = !Templnote.Core.Preferences.Instance.ExpandExplorerOnLaunch;
         ApplyNavPaneState(animated: false);
+        ApplyExplorerPaneState(animated: false);
+        ExplorerTree.ItemsSource = App.ViewModel.ExplorerItems;
         _ = LoadNavToggleIconAsync();
         SystemBackdrop = new MicaBackdrop();
 
@@ -48,6 +54,7 @@ public sealed partial class MainWindow : Window
         {
             ThemeService.Apply(Templnote.Core.Preferences.Instance.Theme, App.ViewModel.ActiveThemes);
             UpdateCaptionButtons();
+            UpdateGradient();
             _ = LoadNavToggleIconAsync();
             UpdateNavSelection(CurrentTag());
         };
@@ -65,6 +72,15 @@ public sealed partial class MainWindow : Window
         }
 
         UpdateTitle();
+        UpdateWallpaper();
+        UpdateGradient();
+        Templnote.Core.Preferences.Instance.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(Templnote.Core.Preferences.WallpaperPath))
+                DispatcherQueue.TryEnqueue(UpdateWallpaper);
+            else if (e.PropertyName == nameof(Templnote.Core.Preferences.BackgroundGradient))
+                DispatcherQueue.TryEnqueue(UpdateGradient);
+        };
         UpdateNavSelection("Home");
         Navigate(typeof(HomePage));
     }
@@ -110,14 +126,58 @@ public sealed partial class MainWindow : Window
         ApplyNavPaneState(animated: true);
     }
 
+    private void ApplyExplorerPaneState(bool animated)
+    {
+        var target = _explorerCollapsed ? 0 : ExpandedExplorerWidth;
+        var label = _explorerCollapsed ? "Expand file explorer" : "Collapse file explorer";
+        AutomationProperties.SetName(ExplorerToggleButton, label);
+        ToolTipService.SetToolTip(ExplorerToggleButton, label);
+
+        _explorerStoryboard?.Stop();
+        ExplorerPaneHost.IsHitTestVisible = !_explorerCollapsed;
+        if (!animated)
+        {
+            ExplorerPaneHost.Width = target;
+            return;
+        }
+
+        var animation = new DoubleAnimation
+        {
+            To = target,
+            Duration = new Duration(TimeSpan.FromMilliseconds(220)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut },
+            EnableDependentAnimation = true
+        };
+        Storyboard.SetTarget(animation, ExplorerPaneHost);
+        Storyboard.SetTargetProperty(animation, "Width");
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(animation);
+        storyboard.Completed += (_, _) => _explorerStoryboard = null;
+        _explorerStoryboard = storyboard;
+        storyboard.Begin();
+    }
+
+    private void OnToggleExplorerPane(object sender, RoutedEventArgs e)
+    {
+        _explorerCollapsed = !_explorerCollapsed;
+        Templnote.Core.Preferences.Instance.ExpandExplorerOnLaunch = !_explorerCollapsed;
+        ApplyExplorerPaneState(animated: true);
+    }
+
     /// <summary>Load the bundled Fluent SVGs, recoloured to the current
     /// theme foreground so they match the caption buttons in light and dark.</summary>
     private async Task LoadNavToggleIconAsync()
     {
         var color = NavIconForeground();
         NavToggleIcon.Source = await LoadThemedSvgAsync("ic_fluent_panel_left_16_regular.svg", color);
+        ExplorerToggleIcon.Source = await LoadThemedSvgAsync("ic_fluent_folder_open_16_regular.svg", color);
+        var folderIcon = await LoadThemedSvgAsync("ic_fluent_folder_16_regular.svg", color);
+        var fileIcon = await LoadThemedSvgAsync("ic_fluent_document_16_regular.svg", color);
+        ExplorerNewFileIcon.Source = fileIcon;
+        ExplorerNewFolderIcon.Source = folderIcon;
+        App.ViewModel.SetExplorerIcons(folderIcon, fileIcon);
         HomeIcon.Source = await LoadThemedSvgAsync("ic_fluent_home_16_regular.svg", color);
-        EditorIcon.Source = await LoadThemedSvgAsync("ic_fluent_document_16_regular.svg", color);
+        EditorIcon.Source = fileIcon;
         SearchIcon.Source = await LoadThemedSvgAsync("ic_fluent_search_16_regular.svg", color);
         GraphIcon.Source = await LoadThemedSvgAsync("ic_fluent_flow_16_regular.svg", color);
         SettingsIcon.Source = await LoadThemedSvgAsync("ic_fluent_settings_16_regular.svg", color);
@@ -176,32 +236,54 @@ public sealed partial class MainWindow : Window
         if (AppWindow is null) return;
         var bar = AppWindow.TitleBar;
         var transparent = Color.FromArgb(0, 0, 0, 0);
-        Color foreground;
-
-        if (ThemeService.IsTitleBarAccentEnabled() && _isWindowActive)
-        {
-            var accent = ThemeService.GetWindowsAccentColor();
-            AppTitleBar.Background = new SolidColorBrush(accent);
-            bar.ButtonBackgroundColor = accent;
-            bar.ButtonInactiveBackgroundColor = transparent;
-            var luminance = (0.2126 * accent.R + 0.7152 * accent.G + 0.0722 * accent.B) / 255.0;
-            foreground = luminance > 0.5 ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White;
-        }
-        else
-        {
-            AppTitleBar.Background = new SolidColorBrush(transparent);
-            bar.ButtonBackgroundColor = transparent;
-            bar.ButtonInactiveBackgroundColor = transparent;
-            foreground = Application.Current.Resources.TryGetValue("TextFillColorPrimary", out var value) && value is Color color
-                ? color
-                : (Application.Current.RequestedTheme == ApplicationTheme.Light
-                    ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
-        }
+        AppTitleBar.Background = new SolidColorBrush(transparent);
+        bar.ButtonBackgroundColor = transparent;
+        bar.ButtonInactiveBackgroundColor = transparent;
+        var foreground = Application.Current.Resources.TryGetValue("TextFillColorPrimary", out var value) && value is Color color
+            ? color
+            : (Application.Current.RequestedTheme == ApplicationTheme.Light
+                ? Microsoft.UI.Colors.Black : Microsoft.UI.Colors.White);
 
         bar.ButtonForegroundColor = foreground;
         bar.ButtonHoverForegroundColor = foreground;
         bar.ButtonPressedForegroundColor = foreground;
         bar.ButtonInactiveForegroundColor = foreground;
+    }
+
+    private void UpdateWallpaper()
+    {
+        var path = Templnote.Core.Preferences.Instance.WallpaperPath;
+        if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+        {
+            WallpaperImage.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(path))
+            {
+                CreateOptions = Microsoft.UI.Xaml.Media.Imaging.BitmapCreateOptions.IgnoreImageCache
+            };
+            WallpaperImage.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            WallpaperImage.Source = null;
+            WallpaperImage.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void UpdateGradient()
+    {
+        var key = Templnote.Core.Preferences.Instance.BackgroundGradient;
+        var isDark = ContentFrame.ActualTheme == ElementTheme.Dark
+            || (ContentFrame.ActualTheme == ElementTheme.Default && Application.Current.RequestedTheme == ApplicationTheme.Dark);
+        var brush = ThemeService.GetGradientBrush(key, isDark);
+        if (brush is not null)
+        {
+            GradientBackdrop.Background = brush;
+            GradientBackdrop.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            GradientBackdrop.Background = null;
+            GradientBackdrop.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void UpdateTitle()
@@ -220,8 +302,220 @@ public sealed partial class MainWindow : Window
     private void OnNewNoteAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
         args.Handled = true;
-        if (!App.ViewModel.NewDocument("Untitled")) return;
-        Navigate(typeof(EditorPage), syncSelection: true);
+        CreateNewFileInSelectedScope();
+    }
+
+    private void OnNewFolderAccelerator(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        CreateNewFolderInline();
+    }
+
+    private void OnExplorerNewFileClick(object sender, RoutedEventArgs e)
+        => CreateNewFileInSelectedScope();
+
+    private void OnExplorerNewFolderClick(object sender, RoutedEventArgs e)
+        => CreateNewFolderInline();
+
+    private string? SelectedExplorerFolderPath()
+    {
+        if (ExplorerTree.SelectedItem is ExplorerItem selected)
+        {
+            if (selected.IsFolder) return selected.Path;
+            if (!string.IsNullOrEmpty(selected.ParentFolderPath)) return selected.ParentFolderPath;
+        }
+        return null;
+    }
+
+    private void EnsureExplorerExpanded()
+    {
+        if (!_explorerCollapsed) return;
+        _explorerCollapsed = false;
+        Templnote.Core.Preferences.Instance.ExpandExplorerOnLaunch = true;
+        ApplyExplorerPaneState(animated: true);
+    }
+
+    private static ExplorerItem? FindExplorerItemByPath(string path)
+    {
+        foreach (var item in App.ViewModel.ExplorerItems)
+        {
+            if (string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase))
+                return item;
+            foreach (var child in item.Children)
+            {
+                if (string.Equals(child.Path, path, StringComparison.OrdinalIgnoreCase))
+                    return child;
+            }
+        }
+        return null;
+    }
+
+    private void CreateNewFileInSelectedScope()
+    {
+        EnsureExplorerExpanded();
+        var targetDirectory = SelectedExplorerFolderPath();
+        var createdPath = App.ViewModel.CreateDocumentInExplorer(targetDirectory);
+        if (createdPath is null) return;
+
+        var createdItem = FindExplorerItemByPath(createdPath);
+        if (createdItem is not null)
+        {
+            ExplorerTree.SelectedItem = createdItem;
+            BeginRename(createdItem, openAfterRename: true);
+        }
+    }
+
+    private void CreateNewFolderInline()
+    {
+        EnsureExplorerExpanded();
+        var createdPath = App.ViewModel.CreateFolder("Untitled");
+        if (createdPath is null) return;
+
+        var createdItem = FindExplorerItemByPath(createdPath);
+        if (createdItem is not null)
+        {
+            ExplorerTree.SelectedItem = createdItem;
+            BeginRename(createdItem, openAfterRename: false);
+        }
+    }
+
+    private void BeginRename(ExplorerItem item, bool openAfterRename)
+    {
+        item.EditName = item.Name;
+        item.OpenAfterRename = openAfterRename;
+        item.IsRenaming = true;
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            var container = ExplorerTree.ContainerFromItem(item) as DependencyObject;
+            var box = container is null ? null : FindVisualChild<TextBox>(container);
+            if (box is not null)
+            {
+                box.Focus(FocusState.Programmatic);
+                box.SelectAll();
+            }
+        });
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject root) where T : DependencyObject
+    {
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            var nested = FindVisualChild<T>(child);
+            if (nested is not null) return nested;
+        }
+        return null;
+    }
+
+    private void OnRenameBoxKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (sender is not TextBox box || box.DataContext is not ExplorerItem item) return;
+        if (e.Key == Windows.System.VirtualKey.Enter)
+        {
+            e.Handled = true;
+            CommitRename(item);
+        }
+        else if (e.Key == Windows.System.VirtualKey.Escape)
+        {
+            e.Handled = true;
+            CancelRename(item);
+        }
+    }
+
+    private void OnRenameBoxLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is not TextBox box || box.DataContext is not ExplorerItem item) return;
+        CommitRename(item);
+    }
+
+    private void CommitRename(ExplorerItem item)
+    {
+        if (!item.IsRenaming) return;
+        item.IsRenaming = false;
+        var openAfter = item.OpenAfterRename;
+        item.OpenAfterRename = false;
+
+        var newPath = App.ViewModel.RenameExplorerItem(item, item.EditName) ?? item.Path;
+        var updatedItem = FindExplorerItemByPath(newPath);
+        if (updatedItem is not null)
+            ExplorerTree.SelectedItem = updatedItem;
+
+        if (openAfter && !item.IsFolder && App.ViewModel.LoadDocument(newPath))
+            Navigate(typeof(EditorPage), syncSelection: true);
+    }
+
+    private void CancelRename(ExplorerItem item)
+    {
+        if (!item.IsRenaming) return;
+        item.IsRenaming = false;
+        item.OpenAfterRename = false;
+        item.EditName = item.Name;
+        ExplorerTree.Focus(FocusState.Programmatic);
+    }
+
+    private void OnExplorerItemInvoked(TreeView sender, TreeViewItemInvokedEventArgs args)
+    {
+        if (args.InvokedItem is not ExplorerItem item || item.IsRenaming) return;
+        ExplorerTree.SelectedItem = item;
+        ActivateExplorerItem(item);
+    }
+
+    private void OnExplorerTreeKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (ExplorerTree.SelectedItem is not ExplorerItem item || item.IsRenaming) return;
+        if (e.Key is Windows.System.VirtualKey.Enter or Windows.System.VirtualKey.Space)
+        {
+            ActivateExplorerItem(item);
+            e.Handled = true;
+        }
+        else if (e.Key == Windows.System.VirtualKey.F2)
+        {
+            BeginRename(item, openAfterRename: false);
+            e.Handled = true;
+        }
+        else if (e.Key == Windows.System.VirtualKey.Delete)
+        {
+            _ = ConfirmAndDeleteExplorerItemAsync(item);
+            e.Handled = true;
+        }
+    }
+
+    private void ActivateExplorerItem(ExplorerItem item)
+    {
+        if (item.IsFolder)
+        {
+            item.IsExpanded = !item.IsExpanded;
+            return;
+        }
+
+        if (App.ViewModel.LoadDocument(item.Path))
+            Navigate(typeof(EditorPage), syncSelection: true);
+    }
+
+    private async Task ConfirmAndDeleteExplorerItemAsync(ExplorerItem item)
+    {
+        if (ContentFrame.XamlRoot is null) return;
+        var kind = item.IsFolder ? "folder" : "file";
+        var extra = item.IsFolder && item.Children.Count > 0
+            ? $" and its {item.Children.Count} file(s)"
+            : string.Empty;
+
+        var dialog = new ContentDialog
+        {
+            Title = $"Delete {kind}?",
+            Content = $"Delete “{item.Name}”{extra}? This cannot be undone.",
+            PrimaryButtonText = "Delete",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = ContentFrame.XamlRoot
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary)
+            App.ViewModel.DeleteExplorerItem(item);
     }
 
     private bool _closeConfirmed;

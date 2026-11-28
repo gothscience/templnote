@@ -38,6 +38,9 @@ public sealed partial class SettingsPage : Page
         _settingPreferences = false;
 
         ApplySectionAndFilter();
+        UpdateWallpaperButtons();
+        BuildGradientPresets();
+        ActualThemeChanged += (_, _) => BuildGradientPresets();
         Loaded += (_, _) => _ready = true;
     }
 
@@ -111,6 +114,8 @@ public sealed partial class SettingsPage : Page
         bool Matches(string text) => !isSearching || text.Contains(query, StringComparison.OrdinalIgnoreCase);
 
         var showTheme = (isSearching || _activeSection == "Appearance") && Matches("Theme Customize how Templnote is themed");
+        var showWallpaper = (isSearching || _activeSection == "Appearance") && Matches("Wallpaper Set a background image for the main surface");
+        var showGradient = (isSearching || _activeSection == "Appearance") && Matches("Background gradient Subtle translucent gradient over the main surface");
         var showSansFont = (isSearching || _activeSection == "Appearance") && Matches("Sans font Customize the sans-serif font used in the editor Geist");
         var showSerifFont = (isSearching || _activeSection == "Appearance") && Matches("Serif font Customize the serif font used in the editor Merriweather");
         var showCodeFont = (isSearching || _activeSection == "Appearance") && Matches("Code font Customize the font used in code blocks Cascadia Code");
@@ -122,6 +127,8 @@ public sealed partial class SettingsPage : Page
         var rows = new (FrameworkElement Row, FrameworkElement? Divider, bool Visible)[]
         {
             (RowTheme, DividerTheme, showTheme),
+            (RowWallpaper, DividerWallpaper, showWallpaper),
+            (RowGradient, DividerGradient, showGradient),
             (RowSansFont, DividerSansFont, showSansFont),
             (RowSerifFont, DividerSerifFont, showSerifFont),
             (RowCodeFont, DividerCodeFont, showCodeFont),
@@ -207,5 +214,110 @@ public sealed partial class SettingsPage : Page
             ViewModel.Preferences.Theme = key; // triggers MainViewModel's theme refresh
             ViewModel.Status = "Theme: " + scheme;
         });
+    }
+
+    private async void OnBrowseWallpaperClick(object sender, RoutedEventArgs e)
+    {
+        var picker = new Windows.Storage.Pickers.FileOpenPicker();
+        picker.FileTypeFilter.Add(".png");
+        picker.FileTypeFilter.Add(".jpg");
+        picker.FileTypeFilter.Add(".jpeg");
+        picker.FileTypeFilter.Add(".webp");
+        picker.FileTypeFilter.Add(".bmp");
+        if (XamlRoot?.ContentIslandEnvironment?.AppWindowId is { Value: var windowId })
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, new nint(unchecked((long)windowId)));
+
+        var file = await picker.PickSingleFileAsync();
+        if (file is null) return;
+        var configDir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "Templnote");
+        System.IO.Directory.CreateDirectory(configDir);
+        foreach (var old in System.IO.Directory.GetFiles(configDir, "wallpaper*"))
+        {
+            try { System.IO.File.Delete(old); } catch { }
+        }
+        var destPath = System.IO.Path.Combine(configDir, $"wallpaper_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}{file.FileType}");
+        System.IO.File.Copy(file.Path, destPath, overwrite: true);
+        ViewModel.Preferences.WallpaperPath = destPath;
+        ViewModel.Preferences.BackgroundGradient = string.Empty;
+        UpdateWallpaperButtons();
+        BuildGradientPresets();
+    }
+
+    private void OnClearWallpaperClick(object sender, RoutedEventArgs e)
+    {
+        ViewModel.Preferences.WallpaperPath = string.Empty;
+        UpdateWallpaperButtons();
+    }
+
+    private void UpdateWallpaperButtons()
+    {
+        var path = ViewModel.Preferences.WallpaperPath;
+        var hasWallpaper = !string.IsNullOrWhiteSpace(path);
+        ClearWallpaperButton.Visibility = hasWallpaper ? Visibility.Visible : Visibility.Collapsed;
+        WallpaperPathText.Text = hasWallpaper ? System.IO.Path.GetFileName(path) : "Set a background image for the main surface";
+    }
+
+    private void BuildGradientPresets()
+    {
+        GradientPresetPanel.Children.Clear();
+        var isDark = ActualTheme == ElementTheme.Dark
+            || (ActualTheme == ElementTheme.Default && Application.Current.RequestedTheme == ApplicationTheme.Dark);
+        var activeKey = ViewModel.Preferences.BackgroundGradient;
+
+        GradientPresetPanel.Children.Add(MakePresetCircle(string.Empty, "Default (None)", null, string.IsNullOrEmpty(activeKey)));
+        foreach (var preset in ThemeService.GradientPresets)
+        {
+            var brush = ThemeService.GetGradientBrush(preset.Key, isDark);
+            GradientPresetPanel.Children.Add(MakePresetCircle(preset.Key, preset.Name, brush, activeKey == preset.Key));
+        }
+    }
+
+    private Button MakePresetCircle(string key, string label, Brush? fill, bool isSelected)
+    {
+        var accent = Application.Current.Resources["Templnote.Accent"] as Brush;
+        var border = new Border
+        {
+            Width = 24,
+            Height = 24,
+            CornerRadius = new CornerRadius(12),
+            Background = fill ?? new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderBrush = isSelected && accent is not null
+                ? accent
+                : Application.Current.Resources["CardStrokeColorDefaultBrush"] as Brush,
+            BorderThickness = new Thickness(isSelected ? 2 : 1)
+        };
+        if (fill is null)
+        {
+            border.Child = new FontIcon
+            {
+                Glyph = "\uE711",
+                FontSize = 10,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+
+        var btn = new Button
+        {
+            Content = border,
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            CornerRadius = new CornerRadius(14)
+        };
+        ToolTipService.SetToolTip(btn, label);
+        btn.Click += (_, _) =>
+        {
+            ViewModel.Preferences.BackgroundGradient = key;
+            if (!string.IsNullOrEmpty(key))
+            {
+                ViewModel.Preferences.WallpaperPath = string.Empty;
+                UpdateWallpaperButtons();
+            }
+            BuildGradientPresets();
+        };
+        return btn;
     }
 }

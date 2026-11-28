@@ -48,6 +48,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         _plugins = new PluginManager();
         _search = new SearchIndex(AppPaths.DocumentsDirectory());
         Documents = new ObservableCollection<DocumentItem>();
+        ExplorerItems = new ObservableCollection<ExplorerItem>();
         Blocks = new ObservableCollection<BlockViewModel>();
         SearchResults = new ObservableCollection<SearchResult>();
         Plugins = new ObservableCollection<PluginInfo>();
@@ -141,6 +142,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     }
 
     public ObservableCollection<DocumentItem> Documents { get; }
+    public ObservableCollection<ExplorerItem> ExplorerItems { get; }
     public ObservableCollection<BlockViewModel> Blocks { get; }
     public ObservableCollection<SearchResult> SearchResults { get; }
     public ObservableCollection<PluginInfo> Plugins { get; }
@@ -235,13 +237,83 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         }
     }
 
+    private ImageSource? _explorerFolderIcon;
+    private ImageSource? _explorerFileIcon;
+
+    public void SetExplorerIcons(ImageSource? folderIcon, ImageSource? fileIcon)
+    {
+        _explorerFolderIcon = folderIcon;
+        _explorerFileIcon = fileIcon;
+        foreach (var item in ExplorerItems)
+        {
+            item.Icon = item.IsFolder ? folderIcon : fileIcon;
+            foreach (var child in item.Children)
+                child.Icon = fileIcon;
+        }
+    }
+
     public void RefreshDocuments()
     {
         Documents.Clear();
         var directory = AppPaths.DocumentsDirectory();
-        foreach (var path in Directory.EnumerateFiles(directory, "*.templnote").OrderBy(p => p))
+        foreach (var path in Directory.EnumerateFiles(directory, "*.templnote", SearchOption.AllDirectories).OrderBy(p => p))
             Documents.Add(new DocumentItem { Path = path });
         OnPropertyChanged(nameof(Documents));
+        RefreshExplorer();
+    }
+
+    public void RefreshExplorer()
+    {
+        var expanded = ExplorerItems
+            .Where(i => i.IsFolder && i.IsExpanded)
+            .Select(i => i.Path)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        ExplorerItems.Clear();
+        var root = AppPaths.DocumentsDirectory();
+
+        // Only one level of folders is allowed: folders at root contain files only.
+        foreach (var dir in Directory.EnumerateDirectories(root).OrderBy(d => System.IO.Path.GetFileName(d), StringComparer.OrdinalIgnoreCase))
+        {
+            var name = System.IO.Path.GetFileName(dir);
+            if (name.StartsWith(".", StringComparison.Ordinal)) continue;
+
+            var folder = new ExplorerItem
+            {
+                Path = dir,
+                Name = name,
+                IsFolder = true,
+                IsExpanded = expanded.Contains(dir),
+                Icon = _explorerFolderIcon
+            };
+
+            foreach (var file in Directory.EnumerateFiles(dir, "*.templnote", SearchOption.TopDirectoryOnly)
+                         .OrderBy(f => System.IO.Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase))
+            {
+                folder.Children.Add(new ExplorerItem
+                {
+                    Path = file,
+                    Name = System.IO.Path.GetFileNameWithoutExtension(file),
+                    IsFolder = false,
+                    ParentFolderPath = dir,
+                    Icon = _explorerFileIcon
+                });
+            }
+
+            ExplorerItems.Add(folder);
+        }
+
+        foreach (var file in Directory.EnumerateFiles(root, "*.templnote", SearchOption.TopDirectoryOnly)
+                     .OrderBy(f => System.IO.Path.GetFileNameWithoutExtension(f), StringComparer.OrdinalIgnoreCase))
+        {
+            ExplorerItems.Add(new ExplorerItem
+            {
+                Path = file,
+                Name = System.IO.Path.GetFileNameWithoutExtension(file),
+                IsFolder = false,
+                Icon = _explorerFileIcon
+            });
+        }
     }
 
     public void RefreshPlugins()
@@ -250,15 +322,162 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         foreach (var info in _plugins.Plugins) Plugins.Add(info);
     }
 
-    public bool NewDocument(string title)
+    public string? CreateDocumentInExplorer(string? targetDirectory = null)
     {
         if (IsDirty || _host.IsModified) Save();
-        var path = _host.CreateDocument(title);
+        var resolvedDirectory = ResolveTargetDirectory(targetDirectory);
+        var path = _host.CreateDocument("Untitled", resolvedDirectory);
+        if (path is null) { Status = "Could not create document."; return null; }
+        RefreshDocuments();
+        var root = System.IO.Path.GetFullPath(AppPaths.DocumentsDirectory());
+        if (resolvedDirectory is not null && !string.Equals(resolvedDirectory, root, StringComparison.OrdinalIgnoreCase))
+        {
+            var folder = ExplorerItems.FirstOrDefault(i => i.IsFolder && string.Equals(i.Path, resolvedDirectory, StringComparison.OrdinalIgnoreCase));
+            if (folder is not null) folder.IsExpanded = true;
+        }
+        Status = "Created " + System.IO.Path.GetFileName(path);
+        return path;
+    }
+
+    private static string? ResolveTargetDirectory(string? targetDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(targetDirectory)) return null;
+        var root = System.IO.Path.GetFullPath(AppPaths.DocumentsDirectory());
+        var fullTarget = System.IO.Path.GetFullPath(targetDirectory);
+        var parent = System.IO.Path.GetDirectoryName(fullTarget);
+        if (string.Equals(fullTarget, root, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(parent, root, StringComparison.OrdinalIgnoreCase))
+        {
+            return fullTarget;
+        }
+        return null;
+    }
+
+    public bool NewDocument(string title, string? targetDirectory = null)
+    {
+        if (IsDirty || _host.IsModified) Save();
+        var root = System.IO.Path.GetFullPath(AppPaths.DocumentsDirectory());
+        var resolvedDirectory = ResolveTargetDirectory(targetDirectory);
+
+        var path = _host.CreateDocument(title, resolvedDirectory);
         if (path is null) { Status = "Could not create document."; return false; }
         RefreshDocuments();
+        if (resolvedDirectory is not null && !string.Equals(resolvedDirectory, root, StringComparison.OrdinalIgnoreCase))
+        {
+            var folder = ExplorerItems.FirstOrDefault(i => i.IsFolder && string.Equals(i.Path, resolvedDirectory, StringComparison.OrdinalIgnoreCase));
+            if (folder is not null) folder.IsExpanded = true;
+        }
         LoadDocument(path);
         Status = "Created " + System.IO.Path.GetFileName(path);
         return true;
+    }
+
+    public string? CreateFolder(string? name = null)
+    {
+        var root = AppPaths.DocumentsDirectory();
+        var path = AppPaths.UniqueDirectoryPath(root, string.IsNullOrWhiteSpace(name) ? "Untitled" : name);
+        try
+        {
+            Directory.CreateDirectory(path);
+            RefreshExplorer();
+            Status = "Created folder " + System.IO.Path.GetFileName(path);
+            return path;
+        }
+        catch (Exception ex)
+        {
+            Status = "Could not create folder: " + ex.Message;
+            return null;
+        }
+    }
+
+    public string? RenameExplorerItem(ExplorerItem item, string newName)
+    {
+        var sanitized = AppPaths.SanitizeFileName(newName ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(newName) || string.Equals(sanitized, item.Name, StringComparison.Ordinal))
+            return item.Path;
+
+        try
+        {
+            var currentDoc = _host.DocumentPath;
+            string targetPath;
+            if (item.IsFolder)
+            {
+                var root = AppPaths.DocumentsDirectory();
+                targetPath = AppPaths.UniqueDirectoryPath(root, sanitized);
+                Directory.Move(item.Path, targetPath);
+                if (!string.IsNullOrEmpty(currentDoc) &&
+                    currentDoc.StartsWith(item.Path + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    var relative = System.IO.Path.GetRelativePath(item.Path, currentDoc);
+                    var movedDoc = System.IO.Path.Combine(targetPath, relative);
+                    if (File.Exists(movedDoc)) LoadDocument(movedDoc);
+                }
+            }
+            else
+            {
+                var parent = System.IO.Path.GetDirectoryName(item.Path) ?? AppPaths.DocumentsDirectory();
+                targetPath = AppPaths.UniqueDocumentPath(parent, sanitized);
+                File.Move(item.Path, targetPath);
+                if (!string.IsNullOrEmpty(currentDoc) &&
+                    string.Equals(currentDoc, item.Path, StringComparison.OrdinalIgnoreCase))
+                {
+                    LoadDocument(targetPath);
+                }
+            }
+
+            RefreshDocuments();
+            SyncSearchIndex();
+            Status = "Renamed to " + (item.IsFolder ? System.IO.Path.GetFileName(targetPath) : System.IO.Path.GetFileNameWithoutExtension(targetPath));
+            return targetPath;
+        }
+        catch (Exception ex)
+        {
+            Status = "Rename failed: " + ex.Message;
+            return null;
+        }
+    }
+
+    public bool DeleteExplorerItem(ExplorerItem item)
+    {
+        try
+        {
+            var currentPath = _host.DocumentPath;
+            if (item.IsFolder)
+            {
+                if (Directory.Exists(item.Path))
+                    Directory.Delete(item.Path, recursive: true);
+                Status = "Deleted folder " + item.Name;
+            }
+            else
+            {
+                if (File.Exists(item.Path))
+                    File.Delete(item.Path);
+                Status = "Deleted " + item.Name;
+            }
+
+            RefreshDocuments();
+            SyncSearchIndex();
+
+            if (!string.IsNullOrEmpty(currentPath) && !File.Exists(currentPath))
+            {
+                var fallback = Documents.FirstOrDefault();
+                if (fallback is not null)
+                    LoadDocument(fallback.Path);
+                else
+                {
+                    Blocks.Clear();
+                    IsDirty = false;
+                    OnPropertyChanged(nameof(CurrentTitle));
+                    OnPropertyChanged(nameof(CurrentRelativePath));
+                }
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Status = "Delete failed: " + ex.Message;
+            return false;
+        }
     }
 
     public bool LoadDocument(string path)

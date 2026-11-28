@@ -91,6 +91,37 @@ public static class ThemeService
         Application.Current.Resources["Templnote.AccentBrush"] = accentBrush;
     }
 
+    public static readonly (string Key, string Name, Color LightStart, Color LightEnd, Color DarkStart, Color DarkEnd)[] GradientPresets =
+    {
+        ("ocean", "Ocean", Color.FromArgb(255, 168, 218, 255), Color.FromArgb(255, 196, 181, 253), Color.FromArgb(255, 15, 52, 96), Color.FromArgb(255, 44, 30, 82)),
+        ("sunset", "Sunset", Color.FromArgb(255, 255, 196, 168), Color.FromArgb(255, 253, 164, 175), Color.FromArgb(255, 92, 34, 24), Color.FromArgb(255, 76, 29, 61)),
+        ("forest", "Forest", Color.FromArgb(255, 167, 243, 208), Color.FromArgb(255, 186, 230, 253), Color.FromArgb(255, 16, 61, 46), Color.FromArgb(255, 18, 52, 74)),
+        ("lavender", "Lavender", Color.FromArgb(255, 233, 213, 255), Color.FromArgb(255, 251, 207, 232), Color.FromArgb(255, 59, 29, 86), Color.FromArgb(255, 83, 25, 63)),
+        ("aurora", "Aurora", Color.FromArgb(255, 153, 246, 228), Color.FromArgb(255, 221, 214, 254), Color.FromArgb(255, 17, 68, 65), Color.FromArgb(255, 49, 34, 92))
+    };
+
+    public static LinearGradientBrush? GetGradientBrush(string key, bool isDark)
+    {
+        if (string.IsNullOrEmpty(key)) return null;
+        foreach (var preset in GradientPresets)
+        {
+            if (preset.Key != key) continue;
+            var start = isDark ? preset.DarkStart : preset.LightStart;
+            var end = isDark ? preset.DarkEnd : preset.LightEnd;
+            return new LinearGradientBrush
+            {
+                StartPoint = new Windows.Foundation.Point(0, 0),
+                EndPoint = new Windows.Foundation.Point(1, 1),
+                GradientStops =
+                {
+                    new GradientStop { Color = start, Offset = 0.0 },
+                    new GradientStop { Color = end, Offset = 1.0 }
+                }
+            };
+        }
+        return null;
+    }
+
     private static bool TryParse(string value, out Color color)
     {
         color = default;

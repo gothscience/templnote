@@ -64,9 +64,12 @@ public sealed class EditorHost : IDisposable
         }
     }
 
-    public string? CreateDocument(string title)
+    public string? CreateDocument(string title, string? directory = null)
     {
-        var path = AppPaths.UniqueDocumentPath(title);
+        var targetDirectory = string.IsNullOrWhiteSpace(directory)
+            ? AppPaths.DocumentsDirectory()
+            : directory;
+        var path = AppPaths.UniqueDocumentPath(targetDirectory, title);
         var document = new JsonObject
         {
             ["format"] = "templnote",

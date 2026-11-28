@@ -20,6 +20,8 @@
     <None Update="Assets\ic_fluent_align_right_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\ic_fluent_home_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\ic_fluent_document_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_folder_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Assets\ic_fluent_folder_open_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\ic_fluent_search_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\ic_fluent_flow_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
     <None Update="Assets\ic_fluent_settings_16_regular.svg" CopyToOutputDirectory="PreserveNewest" />
