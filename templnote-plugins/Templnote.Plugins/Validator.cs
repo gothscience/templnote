@@ -35,7 +35,9 @@ public static class Validator
             if (manifest is null || !manifest.IsValid)
                 errors.Add(error.Length > 0 ? error : "invalid manifest");
 
-            var raw = Json.Parse(File.ReadAllText(manifestPath)) as JsonObject ?? new JsonObject();
+            JsonObject raw;
+            try { raw = Json.Parse(File.ReadAllText(manifestPath)) as JsonObject ?? new JsonObject(); }
+            catch { raw = new JsonObject(); }
             // Bundled plugins are copied verbatim from the v1 Qt tree. They
             // legitimately self-identify as bundled and predate the schema
             // version fields, so validate them as legacy bundled packages.

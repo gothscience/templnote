@@ -184,15 +184,24 @@ internal static unsafe class Win32
             var hMem = GlobalAlloc(0x0042, bytes); // GMEM_MOVEABLE | GMEM_ZEROINIT
             if (hMem == 0) return;
             var ptr = GlobalLock(hMem);
-            if (ptr != 0)
+            if (ptr == 0)
             {
-                Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
-                GlobalUnlock(hMem);
-                SetClipboardData(13, hMem);
+                GlobalFree(hMem);
+                return;
             }
+            Marshal.Copy(text.ToCharArray(), 0, ptr, text.Length);
+            GlobalUnlock(hMem);
+            if (SetClipboardData(13, hMem) == 0)
+                GlobalFree(hMem);
         }
         finally { CloseClipboard(); }
     }
+
+    [DllImport("kernel32.dll")]
+    public static extern nint GlobalFree(nint hMem);
+
+    [DllImport("user32.dll")]
+    public static extern bool DestroyIcon(nint hIcon);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct OPENFILENAMEW

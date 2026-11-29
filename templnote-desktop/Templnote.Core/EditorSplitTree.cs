@@ -289,7 +289,7 @@ public sealed class EditorWorkspaceTree<TTab> where TTab : class
 
         if (ReferenceEquals(_activePane, pane))
         {
-            var nextFocus = focusFallback ?? EnumeratePanes(sibling).FirstOrDefault() ?? AllPanes().First();
+            var nextFocus = focusFallback ?? EnumeratePanes(sibling).First();
             SetActivePane(nextFocus);
         }
 

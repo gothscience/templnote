@@ -21,6 +21,8 @@ internal sealed class HomePreviewCache
             return entry.Snippet;
 
         var snippet = ExtractSnippet(path);
+        if (_cache.Count >= 256)
+            _cache.Clear();
         _cache[path] = (lastWrite, snippet);
         return snippet;
     }

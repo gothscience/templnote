@@ -36,6 +36,8 @@ public sealed class Preferences : INotifyPropertyChanged
     private bool _navPaneCollapsed;
     private bool _reduceMotion;
     private string _pageTransitionStyle = "Overlay";
+    private string _graphViewStyle = "Topographical";
+    private float _graphCenterGravity = 0f;
 
     public string FontFamily
     {
@@ -160,6 +162,20 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _pageTransitionStyle, NormalizeTransitionStyle(value));
     }
 
+    /// <summary>Graph view visual style: Topographical, Constellation, or Tree.</summary>
+    public string GraphViewStyle
+    {
+        get => _graphViewStyle;
+        set => Set(ref _graphViewStyle, NormalizeGraphViewStyle(value));
+    }
+
+    /// <summary>Center gravity strength in the Graph view (-1.000 to 1.000).</summary>
+    public float GraphCenterGravity
+    {
+        get => _graphCenterGravity;
+        set => Set(ref _graphCenterGravity, Math.Clamp(value, -1f, 1f));
+    }
+
     public static string ResolveFont(string preference) => preference switch
     {
         "Mono" => CodeFontDefault,
@@ -190,6 +206,9 @@ public sealed class Preferences : INotifyPropertyChanged
                 return value.Length == 0 ? fallback : value;
             }
             result._fontFamily = NormalizeFont(Str("fontFamily", "Sans"));
+            result._sansFont = Str("sansFont", "Geist");
+            result._serifFont = Str("serifFont", "Merriweather");
+            result._codeFont = Str("codeFont", "Cascadia Code");
             result._lineWidth = Str("lineWidth", "Narrow") == "Wide" ? "Wide" : "Narrow";
             result._columnCount = Math.Clamp(Json.Int(Json.Get(node, "columnCount"), 2), 2, 5);
             result._restoreLastSession = Json.Bool(Json.Get(node, "restoreLastSession"));
@@ -203,6 +222,9 @@ public sealed class Preferences : INotifyPropertyChanged
             result._navPaneCollapsed = Json.Bool(Json.Get(node, "navPaneCollapsed"));
             result._reduceMotion = Json.Bool(Json.Get(node, "reduceMotion"));
             result._pageTransitionStyle = NormalizeTransitionStyle(Str("pageTransitionStyle", "Overlay"));
+            result._graphViewStyle = NormalizeGraphViewStyle(Str("graphViewStyle", "Topographical"));
+            if (Json.Get(node, "graphCenterGravity") is JsonValue gv && gv.TryGetValue<double>(out var gVal))
+                result._graphCenterGravity = Math.Clamp((float)gVal, -1f, 1f);
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
         return result;
@@ -221,6 +243,14 @@ public sealed class Preferences : INotifyPropertyChanged
         "DepthZoom" or "Cube3D" => value,
         _ => "Overlay"
     };
+
+    private static string NormalizeGraphViewStyle(string value) => value switch
+    {
+        "Constellation" or "Tree" => value,
+        _ => "Topographical"
+    };
+
+    private readonly object _saveGate = new();
 
     private void Save()
     {
@@ -244,9 +274,19 @@ public sealed class Preferences : INotifyPropertyChanged
                 ["backgroundGradient"] = _backgroundGradient,
                 ["navPaneCollapsed"] = _navPaneCollapsed,
                 ["reduceMotion"] = _reduceMotion,
-                ["pageTransitionStyle"] = _pageTransitionStyle
+                ["pageTransitionStyle"] = _pageTransitionStyle,
+                ["graphViewStyle"] = _graphViewStyle,
+                ["graphCenterGravity"] = _graphCenterGravity
             };
-            File.WriteAllText(PathValue, node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+            var json = node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+            lock (_saveGate)
+            {
+                var dir = Path.GetDirectoryName(PathValue);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                var tmp = PathValue + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, PathValue, overwrite: true);
+            }
         }
         catch { /* preferences are best-effort */ }
     }

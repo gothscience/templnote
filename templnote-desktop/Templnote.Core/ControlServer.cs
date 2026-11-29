@@ -16,11 +16,14 @@ public sealed class ControlServer : IDisposable
 
     private sealed class Client
     {
-        public TcpClient Tcp { get; init; } = new();
+        public required TcpClient Tcp { get; init; }
         public bool Subscribed { get; set; }
         public bool SubscribeAfterReply { get; set; }
         public Channel<JsonObject> Outbound { get; } = Channel.CreateUnbounded<JsonObject>();
         public CancellationTokenSource Cancellation { get; } = new();
+        public byte[] ReadBuffer { get; } = new byte[4096];
+        public int ReadOffset { get; set; }
+        public int ReadCount { get; set; }
     }
 
     private readonly EditorHost _host;
@@ -118,21 +121,26 @@ public sealed class ControlServer : IDisposable
 
     private async Task ReceiveLoop(Client client)
     {
+        Task? writerTask = null;
         try
         {
             // Single writer per client keeps replies and patch events ordered.
-            _ = Task.Run(async () =>
+            writerTask = Task.Run(async () =>
             {
-                await foreach (var message in client.Outbound.Reader.ReadAllAsync(client.Cancellation.Token))
-                    WriteSocket(client, message);
+                try
+                {
+                    await foreach (var message in client.Outbound.Reader.ReadAllAsync(client.Cancellation.Token))
+                        WriteSocket(client, message);
+                }
+                catch (OperationCanceledException) { }
             });
             var stream = client.Tcp.GetStream();
             while (!client.Cancellation.IsCancellationRequested)
             {
-                var (line, tooLarge) = await ReadLineLimitedAsync(stream, MaxLineBytes, client.Cancellation.Token);
+                var (line, tooLarge) = await ReadLineLimitedAsync(client, stream, MaxLineBytes, client.Cancellation.Token);
                 if (tooLarge)
                 {
-                    WriteSocket(client, new JsonObject { ["ok"] = false, ["error"] = "request too large" });
+                    Send(client, new JsonObject { ["ok"] = false, ["error"] = "request too large" });
                     break;
                 }
                 if (line is null) break;
@@ -146,7 +154,7 @@ public sealed class ControlServer : IDisposable
                 Send(client, reply);
                 if (client.SubscribeAfterReply)
                 {
-                    client.Subscribed = Json.Bool(Json.Get(reply, "ok"));
+                    lock (_gate) client.Subscribed = Json.Bool(Json.Get(reply, "ok"));
                     client.SubscribeAfterReply = false;
                 }
             }
@@ -156,6 +164,10 @@ public sealed class ControlServer : IDisposable
         finally
         {
             client.Outbound.Writer.TryComplete();
+            if (writerTask is not null)
+            {
+                try { await writerTask; } catch { }
+            }
             lock (_gate) _clients.Remove(client);
             client.Cancellation.Cancel();
             client.Cancellation.Dispose();
@@ -163,18 +175,28 @@ public sealed class ControlServer : IDisposable
         }
     }
 
-    private static async Task<(string? Line, bool TooLarge)> ReadLineLimitedAsync(Stream stream, int maxBytes, CancellationToken ct)
+    private static async Task<(string? Line, bool TooLarge)> ReadLineLimitedAsync(Client client, Stream stream, int maxBytes, CancellationToken ct)
     {
         using var ms = new MemoryStream();
-        var buf = new byte[1];
+        var buf = client.ReadBuffer;
         while (true)
         {
-            var read = await stream.ReadAsync(buf.AsMemory(0, 1), ct);
-            if (read == 0)
-                return ms.Length == 0 ? (null, false) : (Encoding.UTF8.GetString(ms.ToArray()), false);
-            var b = buf[0];
-            if (b == (byte)'\n')
+            if (client.ReadOffset >= client.ReadCount)
             {
+                client.ReadOffset = 0;
+                client.ReadCount = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct);
+                if (client.ReadCount == 0)
+                    return ms.Length == 0 ? (null, false) : (Encoding.UTF8.GetString(ms.ToArray()), false);
+            }
+
+            var available = client.ReadCount - client.ReadOffset;
+            var nl = Array.IndexOf(buf, (byte)'\n', client.ReadOffset, available);
+            if (nl >= 0)
+            {
+                var chunk = nl - client.ReadOffset;
+                if (ms.Length + chunk > maxBytes) return (null, true);
+                ms.Write(buf, client.ReadOffset, chunk);
+                client.ReadOffset = nl + 1;
                 var len = (int)ms.Length;
                 var data = ms.GetBuffer();
                 if (len > 0 && data[len - 1] == (byte)'\r') len--;
@@ -182,8 +204,10 @@ public sealed class ControlServer : IDisposable
                 if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
                 return (text, false);
             }
-            if (ms.Length >= maxBytes) return (null, true);
-            ms.WriteByte(b);
+
+            if (ms.Length + available > maxBytes) return (null, true);
+            ms.Write(buf, client.ReadOffset, available);
+            client.ReadOffset = client.ReadCount;
         }
     }
 
@@ -314,9 +338,13 @@ public sealed class ControlServer : IDisposable
                     if (delta.Length > 0)
                     {
                         _streamBuffer.Append(delta);
-                        if (_streamBuffer.Length >= MaxLineBytes || _streamBuffer.Length >= ImmediateFlushBytes)
+                        if (_streamBuffer.Length >= ImmediateFlushBytes)
                         {
-                            if (!FlushStream()) return Reply(false, new JsonObject(), "stream insert failed");
+                            if (!FlushStream())
+                            {
+                                TeardownStream();
+                                return Reply(false, new JsonObject(), "stream insert failed");
+                            }
                         }
                         else _flushTimer ??= new Timer(_ =>
                         {
@@ -434,7 +462,7 @@ public sealed class ControlServer : IDisposable
             ["text"] = text,
             ["actor"] = AgentActor.ToJson()
         };
-        if (!_host.ApplyCommand(command)) { _flushTimer?.Dispose(); ErrorOccurred?.Invoke("stream insert failed"); return false; }
+        if (!_host.ApplyCommand(command)) { ErrorOccurred?.Invoke("stream insert failed"); return false; }
         _streamPosition += text.Length;
         return true;
     }

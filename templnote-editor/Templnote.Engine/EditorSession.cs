@@ -9,8 +9,8 @@ public sealed class EditorSession
 
     private sealed class HistoryEntry
     {
-        public JsonObject? BeforeSnapshot { get; init; }
-        public JsonObject? AfterSnapshot { get; init; }
+        public JsonObject? BeforeSnapshot { get; set; }
+        public JsonObject? AfterSnapshot { get; set; }
         public List<Command> ForwardCommands { get; } = new();
         public List<Command> InverseCommands { get; } = new();
         public List<Op> ForwardOps { get; } = new();
@@ -147,6 +147,10 @@ public sealed class EditorSession
 
         if (_activeGroup is not null)
         {
+            if (beforeSnapshot is not null && _activeGroup.BeforeSnapshot is null)
+                _activeGroup.BeforeSnapshot = beforeSnapshot;
+            if (afterSnapshot is not null)
+                _activeGroup.AfterSnapshot = afterSnapshot;
             _activeGroup.ForwardCommands.AddRange(forwardCmds);
             _activeGroup.InverseCommands.InsertRange(0, inverseCmds);
             _activeGroup.ForwardOps.AddRange(ops.Select(o => o.Clone()));
@@ -549,7 +553,6 @@ public sealed class EditorSession
                 return Result<Patch>.Failure(reason);
             foreach (var op in patch.Ops)
             {
-                if (op.Actor.Id.Length == 0) continue;
                 var opProbe = new Command { Type = Command.CommandType.SetChecked, Actor = op.Actor.Clone() };
                 if (!_gate.Allows(opProbe, out var opReason))
                     return Result<Patch>.Failure(opReason);
@@ -566,7 +569,9 @@ public sealed class EditorSession
         var local = patch.Clone();
         local.Revision = _revision;
         _state.Lamport = Math.Max(Lamport, patch.Lamport);
-        // Mark the top undo entry so we do not roll back CRDT tail ops past a remote op.
+        // Mark the top undo entry (and any open undo group) so we do not roll back CRDT tail ops past a remote op.
+        if (_activeGroup is not null)
+            _activeGroup.RemoteInterleaved = true;
         if (_undo.Last is not null)
         {
             _undo.Last.Value.RemoteInterleaved = true;
@@ -665,13 +670,18 @@ public sealed class EditorSession
         }
         else
         {
+            var rollbackSnapshot = _state.Serialize();
             var prevOpCount = (_state as CrdtDocumentState)?.OpSetPeek().Count ?? 0;
             emittedOps = new List<Op>();
             foreach (var rawCmd in entry.ForwardCommands)
             {
                 var cmd = rawCmd.Clone();
                 Stamp(cmd, _actor, Lamport);
-                if (_state.Apply(cmd, out var ops).Length > 0) return false;
+                if (_state.Apply(cmd, out var ops).Length > 0)
+                {
+                    _state.LoadFromHistory(rollbackSnapshot, out _);
+                    return false;
+                }
                 _state.Lamport = Math.Max(_state.Lamport, cmd.Lamport);
                 emittedOps.AddRange(ops);
             }

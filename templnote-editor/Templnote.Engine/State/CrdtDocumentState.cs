@@ -27,7 +27,6 @@ public sealed class CrdtDocumentState : IDocumentState
 
     public Document Document { get; } = new();
     public ulong Lamport { get; set; }
-    public string ReplicaId { get; set; } = string.Empty;
 
     /// <summary>Changes whenever the op set is rebuilt, so peers can reset
     /// incremental delivery cursors instead of trusting an index forever.</summary>
@@ -61,6 +60,9 @@ public sealed class CrdtDocumentState : IDocumentState
         using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         void Add(string s)
         {
+            Span<byte> lenBytes = stackalloc byte[4];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(lenBytes, s.Length);
+            hasher.AppendData(lenBytes);
             if (s.Length == 0) return;
             var maxBytes = Encoding.UTF8.GetMaxByteCount(s.Length);
             if (maxBytes <= 256)
@@ -262,35 +264,21 @@ public sealed class CrdtDocumentState : IDocumentState
 
     private void ApplyOpIncrementally(Op op)
     {
+        if (op.Type == OpType.ApplySnapshot && op.Payload is JsonObject snapObj)
+        {
+            var replacement = new Document();
+            if (replacement.FromJson(snapObj, out _))
+            {
+                Document.Restore(replacement.Snapshot());
+                _versions.Clear();
+                foreach (var b in Document.Blocks)
+                    _versions[b.Id] = BuildVersionedFromBlock(b, op.Lamport, op.Actor.Id);
+            }
+            return;
+        }
         if (op.Type == OpType.InsertBlock)
         {
-            if (Document.FindBlock(op.BlockId) is not null) return;
-            var type = (BlockType)op.BlockType;
-            var block = new Block
-            {
-                Id = op.BlockId,
-                ParentId = op.ParentId,
-                Type = type,
-                HeadingLevel = type == BlockType.Heading && op.HeadingLevel <= 0 ? 1 : op.HeadingLevel,
-                Text = op.FullText
-            };
-            var row = Document.Count;
-            if (op.AfterId.Length > 0)
-            {
-                var anchor = Document.IndexOf(op.AfterId);
-                if (anchor >= 0) row = anchor + 1;
-            }
-            else if (op.Position >= 0) row = Math.Clamp(op.Position, 0, Document.Count);
-            Document.InsertBlock(row, block);
-            var version = NewVersioned();
-            version.Text = FieldValue(op.FullText, op.Lamport, op.Actor.Id);
-            version.Type = FieldValue((int)type, op.Lamport, op.Actor.Id);
-            version.HeadingLevel = FieldValue(block.HeadingLevel, op.Lamport, op.Actor.Id);
-            version.ParentId = FieldValue(op.ParentId, op.Lamport, op.Actor.Id);
-            if (op.Payload is JsonObject payload && Json.Get(payload, "metadata") is JsonObject metadata)
-                foreach (var pair in metadata)
-                    version.Fields[pair.Key] = FieldValue(Json.ToVariant(pair.Value), op.Lamport, op.Actor.Id);
-            _versions[op.BlockId] = version;
+            InsertBlockFromOp(Document, op, _versions, createVersion: true);
             return;
         }
 
@@ -308,7 +296,56 @@ public sealed class CrdtDocumentState : IDocumentState
             _versions[op.BlockId] = v;
         }
         if (!ApplyVersionedField(v, op, Document)) return;
-        WriteVersioned(Document, index, op.BlockId, v);
+        WriteVersioned(Document, index, v);
+    }
+
+    private static void InsertBlockFromOp(Document target, Op op, Dictionary<string, Versioned> versions, bool createVersion)
+    {
+        if (target.FindBlock(op.BlockId) is not null) return;
+        var type = BlockTypes.IsValid(op.BlockType) ? (BlockType)op.BlockType : BlockType.Paragraph;
+        var block = new Block
+        {
+            Id = op.BlockId,
+            ParentId = op.ParentId,
+            Type = type,
+            HeadingLevel = type == BlockType.Heading && op.HeadingLevel <= 0 ? 1 : op.HeadingLevel,
+            Text = op.FullText
+        };
+        var row = target.Count;
+        if (op.AfterId.Length > 0)
+        {
+            var anchor = target.IndexOf(op.AfterId);
+            if (anchor >= 0) row = anchor + 1;
+        }
+        else if (op.Position >= 0) row = Math.Clamp(op.Position, 0, target.Count);
+        target.InsertBlock(row, block);
+        if (createVersion)
+            versions[op.BlockId] = BuildVersionedFromOp(block, op);
+    }
+
+    private static Versioned BuildVersionedFromOp(Block block, Op op)
+    {
+        var version = NewVersioned();
+        version.Text = FieldValue(block.Text, op.Lamport, op.Actor.Id);
+        version.Type = FieldValue((int)block.Type, op.Lamport, op.Actor.Id);
+        version.HeadingLevel = FieldValue(block.HeadingLevel, op.Lamport, op.Actor.Id);
+        version.ParentId = FieldValue(block.ParentId, op.Lamport, op.Actor.Id);
+        if (op.Payload is JsonObject payload && Json.Get(payload, "metadata") is JsonObject metadata)
+            foreach (var pair in metadata)
+                version.Fields[pair.Key] = FieldValue(Json.ToVariant(pair.Value), op.Lamport, op.Actor.Id);
+        return version;
+    }
+
+    private static Versioned BuildVersionedFromBlock(Block block, ulong lamport, string actorId)
+    {
+        var version = NewVersioned();
+        version.Text = FieldValue(block.Text, lamport, actorId);
+        version.Type = FieldValue((int)block.Type, lamport, actorId);
+        version.HeadingLevel = FieldValue(block.HeadingLevel, lamport, actorId);
+        version.ParentId = FieldValue(block.ParentId, lamport, actorId);
+        foreach (var pair in block.Metadata)
+            version.Fields[pair.Key] = FieldValue(pair.Value, lamport, actorId);
+        return version;
     }
 
     private static Versioned NewVersioned() => new();
@@ -361,8 +398,6 @@ public sealed class CrdtDocumentState : IDocumentState
             case OpType.SetParent:
                 SetField(ref version.ParentId, op.AfterId, op.Lamport, op.Actor.Id);
                 break;
-            case OpType.RemoveBlock:
-                return false; // caller removes the block
             case OpType.MoveBlock:
             {
                 var source = target.IndexOf(op.BlockId);
@@ -387,13 +422,17 @@ public sealed class CrdtDocumentState : IDocumentState
         return true;
     }
 
-    private static void WriteVersioned(Document document, int index, string id, Versioned version)
+    private static void WriteVersioned(Document document, int index, Versioned version)
     {
         var source = document.BlockAt(index);
         if (source is null) return;
         var block = source.Clone();
         if (version.Text.HasValue) block.Text = version.Text.Value as string ?? string.Empty;
-        if (version.Type.HasValue) block.Type = (BlockType)Convert.ToInt32(version.Type.Value);
+        if (version.Type.HasValue)
+        {
+            var rawType = Convert.ToInt32(version.Type.Value);
+            if (BlockTypes.IsValid(rawType)) block.Type = (BlockType)rawType;
+        }
         if (version.HeadingLevel.HasValue)
         {
             var level = Convert.ToInt32(version.HeadingLevel.Value);
@@ -425,29 +464,22 @@ public sealed class CrdtDocumentState : IDocumentState
 
         var rebuilt = new Document();
         foreach (var op in ordered.Where(o => o.Type == OpType.InsertBlock))
-        {
-            if (rebuilt.FindBlock(op.BlockId) is not null) continue;
-            var type = (BlockType)op.BlockType;
-            var block = new Block
-            {
-                Id = op.BlockId,
-                ParentId = op.ParentId,
-                Type = type,
-                HeadingLevel = type == BlockType.Heading && op.HeadingLevel <= 0 ? 1 : op.HeadingLevel,
-                Text = op.FullText
-            };
-            var row = rebuilt.Count;
-            if (op.AfterId.Length > 0)
-            {
-                var anchor = rebuilt.IndexOf(op.AfterId);
-                if (anchor >= 0) row = anchor + 1;
-            }
-            else if (op.Position >= 0) row = Math.Clamp(op.Position, 0, rebuilt.Count);
-            rebuilt.InsertBlock(row, block);
-        }
+            InsertBlockFromOp(rebuilt, op, _versions, createVersion: false);
 
         foreach (var op in ordered)
         {
+            if (op.Type == OpType.ApplySnapshot && op.Payload is JsonObject snapObj)
+            {
+                var replacement = new Document();
+                if (replacement.FromJson(snapObj, out _))
+                {
+                    rebuilt.Restore(replacement.Snapshot());
+                    _versions.Clear();
+                    foreach (var b in rebuilt.Blocks)
+                        _versions[b.Id] = BuildVersionedFromBlock(b, op.Lamport, op.Actor.Id);
+                }
+                continue;
+            }
             var index = rebuilt.IndexOf(op.BlockId);
             if (index < 0) continue;
             if (op.Type == OpType.RemoveBlock)
@@ -460,15 +492,7 @@ public sealed class CrdtDocumentState : IDocumentState
             {
                 if (_versions.ContainsKey(op.BlockId)) continue;
                 var block = rebuilt.BlockAt(index)!;
-                var version = NewVersioned();
-                version.Text = FieldValue(block.Text, op.Lamport, op.Actor.Id);
-                version.Type = FieldValue((int)block.Type, op.Lamport, op.Actor.Id);
-                version.HeadingLevel = FieldValue(block.HeadingLevel, op.Lamport, op.Actor.Id);
-                version.ParentId = FieldValue(block.ParentId, op.Lamport, op.Actor.Id);
-                if (op.Payload is JsonObject payload && Json.Get(payload, "metadata") is JsonObject metadata)
-                    foreach (var pair in metadata)
-                        version.Fields[pair.Key] = FieldValue(Json.ToVariant(pair.Value), op.Lamport, op.Actor.Id);
-                _versions[op.BlockId] = version;
+                _versions[op.BlockId] = BuildVersionedFromOp(block, op);
                 continue;
             }
             if (!_versions.TryGetValue(op.BlockId, out var v))
@@ -481,7 +505,7 @@ public sealed class CrdtDocumentState : IDocumentState
 
         for (var i = 0; i < rebuilt.Count; ++i)
             if (_versions.TryGetValue(rebuilt.Blocks[i].Id, out var version))
-                WriteVersioned(rebuilt, i, rebuilt.Blocks[i].Id, version);
+                WriteVersioned(rebuilt, i, version);
         Document.Restore(rebuilt.Snapshot());
     }
 

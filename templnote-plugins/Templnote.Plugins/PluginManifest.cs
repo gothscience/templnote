@@ -165,7 +165,19 @@ public static class PluginManifestParser
 
         try
         {
-            var canonicalBase = Path.GetFullPath(basePath);
+            var canonicalBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
+            // Walk intermediate directories from basePath to resolved to block symlink/junction traversal.
+            var cursor = Path.GetDirectoryName(resolved);
+            while (!string.IsNullOrEmpty(cursor) &&
+                   !string.Equals(cursor, canonicalBase, StringComparison.OrdinalIgnoreCase) &&
+                   cursor.StartsWith(canonicalBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                var dirInfo = new DirectoryInfo(cursor);
+                if (dirInfo.Exists && (dirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) || dirInfo.LinkTarget is not null))
+                    return string.Empty;
+                cursor = Path.GetDirectoryName(cursor);
+            }
+
             var fileInfo = new FileInfo(resolved);
             if (fileInfo.Exists)
             {

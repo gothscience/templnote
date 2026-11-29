@@ -186,6 +186,8 @@ public sealed class Document
     public bool SetBlock(int index, Block block)
     {
         if (index < 0 || index >= _blocks.Count) return false;
+        if (string.IsNullOrEmpty(block.Id)) return false;
+        if (_idIndex.TryGetValue(block.Id, out var existingIndex) && existingIndex != index) return false;
         var previousId = _blocks[index].Id;
         if (!string.Equals(previousId, block.Id, StringComparison.Ordinal)) _idIndex.Remove(previousId);
         _blocks[index] = block.Clone();

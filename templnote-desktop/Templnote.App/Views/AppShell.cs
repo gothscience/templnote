@@ -17,9 +17,11 @@ public sealed class AppShell : IDisposable
     private readonly SplitTreeRenderer _splitRenderer = new();
     private readonly List<(GpuRect Rect, Action OnClick)> _clickTargets = new();
     private readonly HomePreviewCache _homePreviews = new();
+    private readonly GraphView _graphView = new();
     private AppPageKind _activePage = Preferences.Instance.RestoreLastSession && File.Exists(Preferences.Instance.LastDocumentPath)
         ? AppPageKind.Editor
         : AppPageKind.Home;
+    private AppPageKind _lastRenderedPage = (AppPageKind)(-1);
     private string? _homeFolderPath;
     private bool _homeSortByModified = true;
     private bool _homeSortAscending;
@@ -139,12 +141,15 @@ public sealed class AppShell : IDisposable
                 RenderSearch(gpu, cache, vm, contentRect, theme);
                 break;
             case AppPageKind.Graph:
+                if (_lastRenderedPage != AppPageKind.Graph)
+                    vm.RefreshDocuments();
                 RenderGraph(gpu, cache, vm, contentRect, theme);
                 break;
             case AppPageKind.Settings:
                 RenderSettings(gpu, cache, vm, contentRect, theme);
                 break;
         }
+        _lastRenderedPage = _activePage;
     }
 
     private unsafe void RenderPageTransition(
@@ -576,8 +581,7 @@ public sealed class AppShell : IDisposable
                     _homeFoldersMaxScrollX = Math.Max(0f, totalRowW - contentW);
                     if (_homeFoldersScrollX > _homeFoldersMaxScrollX) _homeFoldersScrollX = _homeFoldersMaxScrollX;
 
-                    RenderHorizontalSectionHeader(gpu, cache, icons, "Folders", rowX, y, contentW, _homeFoldersScrollX, _homeFoldersMaxScrollX,
-                        step => _homeFoldersScrollX = Math.Clamp(_homeFoldersScrollX + step, 0f, _homeFoldersMaxScrollX), theme);
+                    RenderHorizontalSectionHeader(gpu, cache, "Folders", rowX, y, theme);
                     y += 28f;
 
                     var rowClip = new GpuRect(rowX - 8f, y - 8f, contentW + 16f, folderCardH + 16f);
@@ -591,7 +595,7 @@ public sealed class AppShell : IDisposable
                         RenderFolderCard(gpu, cache, folders[i], cardRect, rowClip, theme);
                     }
                     RenderHorizontalEdgeFade(gpu, icons, rowClip, _homeFoldersScrollX, _homeFoldersMaxScrollX,
-                        step => _homeFoldersScrollX = Math.Clamp(_homeFoldersScrollX + step, 0f, _homeFoldersMaxScrollX), theme);
+                        step => Program.Motion.AddScrollImpulse("home.foldersX", step, 0f, _homeFoldersMaxScrollX), theme);
                     GpuDraw.PopClip(gpu);
                     y += folderCardH + 28f;
                 }
@@ -602,8 +606,7 @@ public sealed class AppShell : IDisposable
                     _homeDocsMaxScrollX = Math.Max(0f, totalRowW - contentW);
                     if (_homeDocsScrollX > _homeDocsMaxScrollX) _homeDocsScrollX = _homeDocsMaxScrollX;
 
-                    RenderHorizontalSectionHeader(gpu, cache, icons, "Documents", rowX, y, contentW, _homeDocsScrollX, _homeDocsMaxScrollX,
-                        step => _homeDocsScrollX = Math.Clamp(_homeDocsScrollX + step, 0f, _homeDocsMaxScrollX), theme);
+                    RenderHorizontalSectionHeader(gpu, cache, "Documents", rowX, y, theme);
                     y += 28f;
 
                     var rowClip = new GpuRect(rowX - 8f, y - 8f, contentW + 16f, docCardH + 16f);
@@ -617,7 +620,7 @@ public sealed class AppShell : IDisposable
                         RenderDocumentCard(gpu, cache, vm, rootDocs[i].Path, rootDocs[i].Name, cardRect, rowClip, theme);
                     }
                     RenderHorizontalEdgeFade(gpu, icons, rowClip, _homeDocsScrollX, _homeDocsMaxScrollX,
-                        step => _homeDocsScrollX = Math.Clamp(_homeDocsScrollX + step, 0f, _homeDocsMaxScrollX), theme);
+                        step => Program.Motion.AddScrollImpulse("home.docsX", step, 0f, _homeDocsMaxScrollX), theme);
                     GpuDraw.PopClip(gpu);
                     y += docCardH + 24f;
                 }
@@ -638,8 +641,7 @@ public sealed class AppShell : IDisposable
                 _homeDocsMaxScrollX = Math.Max(0f, totalRowW - contentW);
                 if (_homeDocsScrollX > _homeDocsMaxScrollX) _homeDocsScrollX = _homeDocsMaxScrollX;
 
-                RenderHorizontalSectionHeader(gpu, cache, icons, "Documents", rowX, y, contentW, _homeDocsScrollX, _homeDocsMaxScrollX,
-                    step => _homeDocsScrollX = Math.Clamp(_homeDocsScrollX + step, 0f, _homeDocsMaxScrollX), theme);
+                RenderHorizontalSectionHeader(gpu, cache, "Documents", rowX, y, theme);
                 y += 28f;
 
                 var rowClip = new GpuRect(rowX - 8f, y - 8f, contentW + 16f, docCardH + 16f);
@@ -653,7 +655,7 @@ public sealed class AppShell : IDisposable
                     RenderDocumentCard(gpu, cache, vm, folderDocs[i].Path, folderDocs[i].Name, cardRect, rowClip, theme);
                 }
                 RenderHorizontalEdgeFade(gpu, icons, rowClip, _homeDocsScrollX, _homeDocsMaxScrollX,
-                    step => _homeDocsScrollX = Math.Clamp(_homeDocsScrollX + step, 0f, _homeDocsMaxScrollX), theme);
+                    step => Program.Motion.AddScrollImpulse("home.docsX", step, 0f, _homeDocsMaxScrollX), theme);
                 GpuDraw.PopClip(gpu);
                 y += docCardH + 24f;
             }
@@ -693,28 +695,6 @@ public sealed class AppShell : IDisposable
             }
         }
         return latest;
-    }
-
-    private void RenderRecentCard(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, DocumentItem doc, GpuRect rect, ThemePalette theme)
-    {
-        var hovered = rect.Contains(_hoverX, _hoverY);
-        var (ht, liftY) = AnimateHover($"recent.{doc.Path}", hovered);
-        var drawRect = new GpuRect(rect.X, rect.Y + liftY, rect.Width, rect.Height);
-        GpuDraw.FillNeumorphicRaised(gpu, drawRect, 8f, theme);
-        if (ht > 0.01f)
-            GpuDraw.DrawRoundedRect(gpu, drawRect, 8f, LerpColor(theme.Border, theme.Accent, ht));
-
-        var dotColor = theme.Accent;
-        PushHoverScale(gpu, drawRect, ht);
-        GpuDraw.FillRoundedRect(gpu, new GpuRect(drawRect.X + 12f, drawRect.Y + 14f, 8f, 8f), 4f, dotColor);
-        GpuDraw.DrawText(gpu, cache, doc.Title, new GpuRect(drawRect.X + 26f, drawRect.Y + 10f, drawRect.Width - 38f, 22f), theme.TextPrimary, 13f, bold: true);
-
-        var rel = File.Exists(doc.Path) ? HomePreviewCache.FormatRelativeTime(File.GetLastWriteTime(doc.Path)) : string.Empty;
-        GpuDraw.DrawText(gpu, cache, rel, new GpuRect(drawRect.X + 12f, drawRect.Y + drawRect.Height - 26f, drawRect.Width - 24f, 18f), theme.TextMuted, 11.5f);
-        PopHoverScale(gpu, ht);
-
-        var path = doc.Path;
-        _clickTargets.Add((rect, () => { vm.LoadDocument(path); _activePage = AppPageKind.Editor; }));
     }
 
     private void RenderFolderCard(GpuDevice gpu, TextLayoutCache cache, ExplorerItem folder, GpuRect rect, GpuRect viewport, ThemePalette theme)
@@ -776,14 +756,9 @@ public sealed class AppShell : IDisposable
     private void RenderHorizontalSectionHeader(
         GpuDevice gpu,
         TextLayoutCache cache,
-        SvgIconCache icons,
         string title,
         float x,
         float y,
-        float width,
-        float scrollX,
-        float maxScrollX,
-        Action<float> onScrollStep,
         ThemePalette theme)
     {
         GpuDraw.DrawText(gpu, cache, title, new GpuRect(x, y + 2f, 200f, 20f), theme.TextSecondary, 12.5f, bold: true);
@@ -898,37 +873,7 @@ public sealed class AppShell : IDisposable
 
     private void RenderGraph(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, GpuRect rect, ThemePalette theme)
     {
-        GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.SurfaceBackground);
-        var docs = vm.Documents.Take(24).ToList();
-        GpuDraw.DrawText(gpu, cache, $"Graph ({docs.Count} notes)",
-            new GpuRect(rect.X + 24, rect.Y + 20, 300, 24), theme.TextSecondary, 13f);
-
-        if (docs.Count == 0) return;
-        var cx = rect.X + rect.Width * 0.5f;
-        var cy = rect.Y + rect.Height * 0.5f;
-        var radius = Math.Min(rect.Width, rect.Height) * 0.34f;
-        var positions = new (DocumentItem Doc, float X, float Y)[docs.Count];
-
-        for (int i = 0; i < docs.Count; i++)
-        {
-            var angle = (float)(2.0 * Math.PI * i / docs.Count);
-            positions[i] = (docs[i], cx + radius * MathF.Cos(angle), cy + radius * MathF.Sin(angle));
-        }
-
-        for (int i = 0; i < positions.Length; i++)
-        {
-            var next = (i + 1) % positions.Length;
-            GpuDraw.DrawLine(gpu, positions[i].X, positions[i].Y, positions[next].X, positions[next].Y, theme.Border, 1f);
-        }
-
-        foreach (var (doc, nx, ny) in positions)
-        {
-            var nodeRect = new GpuRect(nx - 6f, ny - 6f, 12f, 12f);
-            GpuDraw.FillRoundedRect(gpu, nodeRect, 6f, theme.Accent);
-            GpuDraw.DrawText(gpu, cache, doc.Title, new GpuRect(nx + 10f, ny - 8f, 140f, 18f), theme.TextPrimary, 11f);
-            var d = doc;
-            _clickTargets.Add((new GpuRect(nx - 10f, ny - 10f, 120f, 24f), () => { vm.LoadDocument(d.Path); _activePage = AppPageKind.Editor; }));
-        }
+        _graphView.Render(gpu, cache, vm, rect, theme);
     }
 
     private void RenderSettings(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, GpuRect rect, ThemePalette theme)
@@ -1057,7 +1002,7 @@ public sealed class AppShell : IDisposable
         }
         else if (_settingsSection == "Appearance")
         {
-            var cardRect = new GpuRect(contentX, y, contentW, 380f);
+            var cardRect = new GpuRect(contentX, y, contentW, 436f);
             GpuDraw.FillRoundedRect(gpu, cardRect, 8f, theme.TabActiveBackground);
             GpuDraw.DrawRoundedRect(gpu, cardRect, 8f, theme.Border);
 
@@ -1172,6 +1117,31 @@ public sealed class AppShell : IDisposable
                 GpuDraw.DrawText(gpu, cache, "Clear", new GpuRect(clear.X + 14, clear.Y + 6, 44, 18), theme.TextSecondary, 12f);
                 _clickTargets.Add((clear, () => vm.Preferences.WallpaperPath = string.Empty));
             });
+
+            // 7. Graph view style (Topographical / Constellation / Tree)
+            DrawRow("Graph view style", "Visual theme for the physics-based graph", r =>
+            {
+                var graphStyles = new (string Id, string Label)[]
+                {
+                    ("Topographical", "Topo"),
+                    ("Constellation", "Constellation"),
+                    ("Tree", "Tree")
+                };
+                float bx = r.X + r.Width - 278f;
+                foreach (var (id, label) in graphStyles)
+                {
+                    float pillW = id == "Constellation" ? 98f : 78f;
+                    var pill = new GpuRect(bx, r.Y + 8f, pillW, 28f);
+                    var active = vm.Preferences.GraphViewStyle == id;
+                    GpuDraw.FillRoundedRect(gpu, pill, 6f, active ? theme.Accent : theme.SurfaceBackground);
+                    GpuDraw.DrawRoundedRect(gpu, pill, 6f, active ? theme.Accent : theme.Border);
+                    GpuDraw.DrawText(gpu, cache, label, new GpuRect(pill.X + 10f, pill.Y + 6f, pillW - 16f, 16f),
+                        active ? GpuColor.FromHex(0xFFFFFF, 1f) : theme.TextSecondary, 11.5f, bold: active);
+                    var capturedId = id;
+                    _clickTargets.Add((pill, () => vm.Preferences.GraphViewStyle = capturedId));
+                    bx += pillW + 8f;
+                }
+            });
         }
         else if (_settingsSection == "Developer")
         {
@@ -1194,7 +1164,9 @@ public sealed class AppShell : IDisposable
 
     public bool OnPointerDown(MainViewModel vm, float x, float y)
     {
-        if (_activePage == AppPageKind.Editor && _splitRenderer.OnPointerDown(vm.Workspace, x, y))
+        if (_activePage == AppPageKind.Editor && _splitRenderer.OnPointerDown(x, y))
+            return true;
+        if (_activePage == AppPageKind.Graph && _graphView.OnPointerDown(x, y))
             return true;
 
         foreach (var (rect, onClick) in _clickTargets)
@@ -1213,6 +1185,8 @@ public sealed class AppShell : IDisposable
         _hoverX = x;
         _hoverY = y;
         if (_activePage == AppPageKind.Editor && _splitRenderer.OnPointerMove(vm.Workspace, x, y))
+            return true;
+        if (_activePage == AppPageKind.Graph && _graphView.OnPointerMove(x, y))
             return true;
         var hoveredIndex = -1;
         for (var i = 0; i < _clickTargets.Count; i++)
@@ -1235,12 +1209,16 @@ public sealed class AppShell : IDisposable
     {
         if (_activePage == AppPageKind.Editor)
             _splitRenderer.OnPointerUp(vm.Workspace);
+        else if (_activePage == AppPageKind.Graph)
+            _graphView.OnPointerUp(path => { vm.LoadDocument(path); _activePage = AppPageKind.Editor; });
     }
 
     public void OnWheel(MainViewModel vm, int delta)
     {
         if (_activePage == AppPageKind.Editor)
             _splitRenderer.ActiveSurface(vm.Workspace)?.OnWheel(delta);
+        else if (_activePage == AppPageKind.Graph)
+            _graphView.OnWheel(delta);
         else if (_activePage == AppPageKind.Home)
         {
             if (_homeFoldersMaxScrollX > 0f && _homeFoldersRowRect.Contains(_hoverX, _hoverY))

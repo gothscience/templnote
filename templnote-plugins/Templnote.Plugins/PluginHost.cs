@@ -24,9 +24,22 @@ public static class NetworkPolicy
         if (scheme == "http")
             return host is "127.0.0.1" or "localhost" or "::1";
         if (scheme != "https") return false;
-        if (host is "localhost") return false;
+        if (host is "localhost" || host.EndsWith(".localhost", StringComparison.Ordinal) ||
+            host.EndsWith(".local", StringComparison.Ordinal) ||
+            host.EndsWith(".internal", StringComparison.Ordinal) ||
+            host.EndsWith(".nip.io", StringComparison.Ordinal) ||
+            host.EndsWith(".sslip.io", StringComparison.Ordinal) ||
+            host.EndsWith(".xip.io", StringComparison.Ordinal))
+            return false;
         if (IPAddress.TryParse(host, out var ip))
             return !IsPrivateOrReserved(ip);
+        try
+        {
+            var addresses = Dns.GetHostAddresses(host);
+            if (addresses.Length == 0 || addresses.Any(IsPrivateOrReserved))
+                return false;
+        }
+        catch { /* offline / unresolvable in unit tests; literal/suffix checks above still apply */ }
         return true;
     }
 
@@ -82,10 +95,6 @@ public sealed class PluginHost
         => PluginId.IsValid(pluginId) && _manager.IsEnabled(pluginId) &&
            _manager.IsPluginApproved(pluginId) && _manager.PluginPermissions(pluginId).Contains("network");
 
-    public bool HasPermission(string pluginId, string permission)
-        => PluginId.IsValid(pluginId) && _manager.IsEnabled(pluginId) &&
-           _manager.IsPluginApproved(pluginId) && _manager.PluginPermissions(pluginId).Contains(permission);
-
     public string FetchJson(string pluginId, string cacheKey, int ttlSeconds = 3600)
     {
         if (!PluginId.IsValid(pluginId) || !SafeKey(cacheKey)) return string.Empty;
@@ -105,9 +114,10 @@ public sealed class PluginHost
 
     public async Task<string> FetchJsonAsync(string pluginId, string url, string cacheKey, int ttlSeconds = 3600)
     {
+        if (!CanFetch(pluginId) || !SafeKey(cacheKey)) return string.Empty;
         var cached = FetchJson(pluginId, cacheKey, ttlSeconds);
         if (cached.Length > 0) return cached;
-        if (!CanFetch(pluginId) || !SafeKey(cacheKey) || !NetworkPolicy.IsAllowedFetch(url))
+        if (!NetworkPolicy.IsAllowedFetch(url))
             return string.Empty;
         try
         {
@@ -117,17 +127,18 @@ public sealed class PluginHost
             var node = Json.Parse(text) as JsonObject;
             if (node is null) return string.Empty;
             node["_tnCachedAt"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            await StoreCacheAsync(pluginId, cacheKey, node);
-            return Json.Serialize(node);
+            var serialized = Json.Serialize(node);
+            await StoreCacheAsync(pluginId, cacheKey, serialized);
+            return serialized;
         }
         catch { return string.Empty; }
     }
 
-    private async Task StoreCacheAsync(string pluginId, string key, JsonObject value)
+    private async Task StoreCacheAsync(string pluginId, string key, string serialized)
     {
         var path = CachePath(pluginId, key);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllTextAsync(path, Json.Serialize(value));
+        await File.WriteAllTextAsync(path, serialized);
     }
 
     public bool ClearCache(string pluginId, string key)
@@ -135,7 +146,7 @@ public sealed class PluginHost
         if (!PluginId.IsValid(pluginId) || !SafeKey(key)) return false;
         var path = CachePath(pluginId, key);
         if (!File.Exists(path)) return false;
-        File.Delete(path);
-        return true;
+        try { File.Delete(path); return true; }
+        catch { return false; }
     }
 }

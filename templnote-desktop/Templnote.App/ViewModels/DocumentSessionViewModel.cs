@@ -833,21 +833,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             }
             finally { EndUndoGroup(); }
         }
-        if (text.StartsWith("```", StringComparison.Ordinal) && text.Length > 3)
-        {
-            var language = text[3..].Trim();
-            BeginUndoGroup();
-            try
-            {
-                SetBlockType(block.Id, Option("code").Name);
-                SetBlockText(block, string.Empty);
-                if (language.Length > 0) SetBlockMetadata(block.Id, "codeLanguage", language);
-                RequestFocus(block.Id, 0);
-                return true;
-            }
-            finally { EndUndoGroup(); }
-        }
-        if (text.StartsWith("~~~", StringComparison.Ordinal) && text.Length > 3)
+        if ((text.StartsWith("```", StringComparison.Ordinal) || text.StartsWith("~~~", StringComparison.Ordinal)) && text.Length > 3)
         {
             var language = text[3..].Trim();
             BeginUndoGroup();
@@ -1088,25 +1074,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         SetBlockMetadata(blockId, "collapsed", !block.IsCollapsed);
     }
 
-    public async Task SetImageFromFile(string blockId, Windows.Storage.StorageFile file)
-    {
-        var block = Blocks.FirstOrDefault(b => b.Id == blockId);
-        if (block?.Type != "image") return;
-        var folder = Path.Combine(AppPaths.ConfigDirectory(), "images");
-        Directory.CreateDirectory(folder);
-        var name = Guid.NewGuid().ToString("N") + Path.GetExtension(file.Name);
-        var target = await file.CopyAsync(
-            await Windows.Storage.StorageFolder.GetFolderFromPathAsync(folder),
-            name, Windows.Storage.NameCollisionOption.ReplaceExisting);
-        ApplyLocal(new JsonObject
-        {
-            ["type"] = "setImageSource", ["blockId"] = blockId, ["imageSource"] = target.Path
-        });
-        block.ImageSource = target.Path;
-        IsDirty = true;
-        Status = "Image added";
-    }
-
     public void SetImageSource(string blockId, string source)
     {
         var block = Blocks.FirstOrDefault(b => b.Id == blockId);
@@ -1206,8 +1173,11 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             {
                 if (ok)
                 {
-                    IsDirty = false;
-                    OnPropertyChanged(nameof(HasUnsavedChanges));
+                    if (!_host.IsModified)
+                    {
+                        IsDirty = false;
+                        OnPropertyChanged(nameof(HasUnsavedChanges));
+                    }
                     LastSavedStatus = $"Last saved at {time}";
                     Status = auto ? $"Saved automatically at {time}" : "Saved";
                     DocumentSaved?.Invoke(this, auto);

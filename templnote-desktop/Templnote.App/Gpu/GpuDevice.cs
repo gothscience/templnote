@@ -137,11 +137,6 @@ public sealed unsafe class GpuDevice : IDisposable
         SilkMarshal.ThrowHResult(_d2dContext.CreateSolidColorBrush(&white, null, ref _sharedBrush));
     }
 
-    [DllImport("dwrite.dll")]
-    private static extern int DWriteCreateFactory(DWriteFactoryType factoryType, Guid* iid, void** factory);
-
-    private enum DWriteFactoryType { Shared = 0, Isolated = 1 }
-
     private void CreateSwapChainTarget()
     {
         ComPtr<IDXGISurface> surface = default;

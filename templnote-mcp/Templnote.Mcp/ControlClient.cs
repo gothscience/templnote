@@ -7,14 +7,19 @@ namespace Templnote.Mcp;
 
 public sealed class ControlClient
 {
+    private const int MaxResponseChars = 4 * 1024 * 1024;
+    private const int MaxConfigBytes = 64 * 1024;
+
     private static string ConfigPath()
         => Environment.GetEnvironmentVariable("TEMPLNOTE_CONTROL_FILE")
-           ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-               "Templnote", "Templnote", "ai-control.json");
+           ?? Path.Combine(AppPaths.ConfigDirectory(), "ai-control.json");
 
     private static async Task<(int Port, string Token)> ReadConfigAsync()
     {
         var path = ConfigPath();
+        var info = new FileInfo(path);
+        if (info.Exists && info.Length > MaxConfigBytes)
+            throw new InvalidOperationException("Templnote control config exceeds maximum size.");
         var raw = await File.ReadAllTextAsync(path);
         var node = Json.Parse(raw) as JsonObject;
         var port = Json.Int(Json.Get(node, "port"));
@@ -46,8 +51,10 @@ public sealed class ControlClient
 
             using var reader = new StreamReader(stream, Encoding.UTF8, false, 1024, leaveOpen: true);
             var ackLine = await reader.ReadLineAsync(cts.Token);
-            var ack = ackLine is null ? null : Json.Parse(ackLine) as JsonObject;
-            if (ack is null) throw new InvalidOperationException("Templnote control request timed out");
+            if (ackLine is null) throw new InvalidOperationException("Templnote control connection closed.");
+            if (ackLine.Length > MaxResponseChars) throw new InvalidOperationException("Templnote control response exceeds maximum size.");
+            var ack = Json.Parse(ackLine) as JsonObject;
+            if (ack is null) throw new InvalidOperationException("Templnote control returned invalid JSON.");
             if (!Json.Bool(Json.Get(ack, "ok")))
             {
                 var reason = Json.Str(Json.Get(ack, "error"));
@@ -58,7 +65,9 @@ public sealed class ControlClient
 
             using var eventCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
             var eventLine = await reader.ReadLineAsync(eventCts.Token);
-            var eventNode = eventLine is null ? null : Json.Parse(eventLine);
+            if (eventLine is null) throw new InvalidOperationException("Templnote control connection closed.");
+            if (eventLine.Length > MaxResponseChars) throw new InvalidOperationException("Templnote control event exceeds maximum size.");
+            var eventNode = Json.Parse(eventLine);
             if (eventNode is JsonObject eventObj)
                 return (Json.Get(eventObj, "patch") ?? eventObj).DeepClone();
             return eventNode?.DeepClone();

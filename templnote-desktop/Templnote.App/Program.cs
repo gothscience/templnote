@@ -92,10 +92,11 @@ public static unsafe class Program
             100, 100, 1280, 820,
             0, 0, hInstance, 0);
 
+        nint hIcon = 0;
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "logo", "logo.ico");
         if (File.Exists(iconPath))
         {
-            var hIcon = Win32.LoadImageW(0, iconPath, Win32.IMAGE_ICON, 0, 0, Win32.LR_LOADFROMFILE | Win32.LR_DEFAULTSIZE);
+            hIcon = Win32.LoadImageW(0, iconPath, Win32.IMAGE_ICON, 0, 0, Win32.LR_LOADFROMFILE | Win32.LR_DEFAULTSIZE);
             if (hIcon != 0)
             {
                 Win32.SendMessageW(_hwnd, Win32.WM_SETICON, Win32.ICON_SMALL, hIcon);
@@ -138,6 +139,8 @@ public static unsafe class Program
         Win32.MSG msg = default;
         while (Win32.GetMessageW(&msg, 0, 0, 0) > 0)
         {
+            while (UiQueue.TryDequeue(out var preWork))
+                preWork();
             Win32.TranslateMessage(&msg);
             Win32.DispatchMessageW(&msg);
             while (UiQueue.TryDequeue(out var work))
@@ -148,6 +151,7 @@ public static unsafe class Program
         ViewModel.SaveAll();
         ViewModel.Dispose();
         _shell.Dispose();
+        if (hIcon != 0) Win32.DestroyIcon(hIcon);
         _wallpaperCache.Dispose();
         _iconCache.Dispose();
         _textCache.Dispose();

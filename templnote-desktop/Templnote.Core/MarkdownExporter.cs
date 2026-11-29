@@ -25,7 +25,8 @@ public static class MarkdownExporter
         foreach (var block in list)
         {
             var id = Json.Str(Json.Get(block, "id"));
-            depths[id] = Depth(block, byId, depths, new HashSet<string>(StringComparer.Ordinal));
+            var depth = Depth(block, byId, depths, new HashSet<string>(StringComparer.Ordinal));
+            if (id.Length > 0) depths[id] = depth;
         }
 
         var output = new StringBuilder();
@@ -118,6 +119,9 @@ public static class MarkdownExporter
             .Select(line => line.Length > 0 ? prefix + line : line));
     }
 
+    private static string ListIndent(JsonObject? metadata)
+        => new(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
+
     private static string Emit(JsonObject block, string type)
     {
         var text = Json.Str(Json.Get(block, "text"));
@@ -130,21 +134,14 @@ public static class MarkdownExporter
                 return new string('#', level) + " " + text;
             }
             case "bullet":
-            {
-                var indent = new string(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
-                return indent + "- " + text;
-            }
+                return ListIndent(metadata) + "- " + text;
             case "numberedList":
             {
-                var indent = new string(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
                 var num = Math.Max(1, Json.Int(Json.Get(metadata, "listNumber"), 1));
-                return $"{indent}{num}. {text}";
+                return $"{ListIndent(metadata)}{num}. {text}";
             }
             case "todo":
-            {
-                var indent = new string(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
-                return indent + (Json.Bool(Json.Get(metadata, "checked")) ? "- [x] " + text : "- [ ] " + text);
-            }
+                return ListIndent(metadata) + (Json.Bool(Json.Get(metadata, "checked")) ? "- [x] " + text : "- [ ] " + text);
             case "quote":
                 return string.Join('\n', text.Split('\n').Select(line => "> " + line));
             case "code":

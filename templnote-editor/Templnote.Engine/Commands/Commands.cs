@@ -38,6 +38,7 @@ public static partial class Commands
             case CommandType.InsertBlock:
                 if (command.AfterId.Length > 0 && document.FindBlock(command.AfterId) is null) return "Reference block not found.";
                 if (!BlockTypes.IsValid(command.BlockType)) return "Invalid block type.";
+                if (command.HeadingLevel < 0 || command.HeadingLevel > 6) return "Heading level out of range.";
                 break;
             case CommandType.MergeWithPrevious:
                 if (document.IndexOf(command.BlockId) <= 0) return "No previous block to merge with.";
@@ -179,7 +180,7 @@ public static partial class Commands
                 var block = document.FindBlock(command.BlockId);
                 if (block is null) { result.Error = "Block not found."; return result; }
                 var old = block.Metadata.TryGetValue("align", out var value) ? value as string ?? "left" : "left";
-                block.Metadata["align"] = command.Alignment;
+                document.UpdateBlockAlignment(command.BlockId, command.Alignment);
                 var op = MakeOp(OpType.SetAlignment);
                 op.BlockId = command.BlockId;
                 op.Text = command.Alignment;
@@ -219,9 +220,10 @@ public static partial class Commands
                 document.UpdateBlockMetadata(command.BlockId, command.Metadata);
                 var op = MakeOp(OpType.SetMetadata);
                 op.BlockId = command.BlockId;
-                // The C++ implementation takes this payload from the (already
-                // mutated) block, so the new metadata map is intentional.
-                op.Payload = Json.FromVariant(block.Metadata)?.DeepClone();
+                var payload = Json.FromVariant(block.Metadata)?.DeepClone() as JsonObject ?? new JsonObject();
+                foreach (var pair in command.Metadata)
+                    if (pair.Value is null) payload[pair.Key] = null;
+                op.Payload = payload;
                 result.Ops.Add(op);
                 break;
             }
@@ -381,6 +383,7 @@ public static partial class Commands
                     var parent = document.FindBlock(parentId);
                     if (parent is null) { result.Error = "Parent block not found."; return result; }
                     var ancestor = parent.ParentId;
+                    var visited = new HashSet<string>(StringComparer.Ordinal) { parentId };
                     while (ancestor.Length > 0)
                     {
                         if (string.Equals(ancestor, command.BlockId, StringComparison.Ordinal))
@@ -388,12 +391,12 @@ public static partial class Commands
                             result.Error = "Cannot move a block into its own descendant.";
                             return result;
                         }
+                        if (!visited.Add(ancestor)) break;
                         ancestor = document.FindBlock(ancestor)?.ParentId ?? string.Empty;
                     }
                 }
 
                 var copy = block.Clone();
-                var oldRow = document.IndexOf(command.BlockId);
                 document.RemoveBlock(command.BlockId);
 
                 var siblings = document.Blocks.Where(b => string.Equals(b.ParentId, parentId, StringComparison.Ordinal)).ToList();

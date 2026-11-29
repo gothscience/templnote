@@ -96,29 +96,6 @@ public sealed partial class SearchIndex
         }
     }
 
-    public void AddDocument(string path, string title)
-    {
-        lock (_gate) AddDocumentLocked(path, title);
-    }
-
-    private void AddDocumentLocked(string path, string title)
-    {
-        try
-        {
-            var node = Json.Parse(File.ReadAllText(path));
-            if (node is not JsonObject obj || Json.Get(obj, "blocks") is not JsonArray blocks) return;
-            foreach (var value in blocks)
-            {
-                if (value is not JsonObject block) continue;
-                var id = Json.Str(Json.Get(block, "id"));
-                var text = Json.Str(Json.Get(block, "text"));
-                if (id.Length == 0) continue;
-                _blocks.Add(new IndexedBlock { Path = path, Title = title, BlockId = id, Text = text, Tokens = Tokenize(text) });
-            }
-        }
-        catch { /* unreadable documents are skipped by the derived index */ }
-    }
-
     public void UpsertBlock(string path, string title, string blockId, string text)
     {
         lock (_gate)

@@ -153,7 +153,9 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
 
     private void OnRemoteOpsMerged(int count)
     {
-        foreach (var doc in _openDocuments.Values)
+        DocumentSessionViewModel[] snapshot;
+        lock (_openDocuments) snapshot = _openDocuments.Values.ToArray();
+        foreach (var doc in snapshot)
             doc.OnRemoteOpsMerged();
     }
 
@@ -162,23 +164,10 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         OnPropertyChanged(nameof(EditorWidth));
         if (_lastTheme != Preferences.Instance.Theme)
             _lastTheme = Preferences.Instance.Theme;
-        foreach (var doc in _openDocuments.Values)
+        DocumentSessionViewModel[] snapshot;
+        lock (_openDocuments) snapshot = _openDocuments.Values.ToArray();
+        foreach (var doc in snapshot)
             doc.NotifyPreferencesChanged();
-    }
-
-    private object? _explorerFolderIcon;
-    private object? _explorerFileIcon;
-
-    public void SetExplorerIcons(object? folderIcon, object? fileIcon)
-    {
-        _explorerFolderIcon = folderIcon;
-        _explorerFileIcon = fileIcon;
-        foreach (var item in ExplorerItems)
-        {
-            item.Icon = item.IsFolder ? folderIcon : fileIcon;
-            foreach (var child in item.Children)
-                child.Icon = fileIcon;
-        }
     }
 
     public void RefreshDocuments()
@@ -211,8 +200,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                 Path = dir,
                 Name = name,
                 IsFolder = true,
-                IsExpanded = expanded.Contains(dir),
-                Icon = _explorerFolderIcon
+                IsExpanded = expanded.Contains(dir)
             };
 
             foreach (var file in Directory.EnumerateFiles(dir, "*.templnote", SearchOption.TopDirectoryOnly)
@@ -223,8 +211,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                     Path = file,
                     Name = Path.GetFileNameWithoutExtension(file),
                     IsFolder = false,
-                    ParentFolderPath = dir,
-                    Icon = _explorerFileIcon
+                    ParentFolderPath = dir
                 });
             }
 
@@ -238,8 +225,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             {
                 Path = file,
                 Name = Path.GetFileNameWithoutExtension(file),
-                IsFolder = false,
-                Icon = _explorerFileIcon
+                IsFolder = false
             });
         }
     }
@@ -379,6 +365,10 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                         doc.LoadFromDisk(newDocPath);
                         _openDocuments[Path.GetFullPath(newDocPath)] = doc;
                     }
+                    else
+                    {
+                        doc.Dispose();
+                    }
                 }
             }
             else
@@ -435,14 +425,20 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         {
             if (item.IsFolder)
             {
-                if (Directory.Exists(item.Path))
-                    Gpu.Win32.MoveToRecycleBin(item.Path);
+                if (Directory.Exists(item.Path) && !Gpu.Win32.MoveToRecycleBin(item.Path))
+                {
+                    Status = "Delete cancelled or failed";
+                    return false;
+                }
                 Status = "Moved folder to Recycle Bin: " + item.Name;
             }
             else
             {
-                if (File.Exists(item.Path))
-                    Gpu.Win32.MoveToRecycleBin(item.Path);
+                if (File.Exists(item.Path) && !Gpu.Win32.MoveToRecycleBin(item.Path))
+                {
+                    Status = "Delete cancelled or failed";
+                    return false;
+                }
                 Status = "Moved to Recycle Bin: " + item.Name;
             }
 

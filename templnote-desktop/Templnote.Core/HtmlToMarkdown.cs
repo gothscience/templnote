@@ -30,12 +30,18 @@ public static partial class HtmlToMarkdown
     private static partial Regex OrderedRegex();
     [GeneratedRegex(@"<blockquote[^>]*>(.*?)</blockquote>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex QuoteRegex();
-    [GeneratedRegex(@"<(strong|b)[^>]*>(.*?)</(strong|b)>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"<(/?(?:u|sub|sup))\b[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex PreservedTagSanitizeRegex();
+    [GeneratedRegex(@"<(strong|b)\b[^>]*>(.*?)</\1>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex StrongRegex();
-    [GeneratedRegex(@"<(em|i)[^>]*>(.*?)</(em|i)>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"<(em|i)\b[^>]*>(.*?)</\1>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex EmRegex();
-    [GeneratedRegex(@"<(del|s)[^>]*>(.*?)</(del|s)>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"<(del|s)\b[^>]*>(.*?)</\1>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex StrikeRegex();
+    [GeneratedRegex(@"<h([1-6])\b[^>]*>", RegexOptions.IgnoreCase)]
+    private static partial Regex HeadingOpenRegex();
+    [GeneratedRegex(@"</h[1-6]\s*>", RegexOptions.IgnoreCase)]
+    private static partial Regex HeadingCloseRegex();
     [GeneratedRegex(@"<br\s*/?>", RegexOptions.IgnoreCase)]
     private static partial Regex BreakRegex();
     [GeneratedRegex(@"</(p|div|section|article)>", RegexOptions.IgnoreCase)]
@@ -56,7 +62,8 @@ public static partial class HtmlToMarkdown
     [GeneratedRegex(@"EndHTML:\s*(\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex EndHtmlRegex();
 
-    private static string StripTags(string text) => TagRegex().Replace(text, string.Empty);
+    private static string StripTags(string text)
+        => PreservedTagSanitizeRegex().Replace(TagRegex().Replace(text, string.Empty), m => "<" + m.Groups[1].Value.ToLowerInvariant() + ">");
 
     private static string DecodeEntities(string text)
     {
@@ -167,12 +174,8 @@ public static partial class HtmlToMarkdown
             return "\n" + quoteMarker + "\n";
         });
 
-        for (var level = 1; level <= 6; ++level)
-        {
-            var tag = "h" + level;
-            source = Regex.Replace(source, $"<{tag}[^>]*>", "\n" + new string('#', level) + " ", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
-            source = Regex.Replace(source, $"</{tag}>", "\n", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
-        }
+        source = HeadingOpenRegex().Replace(source, m => "\n" + new string('#', int.Parse(m.Groups[1].Value)) + " ");
+        source = HeadingCloseRegex().Replace(source, "\n");
 
         source = BreakRegex().Replace(source, "\n");
         source = BlockEndRegex().Replace(source, "\n");

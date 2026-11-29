@@ -43,6 +43,7 @@ public sealed class DocumentStore : IDisposable
 
     private readonly string _journalPath;
     private readonly SqliteConnection _connection;
+    private readonly object _dbGate = new();
     private int _snapshotRetention = 50;
 
     public event Action<string, int, Patch>? Committed;
@@ -56,10 +57,6 @@ public sealed class DocumentStore : IDisposable
         _journalPath = string.IsNullOrEmpty(journalPath)
             ? Path.Combine(AppPaths.CacheDirectory(), "journal.sqlite")
             : journalPath;
-        if (_journalPath.Length == 0)
-        {
-            _journalPath = Path.Combine(AppPaths.CacheDirectory(), "journal-" + Guid.NewGuid().ToString("N") + ".sqlite");
-        }
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_journalPath))!);
         _connection = new SqliteConnection("Data Source=" + _journalPath);
         _connection.Open();
@@ -77,11 +74,14 @@ public sealed class DocumentStore : IDisposable
 
     private void Execute(string sql, params (string, object?)[] parameters)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = sql;
-        foreach (var (name, value) in parameters)
-            cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        cmd.ExecuteNonQuery();
+        lock (_dbGate)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = sql;
+            foreach (var (name, value) in parameters)
+                cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+        }
     }
 
     private static string HashableDocumentJson(JsonObject document)
@@ -103,12 +103,15 @@ public sealed class DocumentStore : IDisposable
 
     private JournalState ReadJournalState(string path)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT revision, doc_hash FROM document_state WHERE path = $path";
-        cmd.Parameters.AddWithValue("$path", path);
-        using var reader = cmd.ExecuteReader();
-        if (reader.Read()) return new JournalState(reader.GetInt32(0), reader.GetString(1));
-        return NoState;
+        lock (_dbGate)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT revision, doc_hash FROM document_state WHERE path = $path";
+            cmd.Parameters.AddWithValue("$path", path);
+            using var reader = cmd.ExecuteReader();
+            if (reader.Read()) return new JournalState(reader.GetInt32(0), reader.GetString(1));
+            return NoState;
+        }
     }
 
     private void WriteJournalState(string path, int revision, string hash)
@@ -190,10 +193,15 @@ public sealed class DocumentStore : IDisposable
                             }
                             catch { orphaned = true; }
                         }
-                        if (orphaned) File.Delete(_path);
-                        else { Thread.Sleep(50); continue; }
+                        if (!orphaned) { Thread.Sleep(50); continue; }
+                        // Acquire exclusively without deleting first to avoid a TOCTOU race
+                        // where another process creates the lock right before File.Delete.
+                        _stream = new FileStream(_path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
                     }
-                    _stream = new FileStream(_path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                    else
+                    {
+                        _stream = new FileStream(_path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+                    }
                     _stream.SetLength(0);
                     var bytes = Encoding.UTF8.GetBytes(Environment.ProcessId.ToString());
                     _stream.Write(bytes);
@@ -264,6 +272,7 @@ public sealed class DocumentStore : IDisposable
         var hash = HashJson(snapshotJson);
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
+        lock (_dbGate)
         using (var transaction = _connection.BeginTransaction())
         {
             try
@@ -306,37 +315,43 @@ public sealed class DocumentStore : IDisposable
 
     public List<SnapshotInfo> Versions(string path)
     {
-        var versions = new List<SnapshotInfo>();
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT id, revision, timestamp, actor_json, label FROM snapshots WHERE path = $path ORDER BY revision ASC";
-        cmd.Parameters.AddWithValue("$path", path);
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        lock (_dbGate)
         {
-            var actorNode = Json.Parse(reader.GetString(3));
-            versions.Add(new SnapshotInfo
+            var versions = new List<SnapshotInfo>();
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT id, revision, timestamp, actor_json, label FROM snapshots WHERE path = $path ORDER BY revision ASC";
+            cmd.Parameters.AddWithValue("$path", path);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
             {
-                Id = reader.GetString(0),
-                Revision = reader.GetInt32(1),
-                TimestampMs = reader.GetInt64(2),
-                Actor = Actor.FromJson(actorNode as JsonObject),
-                Label = reader.GetString(4)
-            });
+                var actorNode = Json.Parse(reader.GetString(3));
+                versions.Add(new SnapshotInfo
+                {
+                    Id = reader.GetString(0),
+                    Revision = reader.GetInt32(1),
+                    TimestampMs = reader.GetInt64(2),
+                    Actor = Actor.FromJson(actorNode as JsonObject),
+                    Label = reader.GetString(4)
+                });
+            }
+            return versions;
         }
-        return versions;
     }
 
     public Result<JsonObject> SnapshotDocument(string path, string snapshotId)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT document_json FROM snapshots WHERE path = $path AND id = $id";
-        cmd.Parameters.AddWithValue("$path", path);
-        cmd.Parameters.AddWithValue("$id", snapshotId);
-        var value = cmd.ExecuteScalar() as string;
-        if (value is null) return Result<JsonObject>.Failure("Snapshot not found.");
-        var node = Json.Parse(value);
-        if (node is not JsonObject obj) return Result<JsonObject>.Failure("Invalid snapshot JSON");
-        return Result<JsonObject>.Success(obj);
+        lock (_dbGate)
+        {
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT document_json FROM snapshots WHERE path = $path AND id = $id";
+            cmd.Parameters.AddWithValue("$path", path);
+            cmd.Parameters.AddWithValue("$id", snapshotId);
+            var value = cmd.ExecuteScalar() as string;
+            if (value is null) return Result<JsonObject>.Failure("Snapshot not found.");
+            var node = Json.Parse(value);
+            if (node is not JsonObject obj) return Result<JsonObject>.Failure("Invalid snapshot JSON");
+            return Result<JsonObject>.Success(obj);
+        }
     }
 
     public Result<CommitResult> Restore(string path, string snapshotId)
@@ -351,30 +366,33 @@ public sealed class DocumentStore : IDisposable
             TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             Ops = new List<Op> { new() { Type = Op.OpType.ReplaceRange } }
         };
-        var committed = Commit(path, current.Value.Revision, snapshot.Value, patch, 0, "restore:" + snapshotId);
+        var committed = Commit(path, current.Value.Revision, snapshot.Value, patch, current.Value.Lamport, "restore:" + snapshotId);
         if (committed.Ok) Restored?.Invoke(path, committed.Value.Revision);
         return committed;
     }
 
     public List<PatchEntry> Patches(string path)
     {
-        var entries = new List<PatchEntry>();
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT sequence, revision, patch_json, timestamp FROM patches WHERE path = $path ORDER BY sequence ASC";
-        cmd.Parameters.AddWithValue("$path", path);
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
+        lock (_dbGate)
         {
-            var node = Json.Parse(reader.GetString(2));
-            entries.Add(new PatchEntry
+            var entries = new List<PatchEntry>();
+            using var cmd = _connection.CreateCommand();
+            cmd.CommandText = "SELECT sequence, revision, patch_json, timestamp FROM patches WHERE path = $path ORDER BY sequence ASC";
+            cmd.Parameters.AddWithValue("$path", path);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
             {
-                Sequence = reader.GetInt32(0),
-                Revision = reader.GetInt32(1),
-                TimestampMs = reader.GetInt64(3),
-                Patch = Patch.FromJson(node as JsonObject)
-            });
+                var node = Json.Parse(reader.GetString(2));
+                entries.Add(new PatchEntry
+                {
+                    Sequence = reader.GetInt32(0),
+                    Revision = reader.GetInt32(1),
+                    TimestampMs = reader.GetInt64(3),
+                    Patch = Patch.FromJson(node as JsonObject)
+                });
+            }
+            return entries;
         }
-        return entries;
     }
 
     public int CurrentRevision(string path)
@@ -407,7 +425,9 @@ public sealed class DocumentStore : IDisposable
 
     public int PruneJournal(string path)
     {
-        using var transaction = _connection.BeginTransaction();
+        lock (_dbGate)
+        {
+            using var transaction = _connection.BeginTransaction();
         var removed = PruneSnapshots(path);
         using (var cmd = _connection.CreateCommand())
         {
@@ -423,8 +443,9 @@ public sealed class DocumentStore : IDisposable
                 removed += Math.Max(0, del.ExecuteNonQuery());
             }
         }
-        transaction.Commit();
-        return removed;
+            transaction.Commit();
+            return removed;
+        }
     }
 
     public bool Vacuum()

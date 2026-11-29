@@ -46,6 +46,8 @@ public sealed class SplitTreeRenderer : IDisposable
             foreach (var id in _surfaces.Keys.Where(k => !_renderedPanes.Contains(k)).ToList())
             {
                 if (_surfaces.Remove(id, out var stale)) stale.Dispose();
+                _seenPanes.Remove(id);
+                _lastActiveTabs.Remove(id);
             }
         }
     }
@@ -233,7 +235,7 @@ public sealed class SplitTreeRenderer : IDisposable
     public GpuEditorSurface? ActiveSurface(EditorWorkspaceViewModel workspace)
         => _surfaces.TryGetValue(workspace.ActivePane.Id, out var s) ? s : null;
 
-    public bool OnPointerDown(EditorWorkspaceViewModel workspace, float x, float y)
+    public bool OnPointerDown(float x, float y)
     {
         foreach (var (rect, split, container) in _splitterTargets)
         {

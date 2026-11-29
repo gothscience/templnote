@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -16,7 +15,7 @@ public sealed class SyncManager : IDisposable
 
     private sealed class Peer
     {
-        public TcpClient Client { get; init; } = new();
+        public required TcpClient Client { get; init; }
         public required string Nonce { get; init; }
         public string PeerNonce { get; set; } = string.Empty;
         public bool Authenticated { get; set; }
@@ -103,6 +102,7 @@ public sealed class SyncManager : IDisposable
             }
         }
         catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
         catch (Exception ex) { SyncError?.Invoke(ex.Message); }
     }
 
@@ -134,16 +134,13 @@ public sealed class SyncManager : IDisposable
 
     private void BeginHandshake(Peer peer)
     {
-        lock (_gate)
+        var auth = new JsonObject
         {
-            var auth = new JsonObject
-            {
-                ["type"] = "auth",
-                ["v"] = 2,
-                ["nonce"] = peer.Nonce
-            };
-            SendFrame(peer, Json.Serialize(auth));
-        }
+            ["type"] = "auth",
+            ["v"] = 2,
+            ["nonce"] = peer.Nonce
+        };
+        SendFrame(peer, Json.Serialize(auth));
     }
 
     private static string ChallengeMac(string first, string second)
@@ -168,19 +165,19 @@ public sealed class SyncManager : IDisposable
 
     private static bool ConstantTimeEquals(string a, string b)
     {
-        if (a.Length != b.Length) return false;
-        var diff = 0;
-        for (var i = 0; i < a.Length; ++i) diff |= a[i] ^ b[i];
-        return diff == 0;
+        var bytesA = Encoding.UTF8.GetBytes(a);
+        var bytesB = Encoding.UTF8.GetBytes(b);
+        return CryptographicOperations.FixedTimeEquals(bytesA, bytesB);
     }
 
     private void Reject(Peer peer, string reason)
     {
         SyncError?.Invoke(reason);
-        lock (_gate) _peers.Remove(peer);
-        peer.Cancellation.Cancel();
+        bool removed;
+        lock (_gate) removed = _peers.Remove(peer);
+        try { peer.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
         peer.Client.Close();
-        PeersChanged?.Invoke();
+        if (removed) PeersChanged?.Invoke();
     }
 
     private bool SendFrame(Peer peer, string payload)
@@ -214,7 +211,7 @@ public sealed class SyncManager : IDisposable
         IReadOnlyList<Op> all;
         List<Op> pending;
         int total;
-        lock (Gate)
+        lock (_gate)
         {
             all = state.OpSetPeek();
             total = all.Count;
@@ -271,7 +268,7 @@ public sealed class SyncManager : IDisposable
             estimated += size;
         }
         Flush();
-        if (allSent) lock (Gate) peer.SentOps = total;
+        if (allSent) lock (_gate) peer.SentOps = total;
     }
 
     private async Task ReceiveLoop(Peer peer)
@@ -307,15 +304,17 @@ public sealed class SyncManager : IDisposable
             }
         }
         catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
         catch (Exception ex) { SyncError?.Invoke(ex.Message); }
         finally
         {
-            lock (_gate) _peers.Remove(peer);
-            peer.Cancellation.Cancel();
+            bool removed;
+            lock (_gate) removed = _peers.Remove(peer);
+            try { peer.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
             peer.Cancellation.Dispose();
             peer.SendLock.Dispose();
             peer.Client.Close();
-            PeersChanged?.Invoke();
+            if (removed) PeersChanged?.Invoke();
         }
     }
 
@@ -382,7 +381,7 @@ public sealed class SyncManager : IDisposable
         lock (_gate) state = _state;
         if (state is null) return true;
         int added;
-        lock (Gate) added = state.Merge(remote);
+        lock (_gate) added = state.Merge(remote);
         if (added > 0)
         {
             RemoteOpsMerged?.Invoke(added);

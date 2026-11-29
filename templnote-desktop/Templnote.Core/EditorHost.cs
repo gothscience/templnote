@@ -18,7 +18,6 @@ public sealed class EditorHost : IDisposable
     public bool AutoCommit { get; set; } = true;
     public bool IsModified => _modified;
     public SyncManager? Sync { get; set; }
-    public CrdtDocumentState? CrdtState { get; private set; }
 
     public string LastError { get; private set; } = string.Empty;
 
@@ -26,7 +25,6 @@ public sealed class EditorHost : IDisposable
     public object SyncRoot => _gate;
 
     public event Action<Patch>? PatchApplied;
-    public event Action<string>? DocumentRequested;
 
     public EditorHost(string? journalPath = null)
     {
@@ -53,7 +51,6 @@ public sealed class EditorHost : IDisposable
         {
             var crdt = new CrdtDocumentState();
             crdt.Load(loaded.Value.Document, out _);
-            CrdtState = crdt;
             // Make the CRDT state the session's backing store so local edits
             // are recorded in the op set that SyncManager broadcasts.
             Session.SetDocumentState(crdt);
@@ -81,7 +78,6 @@ public sealed class EditorHost : IDisposable
         };
         if (!_store.Initialize(path, document).Ok) return null;
         if (!LoadFromDisk(path)) return null;
-        DocumentRequested?.Invoke(path);
         return path;
     }
 
@@ -114,22 +110,14 @@ public sealed class EditorHost : IDisposable
         }
     }
 
-    public bool Undo()
-    {
-        lock (_gate)
-        {
-            if (!Session.Undo()) return false;
-            _modified = true;
-            Sync?.Broadcast();
-            return true;
-        }
-    }
+    public bool Undo() => ApplyHistoryStep(Session.Undo);
+    public bool Redo() => ApplyHistoryStep(Session.Redo);
 
-    public bool Redo()
+    private bool ApplyHistoryStep(Func<bool> step)
     {
         lock (_gate)
         {
-            if (!Session.Redo()) return false;
+            if (!step()) return false;
             _modified = true;
             Sync?.Broadcast();
             return true;
@@ -161,6 +149,7 @@ public sealed class EditorHost : IDisposable
         }
         if (previous && !CommitPending(label))
         {
+            CancelPending();
             AutoCommit = previous;
             error = "commit failed";
             return false;
@@ -210,8 +199,15 @@ public sealed class EditorHost : IDisposable
 
     public bool SaveCurrentDocument() => CommitPending("editor-save");
 
-    public List<SnapshotInfo> Versions() => DocumentPath is null ? new List<SnapshotInfo>() : _store.Versions(DocumentPath);
-    public List<PatchEntry> Patches() => DocumentPath is null ? new List<PatchEntry>() : _store.Patches(DocumentPath);
+    public List<SnapshotInfo> Versions()
+    {
+        lock (_gate) return DocumentPath is null ? new List<SnapshotInfo>() : _store.Versions(DocumentPath);
+    }
+
+    public List<PatchEntry> Patches()
+    {
+        lock (_gate) return DocumentPath is null ? new List<PatchEntry>() : _store.Patches(DocumentPath);
+    }
 
     public JsonObject Context()
     {

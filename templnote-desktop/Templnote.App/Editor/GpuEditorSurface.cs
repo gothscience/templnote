@@ -836,9 +836,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                                 : rawSpan.Trim('<', '>');
                             if (url.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
                                 url = "https://" + url;
-                            if (Uri.TryCreate(url, UriKind.Absolute, out _))
+                            if (Uri.TryCreate(url, UriKind.Absolute, out var parsedUri) &&
+                                (parsedUri.Scheme == Uri.UriSchemeHttp || parsedUri.Scheme == Uri.UriSchemeHttps))
                             {
-                                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+                                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(parsedUri.AbsoluteUri) { UseShellExecute = true }); }
                                 catch { /* ignore launch failures */ }
                             }
                         }
@@ -952,8 +953,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             return true;
         }
 
-        var s = SelStart;
-        var e = SelEnd;
+        var s = Math.Max(0, SelStart);
+        var e = Math.Max(s, SelEnd);
         if (HasSelection && ch is '*' or '`' or '[' or '(')
         {
             var closeCh = ch switch { '[' => ']', '(' => ')', _ => ch };
@@ -988,8 +989,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
         else if (_slashMenuOpen)
         {
-            var query = next[Math.Min(_slashStartPos + 1, next.Length).._caretIndex];
-            _commandMenu.Query = query;
+            var start = Math.Min(_slashStartPos + 1, next.Length);
+            if (_caretIndex < start)
+                _slashMenuOpen = false;
+            else
+                _commandMenu.Query = next[start.._caretIndex];
         }
 
         UpdateWikiLinkPopup(next);
@@ -998,6 +1002,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     private void UpdateWikiLinkPopup(string text)
     {
+        if (_caretIndex <= 0)
+        {
+            _linkMenuOpen = false;
+            return;
+        }
         var open = text.LastIndexOf("[[", Math.Max(0, _caretIndex - 1), StringComparison.Ordinal);
         if (open >= 0 && !text[open.._caretIndex].Contains("]]", StringComparison.Ordinal))
         {
@@ -1089,12 +1098,22 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         if (ctrl && vk == 'I') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "italic"); return true; }
         if (ctrl && vk == 'U') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "underline"); return true; }
         if (ctrl && vk == 'E') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "code"); return true; }
-        if (ctrl && vk == 'C' && HasSelection) { Win32.SetClipboardText(Program.WindowHandle, block.Text[SelStart..SelEnd]); return true; }
+        if (ctrl && vk == 'C' && HasSelection)
+        {
+            var s = Math.Max(0, SelStart);
+            var e = Math.Max(s, SelEnd);
+            if (e > s) Win32.SetClipboardText(Program.WindowHandle, block.Text[s..e]);
+            return true;
+        }
         if (ctrl && vk == 'X' && HasSelection)
         {
-            Win32.SetClipboardText(Program.WindowHandle, block.Text[SelStart..SelEnd]);
-            var s = SelStart;
-            _document.SetBlockText(block, block.Text.Remove(s, SelEnd - s));
+            var s = Math.Max(0, SelStart);
+            var e = Math.Max(s, SelEnd);
+            if (e > s)
+            {
+                Win32.SetClipboardText(Program.WindowHandle, block.Text[s..e]);
+                _document.SetBlockText(block, block.Text.Remove(s, e - s));
+            }
             _caretIndex = _selectionAnchor = s;
             return true;
         }
@@ -1103,8 +1122,9 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             var clip = Win32.GetClipboardText(Program.WindowHandle);
             if (!string.IsNullOrEmpty(clip))
             {
-                var s = SelStart;
-                var next = block.Text.Remove(s, SelEnd - s).Insert(s, clip);
+                var s = Math.Max(0, SelStart);
+                var e = Math.Max(s, SelEnd);
+                var next = block.Text.Remove(s, e - s).Insert(s, clip);
                 _document.SetBlockText(block, next);
                 _caretIndex = _selectionAnchor = s + clip.Length;
             }
@@ -1117,8 +1137,9 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         {
             if (HasSelection)
             {
-                var s = SelStart;
-                _document.SetBlockText(block, block.Text.Remove(s, SelEnd - s));
+                var s = Math.Max(0, SelStart);
+                var e = Math.Max(s, SelEnd);
+                if (e > s) _document.SetBlockText(block, block.Text.Remove(s, e - s));
                 _caretIndex = _selectionAnchor = s;
                 return true;
             }
@@ -1158,8 +1179,9 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         {
             if (HasSelection)
             {
-                var s = SelStart;
-                _document.SetBlockText(block, block.Text.Remove(s, SelEnd - s));
+                var s = Math.Max(0, SelStart);
+                var e = Math.Max(s, SelEnd);
+                if (e > s) _document.SetBlockText(block, block.Text.Remove(s, e - s));
                 _caretIndex = _selectionAnchor = s;
                 return true;
             }

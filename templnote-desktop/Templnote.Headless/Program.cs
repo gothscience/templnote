@@ -39,7 +39,9 @@ int ApplyCommands(JsonArray commands)
 if (command == "apply")
 {
     if (args.Length < 3) return Fail("apply requires a command JSON argument");
-    var parsed = Json.Parse(args[2]) as JsonObject;
+    JsonObject? parsed;
+    try { parsed = Json.Parse(args[2]) as JsonObject; }
+    catch (Exception ex) { return Fail("invalid command JSON: " + ex.Message); }
     if (parsed is null) return Fail("invalid command JSON");
     return ApplyCommands(new JsonArray(parsed));
 }
@@ -47,7 +49,9 @@ if (command == "apply")
 if (command == "script")
 {
     if (args.Length < 3) return Fail("script requires a commands file");
-    var node = Json.Parse(File.ReadAllText(args[2]));
+    JsonNode? node;
+    try { node = Json.Parse(File.ReadAllText(args[2])); }
+    catch (Exception ex) { return Fail("failed to read commands file: " + ex.Message); }
     if (node is not JsonArray array) return Fail("commands file must contain a JSON array");
     return ApplyCommands(array);
 }

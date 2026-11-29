@@ -149,7 +149,7 @@ public static partial class MarkdownParser
     public static JsonArray Blocks(string markdown)
     {
         var blocks = new JsonArray();
-        var lines = markdown.Split('\n');
+        var lines = markdown.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         var paragraph = new List<string>();
         var columnsId = string.Empty;
         var currentColumnId = string.Empty;
@@ -328,13 +328,16 @@ public static partial class MarkdownParser
             if (callout.Success)
             {
                 FlushParagraph();
-                var text = callout.Groups[2].Value.Trim();
-                if (text.Length == 0 && i + 1 < lines.Length && lines[i + 1].Trim().StartsWith('>'))
+                var calloutLines = new List<string>();
+                var inlineText = callout.Groups[2].Value.Trim();
+                if (inlineText.Length > 0) calloutLines.Add(inlineText);
+                while (i + 1 < lines.Length && lines[i + 1].Trim().StartsWith('>'))
                 {
                     var quoted = lines[++i].Trim()[1..];
                     if (quoted.StartsWith(' ')) quoted = quoted[1..];
-                    text = quoted;
+                    calloutLines.Add(quoted);
                 }
+                var text = string.Join('\n', calloutLines);
                 blocks.Add(MakeBlock("callout", text, 0,
                     new Dictionary<string, object?> { ["calloutType"] = callout.Groups[1].Value }, parent));
                 continue;

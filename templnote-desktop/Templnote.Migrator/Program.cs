@@ -37,7 +37,10 @@ var report = new JsonObject { ["dryRun"] = dryRun, ["from"] = from, ["to"] = to 
 var results = new JsonArray();
 var allOk = true;
 var newJournal = Path.Combine(to, ".templnote-journal.sqlite");
-Directory.CreateDirectory(to);
+if (!dryRun) Directory.CreateDirectory(to);
+var plannedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+var indentedOptions = new JsonSerializerOptions { WriteIndented = true };
+using var store = dryRun ? null : new DocumentStore(newJournal);
 
 foreach (var source in Directory.EnumerateFiles(from, "*.templnote", SearchOption.AllDirectories))
 {
@@ -55,7 +58,7 @@ foreach (var source in Directory.EnumerateFiles(from, "*.templnote", SearchOptio
         var targetName = Path.GetFileName(source);
         var target = Path.Combine(to, targetName);
         var suffix = 2;
-        while (File.Exists(target) && !dryRun)
+        while (File.Exists(target) || !plannedTargets.Add(target))
             target = Path.Combine(to, Path.GetFileNameWithoutExtension(targetName) + " " + suffix++ + ".templnote");
 
         var converted = (JsonObject)node.DeepClone();
@@ -69,16 +72,14 @@ foreach (var source in Directory.EnumerateFiles(from, "*.templnote", SearchOptio
         var after = Json.Canonical(Json.Get(converted, "blocks"));
         if (before != after) throw new InvalidOperationException("Block verification failed.");
 
-        if (!dryRun)
+        if (!dryRun && store is not null)
         {
-            File.WriteAllText(target, converted.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
-            using var store = new DocumentStore(newJournal);
             // Recreate the same revision by committing at the previous one.
             if (oldRevision > 0)
             {
                 var seed = (JsonObject)converted.DeepClone();
                 seed["tnRevision"] = oldRevision - 1;
-                File.WriteAllText(target, seed.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+                File.WriteAllText(target, seed.ToJsonString(indentedOptions));
                 var patch = new Patch { Actor = Actor.Import() };
                 var committed = store.Commit(target, oldRevision - 1, converted, patch, oldLamport, "migrated");
                 if (!committed.Ok) throw new InvalidOperationException("Commit failed: " + committed.Error);

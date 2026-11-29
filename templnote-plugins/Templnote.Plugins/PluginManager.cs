@@ -65,6 +65,7 @@ public sealed class PluginManager
         _approved.Clear();
         _settings.Clear();
         _newBundled.Clear();
+        _bundledExpectedId.Clear();
         InstallBundledPlugins();
         DiscoverPlugins();
         LoadEnabledState();
@@ -189,17 +190,10 @@ public sealed class PluginManager
         PluginsChanged?.Invoke();
     }
 
-    private static bool MarkerDeclaresId(string dir, string id)
-    {
-        var marker = Path.Combine(dir, ".templnote-bundled");
-        return File.Exists(marker) && File.ReadAllText(marker).Trim() == id;
-    }
-
     private bool IsBundledDir(string dir, string id)
     {
         var key = Path.GetFullPath(dir);
-        if (_bundledExpectedId.TryGetValue(key, out var expected) && expected == id) return true;
-        return MarkerDeclaresId(dir, id);
+        return _bundledExpectedId.TryGetValue(key, out var expected) && expected == id;
     }
 
     private void InstallBundledPlugins()
@@ -288,6 +282,15 @@ public sealed class PluginManager
         var missing = MissingDependencies(id);
         if (missing.Count > 0) return false;
         var toEnable = CollectDependencies(id, new HashSet<string>(StringComparer.Ordinal) { id });
+        foreach (var dep in toEnable)
+        {
+            if (_manifests.TryGetValue(dep, out var depManifest) && depManifest.AgentCreated && !IsPluginApproved(dep))
+            {
+                SetError("Dependency plugin needs approval before enabling: " + dep);
+                PluginNeedsApproval?.Invoke(dep);
+                return false;
+            }
+        }
         var newlyEnabled = new List<string>();
         foreach (var dep in toEnable)
         {
@@ -471,7 +474,11 @@ public sealed class PluginManager
         var settings = new Dictionary<string, object?>(PluginSettings(id), StringComparer.Ordinal);
         if (key == "themeOverrides")
         {
-            if (value is string text) value = Json.ToVariant(Json.Parse(text));
+            if (value is string text)
+            {
+                try { value = Json.ToVariant(Json.Parse(text)); }
+                catch { return false; }
+            }
             if (value is not Dictionary<string, object?>) return false;
         }
         settings[key] = value;
@@ -605,46 +612,8 @@ public sealed class PluginManager
         return true;
     }
 
-    public List<ActiveDecoration> DecorationsForSlot(string slot)
-        => ActiveDecorations.TryGetValue(slot, out var list) ? list.ToList() : new List<ActiveDecoration>();
-
-    public List<PluginFieldDef> DeclarativeSettings(string id)
-        => _manifests.TryGetValue(id, out var manifest) ? manifest.Fields.ToList() : new List<PluginFieldDef>();
-
     public List<string> PluginPermissions(string id)
         => _manifests.TryGetValue(id, out var manifest) ? manifest.Permissions.ToList() : new List<string>();
-
-    public List<PluginInfo> PluginsModel() => Plugins.ToList();
-
-    public string SettingsComponent(string id)
-        => _manifests.TryGetValue(id, out var manifest) ? manifest.SettingsComponentPath : string.Empty;
-
-    public Dictionary<string, string> PluginFiles(string id)
-    {
-        var files = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (!_pluginDirs.TryGetValue(id, out var dirs) || dirs.Count == 0) return files;
-        foreach (var file in Directory.EnumerateFiles(dirs[0]))
-        {
-            var ext = Path.GetExtension(file).TrimStart('.').ToLowerInvariant();
-            if (ext is not ("qml" or "js" or "mjs" or "json")) continue;
-            if (Path.GetFileName(file) == "manifest.json") continue;
-            var info = new FileInfo(file);
-            if (info.Length > 64 * 1024) continue;
-            files[Path.GetFileName(file)] = File.ReadAllText(file);
-        }
-        return files;
-    }
-
-    public bool RollbackPlugin(string id)
-    {
-        if (!_pluginDirs.TryGetValue(id, out var dirs) || dirs.Count == 0) return false;
-        var backup = dirs[0] + ".tnbak";
-        if (!Directory.Exists(backup)) return false;
-        Directory.Delete(dirs[0], true);
-        Directory.Move(backup, dirs[0]);
-        RescanPlugins();
-        return true;
-    }
 
     public JsonObject ValidatePlugin(string id)
     {
@@ -656,14 +625,19 @@ public sealed class PluginManager
 
     public JsonObject ApplyPluginTool(string call)
     {
-        var node = Json.Parse(call) as JsonObject;
+        JsonObject? node;
+        try { node = Json.Parse(call) as JsonObject; }
+        catch { return new JsonObject { ["ok"] = false, ["error"] = "invalid tool call JSON" }; }
         if (node is null) return new JsonObject { ["ok"] = false, ["error"] = "invalid tool call" };
         var name = Json.Str(Json.Get(node, "name"));
         if (name.Length == 0) name = Json.Str(Json.Get(Json.Get(node, "function") as JsonObject, "name"));
         var arguments = Json.Get(node, "arguments");
         if (arguments is null) arguments = new JsonObject();
         if (arguments is JsonValue stringValue && stringValue.TryGetValue<string>(out var text))
-            arguments = Json.Parse(text) ?? new JsonObject();
+        {
+            try { arguments = Json.Parse(text) ?? new JsonObject(); }
+            catch { return new JsonObject { ["ok"] = false, ["error"] = "invalid tool arguments JSON" }; }
+        }
         var args = arguments as JsonObject ?? new JsonObject();
 
         return name switch

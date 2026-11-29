@@ -1,3 +1,4 @@
 using Templnote.Mcp;
 
-await new McpServer().RunAsync(Console.In, Console.Out);
+using var server = new McpServer();
+await server.RunAsync(Console.In, Console.Out);

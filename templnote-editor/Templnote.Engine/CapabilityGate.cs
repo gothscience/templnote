@@ -26,7 +26,12 @@ public sealed class CapabilityGate
 
     public bool Allows(Command command, out string reason)
     {
-        var actorId = command.Actor.Id.Length == 0 ? "local-human" : command.Actor.Id;
+        var actorId = command.Actor.Id;
+        if (actorId.Length == 0)
+        {
+            reason = "Actor identity is required.";
+            return false;
+        }
         if (command.Actor.IsAgent && !HasCapability(actorId, Capability.ControlAi))
         {
             reason = "This user cannot control AI agents.";

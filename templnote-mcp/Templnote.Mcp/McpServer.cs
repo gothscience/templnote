@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json.Nodes;
 using Templnote.Engine;
 
@@ -80,7 +79,11 @@ public sealed class McpServer : IDisposable
     private readonly SemaphoreSlim _outputLock = new(1, 1);
     private Task _dispatchTail = Task.CompletedTask;
 
-    public void Dispose() => _outputLock.Dispose();
+    public void Dispose()
+    {
+        try { _dispatchTail.GetAwaiter().GetResult(); } catch { }
+        _outputLock.Dispose();
+    }
 
     private async Task WriteResponse(JsonObject response)
     {
@@ -125,9 +128,15 @@ public sealed class McpServer : IDisposable
             id ??= JsonValue.Create((string?)null);
             if (method == "tools/call")
             {
+                var rawParams = Json.Get(request, "params");
+                if (rawParams is not null && rawParams is not JsonObject)
+                {
+                    await WriteResponse(Error(id, -32602, "Invalid params: expected JSON object."));
+                    continue;
+                }
                 // Keep tool responses in request order (stream_* is stateful)
                 // without blocking the stdio reader on a subscribe wait.
-                var parameters = Json.Get(request, "params") as JsonObject ?? new JsonObject();
+                var parameters = rawParams as JsonObject ?? new JsonObject();
                 var previous = _dispatchTail;
                 _dispatchTail = Task.Run(async () =>
                 {
@@ -145,6 +154,7 @@ public sealed class McpServer : IDisposable
             await WriteResponse(response);
         }
         try { await _dispatchTail; } catch { }
+        _output = null;
     }
 
     private static JsonObject Initialize(JsonNode? id) => new()

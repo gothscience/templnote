@@ -49,6 +49,17 @@ public sealed class TextLayoutCache : IDisposable
         if (_formats.TryGetValue(key, out var ptr))
             return ptr;
 
+        if (_formats.Count >= 128)
+        {
+            foreach (var old in _formats.Values)
+                DWriteCom.Release(old);
+            _formats.Clear();
+            // Layouts hold references to formats; clear them together to avoid dangling use.
+            foreach (var oldLayout in _layouts.Values)
+                DWriteCom.Release(oldLayout);
+            _layouts.Clear();
+        }
+
         SilkMarshal.ThrowHResult(DWriteCom.CreateTextFormat(
             _gpu.DWrite,
             name,

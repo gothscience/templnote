@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace Templnote.Engine;
 
 public static class AppPaths
@@ -37,8 +35,6 @@ public static class AppPaths
         return path;
     }
 
-    public static void EnsureDocumentsDirectory() => Directory.CreateDirectory(DocumentsDirectory());
-
     public static string PluginsDirectory() => Path.Combine(ConfigDirectory(), "plugins");
     public static string PluginSettingsDirectory() => Path.Combine(ConfigDirectory(), "plugin-settings");
     public static string CacheDirectory() => Path.Combine(DataDirectory(), "cache");
@@ -57,27 +53,22 @@ public static class AppPaths
     }
 
     public static string UniqueDocumentPath(string directory, string baseName)
-    {
-        Directory.CreateDirectory(directory);
-        var sanitized = SanitizeFileName(baseName);
-        var candidate = Path.Combine(directory, sanitized + ".templnote");
-        var suffix = 2;
-        while (File.Exists(candidate))
-            candidate = Path.Combine(directory, sanitized + " " + suffix++ + ".templnote");
-        return candidate;
-    }
+        => UniquePath(directory, baseName, ".templnote", File.Exists);
 
     public static string UniqueDocumentPath(string baseName = "Untitled")
         => UniqueDocumentPath(DocumentsDirectory(), baseName);
 
     public static string UniqueDirectoryPath(string parentDirectory, string baseName)
+        => UniquePath(parentDirectory, baseName, string.Empty, Directory.Exists);
+
+    private static string UniquePath(string parentDirectory, string baseName, string extension, Func<string, bool> exists)
     {
         Directory.CreateDirectory(parentDirectory);
         var sanitized = SanitizeFileName(baseName);
-        var candidate = Path.Combine(parentDirectory, sanitized);
+        var candidate = Path.Combine(parentDirectory, sanitized + extension);
         var suffix = 2;
-        while (Directory.Exists(candidate))
-            candidate = Path.Combine(parentDirectory, sanitized + " " + suffix++);
+        while (exists(candidate))
+            candidate = Path.Combine(parentDirectory, sanitized + " " + suffix++ + extension);
         return candidate;
     }
 }

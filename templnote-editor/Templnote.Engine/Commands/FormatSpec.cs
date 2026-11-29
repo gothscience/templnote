@@ -16,11 +16,11 @@ public static partial class Commands
 
     private static readonly FormatSpec BoldSpec = new() { Open = "**", Close = "**", CompiledRegex = new(@"\*\*(.+?)\*\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
     private static readonly FormatSpec ItalicSpec = new() { Open = "*", Close = "*", CompiledRegex = new(@"\*([^*\n]+?)\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec UnderlineSpec = new() { Open = "<u>", Close = "</u>", InlineTag = true, CompiledRegex = new(@"<underline>(.*?)</underline>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec UnderlineSpec = new() { Open = "<u>", Close = "</u>", InlineTag = true, CompiledRegex = new(@"<u>(.*?)</u>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
     private static readonly FormatSpec StrikeSpec = new() { Open = "~~", Close = "~~", CompiledRegex = new(@"~~(.+?)~~", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
     private static readonly FormatSpec CodeSpec = new() { Open = "`", Close = "`", CompiledRegex = new(@"`([^`\n]+)`", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec SubscriptSpec = new() { Open = "<sub>", Close = "</sub>", InlineTag = true, CompiledRegex = new(@"<subscript>(.*?)</subscript>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec SuperscriptSpec = new() { Open = "<sup>", Close = "</sup>", InlineTag = true, CompiledRegex = new(@"<superscript>(.*?)</superscript>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec SubscriptSpec = new() { Open = "<sub>", Close = "</sub>", InlineTag = true, CompiledRegex = new(@"<sub>(.*?)</sub>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec SuperscriptSpec = new() { Open = "<sup>", Close = "</sup>", InlineTag = true, CompiledRegex = new(@"<sup>(.*?)</sup>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
 
     private static FormatSpec? SpecFor(string format) => format switch
     {
@@ -41,7 +41,6 @@ public static partial class Commands
         var s = Math.Clamp(Math.Min(start, end), 0, raw.Length);
         var e = Math.Clamp(Math.Max(start, end), 0, raw.Length);
         var selected = raw.Substring(s, e - s);
-        var tag = format;
 
         // Collapsed caret: insert an empty marker pair and leave the caret
         // between the markers, or remove the pair when the caret is already
@@ -66,10 +65,10 @@ public static partial class Commands
                 var next = raw.Remove(s, open.Length);
                 return new FormatResult { Text = next, Start = s, End = s };
             }
-            var inserted = raw.Insert(s, close).Insert(s, open);
             // If the caret is inside an existing span of this format, unwrap it.
-            if (TryUnwrapAtCaret(raw, s, spec, tag, out var unwrapped))
+            if (TryUnwrapAtCaret(raw, s, spec, format, out var unwrapped))
                 return unwrapped;
+            var inserted = raw.Insert(s, close).Insert(s, open);
             return new FormatResult { Text = inserted, Start = s + open.Length, End = s + open.Length };
         }
 
@@ -92,67 +91,50 @@ public static partial class Commands
         if (s >= spec.Open.Length && e + spec.Close.Length <= raw.Length &&
             string.Compare(raw, s - spec.Open.Length, spec.Open, 0, spec.Open.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
             string.Compare(raw, e, spec.Close, 0, spec.Close.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
-            !(tag == "italic" && ((s - 2 >= 0 && raw[s - 2] == '*') || (e + 1 < raw.Length && raw[e + 1] == '*'))))
+            !(format == "italic" && ((s - 2 >= 0 && raw[s - 2] == '*') || (e + 1 < raw.Length && raw[e + 1] == '*'))))
         {
             var next = raw.Remove(e, spec.Close.Length).Remove(s - spec.Open.Length, spec.Open.Length);
             return new FormatResult { Text = next, Start = s - spec.Open.Length, End = e - spec.Open.Length };
         }
 
-        if (spec.InlineTag && spec.CompiledRegex is not null)
-        {
-            foreach (System.Text.RegularExpressions.Match match in spec.CompiledRegex.Matches(raw))
-            {
-                var group = match.Groups[1];
-                var contentStart = group.Index;
-                var contentEnd = group.Index + group.Length;
-                if (s < contentStart || e > contentEnd) continue;
-                var content = group.Value;
-                if (s == contentStart && e == contentEnd)
-                {
-                    var next = raw.Remove(contentEnd, spec.Close.Length).Remove(match.Index, spec.Open.Length);
-                    return new FormatResult { Text = next, Start = match.Index, End = match.Index + (e - s) };
-                }
-                var before = content[..(s - contentStart)];
-                var after = content[(e - contentStart)..];
-                var rebuilt = (before.Length > 0 ? spec.Open + before + spec.Close : string.Empty)
-                    + selected
-                    + (after.Length > 0 ? spec.Open + after + spec.Close : string.Empty);
-                var newStart = match.Index + (before.Length > 0 ? spec.Open.Length + before.Length + spec.Close.Length : 0);
-                var nextText = raw.Remove(match.Index, match.Length).Insert(match.Index, rebuilt);
-                return new FormatResult { Text = nextText, Start = newStart, End = newStart + selected.Length };
-            }
-        }
-        else if (spec.CompiledRegex is not null)
-        {
-            foreach (System.Text.RegularExpressions.Match match in spec.CompiledRegex.Matches(raw))
-            {
-                if (tag == "italic" && IsPartOfBold(raw, match)) continue;
-                var group = match.Groups[1];
-                // The regex capture group already excludes the marker characters,
-                // for italic as well as for the other formats.
-                var contentStart = group.Index;
-                var contentEnd = group.Index + group.Length;
-                if (s < contentStart || e > contentEnd) continue;
-                var content = raw.Substring(contentStart, contentEnd - contentStart);
-                if (s == contentStart && e == contentEnd)
-                {
-                    var closeAt = match.Index + match.Length - spec.Close.Length;
-                    var next = raw.Remove(closeAt, spec.Close.Length).Remove(match.Index, spec.Open.Length);
-                    return new FormatResult { Text = next, Start = match.Index, End = match.Index + (e - s) };
-                }
-                var before = content[..(s - contentStart)];
-                var after = content[(e - contentStart)..];
-                var rebuilt = (before.Length > 0 ? spec.Open + before + spec.Close : string.Empty)
-                    + selected
-                    + (after.Length > 0 ? spec.Open + after + spec.Close : string.Empty);
-                var newStart = match.Index + (before.Length > 0 ? spec.Open.Length + before.Length + spec.Close.Length : 0);
-                var nextText = raw.Remove(match.Index, match.Length).Insert(match.Index, rebuilt);
-                return new FormatResult { Text = nextText, Start = newStart, End = newStart + selected.Length };
-            }
-        }
+        if (spec.CompiledRegex is not null &&
+            TryToggleWithinMatches(raw, s, e, selected, spec, format, out var matchResult))
+            return matchResult;
 
         var wrapped = raw.Remove(s, e - s).Insert(s, spec.Open + selected + spec.Close);
         return new FormatResult { Text = wrapped, Start = s, End = e + spec.Open.Length + spec.Close.Length };
+    }
+
+    private static bool TryToggleWithinMatches(
+        string raw, int s, int e, string selected, FormatSpec spec, string format, out FormatResult result)
+    {
+        result = default!;
+        foreach (System.Text.RegularExpressions.Match match in spec.CompiledRegex!.Matches(raw))
+        {
+            if (!spec.InlineTag && format == "italic" && IsPartOfBold(raw, match)) continue;
+            var group = match.Groups[1];
+            var contentStart = group.Index;
+            var contentEnd = group.Index + group.Length;
+            if (s < contentStart || e > contentEnd) continue;
+            var content = group.Value;
+            if (s == contentStart && e == contentEnd)
+            {
+                var closeAt = spec.InlineTag ? contentEnd : match.Index + match.Length - spec.Close.Length;
+                var next = raw.Remove(closeAt, spec.Close.Length).Remove(match.Index, spec.Open.Length);
+                result = new FormatResult { Text = next, Start = match.Index, End = match.Index + (e - s) };
+                return true;
+            }
+            var before = content[..(s - contentStart)];
+            var after = content[(e - contentStart)..];
+            var rebuilt = (before.Length > 0 ? spec.Open + before + spec.Close : string.Empty)
+                + selected
+                + (after.Length > 0 ? spec.Open + after + spec.Close : string.Empty);
+            var newStart = match.Index + (before.Length > 0 ? spec.Open.Length + before.Length + spec.Close.Length : 0);
+            var nextText = raw.Remove(match.Index, match.Length).Insert(match.Index, rebuilt);
+            result = new FormatResult { Text = nextText, Start = newStart, End = newStart + selected.Length };
+            return true;
+        }
+        return false;
     }
 
     private static bool TryUnwrapAtCaret(string raw, int caret, FormatSpec spec, string tag, out FormatResult result)
