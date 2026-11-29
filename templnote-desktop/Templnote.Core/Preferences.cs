@@ -35,6 +35,7 @@ public sealed class Preferences : INotifyPropertyChanged
     private string _backgroundGradient = string.Empty;
     private bool _navPaneCollapsed;
     private bool _reduceMotion;
+    private string _pageTransitionStyle = "Overlay";
 
     public string FontFamily
     {
@@ -152,6 +153,13 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _reduceMotion, value);
     }
 
+    /// <summary>Page switching animation style: DepthZoom, Overlay, or Cube3D.</summary>
+    public string PageTransitionStyle
+    {
+        get => _pageTransitionStyle;
+        set => Set(ref _pageTransitionStyle, NormalizeTransitionStyle(value));
+    }
+
     public static string ResolveFont(string preference) => preference switch
     {
         "Mono" => CodeFontDefault,
@@ -194,6 +202,7 @@ public sealed class Preferences : INotifyPropertyChanged
             result._backgroundGradient = Json.Str(Json.Get(node, "backgroundGradient"));
             result._navPaneCollapsed = Json.Bool(Json.Get(node, "navPaneCollapsed"));
             result._reduceMotion = Json.Bool(Json.Get(node, "reduceMotion"));
+            result._pageTransitionStyle = NormalizeTransitionStyle(Str("pageTransitionStyle", "Overlay"));
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
         return result;
@@ -205,6 +214,12 @@ public sealed class Preferences : INotifyPropertyChanged
         // app default — no code path falls back to a system font any more.
         "Mono" or "Serif" => value,
         _ => "Sans"
+    };
+
+    private static string NormalizeTransitionStyle(string value) => value switch
+    {
+        "DepthZoom" or "Cube3D" => value,
+        _ => "Overlay"
     };
 
     private void Save()
@@ -228,7 +243,8 @@ public sealed class Preferences : INotifyPropertyChanged
                 ["wallpaperPath"] = _wallpaperPath,
                 ["backgroundGradient"] = _backgroundGradient,
                 ["navPaneCollapsed"] = _navPaneCollapsed,
-                ["reduceMotion"] = _reduceMotion
+                ["reduceMotion"] = _reduceMotion,
+                ["pageTransitionStyle"] = _pageTransitionStyle
             };
             File.WriteAllText(PathValue, node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
         }

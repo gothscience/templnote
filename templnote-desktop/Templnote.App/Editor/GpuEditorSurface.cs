@@ -443,7 +443,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var targetBarY = aboveY >= bounds.Y + 4f ? aboveY : blockRect.Y + blockRect.Height + 6f;
         var targetBarX = Math.Clamp(caretX - barW * 0.5f, bounds.X + 4f, Math.Max(bounds.X + 4f, bounds.X + bounds.Width - barW - 4f));
         var barX = Program.Motion.Damp("editor.selBarX", targetBarX, 16f);
-        var barY = Program.Motion.Damp("editor.selBarY", targetBarY, 16f);
+        var barY = Program.Motion.Spring("editor.selBarSpringY", targetBarY, 320f, 18f);
         var barRect = new GpuRect(barX, barY, barW, barH);
         GpuDraw.FillNeumorphicRaised(gpu, barRect, 6f, theme);
 
@@ -511,7 +511,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var targetMenuY = belowY + menuH <= bounds.Y + bounds.Height - 4f
             ? belowY
             : Math.Max(bounds.Y + 4f, caretY - menuH - 4f);
-        var menuY = Program.Motion.Damp("editor.slashMenuY", targetMenuY, 20f);
+        var menuY = Program.Motion.Spring("editor.slashMenuSpringY", targetMenuY, 320f, 18f);
         var menuX = Math.Clamp(caretX, bounds.X + 4f, Math.Max(bounds.X + 4f, bounds.X + bounds.Width - 224f));
         var menuRect = new GpuRect(menuX, menuY, 220f, menuH);
         GpuDraw.FillNeumorphicRaised(gpu, menuRect, 6f, theme);

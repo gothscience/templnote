@@ -36,6 +36,8 @@ public sealed class AppShell : IDisposable
     private string? _curWallpaperPath;
     private string? _prevWallpaperPath;
     private float _wallpaperFadeNonce;
+    private AppPageKind _lastPage = AppPageKind.Home;
+    private AppPageKind? _prevPage;
     private string _searchQuery = string.Empty;
     private string _settingsSection = "General";
     private string _settingsSearch = string.Empty;
@@ -98,7 +100,36 @@ public sealed class AppShell : IDisposable
         var contentX = navW + explorerW;
         var contentRect = new GpuRect(contentX, captionH, Math.Max(100f, width - contentX), Math.Max(100f, height - captionH));
 
-        switch (_activePage)
+        if (_activePage != _lastPage)
+        {
+            _prevPage = _lastPage;
+            _lastPage = _activePage;
+            Program.Motion.Snap("shell.pageT", 0f);
+        }
+
+        var pageT = Program.Motion.Tween("shell.pageT", 1f, 0.50f, Easing.CubicOut);
+        if (pageT < 0.999f && _prevPage is { } prev && !MotionEngine.IsReducedMotion)
+        {
+            RenderPageTransition(gpu, cache, icons, wallpaper, vm, prev, _activePage, contentRect, theme, vm.Preferences.PageTransitionStyle, pageT);
+        }
+        else
+        {
+            _prevPage = null;
+            RenderPage(gpu, cache, icons, wallpaper, vm, _activePage, contentRect, theme);
+        }
+    }
+
+    private void RenderPage(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        SvgIconCache icons,
+        WallpaperCache wallpaper,
+        MainViewModel vm,
+        AppPageKind page,
+        GpuRect contentRect,
+        ThemePalette theme)
+    {
+        switch (page)
         {
             case AppPageKind.Editor:
                 _splitRenderer.Render(gpu, cache, icons, wallpaper, vm.Workspace, contentRect, theme);
@@ -115,6 +146,76 @@ public sealed class AppShell : IDisposable
             case AppPageKind.Settings:
                 RenderSettings(gpu, cache, vm, contentRect, theme);
                 break;
+        }
+    }
+
+    private unsafe void RenderPageTransition(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        SvgIconCache icons,
+        WallpaperCache wallpaper,
+        MainViewModel vm,
+        AppPageKind prev,
+        AppPageKind next,
+        GpuRect contentRect,
+        ThemePalette theme,
+        string style,
+        float t)
+    {
+        GpuDraw.PushClip(gpu, contentRect);
+        var cx = contentRect.X + contentRect.Width * 0.5f;
+        var cy = contentRect.Y + contentRect.Height * 0.5f;
+
+        static void SetTransform(GpuDevice g, System.Numerics.Matrix3x2 mat) =>
+            g.Context->SetTransform((Silk.NET.Maths.Matrix3X2<float>*)&mat);
+
+        try
+        {
+            if (style == "Overlay")
+            {
+                RenderPage(gpu, cache, icons, wallpaper, vm, prev, contentRect, theme);
+                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.28f * t));
+
+                var offsetX = contentRect.Width * 0.55f * (1f - t);
+                SetTransform(gpu, System.Numerics.Matrix3x2.CreateTranslation(offsetX, 0f));
+                RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme);
+            }
+            else if (style == "Cube3D")
+            {
+                var angle = t * (MathF.PI * 0.5f);
+                var outScaleX = MathF.Max(0.01f, MathF.Cos(angle));
+                var inScaleX = MathF.Max(0.01f, MathF.Sin(angle));
+
+                // Outgoing face hinges on left edge
+                var mOut = System.Numerics.Matrix3x2.CreateScale(outScaleX, 1f - 0.14f * t, new System.Numerics.Vector2(contentRect.X, cy))
+                           * System.Numerics.Matrix3x2.CreateTranslation(-contentRect.Width * 0.18f * t, 0f);
+                SetTransform(gpu, mOut);
+                RenderPage(gpu, cache, icons, wallpaper, vm, prev, contentRect, theme);
+                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.32f * t));
+
+                // Incoming face hinges on right edge
+                var rightEdge = contentRect.X + contentRect.Width;
+                var mIn = System.Numerics.Matrix3x2.CreateScale(inScaleX, 0.86f + 0.14f * t, new System.Numerics.Vector2(rightEdge, cy));
+                SetTransform(gpu, mIn);
+                RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme);
+                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.32f * (1f - t)));
+            }
+            else // DepthZoom
+            {
+                var outScale = 1f - 0.08f * t;
+                SetTransform(gpu, System.Numerics.Matrix3x2.CreateScale(outScale, outScale, new System.Numerics.Vector2(cx, cy)));
+                RenderPage(gpu, cache, icons, wallpaper, vm, prev, contentRect, theme);
+                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.25f * t));
+
+                var inScale = 0.88f + 0.12f * t;
+                SetTransform(gpu, System.Numerics.Matrix3x2.CreateScale(inScale, inScale, new System.Numerics.Vector2(cx, cy)));
+                RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme);
+            }
+        }
+        finally
+        {
+            SetTransform(gpu, System.Numerics.Matrix3x2.Identity);
+            GpuDraw.PopClip(gpu);
         }
     }
 
@@ -351,6 +452,9 @@ public sealed class AppShell : IDisposable
         GpuDraw.PushClip(gpu, viewRect);
 
         float contentW = Math.Max(200f, viewRect.Width - padX * 2f);
+        _homeScrollY = Program.Motion.Scroll("home.scrollY", 0f, _homeMaxScrollY);
+        _homeFoldersScrollX = Program.Motion.Scroll("home.foldersX", 0f, _homeFoldersMaxScrollX);
+        _homeDocsScrollX = Program.Motion.Scroll("home.docsX", 0f, _homeDocsMaxScrollX);
         float y = viewRect.Y + 8f - _homeScrollY;
         float startY = y;
 
@@ -819,21 +923,77 @@ public sealed class AppShell : IDisposable
 
         if (_settingsSection == "General")
         {
-            var cardRect = new GpuRect(contentX, y, contentW, 76f);
+            var cardRect = new GpuRect(contentX, y, contentW, 200f);
             GpuDraw.FillRoundedRect(gpu, cardRect, 8f, theme.TabActiveBackground);
             GpuDraw.DrawRoundedRect(gpu, cardRect, 8f, theme.Border);
 
-            var startupRow = new GpuRect(cardRect.X + 16f, cardRect.Y + 14f, cardRect.Width - 32f, 48f);
-            GpuDraw.DrawText(gpu, cache, "Open last document on startup", new GpuRect(startupRow.X, startupRow.Y + 2f, 260f, 20f), theme.TextPrimary, 13f);
-            GpuDraw.DrawText(gpu, cache, "Otherwise opens the homepage on launch", new GpuRect(startupRow.X, startupRow.Y + 24f, 280f, 16f), theme.TextMuted, 11.5f);
+            void DrawToggleRow(float rowY, string title, string desc, bool isOn, Action onToggle)
+            {
+                var row = new GpuRect(cardRect.X + 16f, rowY, cardRect.Width - 32f, 48f);
+                GpuDraw.DrawText(gpu, cache, title, new GpuRect(row.X, row.Y + 2f, 260f, 20f), theme.TextPrimary, 13f);
+                GpuDraw.DrawText(gpu, cache, desc, new GpuRect(row.X, row.Y + 24f, 320f, 16f), theme.TextMuted, 11.5f);
 
-            var toggleRect = new GpuRect(startupRow.X + startupRow.Width - 64f, startupRow.Y + 10f, 64f, 28f);
-            var isOn = vm.Preferences.RestoreLastSession;
-            GpuDraw.FillRoundedRect(gpu, toggleRect, 14f, isOn ? theme.Accent : theme.SurfaceBackground);
-            GpuDraw.DrawRoundedRect(gpu, toggleRect, 14f, isOn ? theme.Accent : theme.Border);
-            GpuDraw.DrawText(gpu, cache, isOn ? "On" : "Off", new GpuRect(toggleRect.X + (isOn ? 22f : 20f), toggleRect.Y + 5f, 30f, 18f),
-                isOn ? GpuColor.FromHex(0xFFFFFF, 1f) : theme.TextSecondary, 12f, bold: isOn);
-            _clickTargets.Add((toggleRect, () => vm.Preferences.RestoreLastSession = !vm.Preferences.RestoreLastSession));
+                var toggleRect = new GpuRect(row.X + row.Width - 64f, row.Y + 10f, 64f, 28f);
+                GpuDraw.FillRoundedRect(gpu, toggleRect, 14f, isOn ? theme.Accent : theme.SurfaceBackground);
+                GpuDraw.DrawRoundedRect(gpu, toggleRect, 14f, isOn ? theme.Accent : theme.Border);
+                GpuDraw.DrawText(gpu, cache, isOn ? "On" : "Off", new GpuRect(toggleRect.X + (isOn ? 22f : 20f), toggleRect.Y + 5f, 30f, 18f),
+                    isOn ? GpuColor.FromHex(0xFFFFFF, 1f) : theme.TextSecondary, 12f, bold: isOn);
+                _clickTargets.Add((toggleRect, onToggle));
+            }
+
+            DrawToggleRow(cardRect.Y + 14f,
+                "Open last document on startup",
+                "Otherwise opens the homepage on launch",
+                vm.Preferences.RestoreLastSession,
+                () => vm.Preferences.RestoreLastSession = !vm.Preferences.RestoreLastSession);
+
+            GpuDraw.DrawLine(gpu, cardRect.X + 16f, cardRect.Y + 70f, cardRect.X + cardRect.Width - 16f, cardRect.Y + 70f, theme.Border, 0.5f);
+
+            DrawToggleRow(cardRect.Y + 78f,
+                "Reduce motion",
+                "Disable custom UI and page switching animations",
+                vm.Preferences.ReduceMotion,
+                () => vm.Preferences.ReduceMotion = !vm.Preferences.ReduceMotion);
+
+            GpuDraw.DrawLine(gpu, cardRect.X + 16f, cardRect.Y + 134f, cardRect.X + cardRect.Width - 16f, cardRect.Y + 134f, theme.Border, 0.5f);
+
+            var transRow = new GpuRect(cardRect.X + 16f, cardRect.Y + 142f, cardRect.Width - 32f, 48f);
+            var motionOff = vm.Preferences.ReduceMotion;
+            GpuDraw.DrawText(gpu, cache, "Page switching animation", new GpuRect(transRow.X, transRow.Y + 2f, 240f, 20f),
+                motionOff ? theme.TextMuted : theme.TextPrimary, 13f);
+            GpuDraw.DrawText(gpu, cache, motionOff ? "Inactive while Reduce motion is On" : "Choose how pages transition",
+                new GpuRect(transRow.X, transRow.Y + 24f, 260f, 16f), theme.TextMuted, 11.5f);
+
+            var styles = new (string Id, string Label)[]
+            {
+                ("DepthZoom", "Depth Zoom"),
+                ("Overlay", "Overlay"),
+                ("Cube3D", "3D Cube")
+            };
+            float bx = transRow.X + transRow.Width - 266f;
+            foreach (var (id, label) in styles)
+            {
+                var pill = new GpuRect(bx, transRow.Y + 10f, 84f, 28f);
+                var active = !motionOff && vm.Preferences.PageTransitionStyle == id;
+                var bg = motionOff
+                    ? theme.SurfaceBackground
+                    : (active ? theme.Accent : theme.SurfaceBackground);
+                var border = motionOff
+                    ? theme.Border
+                    : (active ? theme.Accent : theme.Border);
+                var fg = motionOff
+                    ? theme.TextMuted
+                    : (active ? GpuColor.FromHex(0xFFFFFF, 1f) : theme.TextSecondary);
+                GpuDraw.FillRoundedRect(gpu, pill, 6f, bg);
+                GpuDraw.DrawRoundedRect(gpu, pill, 6f, border);
+                GpuDraw.DrawText(gpu, cache, label, new GpuRect(pill.X + 8f, pill.Y + 6f, 68f, 16f), fg, 11.5f, bold: active);
+                if (!motionOff)
+                {
+                    var capturedId = id;
+                    _clickTargets.Add((pill, () => vm.Preferences.PageTransitionStyle = capturedId));
+                }
+                bx += 90f;
+            }
         }
         else if (_settingsSection == "Appearance")
         {
@@ -1024,11 +1184,11 @@ public sealed class AppShell : IDisposable
         else if (_activePage == AppPageKind.Home)
         {
             if (_homeFoldersMaxScrollX > 0f && _homeFoldersRowRect.Contains(_hoverX, _hoverY))
-                _homeFoldersScrollX = Math.Clamp(_homeFoldersScrollX - delta * 0.55f, 0f, _homeFoldersMaxScrollX);
+                Program.Motion.AddScrollImpulse("home.foldersX", -delta * 0.55f, 0f, _homeFoldersMaxScrollX);
             else if (_homeDocsMaxScrollX > 0f && _homeDocsRowRect.Contains(_hoverX, _hoverY))
-                _homeDocsScrollX = Math.Clamp(_homeDocsScrollX - delta * 0.55f, 0f, _homeDocsMaxScrollX);
+                Program.Motion.AddScrollImpulse("home.docsX", -delta * 0.55f, 0f, _homeDocsMaxScrollX);
             else
-                _homeScrollY = Math.Clamp(_homeScrollY - delta * 0.45f, 0f, _homeMaxScrollY);
+                Program.Motion.AddScrollImpulse("home.scrollY", -delta * 0.45f, 0f, _homeMaxScrollY);
         }
     }
 

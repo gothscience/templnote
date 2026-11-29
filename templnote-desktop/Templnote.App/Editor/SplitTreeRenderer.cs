@@ -14,6 +14,9 @@ public sealed class SplitTreeRenderer : IDisposable
 {
     private readonly Dictionary<Guid, GpuEditorSurface> _surfaces = new();
     private readonly HashSet<Guid> _renderedPanes = new();
+    private readonly HashSet<Guid> _seenPanes = new();
+    private readonly HashSet<int> _seenSplits = new();
+    private readonly Dictionary<Guid, EditorTabItem?> _lastActiveTabs = new();
     private readonly List<(GpuRect Rect, Action OnClick, GpuEditorSurface? Surface)> _clickTargets = new();
     private readonly List<(GpuRect Rect, SplitNode<EditorTabItem> Split, GpuRect Container)> _splitterTargets = new();
     private SplitNode<EditorTabItem>? _draggingSplit;
@@ -68,7 +71,13 @@ public sealed class SplitTreeRenderer : IDisposable
 
         if (split.Orientation == SplitOrientation.Vertical)
         {
-            var firstW = Math.Max(80f, (bounds.Width - splitterSize) * (float)split.Ratio);
+            var splitKey = $"split.v.{split.GetHashCode()}";
+            if (_seenSplits.Add(split.GetHashCode()))
+                Program.Motion.Snap(splitKey, bounds.Width - splitterSize);
+            var targetFirstW = Math.Max(80f, (bounds.Width - splitterSize) * (float)split.Ratio);
+            var firstW = _draggingSplit == split
+                ? targetFirstW
+                : Program.Motion.Spring(splitKey, targetFirstW, 300f, 34f);
             var secondW = Math.Max(80f, bounds.Width - splitterSize - firstW);
             var r1 = new GpuRect(bounds.X, bounds.Y, firstW, bounds.Height);
             var rSplit = new GpuRect(bounds.X + firstW, bounds.Y, splitterSize, bounds.Height);
@@ -81,7 +90,13 @@ public sealed class SplitTreeRenderer : IDisposable
         }
         else
         {
-            var firstH = Math.Max(80f, (bounds.Height - splitterSize) * (float)split.Ratio);
+            var splitKey = $"split.h.{split.GetHashCode()}";
+            if (_seenSplits.Add(split.GetHashCode()))
+                Program.Motion.Snap(splitKey, bounds.Height - splitterSize);
+            var targetFirstH = Math.Max(80f, (bounds.Height - splitterSize) * (float)split.Ratio);
+            var firstH = _draggingSplit == split
+                ? targetFirstH
+                : Program.Motion.Spring(splitKey, targetFirstH, 300f, 34f);
             var secondH = Math.Max(80f, bounds.Height - splitterSize - firstH);
             var r1 = new GpuRect(bounds.X, bounds.Y, bounds.Width, firstH);
             var rSplit = new GpuRect(bounds.X, bounds.Y + firstH, bounds.Width, splitterSize);
@@ -104,6 +119,22 @@ public sealed class SplitTreeRenderer : IDisposable
         GpuRect bounds,
         ThemePalette theme)
     {
+        if (_seenPanes.Add(pane.Id))
+        {
+            Program.Motion.Snap($"pane.x.{pane.Id}", bounds.X);
+            Program.Motion.Snap($"pane.y.{pane.Id}", bounds.Y);
+            Program.Motion.Snap($"pane.w.{pane.Id}", bounds.Width);
+            Program.Motion.Snap($"pane.h.{pane.Id}", bounds.Height);
+        }
+        else if (_draggingSplit is null)
+        {
+            bounds = new GpuRect(
+                Program.Motion.Spring($"pane.x.{pane.Id}", bounds.X, 300f, 34f),
+                Program.Motion.Spring($"pane.y.{pane.Id}", bounds.Y, 300f, 34f),
+                Program.Motion.Spring($"pane.w.{pane.Id}", bounds.Width, 300f, 34f),
+                Program.Motion.Spring($"pane.h.{pane.Id}", bounds.Height, 300f, 34f));
+        }
+
         const float tabBarH = 34f;
         var tabBarRect = new GpuRect(bounds.X, bounds.Y, bounds.Width, tabBarH);
         var surfaceRect = new GpuRect(bounds.X, bounds.Y + tabBarH, bounds.Width, Math.Max(1f, bounds.Height - tabBarH));
@@ -117,6 +148,8 @@ public sealed class SplitTreeRenderer : IDisposable
         try
         {
         float tx = tabBarRect.X + 6f;
+        float targetIndX = tx;
+        float targetIndW = 0f;
         foreach (var tab in pane.Tabs)
         {
             var isActive = ReferenceEquals(tab, pane.ActiveTab);
@@ -126,9 +159,8 @@ public sealed class SplitTreeRenderer : IDisposable
 
             if (isActive)
             {
-                GpuDraw.FillNeumorphicRaised(gpu, tabRect, 6f, theme);
-                var border = pane.IsFocused && workspace.Tree.PaneCount > 1 ? theme.Accent : theme.Border;
-                GpuDraw.DrawRoundedRect(gpu, tabRect, 6f, border);
+                targetIndX = tabRect.X;
+                targetIndW = tabRect.Width;
             }
 
             GpuDraw.DrawText(gpu, cache, title,
@@ -143,6 +175,15 @@ public sealed class SplitTreeRenderer : IDisposable
             _clickTargets.Add((tabRect, () => workspace.SelectTab(pane, capturedTab), null));
 
             tx += tabW + 3f;
+        }
+
+        if (targetIndW > 0f)
+        {
+            var indX = Program.Motion.Spring($"tab.indX.{pane.Id}", targetIndX, 300f, 24f);
+            var indW = Program.Motion.Spring($"tab.indW.{pane.Id}", targetIndW, 300f, 24f);
+            var indRect = new GpuRect(indX, tabBarRect.Y + tabBarH - 3f, indW, 2.5f);
+            var indColor = pane.IsFocused && workspace.Tree.PaneCount > 1 ? theme.Accent : theme.TextSecondary;
+            GpuDraw.FillRoundedRect(gpu, indRect, 1.25f, indColor);
         }
 
         // '+' New tab button
@@ -174,8 +215,17 @@ public sealed class SplitTreeRenderer : IDisposable
             surface = new GpuEditorSurface();
             _surfaces[pane.Id] = surface;
         }
+        if (!_lastActiveTabs.TryGetValue(pane.Id, out var prevTab) || !ReferenceEquals(prevTab, pane.ActiveTab))
+        {
+            _lastActiveTabs[pane.Id] = pane.ActiveTab;
+            Program.Motion.Snap($"tab.slide.{pane.Id}", 10f);
+        }
+        var slideX = Program.Motion.Damp($"tab.slide.{pane.Id}", 0f, 18f);
+        var animatedSurfaceRect = new GpuRect(surfaceRect.X + slideX, surfaceRect.Y, surfaceRect.Width, surfaceRect.Height);
+        GpuDraw.PushClip(gpu, surfaceRect);
         surface.SetDocument(pane.ActiveTab?.Document);
-        surface.Render(gpu, cache, icons, images, surfaceRect, theme);
+        surface.Render(gpu, cache, icons, images, animatedSurfaceRect, theme);
+        GpuDraw.PopClip(gpu);
 
         _clickTargets.Add((surfaceRect, () => workspace.SetActivePane(pane), surface));
     }
