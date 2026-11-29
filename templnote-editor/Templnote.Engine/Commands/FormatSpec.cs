@@ -10,19 +10,27 @@ public static partial class Commands
     {
         public string Open = string.Empty;
         public string Close = string.Empty;
-        public string? SpanRegex;
+        public System.Text.RegularExpressions.Regex? CompiledRegex;
         public bool InlineTag;
     }
 
+    private static readonly FormatSpec BoldSpec = new() { Open = "**", Close = "**", CompiledRegex = new(@"\*\*(.+?)\*\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec ItalicSpec = new() { Open = "*", Close = "*", CompiledRegex = new(@"\*([^*\n]+?)\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec UnderlineSpec = new() { Open = "<u>", Close = "</u>", InlineTag = true, CompiledRegex = new(@"<underline>(.*?)</underline>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec StrikeSpec = new() { Open = "~~", Close = "~~", CompiledRegex = new(@"~~(.+?)~~", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec CodeSpec = new() { Open = "`", Close = "`", CompiledRegex = new(@"`([^`\n]+)`", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec SubscriptSpec = new() { Open = "<sub>", Close = "</sub>", InlineTag = true, CompiledRegex = new(@"<subscript>(.*?)</subscript>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly FormatSpec SuperscriptSpec = new() { Open = "<sup>", Close = "</sup>", InlineTag = true, CompiledRegex = new(@"<superscript>(.*?)</superscript>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+
     private static FormatSpec? SpecFor(string format) => format switch
     {
-        "bold" => new FormatSpec { Open = "**", Close = "**", SpanRegex = @"\*\*(.+?)\*\*" },
-        "italic" => new FormatSpec { Open = "*", Close = "*", SpanRegex = @"\*([^*\n]+?)\*" },
-        "underline" => new FormatSpec { Open = "<u>", Close = "</u>", InlineTag = true },
-        "strike" => new FormatSpec { Open = "~~", Close = "~~", SpanRegex = @"~~(.+?)~~" },
-        "code" => new FormatSpec { Open = "`", Close = "`", SpanRegex = @"`([^`\n]+)`" },
-        "subscript" => new FormatSpec { Open = "<sub>", Close = "</sub>", InlineTag = true },
-        "superscript" => new FormatSpec { Open = "<sup>", Close = "</sup>", InlineTag = true },
+        "bold" => BoldSpec,
+        "italic" => ItalicSpec,
+        "underline" => UnderlineSpec,
+        "strike" => StrikeSpec,
+        "code" => CodeSpec,
+        "subscript" => SubscriptSpec,
+        "superscript" => SuperscriptSpec,
         _ => null
     };
 
@@ -30,8 +38,8 @@ public static partial class Commands
     {
         var spec = SpecFor(format);
         if (spec is null) return new FormatResult();
-        var s = Math.Min(start, end);
-        var e = Math.Max(start, end);
+        var s = Math.Clamp(Math.Min(start, end), 0, raw.Length);
+        var e = Math.Clamp(Math.Max(start, end), 0, raw.Length);
         var selected = raw.Substring(s, e - s);
         var tag = format;
 
@@ -51,12 +59,12 @@ public static partial class Commands
             }
             // Caret on the boundary between two adjacent spans of the same
             // format (e.g. <sub>a</sub>|<sub>b</sub>): merge them.
-            var boundary = close + open;
-            var at = raw.IndexOf(boundary, 0, StringComparison.OrdinalIgnoreCase);
-            if (at >= 0 && s == at + close.Length)
+            if (s >= close.Length && s + open.Length <= raw.Length &&
+                string.Compare(raw, s - close.Length, close, 0, close.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
+                string.Compare(raw, s, open, 0, open.Length, StringComparison.OrdinalIgnoreCase) == 0)
             {
-                var next = raw.Remove(at + close.Length, open.Length);
-                return new FormatResult { Text = next, Start = at + close.Length, End = at + close.Length };
+                var next = raw.Remove(s, open.Length);
+                return new FormatResult { Text = next, Start = s, End = s };
             }
             var inserted = raw.Insert(s, close).Insert(s, open);
             // If the caret is inside an existing span of this format, unwrap it.
@@ -90,13 +98,9 @@ public static partial class Commands
             return new FormatResult { Text = next, Start = s - spec.Open.Length, End = e - spec.Open.Length };
         }
 
-        if (spec.InlineTag)
+        if (spec.InlineTag && spec.CompiledRegex is not null)
         {
-            var pattern = "<" + tag + ">(.*?)</" + tag + ">";
-            foreach (System.Text.RegularExpressions.Match match in
-                     System.Text.RegularExpressions.Regex.Matches(raw, pattern,
-                         System.Text.RegularExpressions.RegexOptions.Singleline |
-                         System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            foreach (System.Text.RegularExpressions.Match match in spec.CompiledRegex.Matches(raw))
             {
                 var group = match.Groups[1];
                 var contentStart = group.Index;
@@ -118,11 +122,9 @@ public static partial class Commands
                 return new FormatResult { Text = nextText, Start = newStart, End = newStart + selected.Length };
             }
         }
-        else if (spec.SpanRegex is not null)
+        else if (spec.CompiledRegex is not null)
         {
-            foreach (System.Text.RegularExpressions.Match match in
-                     System.Text.RegularExpressions.Regex.Matches(raw, spec.SpanRegex,
-                         System.Text.RegularExpressions.RegexOptions.Singleline))
+            foreach (System.Text.RegularExpressions.Match match in spec.CompiledRegex.Matches(raw))
             {
                 if (tag == "italic" && IsPartOfBold(raw, match)) continue;
                 var group = match.Groups[1];
@@ -156,11 +158,8 @@ public static partial class Commands
     private static bool TryUnwrapAtCaret(string raw, int caret, FormatSpec spec, string tag, out FormatResult result)
     {
         result = default!;
-        var pattern = spec.InlineTag ? "<" + tag + ">(.*?)</" + tag + ">" : spec.SpanRegex;
-        if (pattern is null) return false;
-        var options = System.Text.RegularExpressions.RegexOptions.Singleline |
-            (spec.InlineTag ? System.Text.RegularExpressions.RegexOptions.IgnoreCase : System.Text.RegularExpressions.RegexOptions.None);
-        foreach (System.Text.RegularExpressions.Match match in System.Text.RegularExpressions.Regex.Matches(raw, pattern, options))
+        if (spec.CompiledRegex is null) return false;
+        foreach (System.Text.RegularExpressions.Match match in spec.CompiledRegex.Matches(raw))
         {
             if (tag == "italic" && IsPartOfBold(raw, match)) continue;
             if (caret < match.Index || caret > match.Index + match.Length) continue;

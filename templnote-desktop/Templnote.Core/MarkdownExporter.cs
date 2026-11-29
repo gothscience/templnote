@@ -147,9 +147,10 @@ public static class MarkdownExporter
                 if (calloutType.Length == 0) calloutType = "NOTE";
                 var prefix = "> [!" + calloutType.ToUpperInvariant() + "]";
                 var lines = text.Split('\n');
-                var result = prefix + (lines[0].Length > 0 ? " " + lines[0] : string.Empty);
-                for (var i = 1; i < lines.Length; ++i) result += "\n> " + lines[i];
-                return result;
+                var sb = new System.Text.StringBuilder(prefix);
+                if (lines[0].Length > 0) sb.Append(' ').Append(lines[0]);
+                for (var i = 1; i < lines.Length; ++i) sb.Append("\n> ").Append(lines[i]);
+                return sb.ToString();
             }
             case "table": return EmitTable(metadata, text);
             case "image":

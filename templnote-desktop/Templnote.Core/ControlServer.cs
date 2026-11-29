@@ -45,11 +45,14 @@ public sealed class ControlServer : IDisposable
 
     public event Action<string>? ErrorOccurred;
 
+    private readonly Action<Templnote.Engine.Patch> _onPatchApplied;
+
     public ControlServer(EditorHost host, string configDir)
     {
         _host = host;
         _configDir = configDir;
-        _host.PatchApplied += patch => PublishPatch(patch.ToJson());
+        _onPatchApplied = patch => PublishPatch(patch.ToJson());
+        _host.PatchApplied += _onPatchApplied;
     }
 
     public bool Start(ushort requestedPort, out string error)
@@ -123,16 +126,16 @@ public sealed class ControlServer : IDisposable
                 await foreach (var message in client.Outbound.Reader.ReadAllAsync(client.Cancellation.Token))
                     WriteSocket(client, message);
             });
-            using var reader = new StreamReader(client.Tcp.GetStream(), Encoding.UTF8, false, 1024, leaveOpen: true);
+            var stream = client.Tcp.GetStream();
             while (!client.Cancellation.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(client.Cancellation.Token);
-                if (line is null) break;
-                if (Encoding.UTF8.GetByteCount(line) > MaxLineBytes)
+                var (line, tooLarge) = await ReadLineLimitedAsync(stream, MaxLineBytes, client.Cancellation.Token);
+                if (tooLarge)
                 {
-                    Send(client, new JsonObject { ["ok"] = false, ["error"] = "request too large" });
+                    WriteSocket(client, new JsonObject { ["ok"] = false, ["error"] = "request too large" });
                     break;
                 }
+                if (line is null) break;
                 var request = Json.Parse(line) as JsonObject;
                 if (request is null)
                 {
@@ -155,7 +158,32 @@ public sealed class ControlServer : IDisposable
             client.Outbound.Writer.TryComplete();
             lock (_gate) _clients.Remove(client);
             client.Cancellation.Cancel();
+            client.Cancellation.Dispose();
             client.Tcp.Close();
+        }
+    }
+
+    private static async Task<(string? Line, bool TooLarge)> ReadLineLimitedAsync(Stream stream, int maxBytes, CancellationToken ct)
+    {
+        using var ms = new MemoryStream();
+        var buf = new byte[1];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buf.AsMemory(0, 1), ct);
+            if (read == 0)
+                return ms.Length == 0 ? (null, false) : (Encoding.UTF8.GetString(ms.ToArray()), false);
+            var b = buf[0];
+            if (b == (byte)'\n')
+            {
+                var len = (int)ms.Length;
+                var data = ms.GetBuffer();
+                if (len > 0 && data[len - 1] == (byte)'\r') len--;
+                var text = Encoding.UTF8.GetString(data, 0, len);
+                if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
+                return (text, false);
+            }
+            if (ms.Length >= maxBytes) return (null, true);
+            ms.WriteByte(b);
         }
     }
 
@@ -238,12 +266,18 @@ public sealed class ControlServer : IDisposable
                 client.SubscribeAfterReply = true;
                 return Reply(true, new JsonObject { ["subscribed"] = true }, string.Empty);
             case "apply":
-                if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                lock (_streamGate)
+                {
+                    if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                }
                 if (!_host.ApplyCommands(Commands(parameters), "harness-apply", AgentActor, out var applyError))
                     return Reply(false, new JsonObject(), applyError);
                 return Reply(true, new JsonObject { ["revision"] = _host.LoadedRevision }, string.Empty);
             case "import_markdown":
-                if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                lock (_streamGate)
+                {
+                    if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                }
                 var markdown = Json.Str(Json.Get(parameters, "markdown"));
                 var mode = Json.Str(Json.Get(parameters, "mode"));
                 if (mode.Length == 0) mode = "replace";
@@ -407,13 +441,24 @@ public sealed class ControlServer : IDisposable
 
     public void Stop()
     {
-        _flushTimer?.Dispose();
+        _host.PatchApplied -= _onPatchApplied;
+        lock (_streamGate)
+        {
+            _flushTimer?.Dispose();
+            _flushTimer = null;
+        }
         _cancellation?.Cancel();
+        _cancellation?.Dispose();
+        _cancellation = null;
         _listener?.Stop();
         _listener = null;
         Client[] clients;
         lock (_gate) { clients = _clients.ToArray(); _clients.Clear(); }
-        foreach (var client in clients) client.Tcp.Close();
+        foreach (var client in clients)
+        {
+            try { client.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+            client.Tcp.Close();
+        }
     }
 
     public void Dispose() => Stop();

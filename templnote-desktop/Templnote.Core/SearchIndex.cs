@@ -51,16 +51,19 @@ public sealed partial class SearchIndex
     {
         if (!Directory.Exists(DocumentsRoot)) return;
         // Read documents outside the lock so a long disk scan cannot block searches.
+        Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)> cacheCopy;
+        lock (_gate) cacheCopy = new Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)>(_fileCache, StringComparer.OrdinalIgnoreCase);
+
         var fresh = new List<IndexedBlock>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var nextCache = new Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)>(StringComparer.OrdinalIgnoreCase);
         foreach (var path in Directory.EnumerateFiles(DocumentsRoot, "*.templnote", SearchOption.AllDirectories))
         {
-            seen.Add(path);
             try
             {
                 var ticks = File.GetLastWriteTimeUtc(path).Ticks;
-                if (_fileCache.TryGetValue(path, out var cached) && cached.Ticks == ticks)
+                if (cacheCopy.TryGetValue(path, out var cached) && cached.Ticks == ticks)
                 {
+                    nextCache[path] = cached;
                     fresh.AddRange(cached.Blocks);
                     continue;
                 }
@@ -79,15 +82,15 @@ public sealed partial class SearchIndex
                         Path = path, Title = title, BlockId = id, Text = text, Tokens = Tokenize(text)
                     });
                 }
-                _fileCache[path] = (ticks, docBlocks);
+                nextCache[path] = (ticks, docBlocks);
                 fresh.AddRange(docBlocks);
             }
             catch { /* unreadable documents are skipped by the derived index */ }
         }
-        foreach (var stale in _fileCache.Keys.Where(k => !seen.Contains(k)).ToList())
-            _fileCache.Remove(stale);
         lock (_gate)
         {
+            _fileCache.Clear();
+            foreach (var pair in nextCache) _fileCache[pair.Key] = pair.Value;
             _blocks.Clear();
             _blocks.AddRange(fresh);
         }
@@ -120,14 +123,19 @@ public sealed partial class SearchIndex
     {
         lock (_gate)
         {
-            _blocks.RemoveAll(b => b.Path == path && b.BlockId == blockId);
+            _blocks.RemoveAll(b => string.Equals(b.Path, path, StringComparison.OrdinalIgnoreCase) && b.BlockId == blockId);
             _blocks.Add(new IndexedBlock { Path = path, Title = title, BlockId = blockId, Text = text, Tokens = Tokenize(text) });
+            _fileCache.Remove(path);
         }
     }
 
     public void RemoveDocument(string path)
     {
-        lock (_gate) _blocks.RemoveAll(b => b.Path == path);
+        lock (_gate)
+        {
+            _blocks.RemoveAll(b => string.Equals(b.Path, path, StringComparison.OrdinalIgnoreCase));
+            _fileCache.Remove(path);
+        }
     }
 
     public SearchOutcome Search(string query)
@@ -135,30 +143,48 @@ public sealed partial class SearchIndex
         var outcome = new SearchOutcome();
         var terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (terms.Length == 0) return outcome;
-        List<IndexedBlock> snapshot;
-        lock (_gate) snapshot = _blocks.ToList();
+        IndexedBlock[] snapshot;
+        lock (_gate) snapshot = _blocks.ToArray();
 
         var perDocument = new Dictionary<string, SearchResult>(StringComparer.OrdinalIgnoreCase);
         var docMatchCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var block in snapshot)
         {
             var tokens = block.Tokens;
-            var ranges = new List<(int Start, int Length)>();
             var allMatched = true;
             foreach (var term in terms)
             {
-                var found = tokens.FirstOrDefault(t => t.Text.StartsWith(term, StringComparison.OrdinalIgnoreCase));
-                if (found.Text is null) { allMatched = false; break; }
-                ranges.Add((found.Start, found.Length));
+                var matched = false;
+                for (var i = 0; i < tokens.Count; i++)
+                {
+                    if (tokens[i].Text.StartsWith(term, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) { allMatched = false; break; }
             }
             if (!allMatched) continue;
 
             docMatchCounts.TryGetValue(block.Path, out var docCount);
             docMatchCounts[block.Path] = docCount + 1;
 
-            var rank = ranges.Count + (block.Text.Contains(terms[0], StringComparison.OrdinalIgnoreCase) ? 1.0 : 0.0);
+            var rank = terms.Length + (block.Text.Contains(terms[0], StringComparison.OrdinalIgnoreCase) ? 1.0 : 0.0);
             if (!perDocument.TryGetValue(block.Path, out var existing) || rank > existing.Rank)
             {
+                var ranges = new List<(int Start, int Length)>(terms.Length);
+                foreach (var term in terms)
+                {
+                    for (var i = 0; i < tokens.Count; i++)
+                    {
+                        if (tokens[i].Text.StartsWith(term, StringComparison.OrdinalIgnoreCase))
+                        {
+                            ranges.Add((tokens[i].Start, tokens[i].Length));
+                            break;
+                        }
+                    }
+                }
                 var result = new SearchResult
                 {
                     DocumentPath = block.Path,

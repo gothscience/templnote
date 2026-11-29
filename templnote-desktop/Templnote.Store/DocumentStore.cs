@@ -183,12 +183,17 @@ public sealed class DocumentStore : IDisposable
                         var orphaned = true;
                         if (int.TryParse(owner, out var pid))
                         {
-                            try { orphaned = Process.GetProcessById(pid).HasExited; }
+                            try
+                            {
+                                using var proc = Process.GetProcessById(pid);
+                                orphaned = proc.HasExited;
+                            }
                             catch { orphaned = true; }
                         }
                         if (orphaned) File.Delete(_path);
+                        else { Thread.Sleep(50); continue; }
                     }
-                    _stream = new FileStream(_path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    _stream = new FileStream(_path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
                     _stream.SetLength(0);
                     var bytes = Encoding.UTF8.GetBytes(Environment.ProcessId.ToString());
                     _stream.Write(bytes);
@@ -376,6 +381,8 @@ public sealed class DocumentStore : IDisposable
     {
         try
         {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length > MaxDocumentBytes) return -1;
             var node = Json.Parse(File.ReadAllText(path));
             var fileRevision = Json.Int(Json.Get(node as JsonObject, RevisionKey));
             return Math.Max(fileRevision, ReadJournalState(path).Revision);
@@ -428,8 +435,8 @@ public sealed class DocumentStore : IDisposable
 
     public void Dispose()
     {
+        SqliteConnection.ClearPool(_connection);
         _connection.Close();
         _connection.Dispose();
-        SqliteConnection.ClearAllPools();
     }
 }

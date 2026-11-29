@@ -12,20 +12,21 @@ public sealed class ControlClient
            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                "Templnote", "Templnote", "ai-control.json");
 
-    private static (int Port, string Token) ReadConfig()
+    private static async Task<(int Port, string Token)> ReadConfigAsync()
     {
         var path = ConfigPath();
-        var node = Json.Parse(File.ReadAllText(path)) as JsonObject;
+        var raw = await File.ReadAllTextAsync(path);
+        var node = Json.Parse(raw) as JsonObject;
         var port = Json.Int(Json.Get(node, "port"));
         var token = Json.Str(Json.Get(node, "token"));
-        if (port == 0 || token.Length == 0)
-            throw new InvalidOperationException("Templnote control config is missing port or token");
+        if (port is < 1 or > 65535 || token.Length == 0)
+            throw new InvalidOperationException("Templnote control config is missing a valid port or token");
         return (port, token);
     }
 
     public static async Task<JsonNode?> RequestAsync(string method, JsonObject parameters, bool waitForEvent = false)
     {
-        var (port, token) = ReadConfig();
+        var (port, token) = await ReadConfigAsync();
         using var client = new TcpClient();
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         try
@@ -55,7 +56,8 @@ public sealed class ControlClient
 
             if (!waitForEvent) return Json.Get(ack, "result")?.DeepClone();
 
-            var eventLine = await reader.ReadLineAsync(cts.Token);
+            using var eventCts = new CancellationTokenSource(TimeSpan.FromSeconds(120));
+            var eventLine = await reader.ReadLineAsync(eventCts.Token);
             var eventNode = eventLine is null ? null : Json.Parse(eventLine);
             if (eventNode is JsonObject eventObj)
                 return (Json.Get(eventObj, "patch") ?? eventObj).DeepClone();

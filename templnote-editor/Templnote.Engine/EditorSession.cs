@@ -24,6 +24,7 @@ public sealed class EditorSession
         public string? LastText { get; set; }
         public bool Coalesceable { get; set; }
         public int CrdtOpCount { get; set; }
+        public int CompactionEpoch { get; set; }
         public bool RemoteInterleaved { get; set; }
     }
 
@@ -154,7 +155,7 @@ public sealed class EditorSession
             _activeGroup.AfterSelection = _selection.Clone();
             _activeGroup.RevisionAfter = _revision;
         }
-        else if (coalesce && TryCoalesceTyping(command, forwardCmds, ops, inverseOps, addedCrdtOps, patch.TimestampMs))
+        else if (coalesce && TryCoalesceTyping(command, inverseCmds, ops, inverseOps, addedCrdtOps, patch.TimestampMs))
         {
             // Merged into the top undo entry.
         }
@@ -170,6 +171,7 @@ public sealed class EditorSession
                 RevisionAfter = _revision,
                 TimestampMs = patch.TimestampMs,
                 CrdtOpCount = addedCrdtOps,
+                CompactionEpoch = (_state as CrdtDocumentState)?.CompactionEpoch ?? 0,
                 Coalesceable = coalesce && IsTextEdit(command.Type),
                 CoalesceBlockId = coalesce && IsTextEdit(command.Type) ? command.BlockId : null,
                 LastText = coalesce && IsTextEdit(command.Type) ? _state.Document.FindBlock(command.BlockId)?.Text : null
@@ -195,7 +197,7 @@ public sealed class EditorSession
 
     private bool TryCoalesceTyping(
         Command command,
-        List<Command> forwardCmds,
+        List<Command> inverseCmds,
         List<Op> ops,
         List<Op> inverseOps,
         int addedCrdtOps,
@@ -212,10 +214,16 @@ public sealed class EditorSession
         if (ShouldBreakCoalesceOnBoundary(prevText, newText)) return false;
 
         // Replace forward command with a single SetText to the latest text so
-        // Redo jumps directly to the end of the coalesced burst, while keeping
-        // the original InverseCommands (which restore the pre-burst text).
+        // Redo jumps directly to the end of the coalesced burst, while prepending
+        // inverseCmds so InverseCommands restores the pre-burst text in order.
         top.ForwardCommands.Clear();
-        top.ForwardCommands.AddRange(forwardCmds);
+        top.ForwardCommands.Add(new Command
+        {
+            Type = Command.CommandType.SetText,
+            BlockId = command.BlockId,
+            Text = newText
+        });
+        top.InverseCommands.InsertRange(0, inverseCmds);
         top.ForwardOps.AddRange(ops.Select(o => o.Clone()));
         top.InverseOps.InsertRange(0, inverseOps);
         top.AfterSelection = _selection.Clone();
@@ -534,9 +542,19 @@ public sealed class EditorSession
 
     public Result<Patch> ApplyRemote(Patch patch)
     {
-        var probe = new Command { Type = Command.CommandType.SetChecked, Actor = patch.Actor.Clone() };
-        if (_gate is not null && !_gate.Allows(probe, out var reason))
-            return Result<Patch>.Failure(reason);
+        if (_gate is not null)
+        {
+            var probe = new Command { Type = Command.CommandType.SetChecked, Actor = patch.Actor.Clone() };
+            if (!_gate.Allows(probe, out var reason))
+                return Result<Patch>.Failure(reason);
+            foreach (var op in patch.Ops)
+            {
+                if (op.Actor.Id.Length == 0) continue;
+                var opProbe = new Command { Type = Command.CommandType.SetChecked, Actor = op.Actor.Clone() };
+                if (!_gate.Allows(opProbe, out var opReason))
+                    return Result<Patch>.Failure(opReason);
+            }
+        }
 
         foreach (var op in patch.Ops)
         {
@@ -585,6 +603,8 @@ public sealed class EditorSession
 
     public bool Undo()
     {
+        if (_gate is not null && !_gate.Allows(new Command { Type = Command.CommandType.SetChecked, Actor = _actor.Clone() }, out _))
+            return false;
         if (_undo.Count == 0) return false;
         var entry = _undo.Last!.Value;
         entry.Coalesceable = false;
@@ -595,32 +615,27 @@ public sealed class EditorSession
             if (!_state.LoadFromHistory(entry.BeforeSnapshot, out _)) return false;
             emittedOps = entry.InverseOps;
         }
-        else if (_state is CrdtDocumentState crdt && !entry.RemoteInterleaved && entry.CrdtOpCount > 0 && crdt.TryRollbackTail(entry.CrdtOpCount))
+        else if (_state is CrdtDocumentState crdt && !entry.RemoteInterleaved &&
+                 entry.CrdtOpCount > 0 && entry.CompactionEpoch == crdt.CompactionEpoch &&
+                 crdt.TryRollbackTail(entry.CrdtOpCount))
         {
             emittedOps = entry.InverseOps;
         }
         else
         {
+            var rollbackSnapshot = _state.Serialize();
             emittedOps = new List<Op>();
-            var appliedCount = 0;
             foreach (var rawCmd in entry.InverseCommands)
             {
                 var cmd = rawCmd.Clone();
                 Stamp(cmd, _actor, Lamport);
                 if (_state.Apply(cmd, out var ops).Length > 0)
                 {
-                    // Rollback partial group if an inverse command failed.
-                    for (var i = appliedCount - 1; i >= 0; i--)
-                    {
-                        var revert = entry.ForwardCommands[i].Clone();
-                        Stamp(revert, _actor, Lamport);
-                        _state.Apply(revert, out _);
-                    }
+                    _state.LoadFromHistory(rollbackSnapshot, out _);
                     return false;
                 }
                 _state.Lamport = Math.Max(_state.Lamport, cmd.Lamport);
                 emittedOps.AddRange(ops);
-                appliedCount++;
             }
         }
 
@@ -637,6 +652,8 @@ public sealed class EditorSession
 
     public bool Redo()
     {
+        if (_gate is not null && !_gate.Allows(new Command { Type = Command.CommandType.SetChecked, Actor = _actor.Clone() }, out _))
+            return false;
         if (_redo.Count == 0) return false;
         var entry = _redo.Last!.Value;
 
@@ -660,6 +677,7 @@ public sealed class EditorSession
             }
             var postOpCount = (_state as CrdtDocumentState)?.OpSetPeek().Count ?? 0;
             entry.CrdtOpCount = Math.Max(0, postOpCount - prevOpCount);
+            entry.CompactionEpoch = (_state as CrdtDocumentState)?.CompactionEpoch ?? 0;
             entry.RemoteInterleaved = false;
         }
 
@@ -718,6 +736,8 @@ public sealed class EditorSession
 
     public bool LoadJson(JsonObject json, out string error)
     {
+        if (_gate is not null && !_gate.Allows(new Command { Type = Command.CommandType.ApplyJson, Actor = _actor.Clone() }, out error))
+            return false;
         if (!_state.Load(json, out error)) return false;
         _revision = 0;
         _selection = new Selection();

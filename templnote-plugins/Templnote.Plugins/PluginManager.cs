@@ -15,7 +15,6 @@ public sealed class PluginManager
     private readonly HashSet<string> _approved = new(StringComparer.Ordinal);
     private readonly HashSet<string> _newBundled = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, object?>> _settings = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, JsonObject> _themeOverrides = new(StringComparer.Ordinal);
 
     private int _stateRevision;
     private int _settingsRevision;
@@ -65,7 +64,6 @@ public sealed class PluginManager
         _paths.BundledSourceDirectory = paths.BundledSourceDirectory;
         _approved.Clear();
         _settings.Clear();
-        _themeOverrides.Clear();
         _newBundled.Clear();
         InstallBundledPlugins();
         DiscoverPlugins();
@@ -106,7 +104,7 @@ public sealed class PluginManager
             foreach (var manifest in _manifests.Values.Where(m => m.Bundled)) enabled.Add(manifest.Id);
         }
         foreach (var id in _newBundled)
-            if (!_manifests.ContainsKey(id)) enabled.Add(id);
+            if (_manifests.ContainsKey(id)) enabled.Add(id);
         foreach (var id in _manifests.Keys) known.Add(id);
         foreach (var id in _newBundled) known.Add(id);
         _enabled.Clear();
@@ -415,6 +413,7 @@ public sealed class PluginManager
     public void RescanPlugins()
     {
         DiscoverPlugins();
+        _enabled.RemoveWhere(id => !_manifests.ContainsKey(id));
         RebuildActiveState();
         BumpState();
     }
@@ -425,7 +424,19 @@ public sealed class PluginManager
             return new Dictionary<string, object?>(StringComparer.Ordinal);
         if (!_settings.TryGetValue(id, out var values))
         {
-            values = SanitizePaletteOverrides(manifest.SettingsDefaults);
+            values = new Dictionary<string, object?>(manifest.SettingsDefaults, StringComparer.Ordinal);
+            var file = SettingsFile(id);
+            if (File.Exists(file))
+            {
+                try
+                {
+                    if (Json.Parse(File.ReadAllText(file)) is JsonObject saved)
+                        foreach (var pair in saved)
+                            values[pair.Key] = Json.ToVariant(pair.Value);
+                }
+                catch { /* corrupt settings file falls back to defaults */ }
+            }
+            values = SanitizePaletteOverrides(values);
             _settings[id] = values;
         }
         var merged = new Dictionary<string, object?>(manifest.SettingsDefaults, StringComparer.Ordinal);
@@ -734,6 +745,11 @@ public sealed class PluginManager
             SetError("Unsupported plugin file type.");
             return false;
         }
+        if (string.Equals(Path.GetFileName(relativePath), "manifest.json", StringComparison.OrdinalIgnoreCase))
+        {
+            SetError("Cannot overwrite plugin manifest.json.");
+            return false;
+        }
         var dir = _pluginDirs.TryGetValue(id, out var dirs) && dirs.Count > 0 ? dirs[0] : string.Empty;
         if (dir.Length == 0) { SetError("Unknown plugin."); return false; }
         var target = Path.GetFullPath(Path.Combine(dir, relativePath));
@@ -743,9 +759,37 @@ public sealed class PluginManager
             SetError("Plugin file path escapes the plugin directory.");
             return false;
         }
+        if (HasReparsePointInPath(canonicalBase, target))
+        {
+            SetError("Plugin file path traverses a symlink or junction.");
+            return false;
+        }
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         File.WriteAllText(target, contents);
         RescanPlugins();
         return true;
+    }
+
+    private static bool HasReparsePointInPath(string baseDir, string target)
+    {
+        var current = Path.GetDirectoryName(target);
+        while (!string.IsNullOrEmpty(current) && current.Length >= baseDir.Length)
+        {
+            if (Directory.Exists(current))
+            {
+                var info = new DirectoryInfo(current);
+                if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) || info.LinkTarget is not null)
+                    return true;
+            }
+            if (string.Equals(current, baseDir, StringComparison.OrdinalIgnoreCase)) break;
+            current = Path.GetDirectoryName(current);
+        }
+        if (File.Exists(target))
+        {
+            var fileInfo = new FileInfo(target);
+            if (fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) || fileInfo.LinkTarget is not null)
+                return true;
+        }
+        return false;
     }
 }

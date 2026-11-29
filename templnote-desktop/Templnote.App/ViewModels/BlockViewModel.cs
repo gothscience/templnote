@@ -1,17 +1,7 @@
 using System.Collections.ObjectModel;
-using System.ComponentModel;
-using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
-using Microsoft.UI;
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Media;
-using Windows.UI.Text;
 using Templnote.Core;
 using Templnote.Engine;
-using Templnote.Sync;
-using HtmlToMarkdownConverter = Templnote.Core.HtmlToMarkdown;
-using Templnote.Plugins;
 
 namespace Templnote.App.ViewModels;
 
@@ -86,7 +76,7 @@ public sealed class BlockViewModel : BaseViewModel
         OnPropertyChanged(nameof(DisplayMarker));
         OnPropertyChanged(nameof(FontSize));
         OnPropertyChanged(nameof(FirstLineHeight));
-        OnPropertyChanged(nameof(FontWeight));
+        OnPropertyChanged(nameof(IsBold));
         OnPropertyChanged(nameof(FontFamily));
         OnPropertyChanged(nameof(IsEditable));
         OnPropertyChanged(nameof(BlockLabel));
@@ -200,12 +190,7 @@ public sealed class BlockViewModel : BaseViewModel
         }
     }
 
-    public TextAlignment TextAlignment => Align switch
-    {
-        "center" => TextAlignment.Center,
-        "right" => TextAlignment.Right,
-        _ => TextAlignment.Left
-    };
+    public string TextAlignment => Align;
 
     public bool IsAlignLeft => Align == "left";
     public bool IsAlignCenter => Align == "center";
@@ -217,10 +202,8 @@ public sealed class BlockViewModel : BaseViewModel
 
     /// <summary>Left offset for a block's markers and text. The grip and focus
     /// rule live outside this margin, so they stay in one vertical line.</summary>
-    public Thickness BlockIndent { get; private set; } = new(0, 0, 0, 0);
-
-    /// <summary>Vertical rhythm between blocks, independent of indentation.</summary>
-    public Thickness BlockSpacing { get; private set; } = new(0, 8, 0, 3);
+    public double BlockIndent { get; private set; }
+    public double BlockSpacing { get; private set; } = 8;
 
     /// <summary>Measured from the rendered text at runtime, so gutter items are
     /// centred on the real first-line box instead of an approximation.</summary>
@@ -239,19 +222,15 @@ public sealed class BlockViewModel : BaseViewModel
 
     public void SetIndent(int level, double gap)
     {
-        var left = (level + (IsListLike ? 1 : 0)) * 24;
-        var indent = new Thickness(left, 0, 0, 0);
-        if (BlockIndent != indent)
+        var left = (level + (IsListLike ? 1 : 0)) * 24.0;
+        if (Math.Abs(BlockIndent - left) > 0.01)
         {
-            BlockIndent = indent;
+            BlockIndent = left;
             OnPropertyChanged(nameof(BlockIndent));
         }
-        // Symmetric spacing: the border stays centred on the text it wraps.
-        var half = gap / 2;
-        var spacing = new Thickness(0, half, 0, half);
-        if (BlockSpacing != spacing)
+        if (Math.Abs(BlockSpacing - gap) > 0.01)
         {
-            BlockSpacing = spacing;
+            BlockSpacing = gap;
             OnPropertyChanged(nameof(BlockSpacing));
         }
     }
@@ -267,26 +246,12 @@ public sealed class BlockViewModel : BaseViewModel
     public double FontSize => Type == "heading"
         ? Math.Max(16, 26 - (HeadingLevel - 1) * 2)
         : Type == "code" ? 14 : 15;
-    public FontWeight FontWeight => Type == "heading"
-        ? Microsoft.UI.Text.FontWeights.SemiBold
-        : Microsoft.UI.Text.FontWeights.Normal;
-    private static readonly Dictionary<string, FontFamily> FontFamilyCache = new(StringComparer.Ordinal);
-
-    private static FontFamily CachedFont(string name)
-    {
-        if (!FontFamilyCache.TryGetValue(name, out var font))
-        {
-            font = new FontFamily(name);
-            FontFamilyCache[name] = font;
-        }
-        return font;
-    }
-
-    public FontFamily FontFamily => Type is "code" or "diagram" or "chart"
-        ? CachedFont(Preferences.Instance.ResolveCodeFont())
+    public bool IsBold => Type == "heading";
+    public string FontFamily => Type is "code" or "diagram" or "chart"
+        ? Preferences.Instance.ResolveCodeFont()
         : IsMath
-            ? CachedFont(Preferences.Instance.ResolveFontFamily("Serif"))
-            : CachedFont(Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily));
+            ? Preferences.Instance.ResolveFontFamily("Serif")
+            : Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily);
 
     public void NotifyFontChanged() => OnPropertyChanged(nameof(FontFamily));
 
@@ -308,13 +273,10 @@ public sealed class BlockViewModel : BaseViewModel
 
     private double _blockHeight;
 
-    private static readonly SolidColorBrush UnfocusedDebugBrush = new(Colors.Red);
-    private static readonly SolidColorBrush FocusedDebugBrush = new(Colors.DodgerBlue);
-
     public bool DebugBorderVisible => Preferences.Instance.ShowBlockDebugBorders;
 
     /// <summary>Red for an idle block, blue for the focused one — debug only.</summary>
-    public Brush DebugBorderBrush => IsFocused ? FocusedDebugBrush : UnfocusedDebugBrush;
+    public uint DebugBorderBrush => IsFocused ? 0x1E90FFu : 0xFF0000u;
 
     public string HeightLabel => $"{_blockHeight:0} px";
 

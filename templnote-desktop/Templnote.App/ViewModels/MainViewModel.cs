@@ -1,8 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Text.Json.Nodes;
-using Microsoft.UI.Dispatching;
-using Microsoft.UI.Xaml.Media;
 using Templnote.Core;
 using Templnote.Engine;
 using Templnote.Plugins;
@@ -18,7 +16,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     private readonly SearchIndex _search;
     private readonly ControlServer _control;
     private readonly SyncManager _sync;
-    private readonly DispatcherQueue? _dispatcher;
+    private readonly Action<Action>? _uiDispatch;
     private readonly Dictionary<string, DocumentSessionViewModel> _openDocuments = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Dictionary<string, string>> _indexedTextByPath = new(StringComparer.OrdinalIgnoreCase);
 
@@ -26,9 +24,9 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     private string _lastTheme = string.Empty;
     private string _status = string.Empty;
 
-    public MainViewModel()
+    public MainViewModel(Action<Action>? uiDispatch = null)
     {
-        _dispatcher = DispatcherQueue.GetForCurrentThread();
+        _uiDispatch = uiDispatch;
         _controlHost = new EditorHost();
         _controlHost.Session.LightweightHistory = true;
         _controlHost.AutoCommit = false;
@@ -51,18 +49,24 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         RefreshDocuments();
         RefreshPlugins();
         _lastTheme = Preferences.Instance.Theme;
-        ThemeService.Apply(_lastTheme, _plugins.ActiveThemes);
 
-        Task.Run(() =>
+        _ = Task.Run(() =>
         {
-            if (!_control.Start(0, out var controlError))
-                Diagnostics.Error("Control server did not start: " + controlError);
-            _sync.SetAuthToken(_control.Token);
-            _sync.Gate = _controlHost.SyncRoot;
-            _sync.RemoteOpsMerged += OnRemoteOpsMerged;
-            _controlHost.Sync = _sync;
-            if (!_sync.Running && !_sync.StartServer())
-                Diagnostics.Error("Sync server did not start.");
+            try
+            {
+                if (!_control.Start(0, out var controlError))
+                    Diagnostics.Error("Control server did not start: " + controlError);
+                _sync.SetAuthToken(_control.Token);
+                _sync.Gate = _controlHost.SyncRoot;
+                _sync.RemoteOpsMerged += OnRemoteOpsMerged;
+                _controlHost.Sync = _sync;
+                if (!_sync.Running && !_sync.StartServer())
+                    Diagnostics.Error("Sync server did not start.");
+            }
+            catch (Exception ex)
+            {
+                Diagnostics.Error("Server startup failed: " + ex.Message);
+            }
         });
 
         if (Preferences.Instance.RestoreLastSession &&
@@ -139,7 +143,11 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         if (doc.HasUnsavedChanges)
             doc.SaveSync();
         if (doc.DocumentPath is { } path)
-            _openDocuments.Remove(Path.GetFullPath(path));
+        {
+            var full = Path.GetFullPath(path);
+            _openDocuments.Remove(full);
+            lock (_indexedTextByPath) _indexedTextByPath.Remove(path);
+        }
         doc.Dispose();
     }
 
@@ -153,18 +161,15 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     {
         OnPropertyChanged(nameof(EditorWidth));
         if (_lastTheme != Preferences.Instance.Theme)
-        {
             _lastTheme = Preferences.Instance.Theme;
-            ThemeService.Apply(_lastTheme, _plugins.ActiveThemes);
-        }
         foreach (var doc in _openDocuments.Values)
             doc.NotifyPreferencesChanged();
     }
 
-    private ImageSource? _explorerFolderIcon;
-    private ImageSource? _explorerFileIcon;
+    private object? _explorerFolderIcon;
+    private object? _explorerFileIcon;
 
-    public void SetExplorerIcons(ImageSource? folderIcon, ImageSource? fileIcon)
+    public void SetExplorerIcons(object? folderIcon, object? fileIcon)
     {
         _explorerFolderIcon = folderIcon;
         _explorerFileIcon = fileIcon;
@@ -247,7 +252,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
 
     private DocumentSessionViewModel CreateAndRegisterSession()
     {
-        var session = new DocumentSessionViewModel(_dispatcher);
+        var session = new DocumentSessionViewModel(_uiDispatch);
         session.StatusReported += status => Status = status;
         session.DocumentSaved += (_, auto) => { if (!auto) RefreshDocuments(); };
         session.BlocksSynced += IndexDocument;
@@ -404,6 +409,26 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         }
     }
 
+    public bool DuplicateExplorerFile(ExplorerItem item)
+    {
+        if (item.IsFolder || !File.Exists(item.Path)) return false;
+        try
+        {
+            var parent = Path.GetDirectoryName(item.Path) ?? AppPaths.DocumentsDirectory();
+            var target = AppPaths.UniqueDocumentPath(parent, item.Name + " Copy");
+            File.Copy(item.Path, target);
+            RefreshDocuments();
+            SyncSearchIndex();
+            Status = "Copied " + Path.GetFileNameWithoutExtension(target);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Status = "Copy failed: " + ex.Message;
+            return false;
+        }
+    }
+
     public bool DeleteExplorerItem(ExplorerItem item)
     {
         try
@@ -411,14 +436,14 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             if (item.IsFolder)
             {
                 if (Directory.Exists(item.Path))
-                    Directory.Delete(item.Path, recursive: true);
-                Status = "Deleted folder " + item.Name;
+                    Gpu.Win32.MoveToRecycleBin(item.Path);
+                Status = "Moved folder to Recycle Bin: " + item.Name;
             }
             else
             {
                 if (File.Exists(item.Path))
-                    File.Delete(item.Path);
-                Status = "Deleted " + item.Name;
+                    Gpu.Win32.MoveToRecycleBin(item.Path);
+                Status = "Moved to Recycle Bin: " + item.Name;
             }
 
             RefreshDocuments();
@@ -448,27 +473,31 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         if (path is null) return;
         var current = session.Blocks.ToDictionary(b => b.Id, b => b.Text, StringComparer.Ordinal);
         var title = session.CurrentTitle;
-        Task.Run(() =>
+        _ = Task.Run(() =>
         {
-            lock (_indexedTextByPath)
+            try
             {
-                if (!_indexedTextByPath.TryGetValue(path, out var indexed))
+                lock (_indexedTextByPath)
                 {
-                    indexed = new Dictionary<string, string>(StringComparer.Ordinal);
-                    _indexedTextByPath[path] = indexed;
-                }
-                if (indexed.Keys.Except(current.Keys).Any())
-                {
-                    _search.RemoveDocument(path);
-                    indexed.Clear();
-                }
-                foreach (var (id, text) in current)
-                {
-                    if (indexed.TryGetValue(id, out var previous) && previous == text) continue;
-                    _search.UpsertBlock(path, title, id, text);
-                    indexed[id] = text;
+                    if (!_indexedTextByPath.TryGetValue(path, out var indexed))
+                    {
+                        indexed = new Dictionary<string, string>(StringComparer.Ordinal);
+                        _indexedTextByPath[path] = indexed;
+                    }
+                    if (indexed.Keys.Except(current.Keys).Any())
+                    {
+                        _search.RemoveDocument(path);
+                        indexed.Clear();
+                    }
+                    foreach (var (id, text) in current)
+                    {
+                        if (indexed.TryGetValue(id, out var previous) && previous == text) continue;
+                        _search.UpsertBlock(path, title, id, text);
+                        indexed[id] = text;
+                    }
                 }
             }
+            catch (Exception ex) { Diagnostics.Error("IndexDocument failed: " + ex.Message); }
         });
     }
 
@@ -477,16 +506,23 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         var path = session.DocumentPath;
         if (path is null) return;
         var title = session.CurrentTitle;
-        lock (_indexedTextByPath)
+        _ = Task.Run(() =>
         {
-            if (!_indexedTextByPath.TryGetValue(path, out var indexed))
+            try
             {
-                indexed = new Dictionary<string, string>(StringComparer.Ordinal);
-                _indexedTextByPath[path] = indexed;
+                lock (_indexedTextByPath)
+                {
+                    if (!_indexedTextByPath.TryGetValue(path, out var indexed))
+                    {
+                        indexed = new Dictionary<string, string>(StringComparer.Ordinal);
+                        _indexedTextByPath[path] = indexed;
+                    }
+                    _search.UpsertBlock(path, title, blockId, text);
+                    indexed[blockId] = text;
+                }
             }
-            _search.UpsertBlock(path, title, blockId, text);
-            indexed[blockId] = text;
-        }
+            catch (Exception ex) { Diagnostics.Error("IndexSingleBlock failed: " + ex.Message); }
+        });
     }
 
     public string HtmlToMarkdown(string html) => HtmlToMarkdownConverter.Convert(html);
@@ -522,20 +558,13 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             IndexDocument(doc);
     }
 
-    public void SetPluginEnabled(string id, bool enabled)
-    {
-        var info = Plugins.FirstOrDefault(p => p.Id == id);
-        if (info is null || info.Enabled == enabled) return;
-        if (enabled) _plugins.EnablePlugin(id);
-        else _plugins.DisablePlugin(id);
-        info.RefreshEnabled(_plugins.IsEnabled(id));
-    }
-
     public void Dispose()
     {
         Preferences.Instance.Changed -= OnPreferencesChanged;
         Workspace.ActiveContextChanged -= OnWorkspaceActiveContextChanged;
         Workspace.TabDocumentClosed -= OnTabDocumentClosed;
+        if (_activeDocument is not null)
+            _activeDocument.PropertyChanged -= OnActiveDocumentPropertyChanged;
         _sync.RemoteOpsMerged -= OnRemoteOpsMerged;
         foreach (var doc in _openDocuments.Values) doc.Dispose();
         _openDocuments.Clear();

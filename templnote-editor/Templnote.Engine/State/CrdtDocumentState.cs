@@ -32,6 +32,7 @@ public sealed class CrdtDocumentState : IDocumentState
     /// <summary>Changes whenever the op set is rebuilt, so peers can reset
     /// incremental delivery cursors instead of trusting an index forever.</summary>
     public int Generation { get; private set; }
+    public int CompactionEpoch { get; private set; }
 
     private const int MaxOpsBeforeCompact = 512;
 
@@ -206,6 +207,7 @@ public sealed class CrdtDocumentState : IDocumentState
         _keysInitialized = false;
         Rebuild();
         ++Generation;
+        ++CompactionEpoch;
         return true;
     }
 
@@ -231,6 +233,7 @@ public sealed class CrdtDocumentState : IDocumentState
         Lamport = Math.Max(Lamport, op.Lamport);
         if (outOfOrder) Rebuild();
         else ApplyOpIncrementally(op);
+        CompactIfNeeded();
         ++Generation;
         return string.Empty;
     }
@@ -248,7 +251,12 @@ public sealed class CrdtDocumentState : IDocumentState
             Lamport = Math.Max(Lamport, op.Lamport);
             ++added;
         }
-        if (added > 0) { Rebuild(); ++Generation; }
+        if (added > 0)
+        {
+            Rebuild();
+            CompactIfNeeded();
+            ++Generation;
+        }
         return added;
     }
 
@@ -357,16 +365,20 @@ public sealed class CrdtDocumentState : IDocumentState
                 return false; // caller removes the block
             case OpType.MoveBlock:
             {
-                if (target.IndexOf(op.BlockId) < 0) return false;
+                var source = target.IndexOf(op.BlockId);
+                if (source < 0) return false;
                 int destination;
                 if (op.AfterId.Length > 0)
                 {
                     var anchor = target.IndexOf(op.AfterId);
-                    destination = anchor >= 0 ? anchor + 1 : -1;
+                    if (anchor < 0) return false;
+                    // Document.MoveBlock removes source before inserting at destination,
+                    // shifting anchor left by 1 when source < anchor.
+                    destination = source < anchor ? anchor : anchor + 1;
                 }
                 else destination = 0;
-                if (destination >= 0 && destination <= target.Count)
-                    target.MoveBlock(op.BlockId, Math.Min(destination, target.Count - 1));
+                if (destination >= 0 && destination < target.Count)
+                    target.MoveBlock(op.BlockId, destination);
                 return false; // movement is applied directly, no field write needed
             }
             default:
@@ -449,10 +461,10 @@ public sealed class CrdtDocumentState : IDocumentState
                 if (_versions.ContainsKey(op.BlockId)) continue;
                 var block = rebuilt.BlockAt(index)!;
                 var version = NewVersioned();
-                version.Text = FieldValue(block.Text, 0, string.Empty);
-                version.Type = FieldValue((int)block.Type, 0, string.Empty);
-                version.HeadingLevel = FieldValue(block.HeadingLevel, 0, string.Empty);
-                version.ParentId = FieldValue(block.ParentId, 0, string.Empty);
+                version.Text = FieldValue(block.Text, op.Lamport, op.Actor.Id);
+                version.Type = FieldValue((int)block.Type, op.Lamport, op.Actor.Id);
+                version.HeadingLevel = FieldValue(block.HeadingLevel, op.Lamport, op.Actor.Id);
+                version.ParentId = FieldValue(block.ParentId, op.Lamport, op.Actor.Id);
                 if (op.Payload is JsonObject payload && Json.Get(payload, "metadata") is JsonObject metadata)
                     foreach (var pair in metadata)
                         version.Fields[pair.Key] = FieldValue(Json.ToVariant(pair.Value), op.Lamport, op.Actor.Id);
@@ -511,6 +523,7 @@ public sealed class CrdtDocumentState : IDocumentState
             previousId = block.Id;
         }
         ++Generation;
+        ++CompactionEpoch;
         return true;
     }
 

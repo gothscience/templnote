@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
-using Microsoft.UI.Dispatching;
 using Templnote.Core;
 using Templnote.Engine;
 using HtmlToMarkdownConverter = Templnote.Core.HtmlToMarkdown;
@@ -17,8 +16,8 @@ namespace Templnote.App.ViewModels;
 public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 {
     private readonly EditorHost _host;
-    private readonly DispatcherQueue? _dispatcher;
-    private readonly DispatcherQueueTimer? _autosaveTimer;
+    private readonly Action<Action>? _uiDispatch;
+    private readonly System.Timers.Timer _autosaveTimer;
     private readonly Channel<Func<Task>> _workerChannel;
     private readonly CancellationTokenSource _workerCts = new();
     private readonly Task _workerTask;
@@ -29,19 +28,15 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     private bool _isDirty;
     private bool _disposed;
 
-    public DocumentSessionViewModel(DispatcherQueue? dispatcher = null)
+    public DocumentSessionViewModel(Action<Action>? uiDispatch = null)
     {
-        _dispatcher = dispatcher ?? DispatcherQueue.GetForCurrentThread();
+        _uiDispatch = uiDispatch;
         _host = new EditorHost();
         _host.Session.LightweightHistory = true;
         _host.AutoCommit = false;
 
-        _autosaveTimer = _dispatcher?.CreateTimer();
-        if (_autosaveTimer is not null)
-        {
-            _autosaveTimer.Interval = TimeSpan.FromMilliseconds(900);
-            _autosaveTimer.Tick += (_, _) => Save(auto: true);
-        }
+        _autosaveTimer = new System.Timers.Timer(900) { AutoReset = false };
+        _autosaveTimer.Elapsed += OnAutosaveElapsed;
 
         _workerChannel = Channel.CreateUnbounded<Func<Task>>(new UnboundedChannelOptions
         {
@@ -142,8 +137,8 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     private void RunOnUI(Action action)
     {
         if (_disposed) return;
-        if (_dispatcher is null || _dispatcher.HasThreadAccess) { action(); return; }
-        _dispatcher.TryEnqueue(() => { if (!_disposed) action(); });
+        if (_uiDispatch is null) { action(); return; }
+        _uiDispatch(() => { if (!_disposed) action(); });
     }
 
     private void OnHostPatch(Patch patch)
@@ -465,7 +460,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             block.Text = text;
             BlockTextEdited?.Invoke(block.Id, text);
             IsDirty = true;
-            Status = "Edited";
+            if (Status != "Edited") Status = "Edited";
         }
         else Status = "Edit rejected.";
     }
@@ -1212,13 +1207,22 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         return ok;
     }
 
+    private void OnAutosaveElapsed(object? sender, System.Timers.ElapsedEventArgs e)
+        => RunOnUI(() => Save(auto: true));
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
-        _autosaveTimer?.Stop();
+        if (_autosaveTimer is not null)
+        {
+            _autosaveTimer.Stop();
+            _autosaveTimer.Elapsed -= OnAutosaveElapsed;
+            _autosaveTimer.Dispose();
+        }
         _workerChannel.Writer.TryComplete();
         _workerCts.Cancel();
+        try { _workerTask.Wait(TimeSpan.FromSeconds(2)); } catch { }
         _host.PatchApplied -= OnHostPatch;
         _host.Session.RemoteApplied -= OnSessionRemotePatch;
         _host.Dispose();

@@ -68,6 +68,9 @@ public static class Validator
                     CheckComponent(errors, "decoration/" + dec.Slot, dec.ComponentPath);
                 if (manifest.SettingsComponent.Length > 0)
                     CheckComponent(errors, "settings", manifest.SettingsComponentPath);
+                var icon = Json.Str(Json.Get(raw, "icon"));
+                if (icon.Length > 0 && PluginManifestParser.IsUnsafeComponentDeclaration(icon))
+                    errors.Add("unsafe icon path: " + icon);
             }
 
             if (Json.Get(raw, "permissions") is JsonArray declaredPermissions)
@@ -81,7 +84,11 @@ public static class Validator
             foreach (var key in new[] { "hosts", "platforms" })
             {
                 if (!raw.ContainsKey(key)) continue;
-                if (Json.Get(raw, key) is not JsonArray values) continue;
+                if (Json.Get(raw, key) is not JsonArray values)
+                {
+                    errors.Add(key + ": must be an array");
+                    continue;
+                }
                 if (values.Count == 0) warnings.Add(key + ": declared but empty");
                 foreach (var value in values)
                 {

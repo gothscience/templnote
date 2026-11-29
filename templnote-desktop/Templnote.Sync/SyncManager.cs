@@ -146,19 +146,23 @@ public sealed class SyncManager : IDisposable
         }
     }
 
-    private static string ChallengeMac(string mine, string theirs)
+    private static string ChallengeMac(string first, string second)
     {
-        var first = mine;
-        var second = theirs;
-        if (string.CompareOrdinal(second, first) < 0) (first, second) = (second, first);
         var material = "templnote-sync-v2|" + first + "|" + second;
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(material))).ToLowerInvariant();
     }
 
-    private string Proof(Peer peer)
+    private string LocalProof(Peer peer)
     {
         if (_authToken.Length == 0) return string.Empty;
         var challenge = Encoding.ASCII.GetBytes(ChallengeMac(peer.Nonce, peer.PeerNonce));
+        return Convert.ToHexString(HMACSHA256.HashData(_authToken, challenge)).ToLowerInvariant();
+    }
+
+    private string ExpectedPeerProof(Peer peer)
+    {
+        if (_authToken.Length == 0) return string.Empty;
+        var challenge = Encoding.ASCII.GetBytes(ChallengeMac(peer.PeerNonce, peer.Nonce));
         return Convert.ToHexString(HMACSHA256.HashData(_authToken, challenge)).ToLowerInvariant();
     }
 
@@ -179,14 +183,15 @@ public sealed class SyncManager : IDisposable
         PeersChanged?.Invoke();
     }
 
-    private void SendFrame(Peer peer, string payload)
+    private bool SendFrame(Peer peer, string payload)
     {
-        peer.SendLock.Wait();
+        try { peer.SendLock.Wait(); }
+        catch (ObjectDisposedException) { return false; }
         try
         {
-            if (!peer.Client.Connected) return;
+            if (!peer.Client.Connected) return false;
             var bytes = Encoding.UTF8.GetBytes(payload);
-            if (bytes.Length > MaxFrameSize) return;
+            if (bytes.Length > MaxFrameSize) return false;
             var header = new byte[HeaderSize];
             for (var i = 0; i < HeaderSize; ++i)
                 header[i] = (byte)((bytes.Length >> (8 * (HeaderSize - 1 - i))) & 0xff);
@@ -194,9 +199,10 @@ public sealed class SyncManager : IDisposable
             stream.Write(header, 0, header.Length);
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush();
+            return true;
         }
-        catch (Exception ex) { SyncError?.Invoke(ex.Message); }
-        finally { peer.SendLock.Release(); }
+        catch (Exception ex) { SyncError?.Invoke(ex.Message); return false; }
+        finally { try { peer.SendLock.Release(); } catch (ObjectDisposedException) { } }
     }
 
     private void SendOps(Peer peer)
@@ -226,6 +232,7 @@ public sealed class SyncManager : IDisposable
 
         var batch = new List<JsonObject>();
         var estimated = 64;
+        var allSent = true;
         void Flush()
         {
             if (batch.Count == 0) return;
@@ -234,9 +241,14 @@ public sealed class SyncManager : IDisposable
             var message = new JsonObject { ["type"] = "ops", ["ops"] = array };
             var payload = Json.Serialize(message);
             if (Encoding.UTF8.GetByteCount(payload) <= MaxFrameSize)
-                SendFrame(peer, payload);
+            {
+                if (!SendFrame(peer, payload)) allSent = false;
+            }
             else if (batch.Count == 1)
+            {
                 SyncError?.Invoke("Sync op too large to transmit.");
+                allSent = false;
+            }
             else
             {
                 array.Clear(); // detach items before splitting
@@ -259,7 +271,7 @@ public sealed class SyncManager : IDisposable
             estimated += size;
         }
         Flush();
-        lock (Gate) peer.SentOps = total;
+        if (allSent) lock (Gate) peer.SentOps = total;
     }
 
     private async Task ReceiveLoop(Peer peer)
@@ -299,6 +311,9 @@ public sealed class SyncManager : IDisposable
         finally
         {
             lock (_gate) _peers.Remove(peer);
+            peer.Cancellation.Cancel();
+            peer.Cancellation.Dispose();
+            peer.SendLock.Dispose();
             peer.Client.Close();
             PeersChanged?.Invoke();
         }
@@ -311,6 +326,11 @@ public sealed class SyncManager : IDisposable
         {
             var peerNonce = Json.Str(Json.Get(message, "nonce"));
             if (peerNonce.Length != 32) { Reject(peer, "Invalid sync handshake nonce"); return false; }
+            if (string.Equals(peerNonce, peer.Nonce, StringComparison.Ordinal))
+            {
+                Reject(peer, "Sync handshake nonce collision");
+                return false;
+            }
             if (peer.PeerNonce.Length > 0 && peer.PeerNonce != peerNonce)
             {
                 Reject(peer, "Sync handshake nonce changed");
@@ -326,12 +346,12 @@ public sealed class SyncManager : IDisposable
                     ["type"] = "auth",
                     ["v"] = 2,
                     ["nonce"] = peer.Nonce,
-                    ["mac"] = Proof(peer)
+                    ["mac"] = LocalProof(peer)
                 };
                 SendFrame(peer, Json.Serialize(reply));
                 return true;
             }
-            if (!ConstantTimeEquals(mac, Proof(peer)))
+            if (!ConstantTimeEquals(mac, ExpectedPeerProof(peer)))
             {
                 Reject(peer, "Sync peer failed authentication");
                 return false;
@@ -384,11 +404,17 @@ public sealed class SyncManager : IDisposable
     {
         _stopped = true;
         _listenerCancellation?.Cancel();
+        _listenerCancellation?.Dispose();
+        _listenerCancellation = null;
         _listener?.Stop();
         _listener = null;
         Peer[] peers;
         lock (_gate) { peers = _peers.ToArray(); _peers.Clear(); }
-        foreach (var peer in peers) { peer.Cancellation.Cancel(); peer.Client.Close(); }
+        foreach (var peer in peers)
+        {
+            try { peer.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
+            peer.Client.Close();
+        }
         RunningChanged?.Invoke();
         PeersChanged?.Invoke();
     }

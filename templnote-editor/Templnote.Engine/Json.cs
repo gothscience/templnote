@@ -42,8 +42,8 @@ public static class Json
         if (node is JsonValue v)
         {
             if (v.TryGetValue<int>(out var i)) return i;
-            if (v.TryGetValue<long>(out var l)) return (int)l;
-            if (v.TryGetValue<double>(out var d)) return (int)d;
+            if (v.TryGetValue<long>(out var l) && l is >= int.MinValue and <= int.MaxValue) return (int)l;
+            if (v.TryGetValue<double>(out var d) && double.IsFinite(d) && d is >= int.MinValue and <= int.MaxValue) return (int)d;
             if (v.TryGetValue<string>(out var s) && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p)) return p;
         }
         return fallback;
@@ -56,7 +56,7 @@ public static class Json
         {
             if (v.TryGetValue<long>(out var l)) return l;
             if (v.TryGetValue<int>(out var i)) return i;
-            if (v.TryGetValue<double>(out var d)) return (long)d;
+            if (v.TryGetValue<double>(out var d) && double.IsFinite(d) && d >= long.MinValue && d < 9223372036854775808.0) return (long)d;
             if (v.TryGetValue<string>(out var s) && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p)) return p;
         }
         return fallback;
@@ -69,7 +69,7 @@ public static class Json
         {
             if (v.TryGetValue<ulong>(out var u)) return u;
             if (v.TryGetValue<long>(out var l) && l >= 0) return (ulong)l;
-            if (v.TryGetValue<double>(out var d) && d >= 0) return (ulong)d;
+            if (v.TryGetValue<double>(out var d) && double.IsFinite(d) && d >= 0 && d < 18446744073709551616.0) return (ulong)d;
             if (v.TryGetValue<string>(out var s) && ulong.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p)) return p;
         }
         return fallback;

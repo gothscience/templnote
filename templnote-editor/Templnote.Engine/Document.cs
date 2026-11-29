@@ -172,7 +172,12 @@ public sealed class Document
     public Document Clone()
     {
         var copy = new Document();
-        copy.Restore(Snapshot());
+        for (var i = 0; i < _blocks.Count; ++i)
+        {
+            var cloned = _blocks[i].Clone();
+            copy._blocks.Add(cloned);
+            copy._idIndex[cloned.Id] = i;
+        }
         copy._fullWidth = _fullWidth;
         copy._hasFullWidth = _hasFullWidth;
         return copy;

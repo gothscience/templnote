@@ -1,0 +1,282 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using Templnote.App.Gpu;
+using Templnote.App.Ui;
+using Templnote.App.ViewModels;
+using Templnote.App.Views;
+
+namespace Templnote.App;
+
+public static unsafe class Program
+{
+    private static readonly ConcurrentQueue<Action> UiQueue = new();
+    private static readonly List<string> RegisteredFonts = new();
+    private static nint _hwnd;
+    private static GpuDevice? _gpu;
+    private static TextLayoutCache? _textCache;
+    private static SvgIconCache? _iconCache;
+    private static WallpaperCache? _wallpaperCache;
+    private static AppShell? _shell;
+    private static Win32.WndProc? _wndProcDelegate;
+
+    public static MainViewModel ViewModel { get; private set; } = null!;
+    public static nint WindowHandle => _hwnd;
+
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            Diagnostics.Error("Unhandled", e.ExceptionObject as Exception);
+        try
+        {
+            RunApp();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error("Fatal", ex);
+            throw;
+        }
+    }
+
+    private static void RegisterAssetFonts()
+    {
+        var fontsDir = Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts");
+        if (!Directory.Exists(fontsDir)) return;
+        foreach (var file in Directory.EnumerateFiles(fontsDir))
+        {
+            var ext = Path.GetExtension(file).ToLowerInvariant();
+            if (ext is ".ttf" or ".otf")
+            {
+                if (Win32.AddFontResourceExW(file, Win32.FR_PRIVATE, 0) > 0)
+                    RegisteredFonts.Add(file);
+            }
+        }
+    }
+
+    private static void UnregisterAssetFonts()
+    {
+        foreach (var file in RegisteredFonts)
+            Win32.RemoveFontResourceExW(file, Win32.FR_PRIVATE, 0);
+        RegisteredFonts.Clear();
+    }
+
+    private static void RunApp()
+    {
+        Win32.SetProcessDpiAwarenessContext((nint)(-4)); // PerMonitorV2
+        RegisterAssetFonts();
+
+        var hInstance = Win32.GetModuleHandleW(null);
+        _wndProcDelegate = WndProc;
+
+        fixed (char* className = "TemplnoteGpuWindow")
+        {
+            var wc = new Win32.WNDCLASSEXW
+            {
+                cbSize = (uint)Marshal.SizeOf<Win32.WNDCLASSEXW>(),
+                lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+                hInstance = hInstance,
+                hCursor = Win32.LoadCursorW(0, (nint)32512), // IDC_ARROW
+                lpszClassName = className
+            };
+            Win32.RegisterClassExW(&wc);
+        }
+
+        // Create hidden first with WS_EX_NOREDIRECTIONBITMAP (0x00200000) so GDI
+        // does not paint an opaque white redirection surface over DirectComposition + Mica.
+        _hwnd = Win32.CreateWindowExW(
+            0x00200000,
+            "TemplnoteGpuWindow",
+            "Templnote",
+            Win32.WS_OVERLAPPEDWINDOW,
+            100, 100, 1280, 820,
+            0, 0, hInstance, 0);
+
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "logo", "logo.ico");
+        if (File.Exists(iconPath))
+        {
+            var hIcon = Win32.LoadImageW(0, iconPath, Win32.IMAGE_ICON, 0, 0, Win32.LR_LOADFROMFILE | Win32.LR_DEFAULTSIZE);
+            if (hIcon != 0)
+            {
+                Win32.SendMessageW(_hwnd, Win32.WM_SETICON, Win32.ICON_SMALL, hIcon);
+                Win32.SendMessageW(_hwnd, Win32.WM_SETICON, Win32.ICON_BIG, hIcon);
+            }
+        }
+
+        // Enable DWM Mica backdrop + synced dark/light mode
+        SyncDwmTheme();
+        Templnote.Core.Preferences.Instance.Changed += SyncDwmTheme;
+        int mica = Win32.DWMSBT_MAINWINDOW;
+        Win32.DwmSetWindowAttribute(_hwnd, Win32.DWMWA_SYSTEMBACKDROP_TYPE, &mica, sizeof(int));
+        int noColor = unchecked((int)0xFFFFFFFE); // DWMWA_COLOR_NONE
+        Win32.DwmSetWindowAttribute(_hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &noColor, sizeof(int));
+        Win32.DwmSetWindowAttribute(_hwnd, 34 /*DWMWA_BORDER_COLOR*/, &noColor, sizeof(int));
+        var margins = new Win32.MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
+        Win32.DwmExtendFrameIntoClientArea(_hwnd, &margins);
+        // Trigger WM_NCCALCSIZE so the standard title bar is removed immediately.
+        Win32.SetWindowPos(_hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020); // SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_FRAMECHANGED
+
+        Win32.RECT rc = default;
+        Win32.GetClientRect(_hwnd, &rc);
+        var dpi = Win32.GetDpiForWindow(_hwnd);
+        _gpu = new GpuDevice(_hwnd, (uint)Math.Max(1, rc.right - rc.left), (uint)Math.Max(1, rc.bottom - rc.top), dpi);
+        _textCache = new TextLayoutCache(_gpu);
+        _iconCache = new SvgIconCache(_gpu);
+        _wallpaperCache = new WallpaperCache(_gpu);
+
+        ViewModel = new MainViewModel(action =>
+        {
+            UiQueue.Enqueue(action);
+            if (_hwnd != 0) Win32.InvalidateRect(_hwnd, null, false);
+        });
+        _shell = new AppShell();
+
+        Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+        Win32.InvalidateRect(_hwnd, null, false);
+        Win32.UpdateWindow(_hwnd);
+
+        Win32.MSG msg = default;
+        while (Win32.GetMessageW(&msg, 0, 0, 0) > 0)
+        {
+            Win32.TranslateMessage(&msg);
+            Win32.DispatchMessageW(&msg);
+            while (UiQueue.TryDequeue(out var work))
+                work();
+        }
+
+        Templnote.Core.Preferences.Instance.Changed -= SyncDwmTheme;
+        ViewModel.SaveAll();
+        ViewModel.Dispose();
+        _shell.Dispose();
+        _wallpaperCache.Dispose();
+        _iconCache.Dispose();
+        _textCache.Dispose();
+        _gpu.Dispose();
+        UnregisterAssetFonts();
+    }
+
+    private static void SyncDwmTheme()
+    {
+        if (_hwnd == 0) return;
+        int dark = ThemePalette.Current.IsDark ? 1 : 0;
+        Win32.DwmSetWindowAttribute(_hwnd, Win32.DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(int));
+        Win32.InvalidateRect(_hwnd, null, false);
+    }
+
+    private static nint WndProc(nint hWnd, uint msg, nint wParam, nint lParam)
+    {
+        switch (msg)
+        {
+            case Win32.WM_NCCALCSIZE:
+                if (wParam != 0) return 0;
+                break;
+            case Win32.WM_NCHITTEST:
+                if (_gpu is not null)
+                {
+                    Win32.RECT wr = default;
+                    Win32.GetWindowRect(hWnd, &wr);
+                    int sx = Win32.LowWord(lParam);
+                    int sy = Win32.HighWord(lParam);
+                    const int border = 6;
+                    bool left = sx < wr.left + border;
+                    bool right = sx >= wr.right - border;
+                    bool top = sy < wr.top + border;
+                    bool bottom = sy >= wr.bottom - border;
+                    if (top && left) return Win32.HTTOPLEFT;
+                    if (top && right) return Win32.HTTOPRIGHT;
+                    if (bottom && left) return Win32.HTBOTTOMLEFT;
+                    if (bottom && right) return Win32.HTBOTTOMRIGHT;
+                    if (left) return Win32.HTLEFT;
+                    if (right) return Win32.HTRIGHT;
+                    if (top) return Win32.HTTOP;
+                    if (bottom) return Win32.HTBOTTOM;
+
+                    var scale = 96f / _gpu.Dpi;
+                    var lx = (sx - wr.left) * scale;
+                    var ly = (sy - wr.top) * scale;
+                    if (ly < 34f)
+                    {
+                        var w = _gpu.LogicalWidth;
+                        if (lx >= w - 46f) return 20;      // HTCLOSE
+                        if (lx >= w - 92f) return 9;       // HTMAXBUTTON
+                        if (lx >= w - 138f) return 8;      // HTMINBUTTON
+                        if (lx > 80f) return Win32.HTCAPTION;
+                    }
+                }
+                return Win32.HTCLIENT;
+            case Win32.WM_ERASEBKGND:
+                return 1;
+            case Win32.WM_SIZE:
+                if (_gpu is not null)
+                {
+                    var w = (uint)Win32.LowWord(lParam);
+                    var h = (uint)Win32.HighWord(lParam);
+                    _gpu.Resize(w, h, Win32.GetDpiForWindow(hWnd));
+                    Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_DPICHANGED:
+                if (_gpu is not null)
+                {
+                    Win32.RECT rc = default;
+                    Win32.GetClientRect(hWnd, &rc);
+                    _gpu.Resize((uint)(rc.right - rc.left), (uint)(rc.bottom - rc.top), Win32.LowWord(wParam));
+                    Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_PAINT:
+                Win32.PAINTSTRUCT ps = default;
+                Win32.BeginPaint(hWnd, &ps);
+                if (_gpu is not null && _textCache is not null && _iconCache is not null && _wallpaperCache is not null && _shell is not null)
+                {
+                    _gpu.BeginFrame(ThemePalette.Current.WindowBackground.ToD2D());
+                    _shell.Render(_gpu, _textCache, _iconCache, _wallpaperCache, ViewModel, _gpu.LogicalWidth, _gpu.LogicalHeight);
+                    _gpu.EndFrame();
+                }
+                Win32.EndPaint(hWnd, &ps);
+                return 0;
+            case Win32.WM_LBUTTONDOWN:
+                if (_shell is not null && _gpu is not null)
+                {
+                    var scale = 96f / _gpu.Dpi;
+                    _shell.OnPointerDown(ViewModel, Win32.LowWord(lParam) * scale, Win32.HighWord(lParam) * scale);
+                    Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_MOUSEMOVE:
+                if (_shell is not null && _gpu is not null)
+                {
+                    var scale = 96f / _gpu.Dpi;
+                    if (_shell.OnPointerMove(ViewModel, Win32.LowWord(lParam) * scale, Win32.HighWord(lParam) * scale))
+                        Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_LBUTTONUP:
+                _shell?.OnPointerUp(ViewModel);
+                return 0;
+            case Win32.WM_MOUSEWHEEL:
+                if (_shell is not null)
+                {
+                    _shell.OnWheel(ViewModel, Win32.HighWord(wParam));
+                    Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_CHAR:
+                if (_shell is not null && _shell.OnChar(ViewModel, (char)wParam.ToInt64()))
+                    Win32.InvalidateRect(hWnd, null, false);
+                return 0;
+            case Win32.WM_KEYDOWN:
+                if (_shell is not null)
+                {
+                    var ctrl = Win32.IsKeyDown(Win32.VK_CONTROL);
+                    var shift = Win32.IsKeyDown(Win32.VK_SHIFT);
+                    if (_shell.OnKeyDown(ViewModel, (int)wParam.ToInt64(), ctrl, shift))
+                        Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_DESTROY:
+                Win32.PostQuitMessage(0);
+                return 0;
+        }
+        return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+}

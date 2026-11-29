@@ -151,6 +151,7 @@ static void CopyJournalRows(string oldJournal, string newJournal, string oldPath
 static void CopyRows(SqliteConnection source, SqliteConnection target, string select, string insert,
     string oldPath, string newPath, Dictionary<string, string>? names = null)
 {
+    using var tx = target.BeginTransaction();
     using var read = source.CreateCommand();
     read.CommandText = select;
     read.Parameters.AddWithValue("$old", oldPath);
@@ -158,6 +159,7 @@ static void CopyRows(SqliteConnection source, SqliteConnection target, string se
     while (reader.Read())
     {
         using var write = target.CreateCommand();
+        write.Transaction = tx;
         write.CommandText = insert;
         write.Parameters.AddWithValue("$path", newPath);
         for (var i = 0; i < reader.FieldCount; ++i)
@@ -168,4 +170,5 @@ static void CopyRows(SqliteConnection source, SqliteConnection target, string se
         }
         try { write.ExecuteNonQuery(); } catch { /* duplicate or incompatible row */ }
     }
+    tx.Commit();
 }

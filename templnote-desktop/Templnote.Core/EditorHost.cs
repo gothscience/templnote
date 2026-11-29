@@ -145,10 +145,11 @@ public sealed class EditorHost : IDisposable
         lock (_gate)
         {
         error = string.Empty;
-        if (!commands.Any()) { error = "no commands"; return false; }
+        var list = commands as IList<JsonObject> ?? commands.ToList();
+        if (list.Count == 0) { error = "no commands"; return false; }
         var previous = AutoCommit;
         AutoCommit = false;
-        foreach (var command in commands)
+        foreach (var command in list)
         {
             if (!ApplyCommand(command, actor))
             {

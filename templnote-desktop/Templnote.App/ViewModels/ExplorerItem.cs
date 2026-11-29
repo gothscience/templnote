@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using Microsoft.UI.Xaml.Media;
 
 namespace Templnote.App.ViewModels;
 
@@ -9,7 +8,7 @@ public sealed class ExplorerItem : BaseViewModel
     private bool _isRenaming;
     private string _name = string.Empty;
     private string _editName = string.Empty;
-    private ImageSource? _icon;
+    private object? _icon;
 
     public string Path { get; set; } = string.Empty;
     public bool IsFolder { get; init; }
@@ -42,11 +41,9 @@ public sealed class ExplorerItem : BaseViewModel
         }
     }
 
-    public Microsoft.UI.Xaml.Visibility NameTextVisibility
-        => _isRenaming ? Microsoft.UI.Xaml.Visibility.Collapsed : Microsoft.UI.Xaml.Visibility.Visible;
+    public bool NameTextVisibility => !_isRenaming;
 
-    public Microsoft.UI.Xaml.Visibility RenameBoxVisibility
-        => _isRenaming ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed;
+    public bool RenameBoxVisibility => _isRenaming;
 
     public bool IsExpanded
     {
@@ -54,7 +51,7 @@ public sealed class ExplorerItem : BaseViewModel
         set => SetProperty(ref _isExpanded, value);
     }
 
-    public ImageSource? Icon
+    public object? Icon
     {
         get => _icon;
         set => SetProperty(ref _icon, value);

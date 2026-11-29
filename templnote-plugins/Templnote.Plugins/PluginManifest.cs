@@ -166,10 +166,21 @@ public static class PluginManifestParser
         try
         {
             var canonicalBase = Path.GetFullPath(basePath);
-            var canonicalResolved = new FileInfo(resolved).Exists ? new FileInfo(resolved).FullName : string.Empty;
-            if (canonicalResolved.Length > 0 && canonicalResolved != canonicalBase &&
-                !canonicalResolved.StartsWith(canonicalBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                return string.Empty;
+            var fileInfo = new FileInfo(resolved);
+            if (fileInfo.Exists)
+            {
+                if (fileInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) || fileInfo.LinkTarget is not null)
+                {
+                    var linkTarget = fileInfo.ResolveLinkTarget(true)?.FullName ?? string.Empty;
+                    if (linkTarget.Length == 0 || (!linkTarget.Equals(canonicalBase, StringComparison.OrdinalIgnoreCase) &&
+                        !linkTarget.StartsWith(canonicalBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                        return string.Empty;
+                }
+                var canonicalResolved = fileInfo.FullName;
+                if (canonicalResolved != canonicalBase &&
+                    !canonicalResolved.StartsWith(canonicalBase + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    return string.Empty;
+            }
         }
         catch { /* missing files pass the lexical check, as in the C++ code */ }
         return resolved;

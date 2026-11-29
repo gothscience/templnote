@@ -141,32 +141,37 @@ public static partial class HtmlToMarkdown
 
     public static string Convert(string html)
     {
+        var token = "\uE000" + Guid.NewGuid().ToString("N") + "_";
+        var codeMarker = token + "CB\uE001";
+        var tableMarker = token + "TB\uE001";
+        var ulistMarker = token + "UL\uE001";
+        var olistMarker = token + "OL\uE001";
+        var quoteMarker = token + "QT\uE001";
+
         var source = ScriptStyleRegex().Replace(StripHtmlHeaders(html), string.Empty);
         var codeBlocks = new List<string>();
-        foreach (Match match in PreRegex().Matches(source)) codeBlocks.Add(ConvertCodeBlock(match.Value));
-        source = PreRegex().Replace(source, "\n%%CODEBLOCK%%\n");
+        source = PreRegex().Replace(source, m => { codeBlocks.Add(ConvertCodeBlock(m.Value)); return "\n" + codeMarker + "\n"; });
 
         var tables = new List<string>();
-        foreach (Match match in TableRegex().Matches(source)) tables.Add(ConvertTable(match.Value));
-        source = TableRegex().Replace(source, "\n%%TABLE%%\n");
+        source = TableRegex().Replace(source, m => { tables.Add(ConvertTable(m.Value)); return "\n" + tableMarker + "\n"; });
 
         var unorderedLists = new List<string>();
-        foreach (Match match in UnorderedRegex().Matches(source)) unorderedLists.Add(ConvertList(match.Value, false));
-        source = UnorderedRegex().Replace(source, "\n%%ULIST%%\n");
+        source = UnorderedRegex().Replace(source, m => { unorderedLists.Add(ConvertList(m.Value, false)); return "\n" + ulistMarker + "\n"; });
         var orderedLists = new List<string>();
-        foreach (Match match in OrderedRegex().Matches(source)) orderedLists.Add(ConvertList(match.Value, true));
-        source = OrderedRegex().Replace(source, "\n%%OLIST%%\n");
+        source = OrderedRegex().Replace(source, m => { orderedLists.Add(ConvertList(m.Value, true)); return "\n" + olistMarker + "\n"; });
 
         var quotes = new List<string>();
-        foreach (Match match in QuoteRegex().Matches(source))
-            quotes.Add(string.Join('\n', InnerText(match.Groups[1].Value).Split('\n').Select(line => "> " + line)));
-        source = QuoteRegex().Replace(source, "\n%%QUOTE%%\n");
+        source = QuoteRegex().Replace(source, m =>
+        {
+            quotes.Add(string.Join('\n', InnerText(m.Groups[1].Value).Split('\n').Select(line => "> " + line)));
+            return "\n" + quoteMarker + "\n";
+        });
 
         for (var level = 1; level <= 6; ++level)
         {
             var tag = "h" + level;
-            source = Regex.Replace(source, $"<{tag}[^>]*>", "\n" + new string('#', level) + " ", RegexOptions.IgnoreCase);
-            source = Regex.Replace(source, $"</{tag}>", "\n", RegexOptions.IgnoreCase);
+            source = Regex.Replace(source, $"<{tag}[^>]*>", "\n" + new string('#', level) + " ", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
+            source = Regex.Replace(source, $"</{tag}>", "\n", RegexOptions.IgnoreCase, TimeSpan.FromSeconds(1));
         }
 
         source = BreakRegex().Replace(source, "\n");
@@ -186,22 +191,32 @@ public static partial class HtmlToMarkdown
         source = StripTags(source);
         source = DecodeEntities(source);
 
-        void Restore(string marker, List<string> values)
+        string Restore(string text, string marker, List<string> values)
         {
+            if (values.Count == 0) return text;
+            var sb = new System.Text.StringBuilder(text.Length);
+            var pos = 0;
             var index = 0;
-            while (source.Contains(marker, StringComparison.Ordinal))
+            while (true)
             {
-                var value = index < values.Count ? values[index] : string.Empty;
-                var at = source.IndexOf(marker, StringComparison.Ordinal);
-                source = source.Remove(at, marker.Length).Insert(at, value);
+                var at = text.IndexOf(marker, pos, StringComparison.Ordinal);
+                if (at < 0)
+                {
+                    sb.Append(text, pos, text.Length - pos);
+                    break;
+                }
+                sb.Append(text, pos, at - pos);
+                sb.Append(index < values.Count ? values[index] : string.Empty);
+                pos = at + marker.Length;
                 ++index;
             }
+            return sb.ToString();
         }
-        Restore("%%CODEBLOCK%%", codeBlocks);
-        Restore("%%TABLE%%", tables);
-        Restore("%%ULIST%%", unorderedLists);
-        Restore("%%OLIST%%", orderedLists);
-        Restore("%%QUOTE%%", quotes);
+        source = Restore(source, codeMarker, codeBlocks);
+        source = Restore(source, tableMarker, tables);
+        source = Restore(source, ulistMarker, unorderedLists);
+        source = Restore(source, olistMarker, orderedLists);
+        source = Restore(source, quoteMarker, quotes);
         return ManyNewlinesRegex().Replace(source, "\n\n").Trim();
     }
 }

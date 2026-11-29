@@ -156,18 +156,19 @@ public static partial class Commands
                 var oldType = (int)block.Type;
                 var oldLevel = block.HeadingLevel;
                 document.UpdateBlockType(command.BlockId, (BlockType)command.BlockType, command.HeadingLevel);
+                var effectiveLevel = block.HeadingLevel;
                 var op = MakeOp(OpType.SetBlockType);
                 op.BlockId = command.BlockId;
                 op.BlockType = command.BlockType;
-                op.HeadingLevel = command.HeadingLevel;
+                op.HeadingLevel = effectiveLevel;
                 op.Payload = JsonValue.Create(oldType);
                 result.Ops.Add(op);
-                if (oldLevel != command.HeadingLevel)
+                if (oldLevel != effectiveLevel)
                 {
                     var levelOp = MakeOp(OpType.SetHeadingLevel);
                     levelOp.BlockId = command.BlockId;
                     levelOp.BlockType = command.BlockType;
-                    levelOp.HeadingLevel = command.HeadingLevel;
+                    levelOp.HeadingLevel = effectiveLevel;
                     levelOp.Payload = JsonValue.Create(oldLevel);
                     result.Ops.Add(levelOp);
                 }
@@ -190,14 +191,29 @@ public static partial class Commands
             {
                 var block = document.FindBlock(command.BlockId);
                 if (block is null) { result.Error = "Block not found."; return result; }
-                if (command.Metadata.Count == 1 && command.Metadata.TryGetValue("parentId", out var parent))
+                if (command.Metadata.TryGetValue("parentId", out var parent))
                 {
                     var parentId = parent as string ?? string.Empty;
                     document.UpdateBlockParent(command.BlockId, parentId);
-                    var parentOp = MakeOp(OpType.SetMetadata);
-                    parentOp.BlockId = command.BlockId;
-                    parentOp.Payload = new JsonObject { ["parentId"] = parentId };
-                    result.Ops.Add(parentOp);
+                    if (command.Metadata.Count == 1)
+                    {
+                        var parentOp = MakeOp(OpType.SetMetadata);
+                        parentOp.BlockId = command.BlockId;
+                        parentOp.Payload = new JsonObject { ["parentId"] = parentId };
+                        result.Ops.Add(parentOp);
+                        break;
+                    }
+                    var remaining = new Dictionary<string, object?>(command.Metadata, StringComparer.Ordinal);
+                    remaining.Remove("parentId");
+                    document.UpdateBlockMetadata(command.BlockId, remaining);
+                    var combinedOp = MakeOp(OpType.SetMetadata);
+                    combinedOp.BlockId = command.BlockId;
+                    var combinedPayload = Json.FromVariant(block.Metadata)?.DeepClone() as JsonObject ?? new JsonObject();
+                    foreach (var pair in remaining)
+                        if (pair.Value is null) combinedPayload[pair.Key] = null;
+                    combinedPayload["parentId"] = parentId;
+                    combinedOp.Payload = combinedPayload;
+                    result.Ops.Add(combinedOp);
                     break;
                 }
                 document.UpdateBlockMetadata(command.BlockId, command.Metadata);
@@ -228,13 +244,13 @@ public static partial class Commands
             {
                 var created = Block.Create((BlockType)command.BlockType, command.Text);
                 if (command.BlockId.Length > 0) created.Id = command.BlockId;
-                var metadata = new Dictionary<string, object?>(command.Metadata, StringComparer.Ordinal);
-                if (metadata.TryGetValue("parentId", out var parent))
+                foreach (var pair in command.Metadata)
                 {
-                    created.ParentId = parent as string ?? string.Empty;
-                    metadata.Remove("parentId");
+                    if (pair.Key == "parentId")
+                        created.ParentId = pair.Value as string ?? string.Empty;
+                    else
+                        created.Metadata[pair.Key] = pair.Value;
                 }
-                created.Metadata = metadata;
                 if (created.Type == BlockType.Heading)
                     created.HeadingLevel = command.HeadingLevel > 0 ? command.HeadingLevel : 1;
 
@@ -242,7 +258,7 @@ public static partial class Commands
                 if (command.Position >= 0 && command.Position <= document.Count) row = command.Position;
                 else if (command.AfterId.Length == 0) row = document.Count;
                 else row = document.IndexOf(command.AfterId) + 1;
-                document.InsertBlock(row, created);
+                if (!document.InsertBlock(row, created)) { result.Error = "Duplicate block ID."; return result; }
 
                 var op = MakeOp(OpType.InsertBlock);
                 op.BlockId = created.Id;
@@ -295,6 +311,8 @@ public static partial class Commands
                 op.BlockId = newId;
                 op.AfterId = command.BlockId;
                 op.ParentId = created.ParentId;
+                op.BlockType = (int)created.Type;
+                op.HeadingLevel = created.HeadingLevel;
                 op.Position = command.Position;
                 op.Text = created.Text;
                 op.FullText = created.Text;

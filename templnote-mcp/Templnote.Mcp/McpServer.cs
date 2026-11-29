@@ -4,7 +4,7 @@ using Templnote.Engine;
 
 namespace Templnote.Mcp;
 
-public sealed class McpServer
+public sealed class McpServer : IDisposable
 {
     private sealed record Tool(string Name, string Description, JsonObject Schema, string Method, bool WaitForEvent);
 
@@ -75,9 +75,12 @@ public sealed class McpServer
             EmptySchema(), "subscribe", true)
     };
 
+    private const int MaxLineChars = 4 * 1024 * 1024;
     private TextWriter? _output;
     private readonly SemaphoreSlim _outputLock = new(1, 1);
     private Task _dispatchTail = Task.CompletedTask;
+
+    public void Dispose() => _outputLock.Dispose();
 
     private async Task WriteResponse(JsonObject response)
     {
@@ -98,12 +101,28 @@ public sealed class McpServer
         while ((line = await input.ReadLineAsync()) is not null)
         {
             if (line.Length == 0) continue;
-            var request = Json.Parse(line) as JsonObject;
-            if (request is null) continue;
+            if (line.Length > MaxLineChars)
+            {
+                await WriteResponse(Error(null, -32600, "Request exceeds maximum size."));
+                continue;
+            }
+            var parsed = Json.Parse(line);
+            if (parsed is not JsonObject request)
+            {
+                await WriteResponse(Error(null, -32700, "Invalid JSON-RPC request."));
+                continue;
+            }
+            var jsonrpc = Json.Str(Json.Get(request, "jsonrpc"));
+            var id = Json.Get(request, "id")?.DeepClone();
+            if (jsonrpc.Length > 0 && jsonrpc != "2.0")
+            {
+                await WriteResponse(Error(id, -32600, "Unsupported jsonrpc version."));
+                continue;
+            }
             var method = Json.Str(Json.Get(request, "method"));
             if (method.StartsWith("notifications/", StringComparison.Ordinal)) continue;
 
-            var id = Json.Get(request, "id")?.DeepClone() ?? JsonValue.Create((string?)null);
+            id ??= JsonValue.Create((string?)null);
             if (method == "tools/call")
             {
                 // Keep tool responses in request order (stream_* is stateful)
@@ -112,8 +131,8 @@ public sealed class McpServer
                 var previous = _dispatchTail;
                 _dispatchTail = Task.Run(async () =>
                 {
-                    await previous;
-                    await WriteResponse(await CallTool(id, parameters));
+                    try { await previous; } catch { /* previous dispatch failure does not poison subsequent calls */ }
+                    try { await WriteResponse(await CallTool(id, parameters)); } catch { /* ignore broken pipe */ }
                 });
                 continue;
             }
@@ -125,6 +144,7 @@ public sealed class McpServer
             };
             await WriteResponse(response);
         }
+        try { await _dispatchTail; } catch { }
     }
 
     private static JsonObject Initialize(JsonNode? id) => new()
@@ -186,37 +206,67 @@ public sealed class McpServer
                 }
             };
         }
-        catch (Exception ex)
+        catch (ArgumentException ex)
         {
-            return new JsonObject
-            {
-                ["jsonrpc"] = "2.0",
-                ["id"] = id?.DeepClone(),
-                ["result"] = new JsonObject
-                {
-                    ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = ex.Message }),
-                    ["isError"] = true
-                }
-            };
+            return ToolError(id, ex.Message);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return ToolError(id, ex.Message);
+        }
+        catch (Exception)
+        {
+            return ToolError(id, "Internal error executing tool.");
         }
     }
+
+    private static JsonObject ToolError(JsonNode? id, string message) => new()
+    {
+        ["jsonrpc"] = "2.0",
+        ["id"] = id?.DeepClone(),
+        ["result"] = new JsonObject
+        {
+            ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = message }),
+            ["isError"] = true
+        }
+    };
 
     private static JsonObject BuildParameters(Tool tool, JsonObject arguments)
     {
         switch (tool.Name)
         {
             case "templnote_create_document":
-                return new JsonObject { ["title"] = OptionalString(arguments, "title", "Untitled") };
+            {
+                var title = OptionalString(arguments, "title", "Untitled");
+                if (title.Contains('/') || title.Contains('\\') || title.Contains("..", StringComparison.Ordinal) || title.Length > 200)
+                    throw new ArgumentException("Invalid document title.");
+                return new JsonObject { ["title"] = title };
+            }
             case "templnote_apply":
-                return new JsonObject { ["commands"] = Json.Get(arguments, "commands")?.DeepClone() ?? new JsonArray() };
+            {
+                if (Json.Get(arguments, "commands") is not JsonArray arr || arr.Any(item => item is not JsonObject))
+                    throw new ArgumentException("'commands' must be an array of command objects.");
+                return new JsonObject { ["commands"] = arr.DeepClone() };
+            }
             case "templnote_stream_delta":
-                return new JsonObject { ["text"] = OptionalString(arguments, "text", string.Empty) };
+            {
+                if (Json.Get(arguments, "text") is not JsonValue v || !v.TryGetValue<string>(out var text))
+                    throw new ArgumentException("'text' must be a string.");
+                return new JsonObject { ["text"] = text };
+            }
             case "templnote_write_markdown":
+            {
+                if (Json.Get(arguments, "markdown") is not JsonValue mv || !mv.TryGetValue<string>(out var markdown))
+                    throw new ArgumentException("'markdown' must be a string.");
+                var mode = OptionalString(arguments, "mode", "replace");
+                if (mode is not ("replace" or "append"))
+                    throw new ArgumentException("'mode' must be 'replace' or 'append'.");
                 return new JsonObject
                 {
-                    ["markdown"] = OptionalString(arguments, "markdown", string.Empty),
-                    ["mode"] = OptionalString(arguments, "mode", "replace")
+                    ["markdown"] = markdown,
+                    ["mode"] = mode
                 };
+            }
             default:
                 return new JsonObject();
         }

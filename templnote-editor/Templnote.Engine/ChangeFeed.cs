@@ -1,9 +1,11 @@
 namespace Templnote.Engine;
 
-public sealed class ChangeFeed
+public sealed class ChangeFeed : IDisposable
 {
     private const int MaxEvents = 500;
     private readonly List<Event> _events = new();
+    private readonly EditorSession _session;
+    private bool _disposed;
 
     public sealed class Event
     {
@@ -17,8 +19,20 @@ public sealed class ChangeFeed
 
     public ChangeFeed(EditorSession session)
     {
-        session.PatchApplied += patch => Append(patch, false);
-        session.RemoteApplied += patch => Append(patch, true);
+        _session = session;
+        _session.PatchApplied += OnLocalPatch;
+        _session.RemoteApplied += OnRemotePatch;
+    }
+
+    private void OnLocalPatch(Patch patch) => Append(patch, false);
+    private void OnRemotePatch(Patch patch) => Append(patch, true);
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _session.PatchApplied -= OnLocalPatch;
+        _session.RemoteApplied -= OnRemotePatch;
     }
 
     private void Append(Patch patch, bool remote)
@@ -31,11 +45,11 @@ public sealed class ChangeFeed
     }
 
     public int Count => _events.Count;
-    public IReadOnlyList<Event> Events => _events;
+    public IReadOnlyList<Event> Events => _events.AsReadOnly();
 
     public IReadOnlyList<Event> Recent(int limit)
     {
-        if (limit <= 0 || limit >= _events.Count) return _events;
+        if (limit <= 0 || limit >= _events.Count) return _events.AsReadOnly();
         return _events.Skip(_events.Count - limit).ToList();
     }
 

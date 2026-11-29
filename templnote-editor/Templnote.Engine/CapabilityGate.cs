@@ -40,12 +40,4 @@ public sealed class CapabilityGate
         reason = string.Empty;
         return true;
     }
-
-    public static string RoleName(Role role) => role switch
-    {
-        Role.Owner => "owner",
-        Role.Editor => "editor",
-        Role.Viewer => "viewer",
-        _ => "viewer"
-    };
 }

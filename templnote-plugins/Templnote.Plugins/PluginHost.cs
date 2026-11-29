@@ -12,7 +12,7 @@ public static class NetworkPolicy
         var scheme = uri.Scheme.ToLowerInvariant();
         if (scheme is "qrc" or "data" or "app-resource") return true;
         if (scheme is not ("http" or "https")) return false;
-        var host = uri.Host.ToLowerInvariant();
+        var host = uri.DnsSafeHost.ToLowerInvariant();
         return host is "127.0.0.1" or "localhost" or "::1";
     }
 
@@ -20,15 +20,48 @@ public static class NetworkPolicy
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
         var scheme = uri.Scheme.ToLowerInvariant();
-        if (scheme == "https") return true;
-        if (scheme != "http") return false;
-        var host = uri.Host.ToLowerInvariant();
-        return host is "127.0.0.1" or "localhost" or "::1";
+        var host = uri.DnsSafeHost.ToLowerInvariant();
+        if (scheme == "http")
+            return host is "127.0.0.1" or "localhost" or "::1";
+        if (scheme != "https") return false;
+        if (host is "localhost") return false;
+        if (IPAddress.TryParse(host, out var ip))
+            return !IsPrivateOrReserved(ip);
+        return true;
+    }
+
+    private static bool IsPrivateOrReserved(IPAddress ip)
+    {
+        if (IPAddress.IsLoopback(ip) || IPAddress.Any.Equals(ip) || IPAddress.IPv6Any.Equals(ip))
+            return true;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        var bytes = ip.GetAddressBytes();
+        if (bytes.Length == 4)
+        {
+            if (bytes[0] == 10) return true;
+            if (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) return true;
+            if (bytes[0] == 192 && bytes[1] == 168) return true;
+            if (bytes[0] == 169 && bytes[1] == 254) return true;
+            if (bytes[0] == 127) return true;
+            if (bytes[0] == 0) return true;
+        }
+        else if (bytes.Length == 16)
+        {
+            if ((bytes[0] & 0xfe) == 0xfc) return true; // fc00::/7 unique local
+            if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true; // fe80::/10 link-local
+        }
+        return false;
     }
 }
 
 public sealed class PluginHost
 {
+    private const int MaxResponseBytes = 4 * 1024 * 1024;
+    private static readonly HttpClient SharedHttpClient = new(new HttpClientHandler { AllowAutoRedirect = false })
+    {
+        Timeout = TimeSpan.FromSeconds(5),
+        MaxResponseContentBufferSize = MaxResponseBytes
+    };
     private readonly PluginManager _manager;
     private readonly string _cacheDirectory;
     private static readonly System.Text.RegularExpressions.Regex KeyPattern =
@@ -78,22 +111,23 @@ public sealed class PluginHost
             return string.Empty;
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-            var text = await client.GetStringAsync(url);
+            using var response = await SharedHttpClient.GetAsync(url, HttpCompletionOption.ResponseContentRead);
+            if (!response.IsSuccessStatusCode) return string.Empty;
+            var text = await response.Content.ReadAsStringAsync();
             var node = Json.Parse(text) as JsonObject;
             if (node is null) return string.Empty;
             node["_tnCachedAt"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            StoreCache(pluginId, cacheKey, node);
+            await StoreCacheAsync(pluginId, cacheKey, node);
             return Json.Serialize(node);
         }
         catch { return string.Empty; }
     }
 
-    private void StoreCache(string pluginId, string key, JsonObject value)
+    private async Task StoreCacheAsync(string pluginId, string key, JsonObject value)
     {
         var path = CachePath(pluginId, key);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, Json.Serialize(value));
+        await File.WriteAllTextAsync(path, Json.Serialize(value));
     }
 
     public bool ClearCache(string pluginId, string key)

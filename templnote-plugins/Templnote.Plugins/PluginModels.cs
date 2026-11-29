@@ -87,13 +87,6 @@ public sealed class PluginInfo : System.ComponentModel.INotifyPropertyChanged
             PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(Enabled)));
         }
     }
-    /// <summary>Force a binding refresh even when the value did not change
-    /// (used after a rejected enable/disable request).</summary>
-    public void RefreshEnabled(bool value)
-    {
-        _enabled = value;
-        PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(nameof(Enabled)));
-    }
 
     public string SchemeKey { get; set; } = string.Empty;
     public string Icon { get; set; } = string.Empty;
@@ -153,8 +146,6 @@ public sealed class PluginPaths
             BundledSourceDirectory = source
         };
     }
-
-    public bool IsEmpty => string.IsNullOrEmpty(ConfigDirectory);
 }
 
 public sealed class ActiveTheme
@@ -174,28 +165,10 @@ public sealed class ActiveDecoration
     public int ZOrder { get; set; }
 }
 
-public sealed class PluginSettingsDescriptor
-{
-    public string Id { get; set; } = string.Empty;
-    public string Name { get; set; } = string.Empty;
-    public string Description { get; set; } = string.Empty;
-    public string Version { get; set; } = string.Empty;
-    public bool Enabled { get; set; }
-    public bool Bundled { get; set; }
-    public string Category { get; set; } = string.Empty;
-    public bool HasSettings { get; set; }
-    public bool HasTheme { get; set; }
-    public string SchemeKey { get; set; } = string.Empty;
-    public List<string> Dependencies { get; } = new();
-    public List<string> Permissions { get; } = new();
-    public List<PluginFieldDef> Fields { get; } = new();
-    public Dictionary<string, object?> Defaults { get; set; } = new(StringComparer.Ordinal);
-}
-
 public static class PluginId
 {
-    public static bool IsValid(string id)
-        => System.Text.RegularExpressions.Regex.IsMatch(id, @"\A[A-Za-z0-9_-]+\z");
+    public static bool IsValid(string? id)
+        => !string.IsNullOrEmpty(id) && System.Text.RegularExpressions.Regex.IsMatch(id, @"\A[A-Za-z0-9_-]+\z");
 }
 
 public static class PluginColors

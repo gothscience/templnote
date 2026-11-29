@@ -20,10 +20,26 @@ public sealed class Block
             Type = Type,
             Text = Text,
             HeadingLevel = HeadingLevel,
-            Metadata = new Dictionary<string, object?>(Metadata, StringComparer.Ordinal)
+            Metadata = CloneDictionary(Metadata)
         };
         return copy;
     }
+
+    private static Dictionary<string, object?> CloneDictionary(Dictionary<string, object?> source)
+    {
+        var copy = new Dictionary<string, object?>(source.Count, StringComparer.Ordinal);
+        foreach (var pair in source)
+            copy[pair.Key] = CloneValue(pair.Value);
+        return copy;
+    }
+
+    private static object? CloneValue(object? value) => value switch
+    {
+        Dictionary<string, object?> dict => CloneDictionary(dict),
+        List<object?> list => list.Select(CloneValue).ToList(),
+        JsonNode node => node.DeepClone(),
+        _ => value
+    };
 
     public static Block Create(BlockType type = BlockType.Paragraph, string text = "")
     {

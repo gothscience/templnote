@@ -2,7 +2,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\templnote-editor\Templnote.Engine\Templnote.Engine.csproj" />
-    <ProjectReference Include="..\..\templnote-desktop\Templnote.Store\Templnote.Store.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

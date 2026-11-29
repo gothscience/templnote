@@ -14,10 +14,12 @@ public static class AppPaths
     public static string ConfigDirectory()
     {
         var env = Environment.GetEnvironmentVariable("TEMPLNOTE_CONFIG_DIR");
-        if (!string.IsNullOrEmpty(env))
+        if (!string.IsNullOrWhiteSpace(env) && Path.IsPathRooted(env) &&
+            env.IndexOfAny(Path.GetInvalidPathChars()) < 0)
         {
-            Directory.CreateDirectory(env);
-            return env;
+            var full = Path.GetFullPath(env);
+            Directory.CreateDirectory(full);
+            return full;
         }
         var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Templnote", "Templnote");
