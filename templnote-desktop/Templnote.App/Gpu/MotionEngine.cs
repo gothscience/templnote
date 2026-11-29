@@ -1,0 +1,270 @@
+using System.Diagnostics;
+using Templnote.Core;
+
+namespace Templnote.App.Gpu;
+
+public enum Easing
+{
+    Linear,
+    CubicOut,
+    CubicInOut,
+    QuintOut
+}
+
+/// <summary>
+/// Centralized, demand-driven animation engine for GPU-rendered UI.
+/// Supports time-based tweens, exponential damping, and damped springs.
+/// Respects <see cref="Preferences.ReduceMotion"/> as a single global kill-switch.
+/// </summary>
+public sealed class MotionEngine
+{
+    private readonly Stopwatch _clock = Stopwatch.StartNew();
+    private long _lastTicks;
+
+    private readonly Dictionary<string, TweenState> _tweens = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, float> _damped = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SpringState> _springs = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ColorTweenState> _colors = new(StringComparer.Ordinal);
+
+    public float DeltaTime { get; private set; }
+    public bool HasActiveAnimations { get; private set; }
+
+    public static bool IsReducedMotion => Preferences.Instance.ReduceMotion;
+
+    private struct TweenState
+    {
+        public float Start;
+        public float Target;
+        public float Elapsed;
+        public float Duration;
+        public Easing Easing;
+    }
+
+    private struct SpringState
+    {
+        public float Value;
+        public float Velocity;
+    }
+
+    private struct ColorTweenState
+    {
+        public GpuColor Start;
+        public GpuColor Current;
+        public GpuColor Target;
+        public float Elapsed;
+        public float Duration;
+        public Easing Easing;
+    }
+
+    /// <summary>
+    /// Advances the frame clock and resets per-frame active tracking.
+    /// Call once at the start of each render pass.
+    /// </summary>
+    public void BeginFrame()
+    {
+        var now = _clock.ElapsedTicks;
+        if (_lastTicks == 0)
+        {
+            _lastTicks = now;
+            DeltaTime = 1f / 60f;
+        }
+        else
+        {
+            var dt = (float)(now - _lastTicks) / Stopwatch.Frequency;
+            _lastTicks = now;
+            DeltaTime = Math.Clamp(dt, 0.0001f, 0.05f);
+        }
+
+        HasActiveAnimations = false;
+    }
+
+    /// <summary>
+    /// Time-based eased transition toward <paramref name="target"/>.
+    /// </summary>
+    public float Tween(string key, float target, float durationSec = 0.22f, Easing easing = Easing.CubicOut)
+    {
+        if (IsReducedMotion || durationSec <= 0f)
+        {
+            _tweens[key] = new TweenState { Start = target, Target = target, Elapsed = 1f, Duration = 1f, Easing = easing };
+            return target;
+        }
+
+        if (!_tweens.TryGetValue(key, out var state))
+        {
+            _tweens[key] = new TweenState { Start = target, Target = target, Elapsed = durationSec, Duration = durationSec, Easing = easing };
+            return target;
+        }
+
+        var current = EvaluateTween(state);
+        if (MathF.Abs(state.Target - target) > 0.0001f)
+        {
+            state.Start = current;
+            state.Target = target;
+            state.Elapsed = 0f;
+            state.Duration = durationSec;
+            state.Easing = easing;
+        }
+
+        if (state.Elapsed < state.Duration)
+        {
+            state.Elapsed = MathF.Min(state.Duration, state.Elapsed + DeltaTime);
+            if (state.Elapsed < state.Duration)
+                HasActiveAnimations = true;
+        }
+
+        _tweens[key] = state;
+        return EvaluateTween(state);
+    }
+
+    /// <summary>
+    /// Framerate-independent exponential smoothing toward <paramref name="target"/>.
+    /// Ideal for caret glide and hover highlights.
+    /// </summary>
+    public float Damp(string key, float target, float speed = 18f)
+    {
+        if (IsReducedMotion)
+        {
+            _damped[key] = target;
+            return target;
+        }
+
+        if (!_damped.TryGetValue(key, out var current))
+        {
+            _damped[key] = target;
+            return target;
+        }
+
+        if (MathF.Abs(target - current) <= 0.05f)
+        {
+            _damped[key] = target;
+            return target;
+        }
+
+        var factor = 1f - MathF.Exp(-speed * DeltaTime);
+        current += (target - current) * factor;
+        _damped[key] = current;
+        HasActiveAnimations = true;
+        return current;
+    }
+
+    /// <summary>
+    /// Damped harmonic oscillator toward <paramref name="target"/>.
+    /// Ideal for interruptible, tactile motion (scroll momentum, drag-and-drop, scale).
+    /// </summary>
+    public float Spring(string key, float target, float stiffness = 260f, float damping = 24f)
+    {
+        if (IsReducedMotion)
+        {
+            _springs[key] = new SpringState { Value = target, Velocity = 0f };
+            return target;
+        }
+
+        if (!_springs.TryGetValue(key, out var state))
+        {
+            _springs[key] = new SpringState { Value = target, Velocity = 0f };
+            return target;
+        }
+
+        var displacement = target - state.Value;
+        if (MathF.Abs(displacement) <= 0.05f && MathF.Abs(state.Velocity) <= 0.5f)
+        {
+            state.Value = target;
+            state.Velocity = 0f;
+            _springs[key] = state;
+            return target;
+        }
+
+        var accel = stiffness * displacement - damping * state.Velocity;
+        state.Velocity += accel * DeltaTime;
+        state.Value += state.Velocity * DeltaTime;
+        _springs[key] = state;
+        HasActiveAnimations = true;
+        return state.Value;
+    }
+
+    /// <summary>
+    /// Time-based RGBA color transition toward <paramref name="target"/>.
+    /// </summary>
+    public GpuColor TweenColor(string key, GpuColor target, float durationSec = 0.30f, Easing easing = Easing.CubicOut)
+    {
+        if (IsReducedMotion || durationSec <= 0f)
+        {
+            _colors[key] = new ColorTweenState { Start = target, Current = target, Target = target, Elapsed = 1f, Duration = 1f, Easing = easing };
+            return target;
+        }
+
+        if (!_colors.TryGetValue(key, out var state))
+        {
+            _colors[key] = new ColorTweenState { Start = target, Current = target, Target = target, Elapsed = durationSec, Duration = durationSec, Easing = easing };
+            return target;
+        }
+
+        if (!ColorsClose(state.Target, target))
+        {
+            state.Start = state.Current;
+            state.Target = target;
+            state.Elapsed = 0f;
+            state.Duration = durationSec;
+            state.Easing = easing;
+        }
+
+        if (state.Elapsed < state.Duration)
+        {
+            state.Elapsed = MathF.Min(state.Duration, state.Elapsed + DeltaTime);
+            var t = Ease(state.Elapsed / state.Duration, state.Easing);
+            state.Current = LerpColor(state.Start, state.Target, t);
+            if (state.Elapsed < state.Duration)
+                HasActiveAnimations = true;
+        }
+        else
+        {
+            state.Current = state.Target;
+        }
+
+        _colors[key] = state;
+        return state.Current;
+    }
+
+    /// <summary>
+    /// Immediately snaps all tracked states for <paramref name="key"/> to <paramref name="value"/>.
+    /// </summary>
+    public void Snap(string key, float value)
+    {
+        _tweens[key] = new TweenState { Start = value, Target = value, Elapsed = 1f, Duration = 1f };
+        _damped[key] = value;
+        _springs[key] = new SpringState { Value = value, Velocity = 0f };
+    }
+
+    private static float EvaluateTween(in TweenState state)
+    {
+        if (state.Duration <= 0f || state.Elapsed >= state.Duration)
+            return state.Target;
+        var t = Ease(state.Elapsed / state.Duration, state.Easing);
+        return state.Start + (state.Target - state.Start) * t;
+    }
+
+    private static float Ease(float t, Easing easing)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        return easing switch
+        {
+            Easing.Linear => t,
+            Easing.CubicOut => 1f - MathF.Pow(1f - t, 3f),
+            Easing.CubicInOut => t < 0.5f ? 4f * t * t * t : 1f - MathF.Pow(-2f * t + 2f, 3f) * 0.5f,
+            Easing.QuintOut => 1f - MathF.Pow(1f - t, 5f),
+            _ => t
+        };
+    }
+
+    private static bool ColorsClose(GpuColor a, GpuColor b) =>
+        MathF.Abs(a.R - b.R) < 0.002f &&
+        MathF.Abs(a.G - b.G) < 0.002f &&
+        MathF.Abs(a.B - b.B) < 0.002f &&
+        MathF.Abs(a.A - b.A) < 0.002f;
+
+    private static GpuColor LerpColor(GpuColor a, GpuColor b, float t) => new(
+        a.R + (b.R - a.R) * t,
+        a.G + (b.G - a.G) * t,
+        a.B + (b.B - a.B) * t,
+        a.A + (b.A - a.A) * t);
+}

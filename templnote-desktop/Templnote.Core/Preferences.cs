@@ -25,7 +25,7 @@ public sealed class Preferences : INotifyPropertyChanged
     private string _codeFont = string.Empty;
     private string _lineWidth = "Narrow";
     private int _columnCount = 2;
-    private bool _restoreLastSession = true;
+    private bool _restoreLastSession = false;
     private string _lastDocumentPath = string.Empty;
     private bool _expandExplorerOnLaunch = true;
     private string _settingsActiveSection = string.Empty;
@@ -34,6 +34,7 @@ public sealed class Preferences : INotifyPropertyChanged
     private string _wallpaperPath = string.Empty;
     private string _backgroundGradient = string.Empty;
     private bool _navPaneCollapsed;
+    private bool _reduceMotion;
 
     public string FontFamily
     {
@@ -144,6 +145,13 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _navPaneCollapsed, value);
     }
 
+    /// <summary>Disables custom UI animations and snaps transitions immediately.</summary>
+    public bool ReduceMotion
+    {
+        get => _reduceMotion;
+        set => Set(ref _reduceMotion, value);
+    }
+
     public static string ResolveFont(string preference) => preference switch
     {
         "Mono" => CodeFontDefault,
@@ -176,7 +184,7 @@ public sealed class Preferences : INotifyPropertyChanged
             result._fontFamily = NormalizeFont(Str("fontFamily", "Sans"));
             result._lineWidth = Str("lineWidth", "Narrow") == "Wide" ? "Wide" : "Narrow";
             result._columnCount = Math.Clamp(Json.Int(Json.Get(node, "columnCount"), 2), 2, 5);
-            result._restoreLastSession = Json.Bool(Json.Get(node, "restoreLastSession")) || !node.ContainsKey("restoreLastSession");
+            result._restoreLastSession = Json.Bool(Json.Get(node, "restoreLastSession"));
             result._lastDocumentPath = Json.Str(Json.Get(node, "lastDocumentPath"));
             result._expandExplorerOnLaunch = Json.Bool(Json.Get(node, "expandExplorerOnLaunch")) || !node.ContainsKey("expandExplorerOnLaunch");
             result._settingsActiveSection = Json.Str(Json.Get(node, "settingsActiveSection"));
@@ -185,6 +193,7 @@ public sealed class Preferences : INotifyPropertyChanged
             result._wallpaperPath = Json.Str(Json.Get(node, "wallpaperPath"));
             result._backgroundGradient = Json.Str(Json.Get(node, "backgroundGradient"));
             result._navPaneCollapsed = Json.Bool(Json.Get(node, "navPaneCollapsed"));
+            result._reduceMotion = Json.Bool(Json.Get(node, "reduceMotion"));
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
         return result;
@@ -218,7 +227,8 @@ public sealed class Preferences : INotifyPropertyChanged
                 ["theme"] = _theme,
                 ["wallpaperPath"] = _wallpaperPath,
                 ["backgroundGradient"] = _backgroundGradient,
-                ["navPaneCollapsed"] = _navPaneCollapsed
+                ["navPaneCollapsed"] = _navPaneCollapsed,
+                ["reduceMotion"] = _reduceMotion
             };
             File.WriteAllText(PathValue, node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
         }

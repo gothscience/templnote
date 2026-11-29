@@ -21,6 +21,7 @@ public static unsafe class Program
 
     public static MainViewModel ViewModel { get; private set; } = null!;
     public static nint WindowHandle => _hwnd;
+    public static MotionEngine Motion { get; } = new();
 
     [STAThread]
     public static void Main(string[] args)
@@ -228,11 +229,14 @@ public static unsafe class Program
                 Win32.BeginPaint(hWnd, &ps);
                 if (_gpu is not null && _textCache is not null && _iconCache is not null && _wallpaperCache is not null && _shell is not null)
                 {
+                    Motion.BeginFrame();
                     _gpu.BeginFrame(ThemePalette.Current.WindowBackground.ToD2D());
                     _shell.Render(_gpu, _textCache, _iconCache, _wallpaperCache, ViewModel, _gpu.LogicalWidth, _gpu.LogicalHeight);
                     _gpu.EndFrame();
                 }
                 Win32.EndPaint(hWnd, &ps);
+                if (Motion.HasActiveAnimations)
+                    Win32.InvalidateRect(hWnd, null, false);
                 return 0;
             case Win32.WM_LBUTTONDOWN:
                 if (_shell is not null && _gpu is not null)
