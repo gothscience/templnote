@@ -224,7 +224,7 @@ public sealed class SplitTreeRenderer : IDisposable
         var animatedSurfaceRect = new GpuRect(surfaceRect.X + slideX, surfaceRect.Y, surfaceRect.Width, surfaceRect.Height);
         GpuDraw.PushClip(gpu, surfaceRect);
         surface.SetDocument(pane.ActiveTab?.Document);
-        surface.Render(gpu, cache, icons, images, animatedSurfaceRect, theme);
+        surface.Render(gpu, cache, icons, images, animatedSurfaceRect, theme, isActivePane: pane.Id == workspace.ActivePane.Id);
         GpuDraw.PopClip(gpu);
 
         _clickTargets.Add((surfaceRect, () => workspace.SetActivePane(pane), surface));

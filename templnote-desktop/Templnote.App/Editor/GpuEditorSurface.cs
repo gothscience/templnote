@@ -28,6 +28,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     private readonly List<(GpuRect Rect, Action OnClick)> _overlayTargets = new();
     private readonly List<(GpuRect Rect, string BlockId)> _dragHandles = new();
     private readonly CommandMenuViewModel _commandMenu = new();
+    private readonly Guid _instanceId = Guid.NewGuid();
 
     private DocumentSessionViewModel? _document;
     private string _focusedBlockId = string.Empty;
@@ -74,12 +75,30 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         _blockHitBoxes.Clear();
     }
 
+    private void ApplyPendingFocus(DocumentSessionViewModel? doc)
+    {
+        if (doc is null || string.IsNullOrEmpty(doc.PendingFocusId)) return;
+        _focusedBlockId = doc.PendingFocusId;
+        var target = doc.Blocks.FirstOrDefault(b => b.Id == _focusedBlockId);
+        if (target is not null)
+        {
+            var pos = doc.PendingFocusPosition < 0
+                ? target.Text.Length
+                : Math.Clamp(doc.PendingFocusPosition, 0, target.Text.Length);
+            var anchor = doc.PendingFocusAnchor < 0
+                ? pos
+                : Math.Clamp(doc.PendingFocusAnchor, 0, target.Text.Length);
+            _caretIndex = pos;
+            _selectionAnchor = anchor;
+        }
+        doc.ClearFocusRequest();
+    }
+
     public void SetDocument(DocumentSessionViewModel? doc)
     {
         if (ReferenceEquals(_document, doc))
         {
-            if (doc is not null && !string.IsNullOrEmpty(doc.PendingFocusId))
-                _focusedBlockId = doc.PendingFocusId;
+            ApplyPendingFocus(doc);
             return;
         }
         _document = doc;
@@ -90,24 +109,23 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         _linkInputOpen = false;
         _editingTableBlockId = string.Empty;
         _draggingBlockId = null;
-        _focusedBlockId = !string.IsNullOrEmpty(_document?.PendingFocusId)
-            ? _document!.PendingFocusId
-            : _document?.Blocks.FirstOrDefault()?.Id ?? string.Empty;
+        _focusedBlockId = _document?.Blocks.FirstOrDefault()?.Id ?? string.Empty;
         _caretIndex = 0;
         _selectionAnchor = 0;
+        ApplyPendingFocus(doc);
     }
 
     private int SelStart => Math.Min(_caretIndex, _selectionAnchor);
     private int SelEnd => Math.Max(_caretIndex, _selectionAnchor);
     private bool HasSelection => _caretIndex != _selectionAnchor;
 
-    public void Render(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme)
+    public void Render(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme, bool isActivePane = true)
     {
         var clip = new Box2D<float>(bounds.X, bounds.Y, bounds.X + bounds.Width, bounds.Y + bounds.Height);
         gpu.Context->PushAxisAlignedClip(&clip, AntialiasMode.PerPrimitive);
         try
         {
-            RenderCore(gpu, cache, icons, images, bounds, theme);
+            RenderCore(gpu, cache, icons, images, bounds, theme, isActivePane);
         }
         finally
         {
@@ -115,7 +133,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
     }
 
-    private void RenderCore(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme)
+    private void RenderCore(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme, bool isActivePane)
     {
         GpuDraw.FillRoundedRect(gpu, bounds, 6f, theme.SurfaceBackground);
         GpuDraw.DrawRoundedRect(gpu, bounds, 6f, theme.Border);
@@ -170,7 +188,21 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 continue;
             }
 
-            var layout = CreateFormattedLayout(cache, block, fontName, fontSize, textW, isBold);
+            var isFocused = block.Id == _focusedBlockId;
+            block.IsFocused = isFocused;
+            if (isFocused && block.IsListLike)
+            {
+                textX -= 24f;
+                textW += 24f;
+            }
+            if (!isFocused)
+                block.SetRevealedSpan(-1);
+            else if (HasSelection)
+                block.SetRevealedSpans(block.Inline.SpansInRange(SelStart, SelEnd));
+            else
+                block.SetRevealedSpan(block.Inline.SpanAtRaw(_caretIndex));
+
+            var layout = CreateFormattedLayout(gpu, cache, block, fontName, fontSize, textW, isBold, theme);
 
             float textH = fontSize + 10f;
             if (DWriteCom.GetMetrics(layout, out var metrics) >= 0)
@@ -198,41 +230,68 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                     GpuDraw.FillRoundedRect(gpu, new GpuRect(paperX + 26f, y + 4f, 3f, textH - 8f), 1.5f, theme.Accent);
                 }
 
-                if (block.Type is "code" or "math" or "diagram" or "chart")
+                if (block.Type is "code" or "math" or "diagram" or "chart" or "frontmatter")
                 {
                     GpuDraw.FillRoundedRect(gpu, new GpuRect(textX - 8f, y - 2f, textW + 16f, textH + 4f), 6f, theme.CodeBackground);
                     GpuDraw.DrawRoundedRect(gpu, new GpuRect(textX - 8f, y - 2f, textW + 16f, textH + 4f), 6f, theme.Border);
-                    if (block.Type != "code")
+                    if (isFocused)
+                    {
+                        var fence = block.Type switch
+                        {
+                            "math" => "$$",
+                            "diagram" => "```mermaid",
+                            "chart" => "```chart",
+                            "frontmatter" => "---",
+                            _ => "```" + block.CodeLanguage
+                        };
+                        GpuDraw.DrawText(gpu, cache, fence, new GpuRect(textX + textW - 96f, y, 90f, 16f), theme.TextMuted, 9.5f, bold: true);
+                    }
+                    else if (block.Type != "code")
                         GpuDraw.DrawText(gpu, cache, block.Type.ToUpperInvariant(), new GpuRect(textX + textW - 70f, y, 64f, 16f), theme.TextMuted, 9.5f, bold: true);
                 }
                 else if (block.Type == "callout")
                 {
+                    var calloutKind = (block.CalloutType ?? "note").ToUpperInvariant();
+                    var alertColor = calloutKind switch
+                    {
+                        "TIP" => GpuColor.FromHex(0x22C55E),
+                        "IMPORTANT" => GpuColor.FromHex(0xA855F7),
+                        "WARNING" => GpuColor.FromHex(0xF59E0B),
+                        "CAUTION" => GpuColor.FromHex(0xEF4444),
+                        _ => theme.Accent
+                    };
                     GpuDraw.FillRoundedRect(gpu, new GpuRect(textX - 8f, y - 2f, textW + 16f, textH + 4f), 6f, theme.CalloutBackground);
-                    GpuDraw.FillRect(gpu, new GpuRect(textX - 8f, y - 2f, 3f, textH + 4f), theme.Accent);
+                    GpuDraw.FillRect(gpu, new GpuRect(textX - 8f, y - 2f, 3f, textH + 4f), alertColor);
+                    var badge = isFocused ? $"> [!{calloutKind}]" : calloutKind;
+                    GpuDraw.DrawText(gpu, cache, badge, new GpuRect(textX + textW - 96f, y, 90f, 16f), alertColor, 9.5f, bold: true);
                 }
                 else if (block.Type == "quote")
                 {
                     GpuDraw.FillRect(gpu, new GpuRect(textX - 8f, y + 2f, 3f, textH - 4f), theme.TextMuted);
                 }
-                else if (block.Type == "bullet")
+                else if (block.Type == "bullet" && !isFocused)
                 {
-                    GpuDraw.DrawText(gpu, cache, "•", new GpuRect(textX - 18f, y, 16f, textH), theme.TextSecondary, fontSize, fontName);
+                    GpuDraw.DrawText(gpu, cache, "•", new GpuRect(textX - 14f, y, 14f, textH), theme.TextSecondary, fontSize, fontName);
                 }
-                else if (block.Type == "numberedList")
+                else if (block.Type == "numberedList" && !isFocused)
                 {
-                    GpuDraw.DrawText(gpu, cache, block.DisplayMarker, new GpuRect(textX - 24f, y, 22f, textH), theme.TextSecondary, fontSize, fontName);
+                    GpuDraw.DrawText(gpu, cache, block.DisplayMarker, new GpuRect(textX - 16f, y, 16f, textH), theme.TextSecondary, fontSize, fontName);
                 }
                 else if (block.Type == "todo")
                 {
-                    var boxRect = new GpuRect(textX - 20f, y + 4f, 14f, 14f);
-                    if (block.Checked)
-                        GpuDraw.FillRoundedRect(gpu, boxRect, 3f, theme.Accent);
-                    else
-                        GpuDraw.DrawRoundedRect(gpu, boxRect, 3f, theme.TextSecondary, 1.2f);
-                    var b = block;
-                    _overlayTargets.Add((boxRect, () => _document.SetChecked(b, !b.Checked)));
+                    if (!isFocused)
+                    {
+                        var boxRect = new GpuRect(textX - 20f, y + 3f, 16f, 16f);
+                        var iconName = block.Checked
+                            ? "ic_fluent_checkbox_checked_16_regular.svg"
+                            : "ic_fluent_checkbox_unchecked_16_regular.svg";
+                        var iconColor = block.Checked ? theme.Accent : theme.TextSecondary;
+                        icons.DrawIcon(iconName, boxRect.X, boxRect.Y, 16f, iconColor);
+                        var b = block;
+                        _overlayTargets.Add((boxRect, () => _document.SetChecked(b, !b.Checked)));
+                    }
                 }
-                else if (block.Type == "toggle")
+                else if (block.Type == "toggle" && !isFocused)
                 {
                     var togRect = new GpuRect(textX - 20f, y + 2f, 16f, 16f);
                     GpuDraw.DrawText(gpu, cache, block.IsCollapsed ? "▸" : "▾", togRect, theme.TextSecondary, 13f);
@@ -241,7 +300,12 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 }
 
                 if (block.Id == _focusedBlockId && HasSelection)
-                    DrawSelectionHighlight(gpu, layout, textX, y, textW, (uint)SelStart, (uint)SelEnd, block.Text.Length, theme.SelectionTint);
+                {
+                    var pLen = FocusedSyntaxPrefix(block).Length;
+                    var dispStart = (uint)DisplayCaretPos(block, SelStart);
+                    var dispEnd = (uint)DisplayCaretPos(block, SelEnd);
+                    DrawSelectionHighlight(gpu, layout, textX, y, textW, dispStart, dispEnd, pLen + block.DisplayText.Length, theme.SelectionTint);
+                }
 
                 if (block.Type == "divider")
                 {
@@ -260,19 +324,22 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                         DrawTextOptions.EnableColorFont);
                 }
 
-                if (block.Id == _focusedBlockId)
+                if (isActivePane && block.Id == _focusedBlockId)
                 {
-                    var pos = (uint)Math.Clamp(_caretIndex, 0, block.Text.Length);
+                    var pLen = FocusedSyntaxPrefix(block).Length;
+                    var pos = (uint)Math.Clamp(DisplayCaretPos(block, _caretIndex), 0, pLen + block.DisplayText.Length);
                     if (DWriteCom.HitTestTextPosition(layout, pos, false, out var cx, out var cy, out var hm) >= 0)
                     {
                         caretScreenX = textX + cx;
                         caretScreenY = y + cy;
-                        var drawX = Program.Motion.Damp("editor.caretX", caretScreenX, 22f);
-                        var drawY = Program.Motion.Damp("editor.caretY", caretScreenY, 22f);
+                        var drawX = Program.Motion.Damp($"editor.{_instanceId}.caretX", caretScreenX, 22f);
+                        var drawY = Program.Motion.Damp($"editor.{_instanceId}.caretY", caretScreenY, 22f);
                         var ch = Math.Max(fontSize + 4f, hm.Height);
                         var pulse = MotionEngine.IsReducedMotion
                             ? 1f
                             : 0.4f + 0.6f * (0.5f + 0.5f * MathF.Cos(Environment.TickCount64 * 0.0045f));
+                        if (!MotionEngine.IsReducedMotion)
+                            Program.Motion.RequestFrame();
                         var caretColor = new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, theme.Accent.A * pulse);
                         GpuDraw.DrawLine(gpu, drawX, drawY, drawX, drawY + ch, caretColor, 1.5f);
                     }
@@ -372,34 +439,160 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         return drawnH + 8f;
     }
 
-    private nint CreateFormattedLayout(TextLayoutCache cache, BlockViewModel block, string fontName, float fontSize, float maxWidth, bool isBold)
+    private static int DisplayCaretPos(BlockViewModel block, int rawCaret)
     {
-        var text = block.Text;
-        var hasSpans = block.Inline.Spans.Count > 0;
+        var pLen = FocusedSyntaxPrefix(block).Length;
+        return rawCaret < 0
+            ? Math.Max(0, pLen + rawCaret)
+            : pLen + block.Inline.ToDisplay(rawCaret);
+    }
+
+    private static int HitTestToRawPos(BlockViewModel block, int dispPos)
+    {
+        var pLen = FocusedSyntaxPrefix(block).Length;
+        return dispPos < pLen
+            ? dispPos - pLen
+            : Math.Clamp(block.Inline.ToRaw(dispPos - pLen), 0, block.Text.Length);
+    }
+
+    private void ApplyPrefixEdit(BlockViewModel block, string newFullLine, int newFullCaret)
+    {
+        if (_document is null) return;
+        if (block.Type == "todo")
+        {
+            if (newFullLine.StartsWith("- [", StringComparison.Ordinal))
+            {
+                var closeIdx = newFullLine.IndexOf("] ", 3, StringComparison.Ordinal);
+                if (closeIdx >= 3 && closeIdx <= 5)
+                {
+                    var inner = newFullLine[3..closeIdx];
+                    var isChecked = inner.Contains('x', StringComparison.OrdinalIgnoreCase);
+                    _document.SetChecked(block, isChecked);
+                    _document.SetBlockText(block, newFullLine[(closeIdx + 2)..]);
+                    _caretIndex = _selectionAnchor = Math.Clamp(newFullCaret - (closeIdx + 2), -6, block.Text.Length);
+                    return;
+                }
+            }
+        }
+        else if (block.Type == "heading")
+        {
+            var hashes = newFullLine.TakeWhile(c => c == '#').Count();
+            if (hashes is >= 1 and <= 6 && newFullLine.Length > hashes && newFullLine[hashes] == ' ')
+            {
+                _document.SetBlockType(block.Id, "heading", hashes);
+                _document.SetBlockText(block, newFullLine[(hashes + 1)..]);
+                _caretIndex = _selectionAnchor = newFullCaret - (hashes + 1);
+                return;
+            }
+        }
+        else if (block.Type == "bullet" && newFullLine.StartsWith("- ", StringComparison.Ordinal))
+        {
+            _document.SetBlockText(block, newFullLine[2..]);
+            _caretIndex = _selectionAnchor = newFullCaret - 2;
+            return;
+        }
+        else if (block.Type == "quote" && newFullLine.StartsWith("> ", StringComparison.Ordinal))
+        {
+            _document.SetBlockText(block, newFullLine[2..]);
+            _caretIndex = _selectionAnchor = newFullCaret - 2;
+            return;
+        }
+
+        _document.SetBlockType(block.Id, "paragraph", 0);
+        _document.SetBlockText(block, newFullLine);
+        _caretIndex = _selectionAnchor = Math.Clamp(newFullCaret, 0, newFullLine.Length);
+    }
+
+    private static string FocusedSyntaxPrefix(BlockViewModel block)
+    {
+        if (!block.IsFocused) return string.Empty;
+        return block.Type switch
+        {
+            "heading" => new string('#', Math.Clamp(block.HeadingLevel, 1, 6)) + " ",
+            "quote" => "> ",
+            "callout" => $"> [!{(block.CalloutType is { Length: > 0 } ct ? ct.ToUpperInvariant() : "NOTE")}] ",
+            "bullet" => "- ",
+            "numberedList" => block.DisplayMarker + " ",
+            "todo" => block.Checked ? "- [x] " : "- [ ] ",
+            "toggle" => block.IsCollapsed ? "- [+] " : "- [-] ",
+            _ => string.Empty
+        };
+    }
+
+    private unsafe nint CreateFormattedLayout(GpuDevice gpu, TextLayoutCache cache, BlockViewModel block, string fontName, float fontSize, float maxWidth, bool isBold, ThemePalette theme)
+    {
+        var prefix = FocusedSyntaxPrefix(block);
+        var text = prefix + block.DisplayText;
+        var runs = block.Inline.Runs;
         var fmt = cache.GetFormat(fontName, fontSize, isBold, false);
         var layout = cache.CreateLayout(text.Length == 0 ? " " : text, fmt, maxWidth);
 
         DWriteCom.SetTextAlignment(layout, block.Align switch { "center" => 2, "right" => 1, _ => 0 });
 
-        if (hasSpans)
+        if (prefix.Length > 0)
+        {
+            var mutedBrush = (nint)gpu.GetEffectBrush(theme.TextMuted.ToD2D());
+            DWriteCom.SetDrawingEffect(layout, mutedBrush, 0, (uint)prefix.Length);
+        }
+
+        if (runs.Count > 0)
         {
             var codeFont = TextLayoutCache.NormalizeFontName(Preferences.Instance.ResolveCodeFont());
-            foreach (var span in block.Inline.Spans)
+            var mathFont = TextLayoutCache.NormalizeFontName(Preferences.Instance.ResolveFontFamily("Serif"));
+            var mutedBrush = (nint)gpu.GetEffectBrush(theme.TextMuted.ToD2D());
+            var accentBrush = (nint)gpu.GetEffectBrush(theme.Accent.ToD2D());
+
+            foreach (var run in runs)
             {
-                var start = (uint)Math.Clamp(span.RawStart, 0, text.Length);
-                var len = (uint)Math.Clamp(span.RawEnd - span.RawStart, 0, text.Length - (int)start);
+                var start = (uint)Math.Clamp(prefix.Length + run.Start, 0, text.Length);
+                var len = (uint)Math.Clamp(run.Length, 0, text.Length - (int)start);
                 if (len == 0) continue;
 
-                switch (span.Format)
+                if (run.IsSyntax)
+                {
+                    DWriteCom.SetDrawingEffect(layout, mutedBrush, start, len);
+                    continue;
+                }
+
+                switch (run.Format)
                 {
                     case "bold": DWriteCom.SetFontWeight(layout, 700, start, len); break;
                     case "italic": DWriteCom.SetFontStyle(layout, 2, start, len); break;
-                    case "underline":
-                    case "link": DWriteCom.SetUnderline(layout, true, start, len); break;
+                    case "bolditalic":
+                        DWriteCom.SetFontWeight(layout, 700, start, len);
+                        DWriteCom.SetFontStyle(layout, 2, start, len);
+                        break;
+                    case "underline": DWriteCom.SetUnderline(layout, true, start, len); break;
+                    case "link":
+                    case "autolink":
+                    case "reflink":
+                        DWriteCom.SetUnderline(layout, true, start, len);
+                        DWriteCom.SetDrawingEffect(layout, accentBrush, start, len);
+                        break;
                     case "strike": DWriteCom.SetStrikethrough(layout, true, start, len); break;
-                    case "code": DWriteCom.SetFontFamilyName(layout, codeFont, start, len); break;
+                    case "code":
+                    case "kbd":
+                        DWriteCom.SetFontFamilyName(layout, codeFont, start, len);
+                        break;
+                    case "subscript":
+                    case "superscript":
                     case "sub":
-                    case "sup": DWriteCom.SetFontSize(layout, fontSize * 0.78f, start, len); break;
+                    case "sup":
+                        DWriteCom.SetFontSize(layout, fontSize * 0.78f, start, len);
+                        break;
+                    case "math":
+                        DWriteCom.SetFontFamilyName(layout, mathFont, start, len);
+                        DWriteCom.SetDrawingEffect(layout, accentBrush, start, len);
+                        break;
+                    case "mention":
+                    case "issueref":
+                    case "footnoteRef":
+                        DWriteCom.SetDrawingEffect(layout, accentBrush, start, len);
+                        break;
+                    case "mark":
+                    case "comment":
+                        DWriteCom.SetDrawingEffect(layout, mutedBrush, start, len);
+                        break;
                 }
             }
         }
@@ -625,9 +818,42 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 var localY = Math.Max(0f, y - hb.TextRect.Y);
                 if (DWriteCom.HitTestPoint(hb.Layout, localX, localY, out var trailing, out _, out var hm) >= 0)
                 {
-                    var pos = (int)hm.TextPosition + (trailing ? 1 : 0);
-                    _caretIndex = _selectionAnchor = Math.Clamp(pos, 0, hb.Block.Text.Length);
+                    var dispPos = (int)hm.TextPosition + (trailing ? 1 : 0);
+                    var rawPos = HitTestToRawPos(hb.Block, dispPos);
+                    _caretIndex = _selectionAnchor = rawPos;
                     _isSelectingText = true;
+
+                    var spanIdx = hb.Block.Inline.SpanAtRaw(rawPos);
+                    if (spanIdx >= 0)
+                    {
+                        var span = hb.Block.Inline.Spans[spanIdx];
+                        var ctrlHeld = (Win32.GetKeyState(Win32.VK_CONTROL) & 0x8000) != 0;
+                        if (ctrlHeld && span.Format is "link" or "autolink")
+                        {
+                            var rawSpan = hb.Block.Text[span.RawStart..span.RawEnd];
+                            var url = span.Format == "link"
+                                ? rawSpan[(rawSpan.LastIndexOf("](", StringComparison.Ordinal) + 2)..^1]
+                                : rawSpan.Trim('<', '>');
+                            if (url.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+                                url = "https://" + url;
+                            if (Uri.TryCreate(url, UriKind.Absolute, out _))
+                            {
+                                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); }
+                                catch { /* ignore launch failures */ }
+                            }
+                        }
+                        else if (span.Format == "footnoteRef")
+                        {
+                            var fnId = hb.Block.Text[(span.RawStart + 2)..(span.RawEnd - 1)];
+                            var target = _document?.Blocks.FirstOrDefault(b =>
+                                b.Type == "footnote" && b.Text.StartsWith($"[^{fnId}]:", StringComparison.Ordinal));
+                            if (target is not null)
+                            {
+                                _focusedBlockId = target.Id;
+                                _caretIndex = _selectionAnchor = 0;
+                            }
+                        }
+                    }
                 }
                 else
                 {
@@ -653,8 +879,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var localY = Math.Max(0f, y - hb.TextRect.Y);
         if (DWriteCom.HitTestPoint(hb.Layout, localX, localY, out var trailing, out _, out var hm) >= 0)
         {
-            var pos = (int)hm.TextPosition + (trailing ? 1 : 0);
-            _caretIndex = Math.Clamp(pos, 0, hb.Block.Text.Length);
+            var dispPos = (int)hm.TextPosition + (trailing ? 1 : 0);
+            _caretIndex = HitTestToRawPos(hb.Block, dispPos);
             return true;
         }
         return false;
@@ -716,14 +942,37 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             _caretIndex = _selectionAnchor = 0;
         }
 
+        var prefix = FocusedSyntaxPrefix(block);
+        if (_caretIndex < 0 && prefix.Length > 0)
+        {
+            var fullPos = Math.Clamp(prefix.Length + _caretIndex, 0, prefix.Length);
+            var fullLine = prefix + block.Text;
+            var newFull = fullLine.Insert(fullPos, ch.ToString());
+            ApplyPrefixEdit(block, newFull, fullPos + 1);
+            return true;
+        }
+
         var s = SelStart;
         var e = SelEnd;
+        if (HasSelection && ch is '*' or '`' or '[' or '(')
+        {
+            var closeCh = ch switch { '[' => ']', '(' => ')', _ => ch };
+            var wrapped = block.Text[..s] + ch + block.Text[s..e] + closeCh + block.Text[e..];
+            _document.SetBlockText(block, wrapped);
+            _selectionAnchor = s + 1;
+            _caretIndex = e + 1;
+            return true;
+        }
         var next = block.Text.Remove(s, e - s).Insert(s, ch.ToString());
         _caretIndex = _selectionAnchor = s + 1;
 
-        if (ch == ' ' && _document.AutoFormatBlock(block, next))
+        if ((ch == ' ' || ch == ']') && _document.AutoFormatBlock(block, next))
         {
-            _caretIndex = _selectionAnchor = block.Text.Length;
+            _document.ClearFocusRequest();
+            var newPrefixLen = FocusedSyntaxPrefix(block).Length;
+            _caretIndex = _selectionAnchor = newPrefixLen > 0
+                ? Math.Clamp((s + 1) - newPrefixLen, -newPrefixLen, block.Text.Length)
+                : block.Text.Length;
             _slashMenuOpen = false;
             _linkMenuOpen = false;
             return true;
@@ -873,6 +1122,17 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 _caretIndex = _selectionAnchor = s;
                 return true;
             }
+            if (_caretIndex < 0)
+            {
+                var prefix = FocusedSyntaxPrefix(block);
+                var fullPos = prefix.Length + _caretIndex;
+                if (fullPos > 0)
+                {
+                    var fullLine = prefix + block.Text;
+                    ApplyPrefixEdit(block, fullLine.Remove(fullPos - 1, 1), fullPos - 1);
+                    return true;
+                }
+            }
             if (_caretIndex > 0 && block.Text.Length > 0)
             {
                 var pos = Math.Clamp(_caretIndex, 1, block.Text.Length);
@@ -885,7 +1145,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 var prev = idx > 0 ? _document.Blocks[idx - 1] : null;
                 var prevLen = prev?.Text.Length ?? 0;
                 _document.HandleBackspace(block, 0);
-                if (prev is not null && _document.Blocks.Contains(prev))
+                if (!_document.Blocks.Contains(block) && prev is not null && _document.Blocks.Contains(prev))
                 {
                     _focusedBlockId = prev.Id;
                     _caretIndex = _selectionAnchor = prevLen;
@@ -903,6 +1163,15 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 _caretIndex = _selectionAnchor = s;
                 return true;
             }
+            if (_caretIndex < 0)
+            {
+                var prefix = FocusedSyntaxPrefix(block);
+                var fullPos = prefix.Length + _caretIndex;
+                var fullLine = prefix + block.Text;
+                if (fullPos >= 0 && fullPos < fullLine.Length)
+                    ApplyPrefixEdit(block, fullLine.Remove(fullPos, 1), fullPos);
+                return true;
+            }
             if (_caretIndex < block.Text.Length)
                 _document.SetBlockText(block, block.Text.Remove(_caretIndex, 1), coalesce: true);
             return true;
@@ -910,6 +1179,12 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
         if (vk == Win32.VK_RETURN)
         {
+            if (block.Text.Length == 0 && block.Type is "bullet" or "numberedList" or "todo" or "toggle")
+            {
+                _document.SetBlockType(block.Id, "paragraph", 0);
+                _caretIndex = _selectionAnchor = 0;
+                return true;
+            }
             _document.SplitBlock(block.Id, Math.Clamp(_caretIndex, 0, block.Text.Length));
             if (_document.LastInsertedBlockId.Length > 0)
             {
@@ -919,29 +1194,72 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             return true;
         }
 
-        if (vk == Win32.VK_LEFT) { _caretIndex = Math.Max(0, _caretIndex - 1); if (!shift) _selectionAnchor = _caretIndex; return true; }
-        if (vk == Win32.VK_RIGHT) { _caretIndex = Math.Min(block.Text.Length, _caretIndex + 1); if (!shift) _selectionAnchor = _caretIndex; return true; }
-        if (vk == Win32.VK_HOME) { _caretIndex = 0; if (!shift) _selectionAnchor = _caretIndex; return true; }
+        if (vk == Win32.VK_LEFT)
+        {
+            var minPos = -FocusedSyntaxPrefix(block).Length;
+            if (_caretIndex > minPos)
+            {
+                _caretIndex--;
+                if (!shift) _selectionAnchor = _caretIndex;
+            }
+            else if (!shift)
+            {
+                var idx = _document.Blocks.IndexOf(block);
+                for (var j = idx - 1; j >= 0; --j)
+                {
+                    if (!_document.Blocks[j].IsEditable) continue;
+                    _focusedBlockId = _document.Blocks[j].Id;
+                    _caretIndex = _selectionAnchor = _document.Blocks[j].Text.Length;
+                    break;
+                }
+            }
+            return true;
+        }
+        if (vk == Win32.VK_RIGHT)
+        {
+            if (_caretIndex < block.Text.Length)
+            {
+                _caretIndex++;
+                if (!shift) _selectionAnchor = _caretIndex;
+            }
+            else if (!shift)
+            {
+                var idx = _document.Blocks.IndexOf(block);
+                for (var j = idx + 1; j < _document.Blocks.Count; ++j)
+                {
+                    if (!_document.Blocks[j].IsEditable) continue;
+                    _focusedBlockId = _document.Blocks[j].Id;
+                    _caretIndex = _selectionAnchor = -FocusedSyntaxPrefix(_document.Blocks[j]).Length;
+                    break;
+                }
+            }
+            return true;
+        }
+        if (vk == Win32.VK_HOME) { _caretIndex = -FocusedSyntaxPrefix(block).Length; if (!shift) _selectionAnchor = _caretIndex; return true; }
         if (vk == Win32.VK_END) { _caretIndex = block.Text.Length; if (!shift) _selectionAnchor = _caretIndex; return true; }
         if (vk == Win32.VK_UP)
         {
             var idx = _document.Blocks.IndexOf(block);
-            if (idx > 0)
+            for (var j = idx - 1; j >= 0; --j)
             {
-                var prev = _document.Blocks[idx - 1];
-                _focusedBlockId = prev.Id;
-                _caretIndex = _selectionAnchor = Math.Min(_caretIndex, prev.Text.Length);
+                if (!_document.Blocks[j].IsEditable) continue;
+                var target = _document.Blocks[j];
+                _focusedBlockId = target.Id;
+                _caretIndex = _selectionAnchor = Math.Clamp(_caretIndex, -FocusedSyntaxPrefix(target).Length, target.Text.Length);
+                break;
             }
             return true;
         }
         if (vk == Win32.VK_DOWN)
         {
             var idx = _document.Blocks.IndexOf(block);
-            if (idx >= 0 && idx + 1 < _document.Blocks.Count)
+            for (var j = idx + 1; j < _document.Blocks.Count; ++j)
             {
-                var next = _document.Blocks[idx + 1];
-                _focusedBlockId = next.Id;
-                _caretIndex = _selectionAnchor = Math.Min(_caretIndex, next.Text.Length);
+                if (!_document.Blocks[j].IsEditable) continue;
+                var target = _document.Blocks[j];
+                _focusedBlockId = target.Id;
+                _caretIndex = _selectionAnchor = Math.Clamp(_caretIndex, -FocusedSyntaxPrefix(target).Length, target.Text.Length);
+                break;
             }
             return true;
         }

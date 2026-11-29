@@ -129,10 +129,22 @@ public static class MarkdownExporter
                 var level = Math.Clamp(Json.Int(Json.Get(block, "headingLevel"), 1), 1, 6);
                 return new string('#', level) + " " + text;
             }
-            case "bullet": return "- " + text;
-            case "numberedList": return "1. " + text;
+            case "bullet":
+            {
+                var indent = new string(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
+                return indent + "- " + text;
+            }
+            case "numberedList":
+            {
+                var indent = new string(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
+                var num = Math.Max(1, Json.Int(Json.Get(metadata, "listNumber"), 1));
+                return $"{indent}{num}. {text}";
+            }
             case "todo":
-                return Json.Bool(Json.Get(metadata, "checked")) ? "- [x] " + text : "- [ ] " + text;
+            {
+                var indent = new string(' ', Math.Max(0, Json.Int(Json.Get(metadata, "listIndent"), 0)) * 2);
+                return indent + (Json.Bool(Json.Get(metadata, "checked")) ? "- [x] " + text : "- [ ] " + text);
+            }
             case "quote":
                 return string.Join('\n', text.Split('\n').Select(line => "> " + line));
             case "code":
@@ -170,6 +182,8 @@ public static class MarkdownExporter
                 return ":::columns " + (count < 1 ? 2 : count);
             }
             case "column": return ":::column";
+            case "footnote": return text;
+            case "frontmatter": return "---\n" + text + "\n---";
             default: return text;
         }
     }

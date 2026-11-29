@@ -309,6 +309,15 @@ public sealed class MotionEngine
     }
 
     /// <summary>
+    /// Marks the current frame as needing another vsync tick (e.g. for continuous caret pulse).
+    /// </summary>
+    public void RequestFrame()
+    {
+        if (!IsReducedMotion)
+            HasActiveAnimations = true;
+    }
+
+    /// <summary>
     /// Immediately snaps all tracked states for <paramref name="key"/> to <paramref name="value"/>.
     /// </summary>
     public void Snap(string key, float value)

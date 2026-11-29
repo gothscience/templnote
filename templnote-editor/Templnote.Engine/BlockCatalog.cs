@@ -127,6 +127,10 @@ public static class BlockCatalog
                 Aliases: ["mermaid", "flowchart"]),
             new("chart", BlockType.Chart, "Chart", "▤", "", MediaCategory,
                 Aliases: ["plot", "graph"]),
+            new("footnote", BlockType.Footnote, "Footnote", "[^1]", "[^1]: ", BasicCategory,
+                Aliases: ["fn"]),
+            new("frontmatter", BlockType.Frontmatter, "Frontmatter", "---", "---", BasicCategory,
+                Aliases: ["yaml", "meta"]),
         ]);
         return options.ToArray();
     }

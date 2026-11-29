@@ -23,8 +23,12 @@ public static partial class MarkdownParser
     private static partial Regex TodoRegex();
     [GeneratedRegex(@"^\s*[-*+]\s+(.*)$")]
     private static partial Regex BulletRegex();
-    [GeneratedRegex(@"^\s*\d+\.\s+(.*)$")]
+    [GeneratedRegex(@"^\s*(\d+)\.\s+(.*)$")]
     private static partial Regex NumberedRegex();
+    [GeneratedRegex(@"^\[\^([^\]\s]+)\]:\s*(.*)$")]
+    private static partial Regex FootnoteDefRegex();
+    [GeneratedRegex(@"<summary>(.*?)</summary>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex SummaryRegex();
     [GeneratedRegex(@"^\s*-\s*\[\+\]\s+(.*)$")]
     private static partial Regex ToggleRegex();
     [GeneratedRegex(@"^!\[([^\]]*)\]\(([^)]+)\)$")]
@@ -164,6 +168,22 @@ public static partial class MarkdownParser
             var line = lines[i];
             var trimmed = line.Trim();
             if (trimmed.Length == 0) { FlushParagraph(); continue; }
+
+            if (i == 0 && trimmed == "---")
+            {
+                var endIdx = -1;
+                for (var j = 1; j < lines.Length; ++j)
+                {
+                    if (lines[j].Trim() == "---") { endIdx = j; break; }
+                }
+                if (endIdx > 0)
+                {
+                    var fm = string.Join('\n', lines[1..endIdx]);
+                    blocks.Add(MakeBlock("frontmatter", fm, 0, null, parent));
+                    i = endIdx;
+                    continue;
+                }
+            }
 
             if (trimmed.StartsWith(":::columns", StringComparison.Ordinal))
             {
@@ -345,6 +365,15 @@ public static partial class MarkdownParser
                 continue;
             }
 
+            var footnote = FootnoteDefRegex().Match(trimmed);
+            if (footnote.Success)
+            {
+                FlushParagraph();
+                blocks.Add(MakeBlock("footnote", trimmed, 0,
+                    new Dictionary<string, object?> { ["footnoteId"] = footnote.Groups[1].Value }, parent));
+                continue;
+            }
+
             if (trimmed.StartsWith("<details", StringComparison.OrdinalIgnoreCase))
             {
                 FlushParagraph();
@@ -354,30 +383,47 @@ public static partial class MarkdownParser
                     var afterOpen = trimmed[(open + 1)..];
                     const string closeTag = "</details>";
                     var close = afterOpen.IndexOf(closeTag, StringComparison.OrdinalIgnoreCase);
+                    var rawInner = string.Empty;
                     if (close >= 0)
                     {
-                        blocks.Add(MakeBlock("toggle", afterOpen[..close].Trim(), 0,
-                            new Dictionary<string, object?> { ["collapsed"] = true }, parent));
-                        continue;
+                        rawInner = afterOpen[..close].Trim();
                     }
-                    var inner = new List<string>();
-                    var found = false;
-                    for (var j = i + 1; j < lines.Length; ++j)
+                    else
                     {
-                        var candidate = lines[j].Trim();
-                        var end = candidate.IndexOf(closeTag, StringComparison.OrdinalIgnoreCase);
-                        if (end >= 0)
+                        var inner = new List<string>();
+                        var found = false;
+                        for (var j = i + 1; j < lines.Length; ++j)
                         {
-                            inner.Add(candidate[..end]);
-                            i = j;
-                            found = true;
-                            break;
+                            var candidate = lines[j].Trim();
+                            var end = candidate.IndexOf(closeTag, StringComparison.OrdinalIgnoreCase);
+                            if (end >= 0)
+                            {
+                                inner.Add(candidate[..end]);
+                                i = j;
+                                found = true;
+                                break;
+                            }
+                            inner.Add(candidate);
                         }
-                        inner.Add(candidate);
+                        if (found) rawInner = string.Join('\n', inner).Trim();
                     }
-                    if (found)
+
+                    if (rawInner.Length > 0)
                     {
-                        blocks.Add(MakeBlock("toggle", string.Join('\n', inner).Trim(), 0,
+                        var sumMatch = SummaryRegex().Match(rawInner);
+                        if (sumMatch.Success)
+                        {
+                            var title = sumMatch.Groups[1].Value.Trim();
+                            var body = SummaryRegex().Replace(rawInner, string.Empty, 1).Trim();
+                            var toggleBlock = MakeBlock("toggle", title, 0,
+                                new Dictionary<string, object?> { ["collapsed"] = true }, parent);
+                            var toggleId = Json.Str(Json.Get(toggleBlock, "id"));
+                            blocks.Add(toggleBlock);
+                            if (body.Length > 0)
+                                blocks.Add(MakeBlock("paragraph", body, 0, null, toggleId));
+                            continue;
+                        }
+                        blocks.Add(MakeBlock("toggle", rawInner, 0,
                             new Dictionary<string, object?> { ["collapsed"] = true }, parent));
                         continue;
                     }
@@ -386,13 +432,16 @@ public static partial class MarkdownParser
                 continue;
             }
 
+            var leadingSpaces = line.TakeWhile(c => c == ' ').Count();
+            var listIndent = leadingSpaces / 2;
+
             var todo = TodoRegex().Match(line);
             if (todo.Success)
             {
                 FlushParagraph();
                 blocks.Add(MakeBlock("todo", todo.Groups[2].Value, 0, new Dictionary<string, object?>
                 {
-                    ["listIndent"] = 0,
+                    ["listIndent"] = listIndent,
                     ["checked"] = todo.Groups[1].Value.Equals("x", StringComparison.OrdinalIgnoreCase)
                 }, parent));
                 continue;
@@ -402,7 +451,8 @@ public static partial class MarkdownParser
             if (bullet.Success)
             {
                 FlushParagraph();
-                blocks.Add(MakeBlock("bullet", bullet.Groups[1].Value, 0, null, parent));
+                var meta = listIndent > 0 ? new Dictionary<string, object?> { ["listIndent"] = listIndent } : null;
+                blocks.Add(MakeBlock("bullet", bullet.Groups[1].Value, 0, meta, parent));
                 continue;
             }
 
@@ -410,7 +460,25 @@ public static partial class MarkdownParser
             if (numbered.Success)
             {
                 FlushParagraph();
-                blocks.Add(MakeBlock("numberedList", numbered.Groups[1].Value, 0, null, parent));
+                var num = int.TryParse(numbered.Groups[1].Value, out var n) ? n : 1;
+                var meta = new Dictionary<string, object?>();
+                if (listIndent > 0) meta["listIndent"] = listIndent;
+                if (num != 1) meta["listNumber"] = num;
+                blocks.Add(MakeBlock("numberedList", numbered.Groups[2].Value, 0, meta.Count > 0 ? meta : null, parent));
+                continue;
+            }
+
+            if (line.StartsWith("    ", StringComparison.Ordinal) || line.StartsWith('\t'))
+            {
+                FlushParagraph();
+                var code = new List<string>();
+                while (i < lines.Length && (lines[i].StartsWith("    ", StringComparison.Ordinal) || lines[i].StartsWith('\t')))
+                {
+                    var l = lines[i++];
+                    code.Add(l.StartsWith('\t') ? l[1..] : l[4..]);
+                }
+                --i;
+                blocks.Add(MakeBlock("code", string.Join('\n', code), 0, null, parent));
                 continue;
             }
 

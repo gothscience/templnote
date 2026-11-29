@@ -751,7 +751,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     public bool AutoFormatBlock(BlockViewModel block, string text)
     {
-        if (block.Type != "paragraph") return false;
         static BlockOption Option(string key)
             => BlockCatalog.ByKey(key) ?? throw new InvalidOperationException($"Unknown block key: {key}");
         bool Convert(BlockOption option, string remaining, bool checkedState = false)
@@ -767,6 +766,38 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             }
             finally { EndUndoGroup(); }
         }
+
+        if (block.Type == "bullet")
+        {
+            if (text.StartsWith("[ ] ", StringComparison.Ordinal)) return Convert(Option("todo"), text[4..]);
+            if (text.StartsWith("[] ", StringComparison.Ordinal)) return Convert(Option("todo"), text[3..]);
+            if (text.StartsWith("[x] ", StringComparison.OrdinalIgnoreCase)) return Convert(Option("todo"), text[4..], checkedState: true);
+            if (text.StartsWith("[+] ", StringComparison.Ordinal)) return Convert(Option("toggle"), text[4..]);
+            return false;
+        }
+
+        if (block.Type == "quote")
+        {
+            if (text.StartsWith("[!", StringComparison.Ordinal) && text.Contains(']'))
+            {
+                var end = text.IndexOf(']');
+                var kind = text[2..end].ToLowerInvariant();
+                var remaining = text[(end + 1)..].TrimStart();
+                BeginUndoGroup();
+                try
+                {
+                    SetBlockType(block.Id, Option("callout").Name);
+                    SetBlockText(block, remaining);
+                    SetBlockMetadata(block.Id, "calloutType", kind);
+                    RequestFocus(block.Id, remaining.Length);
+                    return true;
+                }
+                finally { EndUndoGroup(); }
+            }
+            return false;
+        }
+
+        if (block.Type != "paragraph") return false;
 
         var hashes = text.TakeWhile(c => c == '#').Count();
         if (hashes is >= 1 and <= 6 && text.Length > hashes && text[hashes] == ' ')
@@ -834,6 +865,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             return Convert(Option("toggle"), text[6..]);
         if (text.StartsWith("> ", StringComparison.Ordinal)) return Convert(Option("quote"), text[2..]);
         if (text.StartsWith("- [ ] ", StringComparison.Ordinal)) return Convert(Option("todo"), text[6..]);
+        if (text.StartsWith("- [] ", StringComparison.Ordinal)) return Convert(Option("todo"), text[5..]);
         if (text.StartsWith("- [x] ", StringComparison.OrdinalIgnoreCase)) return Convert(Option("todo"), text[6..], checkedState: true);
         foreach (var marker in new[] { "- ", "* ", "+ " })
             if (text.StartsWith(marker, StringComparison.Ordinal)) return Convert(Option("bullet"), text[2..]);

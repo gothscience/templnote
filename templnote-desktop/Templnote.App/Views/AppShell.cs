@@ -35,7 +35,6 @@ public sealed class AppShell : IDisposable
     private bool _explorerCollapsed = !Preferences.Instance.ExpandExplorerOnLaunch;
     private string? _curWallpaperPath;
     private string? _prevWallpaperPath;
-    private float _wallpaperFadeNonce;
     private AppPageKind _lastPage = AppPageKind.Home;
     private AppPageKind? _prevPage;
     private string _searchQuery = string.Empty;
@@ -58,7 +57,6 @@ public sealed class AppShell : IDisposable
         {
             _prevWallpaperPath = _curWallpaperPath;
             _curWallpaperPath = wp;
-            _wallpaperFadeNonce += 1f;
             Program.Motion.Snap("bg.wallpaperFade", 0f);
         }
 
@@ -178,7 +176,26 @@ public sealed class AppShell : IDisposable
 
                 var offsetX = contentRect.Width * 0.55f * (1f - t);
                 SetTransform(gpu, System.Numerics.Matrix3x2.CreateTranslation(offsetX, 0f));
-                RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme);
+                var layerBounds = new Silk.NET.Maths.Box2D<float>(contentRect.X, contentRect.Y, contentRect.X + contentRect.Width, contentRect.Y + contentRect.Height);
+                var layerParams = new Silk.NET.Direct2D.LayerParameters
+                {
+                    ContentBounds = layerBounds,
+                    GeometricMask = null,
+                    MaskAntialiasMode = Silk.NET.Direct2D.AntialiasMode.PerPrimitive,
+                    MaskTransform = new Silk.NET.Maths.Matrix3X2<float>(1f, 0f, 0f, 1f, 0f, 0f),
+                    Opacity = t,
+                    OpacityBrush = null,
+                    LayerOptions = Silk.NET.Direct2D.LayerOptions.None
+                };
+                gpu.Context->PushLayer(&layerParams, (Silk.NET.Direct2D.ID2D1Layer*)null);
+                try
+                {
+                    RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme);
+                }
+                finally
+                {
+                    gpu.Context->PopLayer();
+                }
             }
             else if (style == "Cube3D")
             {
@@ -218,6 +235,39 @@ public sealed class AppShell : IDisposable
             GpuDraw.PopClip(gpu);
         }
     }
+
+    private static (float T, float LiftY) AnimateHover(string key, bool hovered, float maxLift = 6f)
+    {
+        var t = Program.Motion.Damp($"hover.{key}", hovered ? 1f : 0f, 14f);
+        return (t, -maxLift * t);
+    }
+
+    private static unsafe void PushHoverScale(GpuDevice gpu, GpuRect rect, float ht, float maxScale = 1.03f)
+    {
+        GpuDraw.PushClip(gpu, rect);
+        if (ht > 0.005f)
+        {
+            var s = 1f + (maxScale - 1f) * ht;
+            var m = System.Numerics.Matrix3x2.CreateScale(s, s, new System.Numerics.Vector2(rect.X + rect.Width * 0.5f, rect.Y + rect.Height * 0.5f));
+            gpu.Context->SetTransform((Silk.NET.Maths.Matrix3X2<float>*)&m);
+        }
+    }
+
+    private static unsafe void PopHoverScale(GpuDevice gpu, float ht)
+    {
+        if (ht > 0.005f)
+        {
+            var id = System.Numerics.Matrix3x2.Identity;
+            gpu.Context->SetTransform((Silk.NET.Maths.Matrix3X2<float>*)&id);
+        }
+        GpuDraw.PopClip(gpu);
+    }
+
+    private static GpuColor LerpColor(GpuColor a, GpuColor b, float t) => new(
+        a.R + (b.R - a.R) * t,
+        a.G + (b.G - a.G) * t,
+        a.B + (b.B - a.B) * t,
+        a.A + (b.A - a.A) * t);
 
     private void RenderCaptionBar(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, float width, float h, ThemePalette theme)
     {
@@ -259,12 +309,17 @@ public sealed class AppShell : IDisposable
         {
             var isBottom = page == AppPageKind.Settings;
             var btnRect = new GpuRect(rect.X + 4, isBottom ? rect.Y + rect.Height - 44f : y, 40, 36);
-            if (_activePage == page || btnRect.Contains(_hoverX, _hoverY))
-                GpuDraw.FillNeumorphicInset(gpu, btnRect, 6f, theme);
+            var isHovered = btnRect.Contains(_hoverX, _hoverY);
+            var (ht, liftY) = AnimateHover($"nav.{page}", isHovered, 3f);
+            var drawRect = new GpuRect(btnRect.X, btnRect.Y + liftY, btnRect.Width, btnRect.Height);
+            if (_activePage == page || ht > 0.01f)
+                GpuDraw.FillRoundedRect(gpu, drawRect, 6f, LerpColor(theme.SurfaceBackground, theme.HoverBackground, _activePage == page ? 1f : ht));
+            if (ht > 0.01f)
+                GpuDraw.DrawRoundedRect(gpu, drawRect, 6f, LerpColor(theme.Border, theme.Accent, ht), 1.5f);
             if (_activePage == page)
-                GpuDraw.FillRoundedRect(gpu, new GpuRect(btnRect.X, btnRect.Y + 8f, 3f, btnRect.Height - 16f), 1.5f, theme.Accent);
-            icons.DrawIcon(icon, btnRect.X + 12, btnRect.Y + 10, 16,
-                _activePage == page ? theme.Accent : theme.TextSecondary);
+                GpuDraw.FillRoundedRect(gpu, new GpuRect(drawRect.X, drawRect.Y + 8f, 3f, drawRect.Height - 16f), 1.5f, theme.Accent);
+            icons.DrawIcon(icon, drawRect.X + 12, drawRect.Y + 10, 16,
+                _activePage == page ? theme.Accent : LerpColor(theme.TextSecondary, theme.Accent, ht));
             var target = page;
             _clickTargets.Add((btnRect, () => _activePage = target));
             if (!isBottom) y += 40f;
@@ -292,18 +347,22 @@ public sealed class AppShell : IDisposable
             var row = new GpuRect(rect.X + 6, y, rect.Width - 12, 24);
             var isSelected = !item.IsFolder && !string.IsNullOrEmpty(activePath) &&
                              string.Equals(item.Path, activePath, StringComparison.OrdinalIgnoreCase);
-            if (isSelected || row.Contains(_hoverX, _hoverY))
-                GpuDraw.FillNeumorphicInset(gpu, row, 5f, theme);
+            var isHovered = row.Contains(_hoverX, _hoverY);
+            var (ht, liftY) = AnimateHover($"exp.{item.Path}", isHovered, 2f);
+            var drawRow = new GpuRect(row.X, row.Y + liftY, row.Width, row.Height);
+            if (isSelected || ht > 0.01f)
+                GpuDraw.FillRoundedRect(gpu, drawRow, 5f, LerpColor(theme.SurfaceBackground, theme.HoverBackground, isSelected ? 1f : ht));
+            if (ht > 0.01f)
+                GpuDraw.DrawRoundedRect(gpu, drawRow, 5f, LerpColor(theme.Border, theme.Accent, ht), 1.25f);
             if (isSelected)
-                GpuDraw.FillRoundedRect(gpu, new GpuRect(row.X, row.Y + 4f, 3f, row.Height - 8f), 1.5f, theme.Accent);
+                GpuDraw.FillRoundedRect(gpu, new GpuRect(drawRow.X, drawRow.Y + 4f, 3f, drawRow.Height - 8f), 1.5f, theme.Accent);
 
             var iconName = item.IsFolder
                 ? (item.IsExpanded ? "ic_fluent_folder_open_16_regular.svg" : "ic_fluent_folder_16_regular.svg")
                 : "ic_fluent_document_16_regular.svg";
-            icons.DrawIcon(iconName, row.X + 6, row.Y + 4, 14, theme.TextSecondary);
-            var isHovered = row.Contains(_hoverX, _hoverY);
-            var textW = (!item.IsFolder && isHovered) ? row.Width - 70 : row.Width - 30;
-            GpuDraw.DrawText(gpu, cache, item.Name, new GpuRect(row.X + 26, row.Y + 3, textW, 20), theme.TextPrimary, 12f);
+            icons.DrawIcon(iconName, drawRow.X + 6, drawRow.Y + 4, 14, theme.TextSecondary);
+            var textW = (!item.IsFolder && isHovered) ? drawRow.Width - 70 : drawRow.Width - 30;
+            GpuDraw.DrawText(gpu, cache, item.Name, new GpuRect(drawRow.X + 26, drawRow.Y + 3, textW, 20), theme.TextPrimary, 12f);
             var captured = item;
             if (!item.IsFolder && isHovered)
             {
@@ -583,7 +642,7 @@ public sealed class AppShell : IDisposable
                     step => _homeDocsScrollX = Math.Clamp(_homeDocsScrollX + step, 0f, _homeDocsMaxScrollX), theme);
                 y += 28f;
 
-                var rowClip = new GpuRect(rowX, y, contentW, docCardH);
+                var rowClip = new GpuRect(rowX - 8f, y - 8f, contentW + 16f, docCardH + 16f);
                 _homeDocsRowRect = rowClip;
                 GpuDraw.PushClip(gpu, rowClip);
                 for (int i = 0; i < folderDocs.Count; i++)
@@ -639,19 +698,20 @@ public sealed class AppShell : IDisposable
     private void RenderRecentCard(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, DocumentItem doc, GpuRect rect, ThemePalette theme)
     {
         var hovered = rect.Contains(_hoverX, _hoverY);
-        if (hovered)
-            GpuDraw.FillNeumorphicInset(gpu, rect, 8f, theme);
-        else
-            GpuDraw.FillNeumorphicRaised(gpu, rect, 8f, theme);
-        if (hovered)
-            GpuDraw.DrawRoundedRect(gpu, rect, 8f, theme.Accent);
+        var (ht, liftY) = AnimateHover($"recent.{doc.Path}", hovered);
+        var drawRect = new GpuRect(rect.X, rect.Y + liftY, rect.Width, rect.Height);
+        GpuDraw.FillNeumorphicRaised(gpu, drawRect, 8f, theme);
+        if (ht > 0.01f)
+            GpuDraw.DrawRoundedRect(gpu, drawRect, 8f, LerpColor(theme.Border, theme.Accent, ht));
 
         var dotColor = theme.Accent;
-        GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + 12f, rect.Y + 14f, 8f, 8f), 4f, dotColor);
-        GpuDraw.DrawText(gpu, cache, doc.Title, new GpuRect(rect.X + 26f, rect.Y + 10f, rect.Width - 38f, 22f), theme.TextPrimary, 13f, bold: true);
+        PushHoverScale(gpu, drawRect, ht);
+        GpuDraw.FillRoundedRect(gpu, new GpuRect(drawRect.X + 12f, drawRect.Y + 14f, 8f, 8f), 4f, dotColor);
+        GpuDraw.DrawText(gpu, cache, doc.Title, new GpuRect(drawRect.X + 26f, drawRect.Y + 10f, drawRect.Width - 38f, 22f), theme.TextPrimary, 13f, bold: true);
 
         var rel = File.Exists(doc.Path) ? HomePreviewCache.FormatRelativeTime(File.GetLastWriteTime(doc.Path)) : string.Empty;
-        GpuDraw.DrawText(gpu, cache, rel, new GpuRect(rect.X + 12f, rect.Y + rect.Height - 26f, rect.Width - 24f, 18f), theme.TextMuted, 11.5f);
+        GpuDraw.DrawText(gpu, cache, rel, new GpuRect(drawRect.X + 12f, drawRect.Y + drawRect.Height - 26f, drawRect.Width - 24f, 18f), theme.TextMuted, 11.5f);
+        PopHoverScale(gpu, ht);
 
         var path = doc.Path;
         _clickTargets.Add((rect, () => { vm.LoadDocument(path); _activePage = AppPageKind.Editor; }));
@@ -660,16 +720,17 @@ public sealed class AppShell : IDisposable
     private void RenderFolderCard(GpuDevice gpu, TextLayoutCache cache, ExplorerItem folder, GpuRect rect, GpuRect viewport, ThemePalette theme)
     {
         var hovered = rect.Contains(_hoverX, _hoverY) && viewport.Contains(_hoverX, _hoverY);
+        var (ht, liftY) = AnimateHover($"folder.{folder.Path}", hovered);
+        rect = new GpuRect(rect.X, rect.Y + liftY, rect.Width, rect.Height);
 
         // Folder back-plate + top-left tab (neumorphic raised)
         var tabRect = new GpuRect(rect.X, rect.Y, rect.Width * 0.36f, 22f);
         var backColor = theme.IsDark ? GpuColor.FromHex(0x2A2A34, 1f) : GpuColor.FromHex(0xE4E6EB, 1f);
         GpuDraw.FillRoundedRect(gpu, tabRect, 7f, backColor);
         var bodyBackRect = new GpuRect(rect.X, rect.Y + 10f, rect.Width, rect.Height - 10f);
-        if (hovered)
-            GpuDraw.FillNeumorphicInset(gpu, bodyBackRect, 10f, theme, backColor);
-        else
-            GpuDraw.FillNeumorphicRaised(gpu, bodyBackRect, 10f, theme, backColor);
+        GpuDraw.FillNeumorphicRaised(gpu, bodyBackRect, 10f, theme, backColor);
+        if (ht > 0.01f)
+            GpuDraw.DrawRoundedRect(gpu, bodyBackRect, 10f, LerpColor(theme.Border, theme.Accent, ht));
 
         // Stacked paper sheets peeking out
         if (folder.Children.Count > 1)
@@ -782,30 +843,29 @@ public sealed class AppShell : IDisposable
     private void RenderDocumentCard(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, string path, string title, GpuRect rect, GpuRect viewport, ThemePalette theme)
     {
         var hovered = rect.Contains(_hoverX, _hoverY) && viewport.Contains(_hoverX, _hoverY);
-        if (hovered)
-            GpuDraw.FillNeumorphicInset(gpu, rect, 10f, theme);
-        else
-            GpuDraw.FillNeumorphicRaised(gpu, rect, 10f, theme);
-        if (hovered)
-            GpuDraw.DrawRoundedRect(gpu, rect, 10f, theme.Accent);
+        var (ht, liftY) = AnimateHover($"doc.{path}", hovered, 6f);
+        var drawRect = new GpuRect(rect.X, rect.Y + liftY, rect.Width, rect.Height);
+        GpuDraw.FillNeumorphicRaised(gpu, drawRect, 10f, theme);
+        if (ht > 0.01f)
+            GpuDraw.DrawRoundedRect(gpu, drawRect, 10f, LerpColor(theme.Border, theme.Accent, ht), 2f);
 
-        var textClip = new GpuRect(rect.X + 14f, rect.Y + 12f, rect.Width - 28f, rect.Height - 24f);
-        GpuDraw.PushClip(gpu, textClip);
-        GpuDraw.DrawText(gpu, cache, title, new GpuRect(rect.X + 16f, rect.Y + 16f, rect.Width - 32f, 26f), theme.TextPrimary, 14.5f, bold: true);
+        var textClip = new GpuRect(drawRect.X + 14f, drawRect.Y + 12f, drawRect.Width - 28f, drawRect.Height - 24f);
+        PushHoverScale(gpu, textClip, ht);
+        GpuDraw.DrawText(gpu, cache, title, new GpuRect(drawRect.X + 16f, drawRect.Y + 16f, drawRect.Width - 32f, 26f), theme.TextPrimary, 14.5f, bold: true);
 
         var snippet = _homePreviews.GetSnippet(path);
         if (!string.IsNullOrEmpty(snippet))
         {
-            GpuDraw.DrawText(gpu, cache, snippet, new GpuRect(rect.X + 16f, rect.Y + 46f, rect.Width - 32f, rect.Height - 82f), theme.TextSecondary, 11.5f);
+            GpuDraw.DrawText(gpu, cache, snippet, new GpuRect(drawRect.X + 16f, drawRect.Y + 46f, drawRect.Width - 32f, drawRect.Height - 82f), theme.TextSecondary, 11.5f);
         }
         else
         {
-            GpuDraw.DrawText(gpu, cache, "Empty note", new GpuRect(rect.X + 16f, rect.Y + 46f, rect.Width - 32f, 20f), theme.TextMuted, 11.5f, italic: true);
+            GpuDraw.DrawText(gpu, cache, "Empty note", new GpuRect(drawRect.X + 16f, drawRect.Y + 46f, drawRect.Width - 32f, 20f), theme.TextMuted, 11.5f, italic: true);
         }
 
         var modified = File.Exists(path) ? HomePreviewCache.FormatRelativeTime(File.GetLastWriteTime(path)) : string.Empty;
-        GpuDraw.DrawText(gpu, cache, modified, new GpuRect(rect.X + 16f, rect.Y + rect.Height - 26f, rect.Width - 32f, 18f), theme.TextMuted, 11f);
-        GpuDraw.PopClip(gpu);
+        GpuDraw.DrawText(gpu, cache, modified, new GpuRect(drawRect.X + 16f, drawRect.Y + drawRect.Height - 26f, drawRect.Width - 32f, 18f), theme.TextMuted, 11f);
+        PopHoverScale(gpu, ht);
 
         _clickTargets.Add((rect, () => { vm.LoadDocument(path); _activePage = AppPageKind.Editor; }));
     }

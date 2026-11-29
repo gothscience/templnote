@@ -354,6 +354,19 @@ public sealed class BlockViewModel : BaseViewModel
         OnPropertyChanged(nameof(Inline));
     }
 
+    public void SetRevealedSpans(IReadOnlyList<int> indices)
+    {
+        if (indices.Count == 0) { SetRevealedSpan(-1); return; }
+        if (indices.Count == 1) { SetRevealedSpan(indices[0]); return; }
+        if (_revealedSpans.SequenceEqual(indices)) return;
+        _revealedSpans.Clear();
+        _revealedSpans.AddRange(indices);
+        RevealedSpanIndex = indices[0];
+        _inlineDirty = true;
+        OnPropertyChanged(nameof(DisplayText));
+        OnPropertyChanged(nameof(Inline));
+    }
+
     public bool Checked
     {
         get => _checked;

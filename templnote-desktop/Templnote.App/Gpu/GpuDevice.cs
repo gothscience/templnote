@@ -33,6 +33,7 @@ public sealed unsafe class GpuDevice : IDisposable
     private nint _dcompTarget;
     private nint _dcompVisual;
     private ComPtr<ID2D1SolidColorBrush> _sharedBrush;
+    private readonly Dictionary<uint, ComPtr<ID2D1SolidColorBrush>> _effectBrushes = new();
 
     private uint _width = 1200;
     private uint _height = 800;
@@ -203,9 +204,26 @@ public sealed unsafe class GpuDevice : IDisposable
         return _sharedBrush.Handle;
     }
 
+    public ID2D1SolidColorBrush* GetEffectBrush(D3Dcolorvalue color)
+    {
+        var key = ((uint)(Math.Clamp(color.R, 0f, 1f) * 255f) << 24)
+                | ((uint)(Math.Clamp(color.G, 0f, 1f) * 255f) << 16)
+                | ((uint)(Math.Clamp(color.B, 0f, 1f) * 255f) << 8)
+                | (uint)(Math.Clamp(color.A, 0f, 1f) * 255f);
+        if (!_effectBrushes.TryGetValue(key, out var brush))
+        {
+            SilkMarshal.ThrowHResult(_d2dContext.CreateSolidColorBrush(&color, null, ref brush));
+            _effectBrushes[key] = brush;
+        }
+        return brush.Handle;
+    }
+
     public void Dispose()
     {
         _d2dContext.SetTarget((ID2D1Image*)null);
+        foreach (var b in _effectBrushes.Values)
+            b.Dispose();
+        _effectBrushes.Clear();
         _sharedBrush.Dispose();
         _targetBitmap.Dispose();
         DWriteCom.Release(_dwriteFactory);

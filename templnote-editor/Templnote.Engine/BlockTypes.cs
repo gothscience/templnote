@@ -18,12 +18,14 @@ public enum BlockType : sbyte
     Column = 13,
     Math = 14,
     Diagram = 15,
-    Chart = 16
+    Chart = 16,
+    Footnote = 17,
+    Frontmatter = 18
 }
 
 public static class BlockTypes
 {
-    public static bool IsValid(int value) => value >= 0 && value <= 16;
+    public static bool IsValid(int value) => value >= 0 && value <= 18;
 
     /// <summary>Types whose formatting and metadata carry over when split.</summary>
     public static bool InheritsOnSplit(BlockType type) => type is BlockType.Bullet
@@ -49,6 +51,8 @@ public static class BlockTypes
         BlockType.Math => "math",
         BlockType.Diagram => "diagram",
         BlockType.Chart => "chart",
+        BlockType.Footnote => "footnote",
+        BlockType.Frontmatter => "frontmatter",
         _ => "paragraph"
     };
 

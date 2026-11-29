@@ -389,6 +389,20 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public void MarkdownParserAndExporterHandleGitHubExtensions()
+    {
+        var md = "---\ntitle: Test\n---\n\n3. third item\n  - nested bullet\n\n[^1]: Footnote body\n\n<details><summary>More</summary>Hidden</details>\n\n    indented();\n";
+        var doc = MarkdownParser.Parse(md);
+        var exported = MarkdownExporter.ToMarkdown(doc);
+        Assert.Contains("---\ntitle: Test\n---", exported);
+        Assert.Contains("3. third item", exported);
+        Assert.Contains("  - nested bullet", exported);
+        Assert.Contains("[^1]: Footnote body", exported);
+        Assert.Contains("- [+] More", exported);
+        Assert.Contains("```", exported);
+    }
+
+    [Fact]
     public void HtmlToMarkdownStripsCfHtmlHeaders()
     {
         var body = "<html><body><p>Hi</p></body></html>";

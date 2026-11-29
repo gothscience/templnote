@@ -25,38 +25,80 @@ public sealed partial class InlineTextModel
     /// </summary>
     private sealed record InlineSpec(Regex Pattern, string Format, int Open);
 
-    [GeneratedRegex(@"\*\*([^\n]+?)\*\*")]
+    [GeneratedRegex(@"`([^`\n]+)`", RegexOptions.Singleline)]
+    private static partial Regex CodeRegex();
+    [GeneratedRegex(@"\\([\\`*_{}\[\]()#+\-.!~|<>])")]
+    private static partial Regex EscapeRegex();
+    [GeneratedRegex(@"\$`([^`\n]+)`\$|\$([^$\n]+?)\$")]
+    private static partial Regex InlineMathRegex();
+    [GeneratedRegex(@"!\[([^\]\n]*)\]\(([^)\s]+)\)", RegexOptions.Singleline)]
+    private static partial Regex ImageRegex();
+    [GeneratedRegex(@"\[\^([^\]\s]+)\]")]
+    private static partial Regex FootnoteRefRegex();
+    [GeneratedRegex(@"\[([^\]\n]+)\]\[([^\]\n]*)\]")]
+    private static partial Regex RefLinkRegex();
+    [GeneratedRegex(@"\[([^\]\n]+)\]\(([^)\s]+)\)", RegexOptions.Singleline)]
+    private static partial Regex LinkRegex();
+    [GeneratedRegex(@"<(https?://[^>]+)>|\b((?:https?://|www\.)[^\s<>()]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")]
+    private static partial Regex AutolinkRegex();
+    [GeneratedRegex(@"\*\*\*([^\n]+?)\*\*\*|___([^\n]+?)___")]
+    private static partial Regex BoldItalicRegex();
+    [GeneratedRegex(@"\*\*([^\n]+?)\*\*|__([^\n]+?)__")]
     private static partial Regex BoldRegex();
     [GeneratedRegex(@"~~([^\n]+?)~~")]
     private static partial Regex StrikeRegex();
-    [GeneratedRegex(@"<u>([^\n]+?)</u>")]
+    [GeneratedRegex(@"<u>([^\n]+?)</u>", RegexOptions.IgnoreCase)]
     private static partial Regex UnderlineRegex();
-    [GeneratedRegex(@"<sub>([^\n]+?)</sub>")]
+    [GeneratedRegex(@"<sub>([^\n]+?)</sub>", RegexOptions.IgnoreCase)]
     private static partial Regex SubscriptRegex();
-    [GeneratedRegex(@"<sup>([^\n]+?)</sup>")]
+    [GeneratedRegex(@"<sup>([^\n]+?)</sup>", RegexOptions.IgnoreCase)]
     private static partial Regex SuperscriptRegex();
-    [GeneratedRegex(@"`([^`\n]+)`", RegexOptions.Singleline)]
-    private static partial Regex CodeRegex();
-    [GeneratedRegex(@"!\[([^\]\n]*)\]\(([^)\s]+)\)", RegexOptions.Singleline)]
-    private static partial Regex ImageRegex();
-    [GeneratedRegex(@"\[([^\]\n]+)\]\(([^)\s]+)\)", RegexOptions.Singleline)]
-    private static partial Regex LinkRegex();
-    [GeneratedRegex(@"\*([^*\n]+?)\*", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<kbd>([^\n]+?)</kbd>", RegexOptions.IgnoreCase)]
+    private static partial Regex KbdRegex();
+    [GeneratedRegex(@"<mark>([^\n]+?)</mark>", RegexOptions.IgnoreCase)]
+    private static partial Regex MarkRegex();
+    [GeneratedRegex(@"==([^\n]+?)==")]
+    private static partial Regex HighlightRegex();
+    [GeneratedRegex(@"%%([^\n]+?)%%")]
+    private static partial Regex CommentRegex();
+    [GeneratedRegex(@"<del>([^\n]+?)</del>", RegexOptions.IgnoreCase)]
+    private static partial Regex DelRegex();
+    [GeneratedRegex(@"<ins>([^\n]+?)</ins>", RegexOptions.IgnoreCase)]
+    private static partial Regex InsRegex();
+    [GeneratedRegex(@"\*([^*\n]+?)\*|(?<!\w)_([^_\n]+?)_(?!\w)", RegexOptions.Singleline)]
     private static partial Regex ItalicRegex();
+    [GeneratedRegex(@"(?<!\w)(@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38}))\b")]
+    private static partial Regex MentionRegex();
+    [GeneratedRegex(@"((?:[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)?#\d+)\b")]
+    private static partial Regex IssueRefRegex();
 
-    // Order matters: image before link (so "![" is not split), link before
-    // italic, code before italic (backticks can contain '*').
+    // Order matters: code and escapes first, then math/images/links/autolinks,
+    // then bolditalic -> bold -> italic, and finally repo refs.
     private static readonly InlineSpec[] Specs =
     {
+        new(CodeRegex(), "code", 1),
+        new(EscapeRegex(), "escape", 1),
+        new(InlineMathRegex(), "math", 1),
+        new(ImageRegex(), "image", 2),
+        new(FootnoteRefRegex(), "footnoteRef", 0),
+        new(RefLinkRegex(), "reflink", 1),
+        new(LinkRegex(), "link", 1),
+        new(AutolinkRegex(), "autolink", 0),
+        new(BoldItalicRegex(), "bolditalic", 3),
         new(BoldRegex(), "bold", 2),
         new(StrikeRegex(), "strike", 2),
         new(UnderlineRegex(), "underline", 3),
         new(SubscriptRegex(), "subscript", 5),
         new(SuperscriptRegex(), "superscript", 5),
-        new(CodeRegex(), "code", 1),
-        new(ImageRegex(), "image", 2),
-        new(LinkRegex(), "link", 1),
-        new(ItalicRegex(), "italic", 1)
+        new(KbdRegex(), "kbd", 5),
+        new(MarkRegex(), "mark", 6),
+        new(HighlightRegex(), "mark", 2),
+        new(CommentRegex(), "comment", 2),
+        new(DelRegex(), "strike", 5),
+        new(InsRegex(), "underline", 5),
+        new(ItalicRegex(), "italic", 1),
+        new(MentionRegex(), "mention", 0),
+        new(IssueRefRegex(), "issueref", 0)
     };
 
     public string Raw { get; }
@@ -113,12 +155,18 @@ public sealed partial class InlineTextModel
                 while (end < raw.Length && !claimed[end]) end++;
                 foreach (Match match in spec.Pattern.Matches(raw[start..end]))
                 {
-                    var group = match.Groups[1];
-                    if (group.Length == 0 || match.Length <= spec.Open + group.Length) continue;
-                    var close = match.Length - spec.Open - group.Length;
+                    Group? group = null;
+                    for (var g = 1; g < match.Groups.Count; ++g)
+                    {
+                        if (match.Groups[g].Success) { group = match.Groups[g]; break; }
+                    }
+                    if (group is null || group.Length == 0) continue;
+                    if (spec.Open > 0 && match.Length <= spec.Open + group.Length) continue;
+                    var open = Math.Min(spec.Open, group.Index - match.Index);
+                    var close = Math.Max(0, match.Length - open - group.Length);
                     var index = start + match.Index;
                     for (var i = index; i < index + match.Length; ++i) claimed[i] = true;
-                    spans.Add(new InlineSpan(index, index + match.Length, spec.Open, close, spec.Format));
+                    spans.Add(new InlineSpan(index, index + match.Length, open, close, spec.Format));
                 }
                 start = end;
             }
@@ -130,6 +178,11 @@ public sealed partial class InlineTextModel
         {
             if (revealed.Contains(i)) continue;
             var span = spans[i];
+            if (span.Format == "comment")
+            {
+                for (var p = span.RawStart; p < span.RawEnd; ++p) hidden[p] = true;
+                continue;
+            }
             for (var p = span.RawStart; p < span.RawStart + span.OpenLength; ++p) hidden[p] = true;
             for (var p = span.RawEnd - span.CloseLength; p < span.RawEnd; ++p) hidden[p] = true;
         }
@@ -163,7 +216,18 @@ public sealed partial class InlineTextModel
             if (index < 0 || index >= spans.Count) continue;
             var span = spans[index];
             AddRun(runs, span.RawStart, span.OpenLength, span.Format, true, rawToDisplay, hidden);
-            AddRun(runs, span.RawEnd - span.CloseLength, span.CloseLength, span.Format, true, rawToDisplay, hidden);
+            if (span.Format is "link" or "image" && span.CloseLength > 3)
+            {
+                // In Obsidian Live Preview, "](" and ")" are muted while the URL itself is underlined/accented.
+                var closeStart = span.RawEnd - span.CloseLength;
+                AddRun(runs, closeStart, 2, span.Format, true, rawToDisplay, hidden);
+                AddRun(runs, closeStart + 2, span.CloseLength - 3, span.Format, false, rawToDisplay, hidden);
+                AddRun(runs, span.RawEnd - 1, 1, span.Format, true, rawToDisplay, hidden);
+            }
+            else
+            {
+                AddRun(runs, span.RawEnd - span.CloseLength, span.CloseLength, span.Format, true, rawToDisplay, hidden);
+            }
         }
 
         runs.Sort((a, b) => a.Start.CompareTo(b.Start));
@@ -222,11 +286,22 @@ public sealed partial class InlineTextModel
     public int ToDisplay(int rawPosition)
         => RawToDisplay[Math.Clamp(rawPosition, 0, Raw.Length)];
 
-    /// <summary>The span whose raw range contains the caret, or -1.</summary>
+    /// <summary>The span whose raw range contains or touches the caret, or -1.</summary>
     public int SpanAtRaw(int rawPosition)
     {
         for (var i = 0; i < Spans.Count; ++i)
-            if (rawPosition >= Spans[i].RawStart && rawPosition < Spans[i].RawEnd) return i;
+            if (rawPosition >= Spans[i].RawStart && rawPosition <= Spans[i].RawEnd) return i;
         return -1;
+    }
+
+    /// <summary>All span indices intersecting [rawStart, rawEnd].</summary>
+    public List<int> SpansInRange(int rawStart, int rawEnd)
+    {
+        var lo = Math.Min(rawStart, rawEnd);
+        var hi = Math.Max(rawStart, rawEnd);
+        var result = new List<int>();
+        for (var i = 0; i < Spans.Count; ++i)
+            if (Spans[i].RawEnd >= lo && Spans[i].RawStart <= hi) result.Add(i);
+        return result;
     }
 }
