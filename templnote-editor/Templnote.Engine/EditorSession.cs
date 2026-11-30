@@ -757,6 +757,23 @@ public sealed class EditorSession
         return true;
     }
 
+    public bool LoadUtf8Json(ReadOnlySpan<byte> utf8Json, out int tnRevision, out ulong tnLamport, out string error)
+    {
+        tnRevision = 0;
+        tnLamport = 0;
+        if (_gate is not null && !_gate.Allows(new Command { Type = Command.CommandType.ApplyJson, Actor = _actor.Clone() }, out error))
+            return false;
+        if (!_state.Document.FromUtf8Json(utf8Json, out tnRevision, out tnLamport, out error))
+            return false;
+        _state.Lamport = tnLamport;
+        _revision = 0;
+        _selection = new Selection();
+        ClearHistory();
+        DocumentReplaced?.Invoke();
+        RevisionChanged?.Invoke(0);
+        return true;
+    }
+
     public void SetDocumentState(IDocumentState? state)
     {
         if (state is null || ReferenceEquals(state, _state)) return;

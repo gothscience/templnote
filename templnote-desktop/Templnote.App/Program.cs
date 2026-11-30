@@ -26,11 +26,24 @@ public static unsafe class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        var startTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        string? benchDocPath = null;
+        var benchMode = false;
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--bench-startup")
+            {
+                benchMode = true;
+                if (i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    benchDocPath = args[++i];
+            }
+        }
+
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
             Diagnostics.Error("Unhandled", e.ExceptionObject as Exception);
         try
         {
-            RunApp();
+            RunApp(startTicks, benchMode, benchDocPath);
         }
         catch (Exception ex)
         {
@@ -61,8 +74,21 @@ public static unsafe class Program
         RegisteredFonts.Clear();
     }
 
-    private static void RunApp()
+    private static bool _benchMode;
+    private static long _startTicks;
+    private static double _msWindowShown;
+    private static double _msFirstFrame;
+    private static bool _firstFrameRecorded;
+    private static bool _benchPrinted;
+
+    private static double ElapsedMs(long startTicks) =>
+        (System.Diagnostics.Stopwatch.GetTimestamp() - startTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+    private static void RunApp(long startTicks, bool benchMode, string? benchDocPath)
     {
+        _startTicks = startTicks;
+        _benchMode = benchMode;
+
         Win32.SetProcessDpiAwarenessContext((nint)(-4)); // PerMonitorV2
         RegisterAssetFonts();
 
@@ -125,14 +151,21 @@ public static unsafe class Program
         _iconCache = new SvgIconCache(_gpu);
         _wallpaperCache = new WallpaperCache(_gpu);
 
+        var msGpuReady = ElapsedMs(startTicks);
         ViewModel = new MainViewModel(action =>
         {
             UiQueue.Enqueue(action);
-            if (_hwnd != 0) Win32.InvalidateRect(_hwnd, null, false);
-        });
-        _shell = new AppShell();
+            if (_hwnd != 0)
+            {
+                Win32.PostMessageW(_hwnd, 0x8000, 0, 0); // WM_APP wake-up
+                Win32.InvalidateRect(_hwnd, null, false);
+            }
+        }, initialDocumentPath: benchDocPath, suppressPreferenceWrites: benchMode);
+        var msViewModelReady = ElapsedMs(startTicks);
+        _shell = new AppShell(forceEditorPage: benchDocPath is not null);
 
         Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+        _msWindowShown = ElapsedMs(startTicks);
         Win32.InvalidateRect(_hwnd, null, false);
         Win32.UpdateWindow(_hwnd);
 
@@ -145,6 +178,16 @@ public static unsafe class Program
             Win32.DispatchMessageW(&msg);
             while (UiQueue.TryDequeue(out var work))
                 work();
+
+            if (_benchMode && !_benchPrinted && _firstFrameRecorded && !ViewModel.IsInitialLoadPending)
+            {
+                _benchPrinted = true;
+                var msReady = ElapsedMs(_startTicks);
+                var blocks = ViewModel.ActiveDocument?.Blocks.Count ?? 0;
+                Console.WriteLine($"GpuReady={msGpuReady:F1}ms ViewModelReady={msViewModelReady:F1}ms WindowShown={_msWindowShown:F1}ms FirstFrame={_msFirstFrame:F1}ms InteractiveReady={msReady:F1}ms Blocks={blocks}");
+                Console.Out.Flush();
+                Win32.PostQuitMessage(0);
+            }
         }
 
         Templnote.Core.Preferences.Instance.Changed -= SyncDwmTheme;
@@ -237,6 +280,11 @@ public static unsafe class Program
                     _gpu.BeginFrame(ThemePalette.Current.WindowBackground.ToD2D());
                     _shell.Render(_gpu, _textCache, _iconCache, _wallpaperCache, ViewModel, _gpu.LogicalWidth, _gpu.LogicalHeight);
                     _gpu.EndFrame();
+                    if (!_firstFrameRecorded)
+                    {
+                        _firstFrameRecorded = true;
+                        _msFirstFrame = ElapsedMs(_startTicks);
+                    }
                 }
                 Win32.EndPaint(hWnd, &ps);
                 if (Motion.HasActiveAnimations)
@@ -280,6 +328,8 @@ public static unsafe class Program
                     if (_shell.OnKeyDown(ViewModel, (int)wParam.ToInt64(), ctrl, shift))
                         Win32.InvalidateRect(hWnd, null, false);
                 }
+                return 0;
+            case 0x8000: // WM_APP wake-up for UiQueue
                 return 0;
             case Win32.WM_DESTROY:
                 Win32.PostQuitMessage(0);

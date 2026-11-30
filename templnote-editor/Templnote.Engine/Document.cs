@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Templnote.Engine;
@@ -321,6 +322,225 @@ public sealed class Document
         _fullWidth = full;
         _hasFullWidth = hasFull;
         return true;
+    }
+
+    public bool FromUtf8Json(ReadOnlySpan<byte> utf8Json, out int tnRevision, out ulong tnLamport, out string error)
+    {
+        tnRevision = 0;
+        tnLamport = 0;
+        error = string.Empty;
+
+        try
+        {
+            var reader = new Utf8JsonReader(utf8Json, new JsonReaderOptions
+            {
+                AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
+            });
+
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                error = "Invalid document JSON.";
+                return false;
+            }
+
+            string format = string.Empty;
+            int version = 1;
+            bool hasFull = false;
+            bool full = false;
+            bool hasBlocks = false;
+            var parsed = new List<Block>();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+
+            while (reader.Read())
+            {
+                if (reader.TokenType == JsonTokenType.EndObject) break;
+                if (reader.TokenType != JsonTokenType.PropertyName) continue;
+
+                if (reader.ValueTextEquals("format"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.String) format = reader.GetString() ?? string.Empty;
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("version"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var v)) version = v;
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("fullWidth"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType is JsonTokenType.True or JsonTokenType.False)
+                    {
+                        full = reader.GetBoolean();
+                        hasFull = true;
+                    }
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("tnRevision"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var rev)) tnRevision = rev;
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("tnLamport"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetUInt64(out var lamp)) tnLamport = lamp;
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("blocks"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType != JsonTokenType.StartArray)
+                    {
+                        error = "Document is missing its block list.";
+                        return false;
+                    }
+                    hasBlocks = true;
+                    while (reader.Read())
+                    {
+                        if (reader.TokenType == JsonTokenType.EndArray) break;
+                        if (reader.TokenType != JsonTokenType.StartObject)
+                        {
+                            error = "Document contains an invalid block.";
+                            return false;
+                        }
+                        var block = ReadBlock(ref reader);
+                        if (block is null)
+                        {
+                            error = "Document contains a block without an id.";
+                            return false;
+                        }
+                        if (!ids.Add(block.Id))
+                        {
+                            error = "Document contains duplicate block ids.";
+                            return false;
+                        }
+                        parsed.Add(block);
+                    }
+                }
+                else
+                {
+                    reader.Read();
+                    reader.Skip();
+                }
+            }
+
+            if (format.Length > 0 && format != "templnote")
+            {
+                error = "Not a Templnote document.";
+                return false;
+            }
+            if (version < 1)
+            {
+                error = "Document has an invalid format version.";
+                return false;
+            }
+            if (version > 1)
+            {
+                error = "Document was created by a newer version of Templnote.";
+                return false;
+            }
+            if (!hasBlocks)
+            {
+                error = "Document is missing its block list.";
+                return false;
+            }
+
+            _blocks.Clear();
+            _blocks.AddRange(parsed);
+            RebuildIdIndex();
+            _fullWidth = full;
+            _hasFullWidth = hasFull;
+            return true;
+        }
+        catch (JsonException ex)
+        {
+            error = "Invalid document JSON: " + ex.Message;
+            return false;
+        }
+    }
+
+    private static Block? ReadBlock(ref Utf8JsonReader reader)
+    {
+        string id = string.Empty;
+        string parentId = string.Empty;
+        string typeName = string.Empty;
+        string text = string.Empty;
+        int headingLevel = 0;
+        Dictionary<string, object?>? metadata = null;
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndObject) break;
+            if (reader.TokenType != JsonTokenType.PropertyName) continue;
+
+            if (reader.ValueTextEquals("id"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.String) id = reader.GetString() ?? string.Empty;
+                else reader.Skip();
+            }
+            else if (reader.ValueTextEquals("parentId"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.String) parentId = reader.GetString() ?? string.Empty;
+                else reader.Skip();
+            }
+            else if (reader.ValueTextEquals("type"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.String) typeName = reader.GetString() ?? string.Empty;
+                else reader.Skip();
+            }
+            else if (reader.ValueTextEquals("text"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.String) text = reader.GetString() ?? string.Empty;
+                else reader.Skip();
+            }
+            else if (reader.ValueTextEquals("headingLevel"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var lvl)) headingLevel = lvl;
+                else reader.Skip();
+            }
+            else if (reader.ValueTextEquals("metadata"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.StartObject)
+                {
+                    if (JsonNode.Parse(ref reader) is JsonObject metaObj && metaObj.Count > 0)
+                        metadata = Json.ToVariantMap(metaObj);
+                }
+                else reader.Skip();
+            }
+            else
+            {
+                reader.Read();
+                reader.Skip();
+            }
+        }
+
+        if (id.Length == 0) return null;
+        var type = BlockTypes.FromName(typeName);
+        var unknownType = typeName.Length > 0 &&
+            !string.Equals(typeName, BlockTypes.Name(type), StringComparison.Ordinal);
+
+        var block = new Block
+        {
+            Id = id,
+            ParentId = parentId,
+            Type = type,
+            Text = text,
+            HeadingLevel = type == BlockType.Heading ? (headingLevel >= 1 && headingLevel <= 6 ? headingLevel : 1) : 0,
+            Metadata = metadata ?? new Dictionary<string, object?>(StringComparer.Ordinal)
+        };
+        if (unknownType) block.Metadata["originalType"] = typeName;
+        return block;
     }
 
     public bool IsFullWidth => _fullWidth;

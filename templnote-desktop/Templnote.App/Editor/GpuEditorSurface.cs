@@ -24,7 +24,16 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         nint Layout,
         float FontSize);
 
+    private sealed record CachedBlockHeight(
+        float Width,
+        string Text,
+        bool Focused,
+        string Font,
+        float FontSize,
+        float Height);
+
     private readonly List<BlockHitBox> _blockHitBoxes = new();
+    private readonly Dictionary<string, CachedBlockHeight> _heightCache = new(StringComparer.Ordinal);
     private readonly List<(GpuRect Rect, Action OnClick)> _overlayTargets = new();
     private readonly List<(GpuRect Rect, string BlockId)> _dragHandles = new();
     private readonly CommandMenuViewModel _commandMenu = new();
@@ -102,6 +111,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             return;
         }
         _document = doc;
+        _heightCache.Clear();
         _scrollY = 0;
         _maxScrollY = 0;
         _slashMenuOpen = false;
@@ -165,6 +175,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         GpuRect? focusedBlockRect = null;
         float caretScreenX = 0, caretScreenY = 0;
 
+        var viewTop = bounds.Y;
+        var viewBottom = bounds.Y + bounds.Height;
+        const float overscan = 120f;
+
         foreach (var block in _document.Blocks)
         {
             var fontSize = (float)block.FontSize;
@@ -177,13 +191,27 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             // Handle specialized structural blocks (table, image, columns)
             if (block.Type == "table")
             {
+                if (_heightCache.TryGetValue(block.Id, out var tc) && Math.Abs(tc.Width - textW) < 0.5f &&
+                    (y + tc.Height < viewTop - overscan || y > viewBottom + overscan))
+                {
+                    y += tc.Height + (float)block.BlockSpacing;
+                    continue;
+                }
                 var tableH = RenderTableBlock(gpu, cache, block, textX, y, textW, theme);
+                _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, false, fontName, fontSize, tableH);
                 y += tableH + (float)block.BlockSpacing;
                 continue;
             }
             if (block.Type == "image")
             {
+                if (_heightCache.TryGetValue(block.Id, out var ic) && Math.Abs(ic.Width - textW) < 0.5f &&
+                    (y + ic.Height < viewTop - overscan || y > viewBottom + overscan))
+                {
+                    y += ic.Height + (float)block.BlockSpacing;
+                    continue;
+                }
                 var imgH = RenderImageBlock(gpu, cache, images, block, textX, y, textW, theme);
+                _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, false, fontName, fontSize, imgH);
                 y += imgH + (float)block.BlockSpacing;
                 continue;
             }
@@ -195,6 +223,28 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 textX -= 24f;
                 textW += 24f;
             }
+
+            float knownH;
+            if (_heightCache.TryGetValue(block.Id, out var cached) &&
+                Math.Abs(cached.Width - textW) < 0.5f &&
+                cached.Focused == isFocused &&
+                Math.Abs(cached.FontSize - fontSize) < 0.1f &&
+                string.Equals(cached.Font, fontName, StringComparison.Ordinal) &&
+                string.Equals(cached.Text, block.Text, StringComparison.Ordinal))
+            {
+                knownH = cached.Height;
+            }
+            else
+            {
+                knownH = EstimateBlockHeight(block.Text, textW, fontSize);
+            }
+
+            if (y + knownH < viewTop - overscan || y > viewBottom + overscan)
+            {
+                y += knownH + (float)block.BlockSpacing;
+                continue;
+            }
+
             if (!isFocused)
                 block.SetRevealedSpan(-1);
             else if (HasSelection)
@@ -207,6 +257,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             float textH = fontSize + 10f;
             if (DWriteCom.GetMetrics(layout, out var metrics) >= 0)
                 textH = Math.Max(fontSize + 8f, metrics.Height + 6f);
+
+            _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, isFocused, fontName, fontSize, textH);
 
             var rowRect = new GpuRect(paperX + 8f, y, paperWidth - 16f, textH);
             var textRect = new GpuRect(textX, y, textW, textH);
@@ -517,6 +569,28 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             "toggle" => block.IsCollapsed ? "- [+] " : "- [-] ",
             _ => string.Empty
         };
+    }
+
+    private static float EstimateBlockHeight(string text, float maxWidth, float fontSize)
+    {
+        if (text.Length == 0) return fontSize + 8f;
+        var charsPerLine = Math.Max(16f, maxWidth / (fontSize * 0.54f));
+        var lines = 1;
+        var lineChars = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\n')
+            {
+                lines++;
+                lineChars = 0;
+            }
+            else if (++lineChars >= charsPerLine)
+            {
+                lines++;
+                lineChars = 0;
+            }
+        }
+        return Math.Max(fontSize + 8f, lines * (fontSize * 1.42f) + 6f);
     }
 
     private unsafe nint CreateFormattedLayout(GpuDevice gpu, TextLayoutCache cache, BlockViewModel block, string fontName, float fontSize, float maxWidth, bool isBold, ThemePalette theme)

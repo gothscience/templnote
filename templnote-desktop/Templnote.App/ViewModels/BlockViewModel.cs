@@ -469,13 +469,46 @@ public sealed class BlockViewModel : BaseViewModel
             _ => "left"
         };
 
-        var signature = Json.Get(metadata, "table") is JsonObject signatureTable
-            ? Json.Serialize(signatureTable) : string.Empty;
+        SyncTable(Json.Get(metadata, "table") as JsonObject);
+    }
+
+    public void Sync(Block block)
+    {
+        ParentId = block.ParentId;
+        Type = BlockTypes.Name(block.Type);
+        HeadingLevel = block.HeadingLevel;
+        Text = block.Text;
+
+        var meta = block.Metadata;
+        Checked = MetaBool(meta, "checked");
+        CodeLanguage = MetaStr(meta, "codeLanguage");
+        CalloutType = MetaStr(meta, "calloutType");
+        ImageSource = MetaStr(meta, "imageSource");
+        ImageWidthRatio = MetaDouble(meta, "imageWidthRatio", 1.0);
+        ColumnCount = MetaInt(meta, "columns");
+        IsCollapsed = MetaBool(meta, "collapsed");
+        if (HasColumns) SetColumnGroups(BuildColumnGroups(ColumnCount));
+        Align = MetaStr(meta, "align") switch
+        {
+            "center" => "center",
+            "right" => "right",
+            _ => "left"
+        };
+
+        var tableObj = meta.TryGetValue("table", out var tableVal) && tableVal is not null
+            ? Json.FromVariant(tableVal) as JsonObject
+            : null;
+        SyncTable(tableObj);
+    }
+
+    private void SyncTable(JsonObject? table)
+    {
+        var signature = table is not null ? Json.Serialize(table) : string.Empty;
         if (signature == _tableSignature) return;
         _tableSignature = signature;
         TableColumns.Clear();
         TableRows.Clear();
-        if (Json.Get(metadata, "table") is JsonObject table)
+        if (table is not null)
         {
             if (Json.Get(table, "columns") is JsonArray columns)
                 foreach (var column in columns)
@@ -500,4 +533,29 @@ public sealed class BlockViewModel : BaseViewModel
         OnPropertyChanged(nameof(TableColumns));
         OnPropertyChanged(nameof(TableRows));
     }
+
+    private static string MetaStr(Dictionary<string, object?> meta, string key)
+        => meta.TryGetValue(key, out var v) && v is string s ? s : string.Empty;
+
+    private static bool MetaBool(Dictionary<string, object?> meta, string key)
+        => meta.TryGetValue(key, out var v) && v is bool b && b;
+
+    private static int MetaInt(Dictionary<string, object?> meta, string key)
+        => meta.TryGetValue(key, out var v) ? v switch
+        {
+            int i => i,
+            long l => (int)l,
+            double d => (int)d,
+            _ => 0
+        } : 0;
+
+    private static double MetaDouble(Dictionary<string, object?> meta, string key, double fallback)
+        => meta.TryGetValue(key, out var v) ? v switch
+        {
+            double d => d,
+            float f => f,
+            int i => i,
+            long l => l,
+            _ => fallback
+        } : fallback;
 }

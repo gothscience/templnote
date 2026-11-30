@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using Templnote.Core;
@@ -50,7 +52,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     }
 
     public EditorHost Host => _host;
-    public ObservableCollection<BlockViewModel> Blocks { get; } = new();
+    public BatchObservableCollection<BlockViewModel> Blocks { get; } = new();
     public string? DocumentPath => _host.DocumentPath;
 
     public string CurrentTitle => _host.DocumentPath is null
@@ -194,7 +196,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     {
         if (!_host.LoadFromDisk(path)) { Status = "Could not open document."; return false; }
         SyncBlocks();
-        NormalizeMarkdownPrefixes();
         OnPropertyChanged(nameof(DocumentPath));
         OnPropertyChanged(nameof(CurrentTitle));
         OnPropertyChanged(nameof(CurrentRelativePath));
@@ -347,49 +348,78 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     public void SyncBlocks()
     {
-        if (_host.Session.ToJson()["blocks"] is not JsonArray array)
+        var sourceBlocks = _host.Session.Document.Blocks;
+        if (sourceBlocks.Count == 0)
         {
-            Blocks.Clear();
+            if (Blocks.Count > 0) Blocks.Clear();
+            UpdateColumnGuides();
+            OnPropertyChanged(nameof(HasBlocks));
+            BlocksSynced?.Invoke(this);
             return;
         }
 
-        var byId = Blocks.ToDictionary(b => b.Id, StringComparer.Ordinal);
-        var incomingIds = new HashSet<string>(StringComparer.Ordinal);
-
-        for (var index = 0; index < array.Count; ++index)
+        Dictionary<string, BlockViewModel> blockById;
+        if (Blocks.Count == 0)
         {
-            if (array[index] is not JsonObject json) continue;
-            var id = Json.Str(Json.Get(json, "id"));
-            if (id.Length == 0) continue;
-            incomingIds.Add(id);
-
-            if (byId.TryGetValue(id, out var existing))
+            var initial = new List<BlockViewModel>(sourceBlocks.Count);
+            blockById = new Dictionary<string, BlockViewModel>(sourceBlocks.Count, StringComparer.Ordinal);
+            for (var index = 0; index < sourceBlocks.Count; ++index)
             {
-                existing.Sync(json);
-                var current = Blocks.IndexOf(existing);
-                if (current >= 0 && current != index) Blocks.Move(current, index);
+                var src = sourceBlocks[index];
+                if (src.Id.Length == 0) continue;
+                var created = new BlockViewModel { Id = src.Id };
+                created.Sync(src);
+                initial.Add(created);
+                blockById[src.Id] = created;
             }
-            else
+            Blocks.ReplaceAll(initial);
+        }
+        else
+        {
+            blockById = new Dictionary<string, BlockViewModel>(Blocks.Count, StringComparer.Ordinal);
+            foreach (var b in Blocks) blockById[b.Id] = b;
+            var incomingIds = new HashSet<string>(sourceBlocks.Count, StringComparer.Ordinal);
+
+            for (var index = 0; index < sourceBlocks.Count; ++index)
             {
-                var created = new BlockViewModel { Id = id };
-                created.Sync(json);
-                Blocks.Insert(Math.Min(index, Blocks.Count), created);
+                var src = sourceBlocks[index];
+                if (src.Id.Length == 0) continue;
+                incomingIds.Add(src.Id);
+
+                if (blockById.TryGetValue(src.Id, out var existing))
+                {
+                    existing.Sync(src);
+                    var current = Blocks.IndexOf(existing);
+                    if (current >= 0 && current != index) Blocks.Move(current, index);
+                }
+                else
+                {
+                    var created = new BlockViewModel { Id = src.Id };
+                    created.Sync(src);
+                    Blocks.Insert(Math.Min(index, Blocks.Count), created);
+                    blockById[src.Id] = created;
+                }
+            }
+
+            for (var i = Blocks.Count - 1; i >= 0; --i)
+            {
+                if (!incomingIds.Contains(Blocks[i].Id))
+                {
+                    blockById.Remove(Blocks[i].Id);
+                    Blocks.RemoveAt(i);
+                }
             }
         }
 
-        for (var i = Blocks.Count - 1; i >= 0; --i)
-            if (!incomingIds.Contains(Blocks[i].Id)) Blocks.RemoveAt(i);
-
-        var parents = Blocks.ToDictionary(b => b.Id, b => b.ParentId, StringComparer.Ordinal);
         for (var i = 0; i < Blocks.Count; ++i)
         {
             var block = Blocks[i];
             var level = 0;
             var parent = block.ParentId;
-            while (parent.Length > 0 && level < 8 && parents.TryGetValue(parent, out var next))
+            while (parent.Length > 0 && level < 8 && blockById.TryGetValue(parent, out var next))
             {
                 ++level;
-                parent = next;
+                parent = next.ParentId;
             }
             block.SetIndent(level, GapBefore(block.Type, i > 0 ? Blocks[i - 1].Type : null));
         }
@@ -411,7 +441,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
                 numbers.Remove(block.ParentId);
         }
 
-        var blockById = Blocks.ToDictionary(b => b.Id, StringComparer.Ordinal);
         foreach (var block in Blocks)
         {
             var parentId = block.ParentId;
@@ -1229,5 +1258,19 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         _host.Session.RemoteApplied -= OnSessionRemotePatch;
         _host.Dispose();
         _workerCts.Dispose();
+    }
+}
+
+public sealed class BatchObservableCollection<T> : ObservableCollection<T>
+{
+    public void ReplaceAll(IReadOnlyList<T> items)
+    {
+        CheckReentrancy();
+        Items.Clear();
+        for (var i = 0; i < items.Count; i++)
+            Items.Add(items[i]);
+        OnPropertyChanged(new PropertyChangedEventArgs("Count"));
+        OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+        OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
     }
 }

@@ -4,6 +4,7 @@
     <Project Path="templnote-desktop/Templnote.Core/Templnote.Core.csproj" />
     <Project Path="templnote-desktop/Templnote.Headless/Templnote.Headless.csproj" />
     <Project Path="templnote-desktop/Templnote.Migrator/Templnote.Migrator.csproj" />
+    <Project Path="templnote-desktop/Templnote.Startup.Benchmarks/Templnote.Startup.Benchmarks.csproj" />
     <Project Path="templnote-desktop/Templnote.Store.Tests/Templnote.Store.Tests.csproj" />
     <Project Path="templnote-desktop/Templnote.Store/Templnote.Store.csproj" />
     <Project Path="templnote-desktop/Templnote.Sync.Tests/Templnote.Sync.Tests.csproj" />

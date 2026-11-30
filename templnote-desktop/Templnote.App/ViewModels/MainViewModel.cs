@@ -11,27 +11,28 @@ namespace Templnote.App.ViewModels;
 
 public sealed class MainViewModel : BaseViewModel, IDisposable
 {
-    private readonly EditorHost _controlHost;
+    private EditorHost? _controlHost;
     private readonly PluginManager _plugins;
     private readonly SearchIndex _search;
-    private readonly ControlServer _control;
+    private ControlServer? _control;
     private readonly SyncManager _sync;
     private readonly Action<Action>? _uiDispatch;
     private readonly Dictionary<string, DocumentSessionViewModel> _openDocuments = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Dictionary<string, string>> _indexedTextByPath = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly bool _suppressPreferenceWrites;
     private DocumentSessionViewModel? _activeDocument;
     private string _lastTheme = string.Empty;
     private string _status = string.Empty;
 
-    public MainViewModel(Action<Action>? uiDispatch = null)
+    public bool IsInitialLoadPending { get; private set; }
+
+    public MainViewModel(Action<Action>? uiDispatch = null, string? initialDocumentPath = null, bool suppressPreferenceWrites = false)
     {
         _uiDispatch = uiDispatch;
-        _controlHost = new EditorHost();
-        _controlHost.Session.LightweightHistory = true;
-        _controlHost.AutoCommit = false;
+        _suppressPreferenceWrites = suppressPreferenceWrites;
 
-        _plugins = new PluginManager();
+        _plugins = new PluginManager(deferInit: _uiDispatch is not null);
         _search = new SearchIndex(AppPaths.DocumentsDirectory());
         Documents = new ObservableCollection<DocumentItem>();
         ExplorerItems = new ObservableCollection<ExplorerItem>();
@@ -42,24 +43,101 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         Workspace.ActiveContextChanged += OnWorkspaceActiveContextChanged;
         Workspace.TabDocumentClosed += OnTabDocumentClosed;
 
-        _control = new ControlServer(_controlHost, AppPaths.ConfigDirectory());
         _sync = new SyncManager();
 
         Preferences.Instance.Changed += OnPreferencesChanged;
-        RefreshDocuments();
-        RefreshPlugins();
         _lastTheme = Preferences.Instance.Theme;
+
+        var startupDocPath = initialDocumentPath ??
+            (Preferences.Instance.RestoreLastSession ? Preferences.Instance.LastDocumentPath : null);
+        var hasStartupDoc = !string.IsNullOrWhiteSpace(startupDocPath) && File.Exists(startupDocPath);
+
+        if (_uiDispatch is null)
+        {
+            _controlHost = new EditorHost();
+            _controlHost.Session.LightweightHistory = true;
+            _controlHost.AutoCommit = false;
+            _control = new ControlServer(_controlHost, AppPaths.ConfigDirectory());
+            RefreshDocuments();
+            RefreshPlugins();
+            if (hasStartupDoc) LoadDocument(startupDocPath!);
+        }
+        else
+        {
+            if (hasStartupDoc)
+            {
+                IsInitialLoadPending = true;
+                var fullPath = Path.GetFullPath(startupDocPath!);
+                _ = Task.Run(() =>
+                {
+                    var session = CreateAndRegisterSession();
+                    var ok = session.LoadFromDisk(fullPath);
+                    _uiDispatch(() =>
+                    {
+                        if (ok)
+                        {
+                            _openDocuments[fullPath] = session;
+                            Workspace.OpenDocument(session);
+                            if (!_suppressPreferenceWrites)
+                                Preferences.Instance.LastDocumentPath = session.DocumentPath ?? fullPath;
+                            Status = "Opened " + session.CurrentTitle;
+                        }
+                        else
+                        {
+                            session.Dispose();
+                            Status = "Could not open document.";
+                        }
+                        IsInitialLoadPending = false;
+                    });
+                });
+            }
+
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var directory = AppPaths.DocumentsDirectory();
+                    var docs = Directory.EnumerateFiles(directory, "*.templnote", SearchOption.AllDirectories)
+                        .OrderBy(p => p)
+                        .ToList();
+                    _uiDispatch(() =>
+                    {
+                        Documents.Clear();
+                        foreach (var path in docs) Documents.Add(new DocumentItem { Path = path });
+                        OnPropertyChanged(nameof(Documents));
+                        RefreshExplorer();
+                    });
+                }
+                catch (Exception ex) { Diagnostics.Error("Document scan failed: " + ex.Message); }
+            });
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    _plugins.Initialize();
+                    _uiDispatch(RefreshPlugins);
+                }
+                catch (Exception ex) { Diagnostics.Error("Plugin init failed: " + ex.Message); }
+            });
+        }
 
         _ = Task.Run(() =>
         {
             try
             {
-                if (!_control.Start(0, out var controlError))
+                var host = new EditorHost();
+                host.Session.LightweightHistory = true;
+                host.AutoCommit = false;
+                var control = new ControlServer(host, AppPaths.ConfigDirectory());
+                _controlHost = host;
+                _control = control;
+
+                if (!control.Start(0, out var controlError))
                     Diagnostics.Error("Control server did not start: " + controlError);
-                _sync.SetAuthToken(_control.Token);
-                _sync.Gate = _controlHost.SyncRoot;
+                _sync.SetAuthToken(control.Token);
+                _sync.Gate = host.SyncRoot;
                 _sync.RemoteOpsMerged += OnRemoteOpsMerged;
-                _controlHost.Sync = _sync;
+                host.Sync = _sync;
                 if (!_sync.Running && !_sync.StartServer())
                     Diagnostics.Error("Sync server did not start.");
             }
@@ -68,10 +146,6 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                 Diagnostics.Error("Server startup failed: " + ex.Message);
             }
         });
-
-        if (Preferences.Instance.RestoreLastSession &&
-            File.Exists(Preferences.Instance.LastDocumentPath))
-            LoadDocument(Preferences.Instance.LastDocumentPath);
     }
 
     public EditorWorkspaceViewModel Workspace { get; }
@@ -117,7 +191,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     private void OnWorkspaceActiveContextChanged()
     {
         ActiveDocument = Workspace.ActiveDocument;
-        if (ActiveDocument?.DocumentPath is { } path)
+        if (!_suppressPreferenceWrites && ActiveDocument?.DocumentPath is { } path)
             Preferences.Instance.LastDocumentPath = path;
     }
 
@@ -315,7 +389,8 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         var session = GetOrOpenDocument(path);
         if (session is null) return false;
         Workspace.OpenDocument(session, targetPane);
-        Preferences.Instance.LastDocumentPath = session.DocumentPath ?? path;
+        if (!_suppressPreferenceWrites)
+            Preferences.Instance.LastDocumentPath = session.DocumentPath ?? path;
         Status = "Opened " + session.CurrentTitle;
         return true;
     }
@@ -467,30 +542,23 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     {
         var path = session.DocumentPath;
         if (path is null) return;
-        var current = session.Blocks.ToDictionary(b => b.Id, b => b.Text, StringComparer.Ordinal);
+        var snapshot = new List<(string Id, string Text)>(session.Blocks.Count);
+        for (var i = 0; i < session.Blocks.Count; i++)
+        {
+            var b = session.Blocks[i];
+            snapshot.Add((b.Id, b.Text));
+        }
         var title = session.CurrentTitle;
         _ = Task.Run(() =>
         {
             try
             {
+                _search.UpsertDocumentBlocks(path, title, snapshot);
                 lock (_indexedTextByPath)
                 {
-                    if (!_indexedTextByPath.TryGetValue(path, out var indexed))
-                    {
-                        indexed = new Dictionary<string, string>(StringComparer.Ordinal);
-                        _indexedTextByPath[path] = indexed;
-                    }
-                    if (indexed.Keys.Except(current.Keys).Any())
-                    {
-                        _search.RemoveDocument(path);
-                        indexed.Clear();
-                    }
-                    foreach (var (id, text) in current)
-                    {
-                        if (indexed.TryGetValue(id, out var previous) && previous == text) continue;
-                        _search.UpsertBlock(path, title, id, text);
-                        indexed[id] = text;
-                    }
+                    var indexed = new Dictionary<string, string>(snapshot.Count, StringComparer.Ordinal);
+                    foreach (var (id, text) in snapshot) indexed[id] = text;
+                    _indexedTextByPath[path] = indexed;
                 }
             }
             catch (Exception ex) { Diagnostics.Error("IndexDocument failed: " + ex.Message); }
@@ -564,8 +632,8 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         _sync.RemoteOpsMerged -= OnRemoteOpsMerged;
         foreach (var doc in _openDocuments.Values) doc.Dispose();
         _openDocuments.Clear();
-        _control.Dispose();
+        _control?.Dispose();
         _sync.Dispose();
-        _controlHost.Dispose();
+        _controlHost?.Dispose();
     }
 }

@@ -40,6 +40,17 @@ public sealed class EditorHost : IDisposable
     {
         lock (_gate)
         {
+        if (Sync is null)
+        {
+            var direct = _store.LoadIntoSession(path, Session);
+            if (!direct.Ok) return false;
+            DocumentPath = path;
+            LoadedRevision = direct.Value.Revision;
+            _modified = false;
+            _pendingOps.Clear();
+            return true;
+        }
+
         var loaded = _store.Load(path);
         if (!loaded.Ok) return false;
         if (!Session.LoadJson(loaded.Value.Document, out _)) return false;
@@ -47,16 +58,13 @@ public sealed class EditorHost : IDisposable
         LoadedRevision = loaded.Value.Revision;
         _modified = false;
         _pendingOps.Clear();
-        if (Sync is not null)
-        {
-            var crdt = new CrdtDocumentState();
-            crdt.Load(loaded.Value.Document, out _);
-            // Make the CRDT state the session's backing store so local edits
-            // are recorded in the op set that SyncManager broadcasts.
-            Session.SetDocumentState(crdt);
-            Sync.SetState(crdt);
-            if (!Sync.Running) Sync.StartServer();
-        }
+        var crdt = new CrdtDocumentState();
+        crdt.Load(loaded.Value.Document, out _);
+        // Make the CRDT state the session's backing store so local edits
+        // are recorded in the op set that SyncManager broadcasts.
+        Session.SetDocumentState(crdt);
+        Sync.SetState(crdt);
+        if (!Sync.Running) Sync.StartServer();
         return true;
         }
     }

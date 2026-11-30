@@ -106,6 +106,22 @@ public sealed partial class SearchIndex
         }
     }
 
+    public void UpsertDocumentBlocks(string path, string title, IReadOnlyList<(string Id, string Text)> blocks)
+    {
+        var built = new List<IndexedBlock>(blocks.Count);
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            var (id, text) = blocks[i];
+            built.Add(new IndexedBlock { Path = path, Title = title, BlockId = id, Text = text, Tokens = Tokenize(text) });
+        }
+        lock (_gate)
+        {
+            _blocks.RemoveAll(b => string.Equals(b.Path, path, StringComparison.OrdinalIgnoreCase));
+            _blocks.AddRange(built);
+            _fileCache.Remove(path);
+        }
+    }
+
     public void RemoveDocument(string path)
     {
         lock (_gate)

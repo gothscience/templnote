@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -40,6 +41,7 @@ public sealed class DocumentStore : IDisposable
     private const long MaxDocumentBytes = 64L * 1024 * 1024;
     private const int CheckpointEvery = 10;
     private static readonly JsonSerializerOptions IndentedOptions = new() { WriteIndented = true };
+    private static readonly ConcurrentDictionary<string, byte> InitializedSchemas = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly string _journalPath;
     private readonly SqliteConnection _connection;
@@ -60,7 +62,8 @@ public sealed class DocumentStore : IDisposable
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_journalPath))!);
         _connection = new SqliteConnection("Data Source=" + _journalPath);
         _connection.Open();
-        EnsureSchema();
+        if (InitializedSchemas.TryAdd(Path.GetFullPath(_journalPath), 0))
+            EnsureSchema();
     }
 
     private void EnsureSchema()
@@ -144,6 +147,25 @@ public sealed class DocumentStore : IDisposable
         catch (Exception ex)
         {
             return Result<StoredDocument>.Failure("Cannot open document: " + ex.Message);
+        }
+    }
+
+    public Result<(int Revision, ulong Lamport)> LoadIntoSession(string path, EditorSession session)
+    {
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return Result<(int, ulong)>.Failure("Cannot open document: file not found");
+            if (info.Length > MaxDocumentBytes) return Result<(int, ulong)>.Failure("Document is too large.");
+            var bytes = File.ReadAllBytes(path);
+            if (!session.LoadUtf8Json(bytes, out var fileRevision, out var lamport, out var error))
+                return Result<(int, ulong)>.Failure(error);
+            var journal = ReadJournalState(path);
+            return Result<(int, ulong)>.Success((Math.Max(fileRevision, journal.Revision), lamport));
+        }
+        catch (Exception ex)
+        {
+            return Result<(int, ulong)>.Failure("Cannot open document: " + ex.Message);
         }
     }
 

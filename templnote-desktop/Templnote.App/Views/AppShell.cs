@@ -18,9 +18,14 @@ public sealed class AppShell : IDisposable
     private readonly List<(GpuRect Rect, Action OnClick)> _clickTargets = new();
     private readonly HomePreviewCache _homePreviews = new();
     private readonly GraphView _graphView = new();
-    private AppPageKind _activePage = Preferences.Instance.RestoreLastSession && File.Exists(Preferences.Instance.LastDocumentPath)
-        ? AppPageKind.Editor
-        : AppPageKind.Home;
+    private AppPageKind _activePage;
+
+    public AppShell(bool forceEditorPage = false)
+    {
+        _activePage = forceEditorPage || (Preferences.Instance.RestoreLastSession && File.Exists(Preferences.Instance.LastDocumentPath))
+            ? AppPageKind.Editor
+            : AppPageKind.Home;
+    }
     private AppPageKind _lastRenderedPage = (AppPageKind)(-1);
     private string? _homeFolderPath;
     private bool _homeSortByModified = true;

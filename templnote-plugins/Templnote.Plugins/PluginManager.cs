@@ -43,9 +43,14 @@ public sealed class PluginManager
     public event Action<string>? PluginNeedsApproval;
     public event Action<string>? PluginApproved;
 
-    public PluginManager(PluginPaths? paths = null)
+    public PluginManager(PluginPaths? paths = null, bool deferInit = false)
     {
         _paths = paths ?? PluginPaths.Defaults();
+        if (!deferInit) Initialize();
+    }
+
+    public void Initialize()
+    {
         Directory.CreateDirectory(_paths.PluginsDirectory);
         Directory.CreateDirectory(_paths.PluginSettingsDirectory);
         InstallBundledPlugins();
