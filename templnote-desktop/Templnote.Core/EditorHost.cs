@@ -166,7 +166,7 @@ public sealed class EditorHost : IDisposable
                     return false;
                 }
             }
-            if (previous && !CommitPending(label))
+            if (!CommitPending(label, actor))
             {
                 CancelPending(preBatchHistory);
                 error = "commit failed";
@@ -183,14 +183,14 @@ public sealed class EditorHost : IDisposable
         }
     }
 
-    public bool CommitPending(string label = "editor")
+    public bool CommitPending(string label = "editor", Actor? actor = null)
     {
         lock (_gate)
         {
         if (DocumentPath is null) { LastError = "No document open."; return false; }
         var patch = new Patch
         {
-            Actor = Session.Actor.Clone(),
+            Actor = (actor ?? Session.Actor).Clone(),
             Lamport = Session.Lamport,
             TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             Ops = _pendingOps.Select(o => o.Clone()).ToList()

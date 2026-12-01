@@ -18,6 +18,10 @@ public static unsafe class Program
     private static WallpaperCache? _wallpaperCache;
     private static AppShell? _shell;
     private static Win32.WndProc? _wndProcDelegate;
+    private const int InitialWindowWidth = 1500;
+    private const int InitialWindowHeight = 1000;
+    private const int MinWindowWidth = 1500;
+    private const int MinWindowHeight = 1000;
 
     public static MainViewModel ViewModel { get; private set; } = null!;
     public static nint WindowHandle => _hwnd;
@@ -108,14 +112,27 @@ public static unsafe class Program
             Win32.RegisterClassExW(&wc);
         }
 
+        // Center on the work area of the active display (cursor's monitor, or nearest/primary).
+        Win32.POINT cursor = default;
+        Win32.GetCursorPos(&cursor);
+        var monitor = Win32.MonitorFromPoint(cursor, Win32.MONITOR_DEFAULTTONEAREST);
+        Win32.MONITORINFO mi = new() { cbSize = (uint)sizeof(Win32.MONITORINFO) };
+        int startX = 100;
+        int startY = 100;
+        if (monitor != 0 && Win32.GetMonitorInfoW(monitor, &mi))
+        {
+            startX = Math.Max(mi.rcWork.left, mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - InitialWindowWidth) / 2);
+            startY = Math.Max(mi.rcWork.top, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - InitialWindowHeight) / 2);
+        }
+
         // Create hidden first with WS_EX_NOREDIRECTIONBITMAP (0x00200000) so GDI
         // does not paint an opaque white redirection surface over DirectComposition + Mica.
         _hwnd = Win32.CreateWindowExW(
             0x00200000,
             "TemplnoteGpuWindow",
             "Templnote",
-            Win32.WS_OVERLAPPEDWINDOW,
-            100, 100, 1280, 820,
+            Win32.WS_OVERLAPPEDWINDOW & ~0x00080000u, // Omit WS_SYSMENU so DWM does not draw native caption buttons
+            startX, startY, InitialWindowWidth, InitialWindowHeight,
             0, 0, hInstance, 0);
 
         nint hIcon = 0;
@@ -165,6 +182,7 @@ public static unsafe class Program
         _shell = new AppShell(forceEditorPage: benchDocPath is not null);
 
         Win32.ShowWindow(_hwnd, Win32.SW_SHOW);
+        Win32.DragAcceptFiles(_hwnd, true);
         _msWindowShown = ElapsedMs(startTicks);
         Win32.InvalidateRect(_hwnd, null, false);
         Win32.UpdateWindow(_hwnd);
@@ -203,6 +221,23 @@ public static unsafe class Program
         _textCache.Dispose();
         _gpu.Dispose();
         UnregisterAssetFonts();
+    }
+
+    public static float CurrentAiPanelWidth { get; set; }
+
+    public static void MinimizeWindow()
+    {
+        if (_hwnd != 0) Win32.ShowWindow(_hwnd, 6 /*SW_MINIMIZE*/);
+    }
+
+    public static void ToggleMaximizeWindow()
+    {
+        if (_hwnd != 0) Win32.ShowWindow(_hwnd, Win32.IsZoomed(_hwnd) ? 9 /*SW_RESTORE*/ : 3 /*SW_MAXIMIZE*/);
+    }
+
+    public static void CloseWindow()
+    {
+        if (_hwnd != 0) Win32.SendMessageW(_hwnd, 0x0010 /*WM_CLOSE*/, 0, 0);
     }
 
     private static void SyncDwmTheme()
@@ -260,16 +295,21 @@ public static unsafe class Program
                     var ly = (sy - wr.top) * scale;
                     if (ly < 34f)
                     {
-                        var w = _gpu.LogicalWidth;
-                        if (lx >= w - 46f) return 20;      // HTCLOSE
-                        if (lx >= w - 92f) return 9;       // HTMAXBUTTON
-                        if (lx >= w - 138f) return 8;      // HTMINBUTTON
-                        if (lx > 80f) return Win32.HTCAPTION;
+                        var capRight = _gpu.LogicalWidth - CurrentAiPanelWidth;
+                        if (lx > 80f && lx < capRight - 114f) return Win32.HTCAPTION;
                     }
                 }
                 return Win32.HTCLIENT;
             case Win32.WM_ERASEBKGND:
                 return 1;
+            case Win32.WM_GETMINMAXINFO:
+            {
+                var res = Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+                var mmi = (Win32.MINMAXINFO*)lParam;
+                mmi->ptMinTrackSize.x = MinWindowWidth;
+                mmi->ptMinTrackSize.y = MinWindowHeight;
+                return res;
+            }
             case Win32.WM_SIZE:
                 if (_gpu is not null)
                 {
@@ -335,6 +375,18 @@ public static unsafe class Program
                 {
                     _shell.OnWheel(ViewModel, Win32.HighWord(wParam));
                     Win32.InvalidateRect(hWnd, null, false);
+                }
+                return 0;
+            case Win32.WM_DROPFILES:
+                if (_shell is not null)
+                {
+                    var files = Win32.ReadDropFiles(wParam);
+                    Win32.DragFinish(wParam);
+                    if (files.Length > 0)
+                    {
+                        _shell.OnFilesDropped(ViewModel, files);
+                        Win32.InvalidateRect(hWnd, null, false);
+                    }
                 }
                 return 0;
             case Win32.WM_CHAR:

@@ -40,6 +40,7 @@ public sealed class Preferences : INotifyPropertyChanged
     private float _graphCenterGravity = 0f;
     private float _pageSurfaceOpacity = 0.75f;
     private float _backgroundGrain = 0.30f;
+    private float _explorerSplitRatio = 0.65f;
 
     public string FontFamily
     {
@@ -190,6 +191,12 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _backgroundGrain, Math.Clamp(value, 0f, 1f));
     }
 
+    public float ExplorerSplitRatio
+    {
+        get => _explorerSplitRatio;
+        set => Set(ref _explorerSplitRatio, Math.Clamp(value, 0.15f, 0.85f));
+    }
+
     public static string ResolveFont(string preference) => preference switch
     {
         "Mono" => CodeFontDefault,
@@ -245,6 +252,8 @@ public sealed class Preferences : INotifyPropertyChanged
                 result._pageSurfaceOpacity = Math.Clamp((float)eVal, 0f, 1f);
             if (Json.Get(node, "backgroundGrain") is JsonValue bgv && bgv.TryGetValue<double>(out var bgVal))
                 result._backgroundGrain = Math.Clamp((float)bgVal, 0f, 1f);
+            if (Json.Get(node, "explorerSplitRatio") is JsonValue esv && esv.TryGetValue<double>(out var esVal))
+                result._explorerSplitRatio = Math.Clamp((float)esVal, 0.15f, 0.85f);
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
         return result;
@@ -302,7 +311,8 @@ public sealed class Preferences : INotifyPropertyChanged
                     ["graphViewStyle"] = _graphViewStyle,
                     ["graphCenterGravity"] = _graphCenterGravity,
                     ["pageSurfaceOpacity"] = _pageSurfaceOpacity,
-                    ["backgroundGrain"] = _backgroundGrain
+                    ["backgroundGrain"] = _backgroundGrain,
+                    ["explorerSplitRatio"] = _explorerSplitRatio
                 };
                 var json = node.ToJsonString(SaveJsonOptions);
                 var dir = Path.GetDirectoryName(PathValue);

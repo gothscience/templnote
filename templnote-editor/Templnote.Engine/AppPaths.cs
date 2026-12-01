@@ -35,6 +35,20 @@ public static class AppPaths
         return path;
     }
 
+    public static string? ResolveVaultPath(string? targetPath)
+    {
+        if (string.IsNullOrWhiteSpace(targetPath)) return null;
+        var root = Path.GetFullPath(DocumentsDirectory()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootWithSep = root + Path.DirectorySeparatorChar;
+        var resolved = Path.IsPathRooted(targetPath)
+            ? Path.GetFullPath(targetPath)
+            : Path.GetFullPath(Path.Combine(root, targetPath));
+        return resolved.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(resolved, root, StringComparison.OrdinalIgnoreCase)
+            ? resolved
+            : null;
+    }
+
     public static string PluginsDirectory() => Path.Combine(ConfigDirectory(), "plugins");
     public static string PluginSettingsDirectory() => Path.Combine(ConfigDirectory(), "plugin-settings");
     public static string CacheDirectory() => Path.Combine(DataDirectory(), "cache");

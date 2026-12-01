@@ -136,18 +136,65 @@ pub fn list_tools_json() -> Value {
         },
         {
             "name": "templnote_create_document",
-            "description": "Create a new .templnote document in Templnote's documents folder and open it.",
+            "description": "Create a new .templnote document in Templnote's documents folder (or a subfolder). Set open=false to create in the background without opening it in the UI.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "title": { "type": "string" } }
+                "properties": {
+                    "title": { "type": "string" },
+                    "folder": { "type": "string", "description": "Optional relative folder path inside the vault." },
+                    "open": { "type": "boolean", "description": "Whether to open the document in the active editor (default true)." }
+                }
+            }
+        },
+        {
+            "name": "templnote_create_folder",
+            "description": "Create a folder (and any missing parent folders) inside the Templnote vault without touching the UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "templnote_move_item",
+            "description": "Move a document or folder to a new path inside the Templnote vault.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "destination": { "type": "string" }
+                },
+                "required": ["source", "destination"]
+            }
+        },
+        {
+            "name": "templnote_rename_item",
+            "description": "Rename a document or folder inside the Templnote vault.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "new_name": { "type": "string" }
+                },
+                "required": ["path", "new_name"]
+            }
+        },
+        {
+            "name": "templnote_delete_item",
+            "description": "Delete a document or folder inside the Templnote vault.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
             }
         },
         {
             "name": "templnote_apply",
-            "description": "Apply a batch of Templnote Command JSON objects in one transaction.",
+            "description": "Apply a batch of Templnote Command JSON objects in one transaction. Optionally target a background document via path without opening it in the UI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "path": { "type": "string", "description": "Optional relative or absolute path to target a specific document." },
                     "commands": { "type": "array", "items": { "type": "object" } }
                 },
                 "required": ["commands"]
@@ -179,14 +226,80 @@ pub fn list_tools_json() -> Value {
         },
         {
             "name": "templnote_write_markdown",
-            "description": "Write Markdown into Templnote (mode=replace or mode=append).",
+            "description": "Write Markdown or HTML into Templnote (mode=replace or mode=append). HTML is automatically converted to Markdown. Optionally target a background document via path without opening it in the UI.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "path": { "type": "string", "description": "Optional relative or absolute path to target a specific document." },
                     "markdown": { "type": "string" },
+                    "html": { "type": "string", "description": "Optional HTML input (converted to Markdown automatically)." },
                     "mode": { "type": "string", "enum": ["replace", "append"] }
+                }
+            }
+        },
+        {
+            "name": "templnote_read_markdown",
+            "description": "Read a Templnote document (active or by path) as clean Markdown plus a compact block id/index list for surgical editing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional relative or absolute path (defaults to active open document)." }
+                }
+            }
+        },
+        {
+            "name": "templnote_edit_blocks",
+            "description": "Surgically edit specific blocks in a Templnote document using Markdown or HTML without rewriting the whole note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional relative or absolute path (defaults to active open document)." },
+                    "action": { "type": "string", "enum": ["replace_block", "insert_after", "insert_before", "delete_block", "replace_range"] },
+                    "block_id": { "type": "string" },
+                    "end_block_id": { "type": "string" },
+                    "index": { "type": "integer" },
+                    "markdown": { "type": "string" },
+                    "html": { "type": "string" }
                 },
-                "required": ["markdown"]
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "templnote_list_skills",
+            "description": "List available Templnote workflow skills (built-in and user skills).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "templnote_load_skill",
+            "description": "Load detailed workflow instructions for a Templnote skill by name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" }
+                },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "templnote_versions",
+            "description": "List saved snapshot versions for a document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Document path (defaults to active open document if omitted)." }
+                }
+            }
+        },
+        {
+            "name": "templnote_restore_version",
+            "description": "Restore a document to a previous snapshot version.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Document path (defaults to active open document if omitted)." },
+                    "snapshot_id": { "type": "string" }
+                },
+                "required": ["snapshot_id"]
             }
         },
         {
@@ -249,7 +362,12 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
         "templnote_outline" => {
             let path = args["path"].as_str().ok_or("Missing path")?;
             let outline = state.with_db(|db| db.get_outline(path))?;
-            Ok(json!({ "outline": outline }))
+            let outline_vals: Vec<Value> = if outline.is_empty() {
+                outline_from_disk(&state.documents_root, path)
+            } else {
+                outline.into_iter().map(|b| json!(b)).collect()
+            };
+            Ok(json!({ "outline": outline_vals }))
         }
         "templnote_read_blocks" => {
             let path = args["path"].as_str().ok_or("Missing path")?;
@@ -290,13 +408,93 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
             Ok(json!({ "upserted_chunks": count }))
         }
         "templnote_context" => call_control("context", args, false).await,
-        "templnote_create_document" => call_control("create", args, false).await,
+        "templnote_create_document" => match call_control("create", args.clone(), false).await {
+            Ok(v) => Ok(v),
+            Err(_) => offline_create_document(&state.documents_root, &args),
+        },
+        "templnote_create_folder" => {
+            let rel = args["path"].as_str().ok_or("Missing path")?;
+            let target = resolve_vault_path(&state.documents_root, rel)?;
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("Failed to create folder {}: {e}", target.display()))?;
+            Ok(json!({ "path": target.to_string_lossy(), "created": true }))
+        }
+        "templnote_move_item" => {
+            let src_rel = args["source"].as_str().ok_or("Missing source")?;
+            let dst_rel = args["destination"].as_str().ok_or("Missing destination")?;
+            let src = resolve_vault_path(&state.documents_root, src_rel)?;
+            let dst = resolve_vault_path(&state.documents_root, dst_rel)?;
+            if !src.exists() {
+                return Err(format!("Source does not exist: {}", src.display()));
+            }
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent folder: {e}"))?;
+            }
+            std::fs::rename(&src, &dst)
+                .map_err(|e| format!("Failed to move item: {e}"))?;
+            Ok(json!({
+                "source": src.to_string_lossy(),
+                "destination": dst.to_string_lossy(),
+                "moved": true
+            }))
+        }
+        "templnote_rename_item" => {
+            let rel = args["path"].as_str().ok_or("Missing path")?;
+            let new_name = args["new_name"].as_str().ok_or("Missing new_name")?;
+            if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+                return Err("Invalid new_name".to_string());
+            }
+            let src = resolve_vault_path(&state.documents_root, rel)?;
+            if !src.exists() {
+                return Err(format!("Path does not exist: {}", src.display()));
+            }
+            let parent = src.parent().ok_or("Cannot rename vault root")?;
+            let dst = resolve_vault_path(&state.documents_root, &parent.join(new_name).to_string_lossy())?;
+            std::fs::rename(&src, &dst)
+                .map_err(|e| format!("Failed to rename item: {e}"))?;
+            Ok(json!({
+                "old_path": src.to_string_lossy(),
+                "new_path": dst.to_string_lossy(),
+                "renamed": true
+            }))
+        }
+        "templnote_delete_item" => {
+            let rel = args["path"].as_str().ok_or("Missing path")?;
+            let target = resolve_vault_path(&state.documents_root, rel)?;
+            if target == state.documents_root {
+                return Err("Cannot delete the vault root".to_string());
+            }
+            if !target.exists() {
+                return Err(format!("Path does not exist: {}", target.display()));
+            }
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target)
+                    .map_err(|e| format!("Failed to delete folder: {e}"))?;
+            } else {
+                std::fs::remove_file(&target)
+                    .map_err(|e| format!("Failed to delete file: {e}"))?;
+            }
+            Ok(json!({ "path": target.to_string_lossy(), "deleted": true }))
+        }
         "templnote_apply" => call_control("apply", args, false).await,
         "templnote_stream_start" => call_control("stream_start", args, false).await,
         "templnote_stream_delta" => call_control("stream_delta", args, false).await,
         "templnote_stream_end" => call_control("stream_end", args, false).await,
         "templnote_cancel" => call_control("cancel", args, false).await,
-        "templnote_write_markdown" => call_control("import_markdown", args, false).await,
+        "templnote_write_markdown" => match call_control("import_markdown", args.clone(), false).await {
+            Ok(v) => Ok(v),
+            Err(_) => offline_write_markdown(&state.documents_root, &args),
+        },
+        "templnote_read_markdown" => call_control("read_markdown", args, false).await,
+        "templnote_edit_blocks" => call_control("patch_markdown", args, false).await,
+        "templnote_list_skills" => Ok(list_skills_value()),
+        "templnote_load_skill" => {
+            let name = args["name"].as_str().ok_or("Missing skill name")?;
+            load_skill_value(name)
+        }
+        "templnote_versions" => call_control("versions", args, false).await,
+        "templnote_restore_version" => call_control("restore_version", args, false).await,
         "templnote_subscribe" => call_control("subscribe", args, true).await,
         _ => Err(format!("Unknown tool: {name}")),
     }
@@ -339,6 +537,291 @@ fn rrf_merge(
     });
     out.truncate(limit);
     out
+}
+
+fn outline_from_disk(documents_root: &std::path::Path, raw_path: &str) -> Vec<Value> {
+    let Ok(candidate) = resolve_vault_path(documents_root, raw_path) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&candidate) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let title = doc["title"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            candidate
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Untitled")
+                .to_string()
+        });
+    let path_str = candidate.to_string_lossy().to_string();
+    let Some(blocks) = doc["blocks"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for b in blocks {
+        let btype = b["type"].as_str().unwrap_or("");
+        if btype == "heading" {
+            let level = b["level"].as_u64().unwrap_or(1);
+            let text = b["text"].as_str().unwrap_or("");
+            let block_id = b["id"].as_str().unwrap_or("");
+            out.push(json!({
+                "block_id": block_id,
+                "level": level,
+                "body": text,
+                "path": path_str,
+                "title": title,
+            }));
+        }
+    }
+    out
+}
+
+fn skills_dir() -> PathBuf {
+    if let Ok(env) = std::env::var("TEMPLNOTE_CONFIG_DIR") {
+        let trimmed = env.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("skills");
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Templnote").join("Templnote").join("skills");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local").join("share").join("Templnote").join("Templnote").join("skills")
+}
+
+const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
+    (
+        "note-structuring",
+        "Turn rough notes, transcripts, or HTML into clean headings, callouts, tables, and checklists.",
+        "# Note Structuring Workflow\n1. Inspect the target note with `templnote_read_markdown` or `templnote_context`.\n2. Organize content into H1/H2/H3 sections, `- [ ]` task checklists, and Markdown tables.\n3. Write back with `templnote_write_markdown` or `templnote_edit_blocks` (Markdown or HTML accepted)."
+    ),
+    (
+        "vault-research",
+        "Search across the vault, cross-reference notes, and synthesize a cited summary.",
+        "# Vault Research Workflow\n1. Search notes with `templnote_search` and `templnote_list_items`.\n2. Read relevant notes with `templnote_read_markdown`.\n3. Synthesize findings with explicit references to source notes."
+    ),
+    (
+        "meeting-notes",
+        "Extract decisions, owners, and action items from raw meeting notes into a structured template.",
+        "# Meeting Notes Workflow\n1. Read the raw notes.\n2. Structure into Summary, Key Decisions, Action Items (`- [ ] [Owner] Task`), and Open Questions.\n3. Apply via `templnote_write_markdown` or `templnote_edit_blocks`."
+    ),
+    (
+        "surgical-editor",
+        "Make targeted, minimal edits to specific blocks without rewriting the whole document.",
+        "# Surgical Editor Workflow\n1. Call `templnote_read_markdown` to get block `id` / `index` values.\n2. Use `templnote_edit_blocks` (`replace_block`, `insert_after`, `insert_before`, `delete_block`, `replace_range`) to update only the target blocks."
+    ),
+    (
+        "vault-organizer",
+        "Audit folders and notes, propose clean organization, and move or rename items safely.",
+        "# Vault Organizer Workflow\n1. Inspect the vault with `templnote_list_items`.\n2. Organize using `templnote_create_folder`, `templnote_move_item`, and `templnote_rename_item`."
+    ),
+];
+
+fn parse_skill_md(fallback_name: &str, raw: &str) -> (String, String, String) {
+    let mut name = fallback_name.to_string();
+    let mut desc = String::new();
+    let mut body = raw.trim().to_string();
+    if body.starts_with("---") {
+        if let Some(end) = body[3..].find("\n---") {
+            let rest = body[3 + end + 4..].trim().to_string();
+            for line in body[3..3 + end].lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("name") && !val.is_empty() {
+                        name = val.to_string();
+                    } else if key.eq_ignore_ascii_case("description") {
+                        desc = val.to_string();
+                    }
+                }
+            }
+            body = rest;
+        }
+    }
+    (name, desc, body)
+}
+
+fn list_skills_value() -> Value {
+    let mut map: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
+    for (n, d, b) in BUILTIN_SKILLS {
+        map.insert((*n).to_string(), ((*d).to_string(), (*b).to_string()));
+    }
+    let dir = skills_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let skill_file = path.join("SKILL.md");
+                if let Ok(raw) = std::fs::read_to_string(&skill_file) {
+                    let fallback = path.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
+                    let (n, d, b) = parse_skill_md(fallback, &raw);
+                    map.insert(n, (d, b));
+                }
+            }
+        }
+    }
+    let list: Vec<Value> = map
+        .into_iter()
+        .map(|(n, (d, _))| json!({ "name": n, "description": d }))
+        .collect();
+    json!({ "skills": list })
+}
+
+fn load_skill_value(name: &str) -> Result<Value, String> {
+    let target = name.trim();
+    let dir = skills_dir();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let skill_file = path.join("SKILL.md");
+                if let Ok(raw) = std::fs::read_to_string(&skill_file) {
+                    let fallback = path.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
+                    let (n, d, b) = parse_skill_md(fallback, &raw);
+                    if n.eq_ignore_ascii_case(target) {
+                        return Ok(json!({ "name": n, "description": d, "instructions": b }));
+                    }
+                }
+            }
+        }
+    }
+    for (n, d, b) in BUILTIN_SKILLS {
+        if n.eq_ignore_ascii_case(target) {
+            return Ok(json!({ "name": n, "description": d, "instructions": b }));
+        }
+    }
+    Err(format!("Skill '{target}' not found"))
+}
+
+fn normalize_lexical(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+fn resolve_vault_path(root: &std::path::Path, input: &str) -> Result<PathBuf, String> {
+    if input.trim().is_empty() {
+        return Err("Path cannot be empty".to_string());
+    }
+    let norm_root = normalize_lexical(root);
+    let candidate = std::path::Path::new(input);
+    let joined = if candidate.is_absolute() {
+        normalize_lexical(candidate)
+    } else {
+        normalize_lexical(&norm_root.join(candidate))
+    };
+    if !joined.starts_with(&norm_root) {
+        return Err(format!("Path escapes vault root: {input}"));
+    }
+    Ok(joined)
+}
+
+fn offline_create_document(root: &std::path::Path, args: &Value) -> Result<Value, String> {
+    let title = args["title"].as_str().unwrap_or("Untitled").trim();
+    let safe_title = if title.is_empty() { "Untitled" } else { title };
+    let dir = match args["folder"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(f) => resolve_vault_path(root, f)?,
+        None => normalize_lexical(root),
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create folder {}: {e}", dir.display()))?;
+
+    let mut candidate = dir.join(format!("{safe_title}.templnote"));
+    let mut n = 2usize;
+    while candidate.exists() {
+        candidate = dir.join(format!("{safe_title} {n}.templnote"));
+        n += 1;
+    }
+
+    let doc = json!({
+        "format": "templnote",
+        "version": 1,
+        "blocks": [
+            { "id": "b1", "type": "paragraph", "text": "" }
+        ]
+    });
+    std::fs::write(&candidate, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Failed to write {}: {e}", candidate.display()))?;
+
+    Ok(json!({
+        "path": candidate.to_string_lossy(),
+        "revision": 1,
+        "open": false,
+        "offline": true
+    }))
+}
+
+fn offline_write_markdown(root: &std::path::Path, args: &Value) -> Result<Value, String> {
+    let rel = args["path"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("Templnote is not running; provide 'path' to write a document offline.")?;
+    let target = resolve_vault_path(root, rel)?;
+    let markdown = args["markdown"].as_str().unwrap_or("");
+    let mode = args["mode"].as_str().unwrap_or("replace");
+
+    let mut blocks: Vec<Value> = if mode == "append" && target.exists() {
+        let raw = std::fs::read_to_string(&target).map_err(|e| e.to_string())?;
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        parsed["blocks"].as_array().cloned().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    for (i, line) in markdown.lines().enumerate() {
+        let trimmed = line.trim_end();
+        let (btype, text) = if let Some(rest) = trimmed.strip_prefix("# ") {
+            ("heading1", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+            ("heading2", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("### ") {
+            ("heading3", rest)
+        } else if let Some(rest) = trimmed.strip_prefix("- ") {
+            ("bulleted_list", rest)
+        } else {
+            ("paragraph", trimmed)
+        };
+        blocks.push(json!({
+            "id": format!("off_{}_{}", blocks.len() + 1, i),
+            "type": btype,
+            "text": text
+        }));
+    }
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let doc = json!({
+        "format": "templnote",
+        "version": 1,
+        "blocks": blocks
+    });
+    std::fs::write(&target, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("Failed to write {}: {e}", target.display()))?;
+
+    Ok(json!({
+        "path": target.to_string_lossy(),
+        "blocks": doc["blocks"].as_array().map(|a| a.len()).unwrap_or(0),
+        "offline": true
+    }))
 }
 
 #[cfg(test)]

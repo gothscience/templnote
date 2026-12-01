@@ -8,6 +8,7 @@ internal static unsafe class Win32
     public const int WM_SIZE = 0x0005;
     public const int WM_PAINT = 0x000F;
     public const int WM_ERASEBKGND = 0x0014;
+    public const int WM_GETMINMAXINFO = 0x0024;
     public const int WM_DPICHANGED = 0x02E0;
     public const int WM_NCCALCSIZE = 0x0083;
     public const int WM_NCHITTEST = 0x0084;
@@ -17,6 +18,7 @@ internal static unsafe class Win32
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_LBUTTONUP = 0x0202;
     public const int WM_MOUSEWHEEL = 0x020A;
+    public const int WM_DROPFILES = 0x0233;
 
     public const int HTCLIENT = 1;
     public const int HTCAPTION = 2;
@@ -86,6 +88,16 @@ internal static unsafe class Win32
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int left, top, right, bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MINMAXINFO
+    {
+        public POINT ptReserved;
+        public POINT ptMaxSize;
+        public POINT ptMaxPosition;
+        public POINT ptMinTrackSize;
+        public POINT ptMaxTrackSize;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct NCCALCSIZE_PARAMS
@@ -161,6 +173,7 @@ internal static unsafe class Win32
     [DllImport("kernel32.dll")] public static extern nint GlobalLock(nint hMem);
     [DllImport("kernel32.dll")] public static extern bool GlobalUnlock(nint hMem);
     [DllImport("kernel32.dll")] public static extern nint GlobalAlloc(uint uFlags, nuint dwBytes);
+    [DllImport("kernel32.dll")] public static extern nuint GlobalSize(nint hMem);
 
     private static bool TryOpenClipboard(nint hWnd)
     {
@@ -272,6 +285,160 @@ internal static unsafe class Win32
         }
     }
 
+    public static string[] PickFiles(nint owner)
+    {
+        var buffer = new char[8192];
+        var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+        try
+        {
+            var ofn = new OPENFILENAMEW
+            {
+                lStructSize = Marshal.SizeOf<OPENFILENAMEW>(),
+                hwndOwner = owner,
+                lpstrFilter = "All Files\0*.*\0Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0Videos\0*.mp4;*.mkv;*.mov;*.avi;*.webm\0\0",
+                lpstrFile = handle.AddrOfPinnedObject(),
+                nMaxFile = buffer.Length,
+                lpstrTitle = "Attach Files",
+                Flags = 0x00080000 | 0x00000200 | 0x00001000 | 0x00000800 // OFN_EXPLORER | OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
+            };
+            if (!GetOpenFileNameW(ref ofn)) return Array.Empty<string>();
+            var raw = new string(buffer);
+            var parts = raw.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return Array.Empty<string>();
+            if (parts.Length == 1) return [parts[0]];
+            var dir = parts[0];
+            var result = new string[parts.Length - 1];
+            for (int i = 1; i < parts.Length; i++)
+                result[i - 1] = Path.Combine(dir, parts[i]);
+            return result;
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct BROWSEINFOW
+    {
+        public nint hwndOwner;
+        public nint pidlRoot;
+        public nint pszDisplayName;
+        public string lpszTitle;
+        public uint ulFlags;
+        public nint lpfn;
+        public nint lParam;
+        public int iImage;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint SHBrowseForFolderW(ref BROWSEINFOW lpbi);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool SHGetPathFromIDListW(nint pidl, char* pszPath);
+
+    [DllImport("ole32.dll")]
+    private static extern void CoTaskMemFree(nint pv);
+
+    public static string? PickFolder(nint owner)
+    {
+        var bi = new BROWSEINFOW
+        {
+            hwndOwner = owner,
+            lpszTitle = "Select Folder to Attach",
+            ulFlags = 0x0040 | 0x0001 // BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS
+        };
+        var pidl = SHBrowseForFolderW(ref bi);
+        if (pidl == 0) return null;
+        try
+        {
+            var pathBuf = stackalloc char[512];
+            return SHGetPathFromIDListW(pidl, pathBuf) ? new string(pathBuf).TrimEnd('\0') : null;
+        }
+        finally
+        {
+            CoTaskMemFree(pidl);
+        }
+    }
+
+    [DllImport("shell32.dll")] public static extern void DragAcceptFiles(nint hWnd, bool fAccept);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern uint DragQueryFileW(nint hDrop, uint iFile, char* lpszFile, uint cch);
+    [DllImport("shell32.dll")] public static extern void DragFinish(nint hDrop);
+
+    public static string[] ReadDropFiles(nint hDrop)
+    {
+        uint count = DragQueryFileW(hDrop, 0xFFFFFFFF, null, 0);
+        if (count == 0) return Array.Empty<string>();
+        var list = new List<string>((int)count);
+        var buf = stackalloc char[512];
+        for (uint i = 0; i < count; i++)
+        {
+            uint len = DragQueryFileW(hDrop, i, buf, 512);
+            if (len > 0) list.Add(new string(buf, 0, (int)len));
+        }
+        return list.ToArray();
+    }
+
+    public static string[] GetClipboardFiles(nint hWnd)
+    {
+        if (!TryOpenClipboard(hWnd)) return Array.Empty<string>();
+        try
+        {
+            var h = GetClipboardData(15); // CF_HDROP
+            if (h == 0) return Array.Empty<string>();
+            return ReadDropFiles(h);
+        }
+        finally { CloseClipboard(); }
+    }
+
+    public static string? TrySaveClipboardImage(nint hWnd)
+    {
+        if (!TryOpenClipboard(hWnd)) return null;
+        try
+        {
+            var h = GetClipboardData(8); // CF_DIB
+            if (h == 0) return null;
+            var ptr = GlobalLock(h);
+            if (ptr == 0) return null;
+            try
+            {
+                var dibSize = (int)GlobalSize(h);
+                if (dibSize < 40) return null;
+                var headerSize = Marshal.ReadInt32(ptr, 0);
+                var width = Marshal.ReadInt32(ptr, 4);
+                var height = Marshal.ReadInt32(ptr, 8);
+                var bpp = Marshal.ReadInt16(ptr, 14);
+                var compression = Marshal.ReadInt32(ptr, 16);
+                var clrUsed = Marshal.ReadInt32(ptr, 32);
+                if (headerSize < 40 || headerSize > dibSize || width <= 0 || height == 0) return null;
+
+                int extraBytes = 0;
+                if (headerSize == 40 && compression == 3 /* BI_BITFIELDS */)
+                    extraBytes = 12;
+                else if (bpp <= 8)
+                    extraBytes = (clrUsed > 0 ? clrUsed : (1 << bpp)) * 4;
+                else if (clrUsed > 0)
+                    extraBytes = clrUsed * 4;
+
+                var bmpBytes = new byte[14 + dibSize];
+                bmpBytes[0] = (byte)'B';
+                bmpBytes[1] = (byte)'M';
+                BitConverter.GetBytes(bmpBytes.Length).CopyTo(bmpBytes, 2);
+                BitConverter.GetBytes(14 + headerSize + extraBytes).CopyTo(bmpBytes, 10);
+                Marshal.Copy(ptr, bmpBytes, 14, dibSize);
+
+                var dir = Path.Combine(Templnote.Engine.AppPaths.AttachmentsDirectory(), "clipboard");
+                Directory.CreateDirectory(dir);
+                var file = Path.Combine(dir, $"paste-{DateTime.Now:yyyyMMdd-HHmmss-fff}.bmp");
+                File.WriteAllBytes(file, bmpBytes);
+                return file;
+            }
+            finally { GlobalUnlock(h); }
+        }
+        catch { return null; }
+        finally { CloseClipboard(); }
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct SHFILEOPSTRUCTW
     {
@@ -305,6 +472,8 @@ internal static unsafe class Win32
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern short GetKeyState(int nVirtKey);
     [DllImport("user32.dll")] public static extern bool IsZoomed(nint hWnd);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(POINT* lpPoint);
+    [DllImport("user32.dll")] public static extern nint MonitorFromPoint(POINT pt, uint dwFlags);
     [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfoW(nint hMonitor, MONITORINFO* lpmi);
     [DllImport("user32.dll")] public static extern nint LoadCursorW(nint hInstance, nint lpCursorName);

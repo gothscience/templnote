@@ -24,4 +24,8 @@
     <Project Path="templnote-plugins/Templnote.Plugins.Validator/Templnote.Plugins.Validator.csproj" />
     <Project Path="templnote-plugins/Templnote.Plugins/Templnote.Plugins.csproj" />
   </Folder>
+  <Folder Name="/templnote-harness/">
+    <Project Path="templnote-harness/Templnote.Harness.Tests/Templnote.Harness.Tests.csproj" />
+    <Project Path="templnote-harness/Templnote.Harness/Templnote.Harness.csproj" />
+  </Folder>
 </Solution>

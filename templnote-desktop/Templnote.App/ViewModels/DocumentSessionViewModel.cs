@@ -939,6 +939,49 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         }, "Column added");
     }
 
+    public void RemoveTableRow(string blockId, string rowId)
+    {
+        UpdateTableMetadata(blockId, table =>
+        {
+            if (Json.Get(table, "rows") is not JsonArray rows || rows.Count <= 1) return false;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (rows[i] is JsonObject r && string.Equals(Json.Str(Json.Get(r, "id")), rowId, StringComparison.Ordinal))
+                {
+                    rows.RemoveAt(i);
+                    return true;
+                }
+            }
+            return false;
+        }, "Row removed");
+    }
+
+    public void RemoveTableColumn(string blockId, string colId)
+    {
+        UpdateTableMetadata(blockId, table =>
+        {
+            if (Json.Get(table, "columns") is not JsonArray columns || columns.Count <= 1) return false;
+            int idx = -1;
+            for (int i = 0; i < columns.Count; i++)
+            {
+                if (columns[i] is JsonObject c && string.Equals(Json.Str(Json.Get(c, "id")), colId, StringComparison.Ordinal))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) return false;
+            columns.RemoveAt(idx);
+            if (Json.Get(table, "rows") is JsonArray rows)
+            {
+                foreach (var node in rows)
+                    if (node is JsonObject row && Json.Get(row, "cells") is JsonObject cells)
+                        cells.Remove(colId);
+            }
+            return true;
+        }, "Column removed");
+    }
+
     public void ToggleCollapsed(string blockId)
     {
         var block = Blocks.FirstOrDefault(b => b.Id == blockId);

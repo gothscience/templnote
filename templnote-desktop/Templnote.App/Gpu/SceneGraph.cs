@@ -45,6 +45,7 @@ public sealed class TextLayoutCache : IDisposable
     private readonly GpuDevice _gpu;
     private readonly Dictionary<(string Font, float Size, bool Bold, bool Italic), nint> _formats = new();
     private readonly Dictionary<(string Text, string Font, float Size, bool Bold, bool Italic, int WidthBucket, bool NoWrap), nint> _layouts = new();
+    private readonly Queue<(string Text, string Font, float Size, bool Bold, bool Italic, int WidthBucket, bool NoWrap)> _layoutOrder = new();
 
     public TextLayoutCache(GpuDevice gpu) => _gpu = gpu;
 
@@ -73,6 +74,7 @@ public sealed class TextLayoutCache : IDisposable
             foreach (var oldLayout in _layouts.Values)
                 DWriteCom.Release(oldLayout);
             _layouts.Clear();
+            _layoutOrder.Clear();
         }
 
         SilkMarshal.ThrowHResult(DWriteCom.CreateTextFormat(
@@ -97,11 +99,14 @@ public sealed class TextLayoutCache : IDisposable
         if (_layouts.TryGetValue(key, out var cached))
             return cached;
 
-        if (_layouts.Count > 1024)
+        if (_layouts.Count >= 1024)
         {
-            foreach (var ptr in _layouts.Values)
-                DWriteCom.Release(ptr);
-            _layouts.Clear();
+            for (int i = 0; i < 128 && _layoutOrder.Count > 0; i++)
+            {
+                var oldKey = _layoutOrder.Dequeue();
+                if (_layouts.Remove(oldKey, out var oldPtr))
+                    DWriteCom.Release(oldPtr);
+            }
         }
 
         var fmt = GetFormat(name, fontSize, bold, italic);
@@ -117,6 +122,7 @@ public sealed class TextLayoutCache : IDisposable
             DWriteCom.SetWordWrapping(layout, 1);
 
         _layouts[key] = layout;
+        _layoutOrder.Enqueue(key);
         return layout;
     }
 
@@ -137,6 +143,7 @@ public sealed class TextLayoutCache : IDisposable
         foreach (var ptr in _layouts.Values)
             DWriteCom.Release(ptr);
         _layouts.Clear();
+        _layoutOrder.Clear();
 
         foreach (var ptr in _formats.Values)
             DWriteCom.Release(ptr);

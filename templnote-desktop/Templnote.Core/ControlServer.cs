@@ -47,6 +47,7 @@ public sealed class ControlServer : IDisposable
     public string EndpointPath => Path.Combine(_configDir, "ai-control.json");
 
     public event Action<string>? ErrorOccurred;
+    public event Action<string, string>? BackgroundDocumentChanged;
 
     private readonly Action<Templnote.Engine.Patch> _onPatchApplied;
 
@@ -283,10 +284,11 @@ public sealed class ControlServer : IDisposable
             return Reply(false, new JsonObject(), "unauthorized");
         var method = Json.Str(Json.Get(request, "method"));
         var parameters = Json.Get(request, "params") as JsonObject ?? new JsonObject();
-        var mutating = method is "apply" or "cancel" or "import_markdown" || method.StartsWith("stream_", StringComparison.Ordinal);
+        var targetPath = Json.Str(Json.Get(parameters, "path"));
+        var mutating = method is "apply" or "cancel" or "import_markdown" or "patch_markdown" || method.StartsWith("stream_", StringComparison.Ordinal);
         bool hasDoc;
         lock (_host.SyncRoot) hasDoc = _host.DocumentPath is not null;
-        if (mutating && !hasDoc) return Reply(false, new JsonObject(), "no document is open");
+        if (mutating && targetPath.Length == 0 && !hasDoc) return Reply(false, new JsonObject(), "no document is open");
 
         switch (method)
         {
@@ -294,13 +296,33 @@ public sealed class ControlServer : IDisposable
             case "context": return Reply(true, _host.Context(), string.Empty);
             case "create":
             {
-                var path = _host.CreateDocument(Json.Str(Json.Get(parameters, "title")));
-                return path is null
-                    ? Reply(false, new JsonObject(), "could not create document")
-                    : Reply(true, new JsonObject
+                var title = Json.Str(Json.Get(parameters, "title"));
+                var folder = Json.Str(Json.Get(parameters, "folder"));
+                var openNode = Json.Get(parameters, "open");
+                var openInUi = openNode is null || openNode.GetValue<bool>();
+                var dir = folder.Length > 0 ? ResolveVaultPath(folder) : null;
+                if (folder.Length > 0 && dir is null)
+                    return Reply(false, new JsonObject(), "folder escapes vault root");
+                if (dir is not null) Directory.CreateDirectory(dir);
+                if (openInUi)
+                {
+                    var path = _host.CreateDocument(title, dir);
+                    if (path is null)
+                        return Reply(false, new JsonObject(), "could not create document");
+                    BackgroundDocumentChanged?.Invoke(path, "create_open");
+                    return Reply(true, new JsonObject
                     {
                         ["path"] = path, ["revision"] = _host.LoadedRevision, ["open"] = true
                     }, string.Empty);
+                }
+                using var bgHost = new EditorHost();
+                var bgPath = bgHost.CreateDocument(title, dir);
+                if (bgPath is null) return Reply(false, new JsonObject(), "could not create document");
+                BackgroundDocumentChanged?.Invoke(bgPath, "create");
+                return Reply(true, new JsonObject
+                {
+                    ["path"] = bgPath, ["revision"] = bgHost.LoadedRevision, ["open"] = false
+                }, string.Empty);
             }
             case "subscribe":
                 // Enable broadcasts only after the acknowledgement is queued so
@@ -308,50 +330,151 @@ public sealed class ControlServer : IDisposable
                 client.SubscribeAfterReply = true;
                 return Reply(true, new JsonObject { ["subscribed"] = true }, string.Empty);
             case "apply":
+            {
+                if (IsBackgroundTarget(targetPath, out var resolvedApplyPath))
+                {
+                    using var bgHost = new EditorHost();
+                    if (!bgHost.LoadFromDisk(resolvedApplyPath))
+                        return Reply(false, new JsonObject(), "could not load background document");
+                    if (!bgHost.ApplyCommands(Commands(parameters), "harness-apply", AgentActor, out var bgApplyError))
+                        return Reply(false, new JsonObject(), bgApplyError);
+                    BackgroundDocumentChanged?.Invoke(resolvedApplyPath, "apply");
+                    return Reply(true, new JsonObject { ["revision"] = bgHost.LoadedRevision, ["path"] = resolvedApplyPath, ["background"] = true }, string.Empty);
+                }
                 lock (_streamGate)
                 {
                     if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
                 }
                 if (!_host.ApplyCommands(Commands(parameters), "harness-apply", AgentActor, out var applyError))
                     return Reply(false, new JsonObject(), applyError);
+                if (_host.DocumentPath is string appliedPath)
+                    BackgroundDocumentChanged?.Invoke(appliedPath, "apply");
                 return Reply(true, new JsonObject { ["revision"] = _host.LoadedRevision }, string.Empty);
+            }
             case "import_markdown":
-                lock (_streamGate)
-                {
-                    if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
-                }
-                var markdown = Json.Str(Json.Get(parameters, "markdown"));
+            {
+                var rawInput = Json.Str(Json.Get(parameters, "markdown"));
+                if (rawInput.Length == 0) rawInput = Json.Str(Json.Get(parameters, "html"));
+                var markdown = NormalizeToMarkdown(rawInput);
                 var mode = Json.Str(Json.Get(parameters, "mode"));
                 if (mode.Length == 0) mode = "replace";
                 var parsed = MarkdownParser.Parse(markdown);
                 var blocks = parsed["blocks"] as JsonArray ?? new JsonArray();
+                if (IsBackgroundTarget(targetPath, out var resolvedImportPath))
+                {
+                    using var bgHost = new EditorHost();
+                    if (!bgHost.LoadFromDisk(resolvedImportPath))
+                        return Reply(false, new JsonObject(), "could not load background document");
+                    if (!ImportMarkdownIntoHost(bgHost, parsed, blocks, mode, out var bgImportError, out var bgCount))
+                        return Reply(false, new JsonObject(), bgImportError);
+                    BackgroundDocumentChanged?.Invoke(resolvedImportPath, "import_markdown");
+                    return Reply(true, new JsonObject
+                    {
+                        ["revision"] = bgHost.LoadedRevision,
+                        ["blocks"] = bgCount,
+                        ["path"] = resolvedImportPath,
+                        ["background"] = true
+                    }, string.Empty);
+                }
+                lock (_streamGate)
+                {
+                    if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                }
                 string importError;
                 int importedCount;
                 lock (_host.SyncRoot)
                 {
-                    if (mode == "append")
-                    {
-                        var combined = new JsonArray();
-                        if (_host.Session.ToJson()["blocks"] is JsonArray existing)
-                            foreach (var block in existing) if (block is not null) combined.Add(block.DeepClone());
-                        foreach (var block in blocks) if (block is not null) combined.Add(block.DeepClone());
-                        parsed["blocks"] = combined;
-                    }
-                    var command = new JsonObject
-                    {
-                        ["type"] = "applyJson",
-                        ["text"] = Json.Serialize(parsed),
-                        ["actor"] = AgentActor.ToJson()
-                    };
-                    if (!_host.ApplyCommands(new[] { command }, "harness-import", AgentActor, out importError))
+                    if (!ImportMarkdownIntoHost(_host, parsed, blocks, mode, out importError, out importedCount))
                         return Reply(false, new JsonObject(), importError);
-                    importedCount = ((JsonArray)parsed["blocks"]!).Count;
                 }
+                if (_host.DocumentPath is string importedPath)
+                    BackgroundDocumentChanged?.Invoke(importedPath, "import_markdown");
                 return Reply(true, new JsonObject
                 {
                     ["revision"] = _host.LoadedRevision,
                     ["blocks"] = importedCount
                 }, string.Empty);
+            }
+            case "patch_markdown":
+            {
+                if (IsBackgroundTarget(targetPath, out var resolvedPatchPath))
+                {
+                    using var bgHost = new EditorHost();
+                    if (!bgHost.LoadFromDisk(resolvedPatchPath))
+                        return Reply(false, new JsonObject(), "could not load background document");
+                    if (!PatchMarkdownIntoHost(bgHost, parameters, out var bgPatchError, out var bgCount))
+                        return Reply(false, new JsonObject(), bgPatchError);
+                    BackgroundDocumentChanged?.Invoke(resolvedPatchPath, "patch_markdown");
+                    return Reply(true, new JsonObject
+                    {
+                        ["revision"] = bgHost.LoadedRevision,
+                        ["blocks"] = bgCount,
+                        ["path"] = resolvedPatchPath,
+                        ["background"] = true
+                    }, string.Empty);
+                }
+                lock (_streamGate)
+                {
+                    if (_streaming) return Reply(false, new JsonObject(), "a stream is in progress");
+                }
+                string patchError;
+                int patchedCount;
+                lock (_host.SyncRoot)
+                {
+                    if (!PatchMarkdownIntoHost(_host, parameters, out patchError, out patchedCount))
+                        return Reply(false, new JsonObject(), patchError);
+                }
+                if (_host.DocumentPath is string patchedPath)
+                    BackgroundDocumentChanged?.Invoke(patchedPath, "patch_markdown");
+                return Reply(true, new JsonObject
+                {
+                    ["revision"] = _host.LoadedRevision,
+                    ["blocks"] = patchedCount
+                }, string.Empty);
+            }
+            case "read_markdown":
+            {
+                if (IsBackgroundTarget(targetPath, out var resolvedReadPath))
+                {
+                    using var bgHost = new EditorHost();
+                    if (!bgHost.LoadFromDisk(resolvedReadPath))
+                        return Reply(false, new JsonObject(), "could not load background document");
+                    return Reply(true, BuildMarkdownReadResult(bgHost, resolvedReadPath), string.Empty);
+                }
+                lock (_host.SyncRoot)
+                {
+                    if (_host.DocumentPath is null) return Reply(false, new JsonObject(), "no document is open");
+                    return Reply(true, BuildMarkdownReadResult(_host, _host.DocumentPath), string.Empty);
+                }
+            }
+            case "versions":
+            {
+                var docPath = ResolveDocPath(targetPath);
+                if (docPath.Length == 0) return Reply(false, new JsonObject(), "no document is open");
+                using var store = new Templnote.Store.DocumentStore();
+                var list = new JsonArray();
+                foreach (var v in store.Versions(docPath)) list.Add(v.ToJson());
+                return Reply(true, new JsonObject { ["path"] = docPath, ["versions"] = list }, string.Empty);
+            }
+            case "restore_version":
+            {
+                var docPath = ResolveDocPath(targetPath);
+                if (docPath.Length == 0) return Reply(false, new JsonObject(), "no document is open");
+                var snapshotId = Json.Str(Json.Get(parameters, "snapshot_id"));
+                if (snapshotId.Length == 0) return Reply(false, new JsonObject(), "missing snapshot_id");
+                using var store = new Templnote.Store.DocumentStore();
+                var res = store.Restore(docPath, snapshotId);
+                if (!res.Ok) return Reply(false, new JsonObject(), res.Error);
+                if (!IsBackgroundTarget(docPath, out _))
+                {
+                    _host.LoadFromDisk(docPath);
+                }
+                else
+                {
+                    BackgroundDocumentChanged?.Invoke(docPath, "restore_version");
+                }
+                return Reply(true, new JsonObject { ["path"] = docPath, ["revision"] = res.Value.Revision, ["restored"] = true }, string.Empty);
+            }
             case "stream_start":
                 return StartStream(id);
             case "stream_delta":
@@ -528,6 +651,233 @@ public sealed class ControlServer : IDisposable
             try { client.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
             client.Tcp.Close();
         }
+    }
+
+    private static string? ResolveVaultPath(string targetPath) => AppPaths.ResolveVaultPath(targetPath);
+
+    private string ResolveDocPath(string targetPath)
+    {
+        if (targetPath.Length > 0)
+            return ResolveVaultPath(targetPath) ?? string.Empty;
+        lock (_host.SyncRoot) return _host.DocumentPath ?? string.Empty;
+    }
+
+    private bool IsBackgroundTarget(string targetPath, out string resolvedPath)
+    {
+        resolvedPath = ResolveDocPath(targetPath);
+        if (targetPath.Length == 0 || resolvedPath.Length == 0) return false;
+        lock (_host.SyncRoot)
+        {
+            if (_host.DocumentPath is null) return true;
+            return !string.Equals(Path.GetFullPath(_host.DocumentPath), resolvedPath, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static bool ImportMarkdownIntoHost(EditorHost host, JsonObject parsed, JsonArray blocks, string mode, out string error, out int importedCount)
+    {
+        if (mode == "append")
+        {
+            var combined = new JsonArray();
+            if (host.Session.ToJson()["blocks"] is JsonArray existing)
+                foreach (var block in existing) if (block is not null) combined.Add(block.DeepClone());
+            foreach (var block in blocks) if (block is not null) combined.Add(block.DeepClone());
+            parsed["blocks"] = combined;
+        }
+        var command = new JsonObject
+        {
+            ["type"] = "applyJson",
+            ["text"] = Json.Serialize(parsed),
+            ["actor"] = AgentActor.ToJson()
+        };
+        importedCount = ((JsonArray)parsed["blocks"]!).Count;
+        return host.ApplyCommands(new[] { command }, "harness-import", AgentActor, out error);
+    }
+
+    private static string NormalizeToMarkdown(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+        var trimmed = input.TrimStart();
+        if (trimmed.StartsWith('<') &&
+            (trimmed.Contains("</", StringComparison.Ordinal) ||
+             trimmed.Contains("<br", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<p", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<h1", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<h2", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<ul", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<ol", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<table", StringComparison.OrdinalIgnoreCase) ||
+             trimmed.Contains("<div", StringComparison.OrdinalIgnoreCase)))
+        {
+            return HtmlToMarkdown.Convert(input);
+        }
+        return input;
+    }
+
+    private static bool PatchMarkdownIntoHost(EditorHost host, JsonObject parameters, out string error, out int blockCount)
+    {
+        error = string.Empty;
+        blockCount = 0;
+        var action = Json.Str(Json.Get(parameters, "action"));
+        if (action.Length == 0) action = "replace_block";
+
+        var docJson = host.Session.ToJson();
+        var existing = docJson["blocks"] as JsonArray ?? new JsonArray();
+        var blockId = Json.Str(Json.Get(parameters, "block_id"));
+        var endBlockId = Json.Str(Json.Get(parameters, "end_block_id"));
+        var idxNode = Json.Get(parameters, "index");
+
+        int idx = -1;
+        if (blockId.Length > 0)
+        {
+            for (var i = 0; i < existing.Count; i++)
+            {
+                if (existing[i] is JsonObject b && string.Equals(Json.Str(b["id"]), blockId, StringComparison.Ordinal))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0)
+            {
+                error = $"block_id '{blockId}' not found";
+                return false;
+            }
+        }
+        else if (idxNode is not null && idxNode.AsValue().TryGetValue<int>(out var parsedIdx))
+        {
+            if (parsedIdx < 0 || parsedIdx >= existing.Count)
+            {
+                error = $"index {parsedIdx} out of range (0..{existing.Count - 1})";
+                return false;
+            }
+            idx = parsedIdx;
+        }
+        else
+        {
+            error = "missing block_id or index";
+            return false;
+        }
+
+        int endIdx = idx;
+        if (action == "replace_range")
+        {
+            if (endBlockId.Length == 0)
+            {
+                error = "replace_range requires end_block_id";
+                return false;
+            }
+            endIdx = -1;
+            for (var i = idx; i < existing.Count; i++)
+            {
+                if (existing[i] is JsonObject b && string.Equals(Json.Str(b["id"]), endBlockId, StringComparison.Ordinal))
+                {
+                    endIdx = i;
+                    break;
+                }
+            }
+            if (endIdx < idx)
+            {
+                error = $"end_block_id '{endBlockId}' not found at or after block_id";
+                return false;
+            }
+        }
+
+        var rawInput = Json.Str(Json.Get(parameters, "markdown"));
+        if (rawInput.Length == 0) rawInput = Json.Str(Json.Get(parameters, "html"));
+        var newBlocks = action == "delete_block"
+            ? new JsonArray()
+            : MarkdownParser.Blocks(NormalizeToMarkdown(rawInput));
+
+        var combined = new JsonArray();
+        for (var i = 0; i < existing.Count; i++)
+        {
+            if (action == "insert_before" && i == idx)
+                foreach (var nb in newBlocks) if (nb is not null) combined.Add(nb.DeepClone());
+
+            if (action == "delete_block" && i == idx)
+                continue;
+
+            if (action == "replace_block" && i == idx)
+            {
+                foreach (var nb in newBlocks) if (nb is not null) combined.Add(nb.DeepClone());
+                continue;
+            }
+
+            if (action == "replace_range" && i >= idx && i <= endIdx)
+            {
+                if (i == idx)
+                    foreach (var nb in newBlocks) if (nb is not null) combined.Add(nb.DeepClone());
+                continue;
+            }
+
+            if (existing[i] is not null)
+                combined.Add(existing[i]!.DeepClone());
+
+            if (action == "insert_after" && i == idx)
+                foreach (var nb in newBlocks) if (nb is not null) combined.Add(nb.DeepClone());
+        }
+
+        docJson["blocks"] = combined;
+        var command = new JsonObject
+        {
+            ["type"] = "applyJson",
+            ["text"] = Json.Serialize(docJson),
+            ["actor"] = AgentActor.ToJson()
+        };
+        blockCount = combined.Count;
+        return host.ApplyCommands(new[] { command }, "harness-patch", AgentActor, out error);
+    }
+
+    private static JsonObject BuildMarkdownReadResult(EditorHost host, string path)
+    {
+        var docJson = host.Session.ToJson();
+        var markdown = MarkdownExporter.ToMarkdown(docJson);
+        var blocks = docJson["blocks"] as JsonArray ?? new JsonArray();
+        var summary = new JsonArray();
+        for (var i = 0; i < blocks.Count; i++)
+        {
+            if (blocks[i] is not JsonObject b) continue;
+            var type = Json.Str(b["type"]);
+            var text = Json.Str(b["text"]);
+            string preview;
+            if (type == "table" && b["rows"] is JsonArray rows)
+            {
+                int rowCount = rows.Count;
+                int colCount = rows.FirstOrDefault() is JsonArray firstRow ? firstRow.Count : 0;
+                var headers = rows.FirstOrDefault() is JsonArray hdrs
+                    ? string.Join(" | ", hdrs.Take(4).Select(c => c is JsonObject co ? Json.Str(co["text"]) : (c?.ToString() ?? string.Empty)))
+                    : string.Empty;
+                preview = string.IsNullOrWhiteSpace(headers)
+                    ? $"[Table {rowCount}x{colCount}]"
+                    : $"[Table {rowCount}x{colCount}: {headers}]";
+            }
+            else if (type == "code")
+            {
+                var lang = Json.Str(b["language"]);
+                if (lang.Length == 0) lang = Json.Str(b["lang"]);
+                var firstLine = text.Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? string.Empty;
+                preview = lang.Length > 0 ? $"[{lang}] {firstLine}" : firstLine;
+            }
+            else
+            {
+                preview = text;
+            }
+            if (preview.Length > 80) preview = preview[..80] + "...";
+            summary.Add(new JsonObject
+            {
+                ["index"] = i,
+                ["id"] = Json.Str(b["id"]),
+                ["type"] = type,
+                ["preview"] = preview
+            });
+        }
+        return new JsonObject
+        {
+            ["path"] = path,
+            ["revision"] = host.LoadedRevision,
+            ["markdown"] = markdown,
+            ["blocks"] = summary
+        };
     }
 
     public void Dispose() => Stop();

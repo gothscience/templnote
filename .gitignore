@@ -41,3 +41,5 @@ BundleArtifacts/
 
 # Rust / Cargo build outputs
 target/
+*.pdb
+ai-control.json

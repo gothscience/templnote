@@ -430,4 +430,68 @@ public static unsafe class GpuDraw
             (ID2D1Brush*)gpu.GetBrush(color.ToD2D()),
             DrawTextOptions.EnableColorFont);
     }
+
+    public static void DrawTextFadeRight(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        string text,
+        GpuRect rect,
+        GpuColor color,
+        float fontSize = 13f,
+        string fontFamily = "Geist",
+        bool bold = false,
+        float fadeWidth = 22f)
+    {
+        if (string.IsNullOrEmpty(text) || rect.Width <= 1f || rect.Height <= 1f) return;
+        var layout = cache.GetOrCreateLayout(text, fontFamily, fontSize, 2000f, bold, false, false);
+        float textW = DWriteCom.GetMetrics(layout, out var m) >= 0 ? m.Width : rect.Width;
+        if (textW <= rect.Width)
+        {
+            PushClip(gpu, rect);
+            try
+            {
+                gpu.Context->DrawTextLayout(
+                    new Vector2D<float>(rect.X, rect.Y),
+                    (IDWriteTextLayout*)layout,
+                    (ID2D1Brush*)gpu.GetBrush(color.ToD2D()),
+                    DrawTextOptions.EnableColorFont);
+            }
+            finally { PopClip(gpu); }
+            return;
+        }
+
+        float fw = Math.Min(fadeWidth, rect.Width * 0.45f);
+        float solidW = Math.Max(0f, rect.Width - fw);
+        if (solidW > 0.5f)
+        {
+            PushClip(gpu, new GpuRect(rect.X, rect.Y, solidW, rect.Height));
+            try
+            {
+                gpu.Context->DrawTextLayout(
+                    new Vector2D<float>(rect.X, rect.Y),
+                    (IDWriteTextLayout*)layout,
+                    (ID2D1Brush*)gpu.GetBrush(color.ToD2D()),
+                    DrawTextOptions.EnableColorFont);
+            }
+            finally { PopClip(gpu); }
+        }
+
+        const int steps = 6;
+        float stepW = fw / steps;
+        for (int i = 0; i < steps; i++)
+        {
+            float sx = rect.X + solidW + i * stepW;
+            float alpha = color.A * (1f - (i + 0.5f) / steps);
+            PushClip(gpu, new GpuRect(sx, rect.Y, stepW + 0.5f, rect.Height));
+            try
+            {
+                gpu.Context->DrawTextLayout(
+                    new Vector2D<float>(rect.X, rect.Y),
+                    (IDWriteTextLayout*)layout,
+                    (ID2D1Brush*)gpu.GetBrush((color with { A = alpha }).ToD2D()),
+                    DrawTextOptions.EnableColorFont);
+            }
+            finally { PopClip(gpu); }
+        }
+    }
 }

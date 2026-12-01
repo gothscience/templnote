@@ -16,6 +16,30 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     private readonly SearchIndex _search;
     private ControlServer? _control;
     private readonly SyncManager _sync;
+    private FileSystemWatcher? _vaultWatcher;
+    private System.Timers.Timer? _watcherDebounceTimer;
+    public HarnessClient Harness { get; } = new();
+    public string? StatusNotification { get; set; }
+
+    public List<SnapshotInfo> ActiveDocumentVersions()
+    {
+        var path = _activeDocument?.DocumentPath;
+        if (string.IsNullOrEmpty(path)) return new();
+        using var store = new Templnote.Store.DocumentStore();
+        return store.Versions(path);
+    }
+
+    public bool RestoreDocumentVersion(string snapshotId)
+    {
+        var path = _activeDocument?.DocumentPath;
+        if (string.IsNullOrEmpty(path)) return false;
+        using var store = new Templnote.Store.DocumentStore();
+        var res = store.Restore(path, snapshotId);
+        if (!res.Ok) return false;
+        LoadDocument(path);
+        StatusNotification = $"Restored revision {res.Value.Revision}";
+        return true;
+    }
     private readonly Action<Action>? _uiDispatch;
     private readonly Dictionary<string, DocumentSessionViewModel> _openDocuments = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lifecycleGate = new();
@@ -58,6 +82,11 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             _controlHost.Session.LightweightHistory = true;
             _controlHost.AutoCommit = false;
             _control = new ControlServer(_controlHost, AppPaths.ConfigDirectory());
+            _control.BackgroundDocumentChanged += (path, op) =>
+            {
+                RefreshDocuments();
+                StatusNotification = $"AI updated {Path.GetFileName(path)} ({op})";
+            };
             RefreshDocuments();
             RefreshPlugins();
             if (hasStartupDoc) LoadDocument(startupDocPath!);
@@ -144,6 +173,8 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                     host.Session.LightweightHistory = true;
                     host.AutoCommit = false;
                     var control = new ControlServer(host, AppPaths.ConfigDirectory());
+                    control.BackgroundDocumentChanged += (path, op) =>
+                        _uiDispatch?.Invoke(() => HandleExternalDocumentChange(path, op));
                     _controlHost = host;
                     _control = control;
 
@@ -156,6 +187,8 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                     if (!_sync.Running && !_sync.StartServer())
                         Diagnostics.Error("Sync server did not start.");
                 }
+                if (_uiDispatch is not null)
+                    StartVaultWatcher();
             }
             catch (Exception ex)
             {
@@ -428,6 +461,18 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         }
     }
 
+    public bool RenameDocument(DocumentSessionViewModel doc, string newName)
+    {
+        if (string.IsNullOrEmpty(doc.DocumentPath)) return false;
+        var item = new ExplorerItem
+        {
+            Path = doc.DocumentPath,
+            Name = doc.CurrentTitle,
+            IsFolder = false
+        };
+        return RenameExplorerItem(item, newName) is not null;
+    }
+
     public string? RenameExplorerItem(ExplorerItem item, string newName)
     {
         var sanitized = AppPaths.SanitizeFileName(newName ?? string.Empty);
@@ -638,6 +683,78 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             IndexDocument(doc);
     }
 
+    private void StartVaultWatcher()
+    {
+        try
+        {
+            var root = AppPaths.DocumentsDirectory();
+            Directory.CreateDirectory(root);
+            _watcherDebounceTimer = new System.Timers.Timer(150) { AutoReset = false };
+            _watcherDebounceTimer.Elapsed += (_, _) =>
+            {
+                if (_disposed) return;
+                _uiDispatch?.Invoke(() =>
+                {
+                    if (!_disposed) RefreshDocuments();
+                });
+            };
+
+            var watcher = new FileSystemWatcher(root)
+            {
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
+            };
+            void ScheduleRefresh()
+            {
+                if (_disposed) return;
+                lock (_lifecycleGate)
+                {
+                    if (_disposed) return;
+                    _watcherDebounceTimer?.Stop();
+                    _watcherDebounceTimer?.Start();
+                }
+            }
+            void ReloadIfOpen(string filePath)
+            {
+                if (_disposed || !filePath.EndsWith(".templnote", StringComparison.OrdinalIgnoreCase)) return;
+                _uiDispatch?.Invoke(() =>
+                {
+                    if (_disposed) return;
+                    DocumentSessionViewModel? openDoc;
+                    lock (_openDocuments)
+                        _openDocuments.TryGetValue(Path.GetFullPath(filePath), out openDoc);
+                    if (openDoc is not null && !openDoc.HasUnsavedChanges)
+                        openDoc.LoadFromDisk(filePath);
+                });
+            }
+            watcher.Created += (_, e) => { ScheduleRefresh(); ReloadIfOpen(e.FullPath); };
+            watcher.Deleted += (_, _) => ScheduleRefresh();
+            watcher.Renamed += (_, e) => { ScheduleRefresh(); ReloadIfOpen(e.FullPath); };
+            watcher.Changed += (_, e) => ReloadIfOpen(e.FullPath);
+            watcher.EnableRaisingEvents = true;
+            _vaultWatcher = watcher;
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.Error("Vault watcher failed: " + ex.Message);
+        }
+    }
+
+    private void HandleExternalDocumentChange(string path, string op)
+    {
+        if (_disposed) return;
+        RefreshDocuments();
+        var full = Path.GetFullPath(path);
+        DocumentSessionViewModel? openDoc;
+        lock (_openDocuments)
+            _openDocuments.TryGetValue(full, out openDoc);
+        if (openDoc is not null)
+            openDoc.LoadFromDisk(full);
+        else if (op == "create_open")
+            LoadDocument(full);
+        StatusNotification = $"AI updated {Path.GetFileName(path)} ({op})";
+    }
+
     public void Dispose()
     {
         lock (_lifecycleGate)
@@ -659,6 +776,9 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             }
             foreach (var doc in snapshot) doc.Dispose();
             _control?.Dispose();
+            _vaultWatcher?.Dispose();
+            _watcherDebounceTimer?.Dispose();
+            Harness.Dispose();
             _sync.Dispose();
             _search.Dispose();
             _controlHost?.Dispose();

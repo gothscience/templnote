@@ -15,8 +15,8 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 fn reply_timeout(method: &str) -> Duration {
     match method {
-        "apply" | "import_markdown" | "create" | "cancel" | "stream_start" | "stream_delta"
-        | "stream_end" => MUTATION_TIMEOUT,
+        "apply" | "import_markdown" | "patch_markdown" | "create" | "cancel" | "stream_start"
+        | "stream_delta" | "stream_end" => MUTATION_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
 }

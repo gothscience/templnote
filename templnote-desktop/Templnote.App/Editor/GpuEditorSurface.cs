@@ -59,6 +59,14 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     private int _caretIndex;
     private int _selectionAnchor;
     private bool _isSelectingText;
+
+    public void ClearFocus()
+    {
+        _focusedBlockId = string.Empty;
+        _caretIndex = 0;
+        _selectionAnchor = 0;
+        _isSelectingText = false;
+    }
     private float _scrollY;
     private bool _scrollToFocusedBlock;
 
@@ -67,6 +75,13 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     private string _editingRowId = string.Empty;
     private string _editingColId = string.Empty;
     private string _editingCellText = string.Empty;
+    private readonly Dictionary<string, float[]> _tableColRatios = new();
+    private string? _resizingTableBlockId;
+    private int _resizingColIndex = -1;
+    private float _resizingStartX;
+    private float _resizingStartLeftW;
+    private float _resizingStartRightW;
+    private float _resizingTableW;
 
     // Ctrl+K link input state
     private bool _linkInputOpen;
@@ -471,29 +486,102 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             RenderLinkMenu(gpu, cache, caretScreenX, caretScreenY, bounds, theme);
     }
 
+    private float[] GetTableColumnWidths(string blockId, int cols, float tableW)
+    {
+        if (!_tableColRatios.TryGetValue(blockId, out var ratios) || ratios.Length != cols)
+        {
+            ratios = new float[cols];
+            for (int i = 0; i < cols; i++) ratios[i] = 1f / cols;
+            _tableColRatios[blockId] = ratios;
+        }
+        var widths = new float[cols];
+        for (int i = 0; i < cols; i++) widths[i] = Math.Max(72f, ratios[i] * tableW);
+        return widths;
+    }
+
     private float RenderTableBlock(GpuDevice gpu, TextLayoutCache cache, BlockViewModel block, float x, float y, float w, ThemePalette theme)
     {
         var cols = Math.Max(1, block.TableColumns.Count);
-        var colW = Math.Min(180f, w / cols);
-        const float rowH = 28f;
-        float curY = y;
+        float tableW = Math.Max(180f, w - 22f);
+        var colWidths = GetTableColumnWidths(block.Id, cols, tableW);
+        float actualTableW = colWidths.Sum();
 
-        foreach (var row in block.TableRows)
+        // Measure per-row dynamic heights based on wrapped cell content
+        var rowHeights = new float[block.TableRows.Count];
+        float totalH = 0f;
+        for (int r = 0; r < block.TableRows.Count; r++)
         {
-            float curX = x;
-            foreach (var col in block.TableColumns)
+            var row = block.TableRows[r];
+            float maxH = 18f;
+            for (int c = 0; c < cols; c++)
             {
-                var cellRect = new GpuRect(curX, curY, colW, rowH);
-                var isEditing = _editingTableBlockId == block.Id && _editingRowId == row.Id && _editingColId == col;
-                GpuDraw.FillRect(gpu, cellRect, isEditing ? theme.HoverBackground : theme.CodeBackground);
-                GpuDraw.DrawRect(gpu, cellRect, isEditing ? theme.Accent : theme.Border, 1f);
+                var colId = block.TableColumns[c];
+                var cell = row.Cells.FirstOrDefault(cc => cc.ColumnId == colId);
+                var isEditing = _editingTableBlockId == block.Id && _editingRowId == row.Id && _editingColId == colId;
+                var raw = isEditing ? _editingCellText : (cell?.Text ?? string.Empty);
+                var display = isEditing ? raw : raw.Replace("**", string.Empty).Replace("`", string.Empty);
+                if (!string.IsNullOrEmpty(display))
+                {
+                    var layout = cache.GetOrCreateLayout(display, Templnote.Core.Preferences.Instance.SansFont, 12f, Math.Max(24f, colWidths[c] - 16f), bold: r == 0, noWrap: false);
+                    if (DWriteCom.GetMetrics(layout, out var m) >= 0)
+                        maxH = Math.Max(maxH, m.Height);
+                }
+            }
+            rowHeights[r] = Math.Max(32f, maxH + 14f);
+            totalH += rowHeights[r];
+        }
 
-                var cell = row.Cells.FirstOrDefault(c => c.ColumnId == col);
-                var val = isEditing ? _editingCellText : (cell?.Text ?? string.Empty);
-                GpuDraw.DrawText(gpu, cache, val, new GpuRect(cellRect.X + 6f, cellRect.Y + 5f, cellRect.Width - 12f, 18f), theme.TextPrimary, 12f);
+        var tableRect = new GpuRect(x, y, actualTableW, totalH);
+        var hoverZone = new GpuRect(x - 16f, y - 16f, actualTableW + 40f, totalH + 40f);
+        bool isTableHovered = hoverZone.Contains(_hoverX, _hoverY) || _resizingTableBlockId == block.Id;
+
+        // Rounded outer Notion-style table container
+        GpuDraw.FillRoundedRect(gpu, tableRect, 6f, theme.TabActiveBackground);
+        if (block.TableRows.Count > 0)
+        {
+            var hdrRect = new GpuRect(x, y, actualTableW, rowHeights[0]);
+            GpuDraw.FillRoundedRect(gpu, hdrRect, 6f, theme.HoverBackground);
+        }
+
+        float curY = y;
+        for (int r = 0; r < block.TableRows.Count; r++)
+        {
+            var row = block.TableRows[r];
+            float rowH = rowHeights[r];
+            float curX = x;
+            bool isRowHovered = isTableHovered && _hoverY >= curY && _hoverY < curY + rowH;
+
+            for (int c = 0; c < cols; c++)
+            {
+                var colId = block.TableColumns[c];
+                float colW = colWidths[c];
+                var cellRect = new GpuRect(curX, curY, colW, rowH);
+                var isEditing = _editingTableBlockId == block.Id && _editingRowId == row.Id && _editingColId == colId;
+                if (isEditing)
+                {
+                    GpuDraw.FillRect(gpu, cellRect, theme.HoverBackground);
+                    GpuDraw.DrawRect(gpu, cellRect, theme.Accent, 1.25f);
+                }
+                else
+                {
+                    if (c > 0) GpuDraw.DrawLine(gpu, curX, curY, curX, curY + rowH, theme.Border, 1f);
+                    if (r > 0) GpuDraw.DrawLine(gpu, curX, curY, curX + colW, curY, theme.Border, 1f);
+                }
+
+                var cell = row.Cells.FirstOrDefault(cc => cc.ColumnId == colId);
+                var raw = isEditing ? _editingCellText : (cell?.Text ?? string.Empty);
+                bool hasBoldMarkers = raw.Contains("**", StringComparison.Ordinal);
+                var display = isEditing ? raw : raw.Replace("**", string.Empty).Replace("`", string.Empty);
+                var textRect = new GpuRect(cellRect.X + 8f, cellRect.Y + 7f, Math.Max(12f, cellRect.Width - 16f), Math.Max(16f, cellRect.Height - 14f));
+                GpuDraw.PushClip(gpu, textRect);
+                try
+                {
+                    GpuDraw.DrawText(gpu, cache, display, textRect, theme.TextPrimary, 12f, bold: r == 0 || (!isEditing && hasBoldMarkers), ellipsis: false);
+                }
+                finally { GpuDraw.PopClip(gpu); }
 
                 var rId = row.Id;
-                var cId = col;
+                var cId = colId;
                 var initial = cell?.Text ?? string.Empty;
                 _overlayTargets.Add((cellRect, () =>
                 {
@@ -504,19 +592,71 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 }));
                 curX += colW;
             }
+
+            if (isRowHovered && block.TableRows.Count > 1)
+            {
+                var delRowBtn = new GpuRect(x - 16f, curY + (rowH - 14f) * 0.5f, 14f, 14f);
+                GpuDraw.FillRoundedRect(gpu, delRowBtn, 4f, theme.HoverBackground);
+                GpuDraw.DrawText(gpu, cache, "×", new GpuRect(delRowBtn.X + 3f, delRowBtn.Y - 1f, 10f, 14f), theme.TextMuted, 10.5f);
+                var capturedRowId = row.Id;
+                _overlayTargets.Add((delRowBtn, () => _document?.RemoveTableRow(block.Id, capturedRowId)));
+            }
+
             curY += rowH;
         }
 
-        var addRowBtn = new GpuRect(x, curY + 4f, 64f, 22f);
-        var addColBtn = new GpuRect(x + 70f, curY + 4f, 64f, 22f);
-        GpuDraw.FillRoundedRect(gpu, addRowBtn, 4f, theme.TabActiveBackground);
-        GpuDraw.FillRoundedRect(gpu, addColBtn, 4f, theme.TabActiveBackground);
-        GpuDraw.DrawText(gpu, cache, "+ Row", new GpuRect(addRowBtn.X + 10f, addRowBtn.Y + 3f, 48f, 16f), theme.TextSecondary, 11f);
-        GpuDraw.DrawText(gpu, cache, "+ Col", new GpuRect(addColBtn.X + 12f, addColBtn.Y + 3f, 48f, 16f), theme.TextSecondary, 11f);
-        _overlayTargets.Add((addRowBtn, () => _document?.AddTableRow(block.Id)));
-        _overlayTargets.Add((addColBtn, () => _document?.AddTableColumn(block.Id)));
+        GpuDraw.DrawRoundedRect(gpu, tableRect, 6f, theme.Border, 1f);
 
-        return (curY - y) + 30f;
+        // Draggable column dividers & hover column delete
+        float divX = x;
+        for (int c = 0; c < cols; c++)
+        {
+            if (isTableHovered && cols > 1 && _hoverX >= divX && _hoverX < divX + colWidths[c])
+            {
+                var delColBtn = new GpuRect(divX + (colWidths[c] - 14f) * 0.5f, y - 16f, 14f, 14f);
+                GpuDraw.FillRoundedRect(gpu, delColBtn, 4f, theme.HoverBackground);
+                GpuDraw.DrawText(gpu, cache, "×", new GpuRect(delColBtn.X + 3f, delColBtn.Y - 1f, 10f, 14f), theme.TextMuted, 10.5f);
+                var capturedColId = block.TableColumns[c];
+                _overlayTargets.Add((delColBtn, () => _document?.RemoveTableColumn(block.Id, capturedColId)));
+            }
+
+            if (c < cols - 1)
+            {
+                divX += colWidths[c];
+                var divRect = new GpuRect(divX - 4f, y, 8f, totalH);
+                bool divActive = divRect.Contains(_hoverX, _hoverY) || (_resizingTableBlockId == block.Id && _resizingColIndex == c);
+                if (divActive)
+                    GpuDraw.FillRect(gpu, new GpuRect(divX - 1f, y, 2f, totalH), theme.Accent);
+                int capturedColIdx = c;
+                float leftW = colWidths[c];
+                float rightW = colWidths[c + 1];
+                _overlayTargets.Add((divRect, () =>
+                {
+                    _resizingTableBlockId = block.Id;
+                    _resizingColIndex = capturedColIdx;
+                    _resizingStartX = _hoverX;
+                    _resizingStartLeftW = leftW;
+                    _resizingStartRightW = rightW;
+                    _resizingTableW = actualTableW;
+                }));
+            }
+        }
+
+        // Hover-only + Row (bottom) and + Col (right) bars
+        if (isTableHovered)
+        {
+            var addRowBar = new GpuRect(x, y + totalH + 3f, actualTableW, 16f);
+            GpuDraw.FillInteractiveSurface(gpu, addRowBar, 4f, theme, false);
+            GpuDraw.DrawText(gpu, cache, "+", new GpuRect(addRowBar.X + actualTableW * 0.5f - 4f, addRowBar.Y, 12f, 16f), theme.TextSecondary, 12f);
+            _overlayTargets.Add((addRowBar, () => _document?.AddTableRow(block.Id)));
+
+            var addColBar = new GpuRect(x + actualTableW + 3f, y, 16f, totalH);
+            GpuDraw.FillInteractiveSurface(gpu, addColBar, 4f, theme, false);
+            GpuDraw.DrawText(gpu, cache, "+", new GpuRect(addColBar.X + 4f, addColBar.Y + totalH * 0.5f - 8f, 12f, 16f), theme.TextSecondary, 12f);
+            _overlayTargets.Add((addColBar, () => _document?.AddTableColumn(block.Id)));
+        }
+
+        return totalH + 22f;
     }
 
     private float RenderImageBlock(GpuDevice gpu, TextLayoutCache cache, WallpaperCache images, BlockViewModel block, float x, float y, float w, ThemePalette theme)
@@ -779,7 +919,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     private void RenderSelectionToolbar(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, GpuRect blockRect, float caretX, GpuRect bounds, ThemePalette theme)
     {
-        var barW = 342f;
+        var barW = 374f;
         var barH = 34f;
         var aboveY = blockRect.Y - barH - 8f;
         var targetBarY = aboveY >= bounds.Y + 4f ? aboveY : blockRect.Y + blockRect.Height + 6f;
@@ -833,6 +973,20 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         GpuDraw.FillInteractiveSurface(gpu, clearRect, 4f, theme, false, clearHt);
         GpuDraw.DrawText(gpu, cache, "×", new GpuRect(clearRect.X + 9f, clearRect.Y + 4f, 14f, 18f), theme.TextSecondary, 13f);
         _overlayTargets.Add((clearRect, () => _document?.ClearBlockFormat(_focusedBlockId, SelStart, SelEnd)));
+        bx += 32f;
+
+        // Inline AI Sparkle button
+        var aiBtnRect = new GpuRect(bx, barRect.Y + 4f, 28f, 26f);
+        var aiHt = Program.Motion.Damp("selbar.ai", aiBtnRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+        GpuDraw.FillInteractiveSurface(gpu, aiBtnRect, 4f, theme, Program.ViewModel.Harness.IsInlineEditOpen, aiHt);
+        icons.DrawIcon("ic_fluent_sparkle_16_regular.svg", aiBtnRect.X + 6f, aiBtnRect.Y + 5f, 16f, theme.Accent);
+        _overlayTargets.Add((aiBtnRect, () =>
+        {
+            var sel = string.Empty;
+            if (focusedBlock is not null && SelEnd > SelStart && SelEnd <= focusedBlock.Text.Length)
+                sel = focusedBlock.Text[SelStart..SelEnd];
+            Program.ViewModel.Harness.OpenInlineAi(sel);
+        }));
     }
 
     private void RenderLinkUrlPrompt(GpuDevice gpu, TextLayoutCache cache, GpuRect blockRect, GpuRect bounds, ThemePalette theme)
@@ -1038,6 +1192,18 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     {
         _hoverX = x;
         _hoverY = y;
+        if (_resizingTableBlockId is not null && _resizingColIndex >= 0 &&
+            _tableColRatios.TryGetValue(_resizingTableBlockId, out var ratios) &&
+            _resizingColIndex + 1 < ratios.Length && _resizingTableW > 0f)
+        {
+            float dx = x - _resizingStartX;
+            float sum = _resizingStartLeftW + _resizingStartRightW;
+            float newLeft = Math.Clamp(_resizingStartLeftW + dx, 72f, Math.Max(72f, sum - 72f));
+            float newRight = sum - newLeft;
+            ratios[_resizingColIndex] = newLeft / _resizingTableW;
+            ratios[_resizingColIndex + 1] = newRight / _resizingTableW;
+            return true;
+        }
         if (_draggingBlockId is not null)
         {
             _dragPointerY = y;
@@ -1072,6 +1238,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     public void OnPointerUp()
     {
+        _resizingTableBlockId = null;
+        _resizingColIndex = -1;
         if (_draggingBlockId is not null && _document is not null)
         {
             var dest = _blockHitBoxes.Count > 0 ? _blockHitBoxes[0].DocIndex : 0;
@@ -1244,6 +1412,48 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 _editingCellText = _editingCellText[..^1];
                 _document.SetTableCell(_editingTableBlockId, _editingRowId, _editingColId, _editingCellText);
                 return true;
+            }
+            if (vk == Win32.VK_ESCAPE)
+            {
+                _editingTableBlockId = string.Empty;
+                return true;
+            }
+            if (vk == Win32.VK_TAB || vk == Win32.VK_RETURN)
+            {
+                var tbl = _document.Blocks.FirstOrDefault(b => b.Id == _editingTableBlockId);
+                if (tbl is not null && tbl.TableRows.Count > 0 && tbl.TableColumns.Count > 0)
+                {
+                    int rIdx = -1;
+                    for (int i = 0; i < tbl.TableRows.Count; i++)
+                        if (tbl.TableRows[i].Id == _editingRowId) { rIdx = i; break; }
+                    int cIdx = -1;
+                    for (int i = 0; i < tbl.TableColumns.Count; i++)
+                        if (tbl.TableColumns[i] == _editingColId) { cIdx = i; break; }
+                    if (rIdx >= 0 && cIdx >= 0)
+                    {
+                        if (vk == Win32.VK_RETURN)
+                        {
+                            if (rIdx + 1 < tbl.TableRows.Count) rIdx++;
+                            else { _editingTableBlockId = string.Empty; return true; }
+                        }
+                        else if (shift)
+                        {
+                            cIdx--;
+                            if (cIdx < 0) { cIdx = tbl.TableColumns.Count - 1; rIdx = Math.Max(0, rIdx - 1); }
+                        }
+                        else
+                        {
+                            cIdx++;
+                            if (cIdx >= tbl.TableColumns.Count) { cIdx = 0; rIdx = Math.Min(tbl.TableRows.Count - 1, rIdx + 1); }
+                        }
+                        var nextRow = tbl.TableRows[rIdx];
+                        var nextCol = tbl.TableColumns[cIdx];
+                        _editingRowId = nextRow.Id;
+                        _editingColId = nextCol;
+                        _editingCellText = nextRow.Cells.FirstOrDefault(cc => cc.ColumnId == nextCol)?.Text ?? string.Empty;
+                        return true;
+                    }
+                }
             }
             return false;
         }

@@ -45,6 +45,26 @@ public sealed unsafe class WallpaperCache : IDisposable
         return bmpW > 0 && bmpH > 0;
     }
 
+    public void DrawThumbnail(string? path, GpuRect rect, float opacity = 1f)
+    {
+        if (!TryGetBitmap(path, out var bitmap, out _, out _)) return;
+        var dest = new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
+        _gpu.Context->DrawBitmap(bitmap, &dest, opacity, BitmapInterpolationMode.Linear, null);
+    }
+
+    public bool DrawImageFit(string? path, GpuRect rect, float opacity = 1f)
+    {
+        if (!TryGetBitmap(path, out var bitmap, out var bmpW, out var bmpH)) return false;
+        float scale = Math.Min(rect.Width / bmpW, rect.Height / bmpH);
+        float drawW = bmpW * scale;
+        float drawH = bmpH * scale;
+        float drawX = rect.X + (rect.Width - drawW) * 0.5f;
+        float drawY = rect.Y + (rect.Height - drawH) * 0.5f;
+        var dest = new Box2D<float>(drawX, drawY, drawX + drawW, drawY + drawH);
+        _gpu.Context->DrawBitmap(bitmap, &dest, opacity, BitmapInterpolationMode.Linear, null);
+        return true;
+    }
+
     public void Draw(string? path, float width, float height, float opacity = 0.85f)
     {
         if (!TryGetBitmap(path, out var bitmap, out var bmpW, out var bmpH)) return;

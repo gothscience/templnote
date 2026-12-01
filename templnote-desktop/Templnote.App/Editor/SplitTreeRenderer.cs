@@ -21,6 +21,14 @@ public sealed class SplitTreeRenderer : IDisposable
     private readonly List<(GpuRect Rect, SplitNode<EditorTabItem> Split, GpuRect Container)> _splitterTargets = new();
     private SplitNode<EditorTabItem>? _draggingSplit;
     private GpuRect _draggingContainer;
+    private float _hoverX;
+    private float _hoverY;
+    public EditorTabItem? RenamingTab { get; private set; }
+    public string RenameText { get; private set; } = string.Empty;
+    public int RenameCaret { get; private set; }
+    public bool RenameSelectAll { get; private set; }
+    private GpuRect _renamingTabRect;
+    public bool IsRenamingTab => RenamingTab is not null;
 
     public event Action? SearchRequested;
 
@@ -121,21 +129,41 @@ public sealed class SplitTreeRenderer : IDisposable
         var tabBarRect = new GpuRect(bounds.X, bounds.Y, bounds.Width, tabBarH);
         var surfaceRect = new GpuRect(bounds.X, bounds.Y + tabBarH, bounds.Width, Math.Max(1f, bounds.Height - tabBarH));
 
-        // Search, Split Right (|) and Split Down (—) buttons on the right (registered before tabs so they always win)
+        // AI Sparkle, Search, Split Right (|) and Split Down (—) buttons on the right (registered before tabs so they always win)
         var splitDownRect = new GpuRect(tabBarRect.X + tabBarRect.Width - 30f, tabBarRect.Y + 5f, 24f, 24f);
         var splitRightRect = new GpuRect(splitDownRect.X - 28f, tabBarRect.Y + 5f, 24f, 24f);
         var searchRect = new GpuRect(splitRightRect.X - 28f, tabBarRect.Y + 5f, 24f, 24f);
+        var aiRect = new GpuRect(searchRect.X - 28f, tabBarRect.Y + 5f, 24f, 24f);
+        var runningTasks = Program.ViewModel.Harness.ActiveTasks;
+        float actionsLeft = aiRect.X - 6f;
         GpuDraw.PushClip(gpu, tabBarRect);
         try
         {
+            if (Program.ViewModel.Harness.IsPanelOpen)
+                GpuDraw.FillInteractiveSurface(gpu, aiRect, 5f, theme, true);
+            icons.DrawIcon("ic_fluent_sparkle_16_regular.svg", aiRect.X + 4f, aiRect.Y + 4f, 15f,
+                Program.ViewModel.Harness.IsPanelOpen ? theme.Accent : theme.TextSecondary);
             icons.DrawIcon("ic_fluent_search_16_regular.svg", searchRect.X + 4f, searchRect.Y + 4f, 15f, theme.TextSecondary);
             icons.DrawIcon("ic_fluent_layout_column_two_16_regular.svg", splitRightRect.X + 4f, splitRightRect.Y + 4f, 15f, theme.TextSecondary);
             icons.DrawIcon("ic_fluent_layout_row_two_16_regular.svg", splitDownRect.X + 4f, splitDownRect.Y + 4f, 15f, theme.TextSecondary);
+            _clickTargets.Add((aiRect, () => Program.ViewModel.Harness.ToggleSidePanel(), null));
             _clickTargets.Add((searchRect, () => SearchRequested?.Invoke(), null));
             _clickTargets.Add((splitRightRect, () => workspace.SplitPane(pane, SplitOrientation.Vertical), null));
             _clickTargets.Add((splitDownRect, () => workspace.SplitPane(pane, SplitOrientation.Horizontal), null));
 
-            float actionsLeft = searchRect.X - 6f;
+            if (runningTasks.Count > 0)
+            {
+                var badgeText = runningTasks.Count == 1 ? $"✦ {runningTasks.First().Title}" : $"✦ {runningTasks.Count} tasks";
+                var badgeW = Math.Clamp(badgeText.Length * 6.5f + 16f, 70f, 170f);
+                var badgeRect = new GpuRect(aiRect.X - badgeW - 6f, tabBarRect.Y + 6f, badgeW, 22f);
+                GpuDraw.FillRoundedRect(gpu, badgeRect, 11f, theme.GetGradientTint(theme.HoverBackground, 0.9f));
+                GpuDraw.FillMeshOverlay(gpu, badgeRect, theme, 0.35f, 11f);
+                GpuDraw.DrawRoundedRect(gpu, badgeRect, 11f, theme.Accent, 1f);
+                GpuDraw.DrawText(gpu, cache, badgeText, new GpuRect(badgeRect.X + 8f, badgeRect.Y + 3f, badgeW - 14f, 16f), theme.Accent, 10.5f, bold: true);
+                _clickTargets.Add((badgeRect, () => Program.ViewModel.Harness.OpenSidePanel(), null));
+                actionsLeft = badgeRect.X - 6f;
+            }
+
             float stripAvailW = Math.Max(60f, actionsLeft - (tabBarRect.X + 6f) - 28f);
             float rawTotalW = 0f;
             foreach (var tab in pane.Tabs)
@@ -175,16 +203,57 @@ public sealed class SplitTreeRenderer : IDisposable
                         targetIndW = tabRect.Width;
                     }
 
-                    GpuDraw.DrawText(gpu, cache, title,
-                        new GpuRect(tabRect.X + 8f, tabRect.Y + 6f, Math.Max(12f, tabW - 28f), 20f),
-                        isActive ? theme.TextPrimary : theme.TextSecondary, 12f);
-
-                    var closeRect = new GpuRect(tabRect.X + tabW - 22f, tabRect.Y + 5f, 18f, 18f);
-                    GpuDraw.DrawText(gpu, cache, "×", closeRect, theme.TextSecondary, 13f);
-
                     var capturedTab = tab;
-                    _clickTargets.Add((closeRect, () => workspace.CloseTab(pane, capturedTab), null));
-                    _clickTargets.Add((tabRect, () => workspace.SelectTab(pane, capturedTab), null));
+                    if (ReferenceEquals(tab, RenamingTab))
+                    {
+                        _renamingTabRect = tabRect;
+                        var inputRect = new GpuRect(tabRect.X + 4f, tabRect.Y + 4f, Math.Max(20f, tabW - 8f), 20f);
+                        GpuDraw.FillInteractiveSurface(gpu, inputRect, 5f, theme, true);
+                        GpuDraw.DrawRoundedRect(gpu, inputRect, 5f, theme.Accent, 1f);
+                        var innerRect = new GpuRect(inputRect.X + 5f, inputRect.Y + 2f, Math.Max(10f, inputRect.Width - 10f), 16f);
+                        GpuDraw.PushClip(gpu, innerRect);
+                        try
+                        {
+                            var layout = cache.GetOrCreateLayout(RenameText, Templnote.Core.Preferences.Instance.SansFont, 12f, 2000f, noWrap: true);
+                            if (RenameSelectAll && !string.IsNullOrEmpty(RenameText) &&
+                                DWriteCom.HitTestTextPosition(layout, (uint)RenameText.Length, false, out var selW, out _, out _) >= 0)
+                            {
+                                var selRect = new GpuRect(innerRect.X, innerRect.Y, Math.Min(selW, innerRect.Width), 16f);
+                                GpuDraw.FillRoundedRect(gpu, selRect, 3f, new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.28f));
+                            }
+                            GpuDraw.DrawText(gpu, cache, RenameText, innerRect, theme.TextPrimary, 12f, ellipsis: false);
+                            if ((Environment.TickCount64 / 500) % 2 == 0)
+                            {
+                                var pos = (uint)Math.Clamp(RenameCaret, 0, RenameText.Length);
+                                float cx = innerRect.X;
+                                if (!string.IsNullOrEmpty(RenameText) && DWriteCom.HitTestTextPosition(layout, pos, false, out var hx, out _, out _) >= 0)
+                                    cx = innerRect.X + hx;
+                                cx = Math.Min(cx, innerRect.X + innerRect.Width - 2f);
+                                GpuDraw.FillRect(gpu, new GpuRect(cx, innerRect.Y + 1f, 1.5f, 14f), theme.Accent);
+                            }
+                        }
+                        finally { GpuDraw.PopClip(gpu); }
+                        _clickTargets.Add((tabRect, () => { }, null));
+                    }
+                    else
+                    {
+                        bool isTabHovered = tabRect.Contains(_hoverX, _hoverY);
+                        float textW = isTabHovered ? tabW - 50f : tabW - 16f;
+                        GpuDraw.DrawTextFadeRight(gpu, cache, title,
+                            new GpuRect(tabRect.X + 8f, tabRect.Y + 6f, Math.Max(12f, textW), 20f),
+                            isActive ? theme.TextPrimary : theme.TextSecondary, 12f);
+
+                        if (isTabHovered)
+                        {
+                            var penRect = new GpuRect(tabRect.X + tabW - 42f, tabRect.Y + 5f, 18f, 18f);
+                            var closeRect = new GpuRect(tabRect.X + tabW - 22f, tabRect.Y + 5f, 18f, 18f);
+                            icons.DrawIcon("ic_fluent_pen_16_regular.svg", penRect.X + 2f, penRect.Y + 2f, 14f, theme.TextSecondary);
+                            icons.DrawIcon("ic_fluent_dismiss_16_regular.svg", closeRect.X + 2f, closeRect.Y + 2f, 14f, theme.TextSecondary);
+                            _clickTargets.Add((penRect, () => BeginRenameTab(workspace, capturedTab), null));
+                            _clickTargets.Add((closeRect, () => workspace.CloseTab(pane, capturedTab), null));
+                        }
+                        _clickTargets.Add((tabRect, () => workspace.SelectTab(pane, capturedTab), null));
+                    }
 
                     tx += tabW + 3f;
                 }
@@ -235,6 +304,8 @@ public sealed class SplitTreeRenderer : IDisposable
 
     public bool OnPointerDown(float x, float y)
     {
+        if (RenamingTab is not null && !_renamingTabRect.Contains(x, y))
+            CommitRename(Program.ViewModel);
         foreach (var (rect, split, container) in _splitterTargets)
         {
             if (rect.Contains(x, y))
@@ -259,6 +330,8 @@ public sealed class SplitTreeRenderer : IDisposable
 
     public bool OnPointerMove(EditorWorkspaceViewModel workspace, float x, float y)
     {
+        _hoverX = x;
+        _hoverY = y;
         if (_draggingSplit is not null)
         {
             if (_draggingSplit.Orientation == SplitOrientation.Vertical && _draggingContainer.Width > 20f)
@@ -277,5 +350,99 @@ public sealed class SplitTreeRenderer : IDisposable
     {
         _draggingSplit = null;
         ActiveSurface(workspace)?.OnPointerUp();
+    }
+
+    public void BeginRenameTab(EditorWorkspaceViewModel workspace, EditorTabItem tab)
+    {
+        ActiveSurface(workspace)?.ClearFocus();
+        RenamingTab = tab;
+        RenameText = tab.Title;
+        RenameCaret = RenameText.Length;
+        RenameSelectAll = true;
+    }
+
+    public void CancelRename()
+    {
+        RenamingTab = null;
+        RenameText = string.Empty;
+        RenameCaret = 0;
+        RenameSelectAll = false;
+    }
+
+    public void CommitRename(MainViewModel vm)
+    {
+        var tab = RenamingTab;
+        var next = RenameText.Trim();
+        CancelRename();
+        if (tab is not null && !string.IsNullOrEmpty(next))
+            vm.RenameDocument(tab.Document, next);
+    }
+
+    public bool OnRenameChar(char ch)
+    {
+        if (RenamingTab is null || char.IsControl(ch)) return false;
+        var cur = RenameSelectAll ? string.Empty : RenameText;
+        var pos = RenameSelectAll ? 0 : Math.Clamp(RenameCaret, 0, cur.Length);
+        RenameSelectAll = false;
+        RenameText = cur[..pos] + ch + cur[pos..];
+        RenameCaret = pos + 1;
+        return true;
+    }
+
+    public bool OnRenameKeyDown(MainViewModel vm, int vk, bool ctrl)
+    {
+        if (RenamingTab is null) return false;
+        if (vk == Gpu.Win32.VK_ESCAPE) { CancelRename(); return true; }
+        if (vk == Gpu.Win32.VK_RETURN) { CommitRename(vm); return true; }
+        if (ctrl && vk == 'A') { RenameSelectAll = true; RenameCaret = RenameText.Length; return true; }
+        if (ctrl && vk == 'C')
+        {
+            if (!string.IsNullOrEmpty(RenameText)) Gpu.Win32.SetClipboardText(Program.WindowHandle, RenameText);
+            return true;
+        }
+        if (ctrl && vk == 'X')
+        {
+            if (!string.IsNullOrEmpty(RenameText))
+            {
+                Gpu.Win32.SetClipboardText(Program.WindowHandle, RenameText);
+                RenameText = string.Empty;
+                RenameCaret = 0;
+                RenameSelectAll = false;
+            }
+            return true;
+        }
+        if (ctrl && vk == 'V')
+        {
+            var clip = Gpu.Win32.GetClipboardText(Program.WindowHandle);
+            if (!string.IsNullOrEmpty(clip))
+            {
+                var clean = clip.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ");
+                var cur = RenameSelectAll ? string.Empty : RenameText;
+                var pos = RenameSelectAll ? 0 : Math.Clamp(RenameCaret, 0, cur.Length);
+                RenameSelectAll = false;
+                RenameText = cur[..pos] + clean + cur[pos..];
+                RenameCaret = pos + clean.Length;
+            }
+            return true;
+        }
+        if (vk == Gpu.Win32.VK_LEFT) { RenameSelectAll = false; RenameCaret = Math.Max(0, RenameCaret - 1); return true; }
+        if (vk == Gpu.Win32.VK_RIGHT) { RenameSelectAll = false; RenameCaret = Math.Min(RenameText.Length, RenameCaret + 1); return true; }
+        if (vk == Gpu.Win32.VK_HOME) { RenameSelectAll = false; RenameCaret = 0; return true; }
+        if (vk == Gpu.Win32.VK_END) { RenameSelectAll = false; RenameCaret = RenameText.Length; return true; }
+        if (vk == Gpu.Win32.VK_BACK)
+        {
+            if (RenameSelectAll) { RenameText = string.Empty; RenameCaret = 0; RenameSelectAll = false; return true; }
+            var pos = Math.Clamp(RenameCaret, 0, RenameText.Length);
+            if (pos > 0) { RenameText = RenameText[..(pos - 1)] + RenameText[pos..]; RenameCaret = pos - 1; }
+            return true;
+        }
+        if (vk == Gpu.Win32.VK_DELETE)
+        {
+            if (RenameSelectAll) { RenameText = string.Empty; RenameCaret = 0; RenameSelectAll = false; return true; }
+            var pos = Math.Clamp(RenameCaret, 0, RenameText.Length);
+            if (pos < RenameText.Length) RenameText = RenameText[..pos] + RenameText[(pos + 1)..];
+            return true;
+        }
+        return true;
     }
 }
