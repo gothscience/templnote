@@ -38,6 +38,8 @@ public sealed class Preferences : INotifyPropertyChanged
     private string _pageTransitionStyle = "Overlay";
     private string _graphViewStyle = "Topographical";
     private float _graphCenterGravity = 0f;
+    private float _pageSurfaceOpacity = 0.75f;
+    private float _backgroundGrain = 0.30f;
 
     public string FontFamily
     {
@@ -70,12 +72,12 @@ public sealed class Preferences : INotifyPropertyChanged
     public string ResolveFontFamily(string choice) => choice switch
     {
         "Mono" => ResolveCodeFont(),
-        "Serif" => !string.IsNullOrWhiteSpace(_serifFont) ? _serifFont : SerifFontDefault,
-        _ => !string.IsNullOrWhiteSpace(_sansFont) ? _sansFont : SansFontDefault
+        "Serif" => !string.IsNullOrWhiteSpace(_serifFont) ? _serifFont : ResolveFont("Serif"),
+        _ => !string.IsNullOrWhiteSpace(_sansFont) ? _sansFont : ResolveFont("Sans")
     };
 
     public string ResolveCodeFont() =>
-        !string.IsNullOrWhiteSpace(_codeFont) ? _codeFont : CodeFontDefault;
+        !string.IsNullOrWhiteSpace(_codeFont) ? _codeFont : ResolveFont("Mono");
 
     public string LineWidth
     {
@@ -176,6 +178,18 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _graphCenterGravity, Math.Clamp(value, -1f, 1f));
     }
 
+    public float PageSurfaceOpacity
+    {
+        get => _pageSurfaceOpacity;
+        set => Set(ref _pageSurfaceOpacity, Math.Clamp(value, 0f, 1f));
+    }
+
+    public float BackgroundGrain
+    {
+        get => _backgroundGrain;
+        set => Set(ref _backgroundGrain, Math.Clamp(value, 0f, 1f));
+    }
+
     public static string ResolveFont(string preference) => preference switch
     {
         "Mono" => CodeFontDefault,
@@ -206,9 +220,9 @@ public sealed class Preferences : INotifyPropertyChanged
                 return value.Length == 0 ? fallback : value;
             }
             result._fontFamily = NormalizeFont(Str("fontFamily", "Sans"));
-            result._sansFont = Str("sansFont", "Geist");
-            result._serifFont = Str("serifFont", "Merriweather");
-            result._codeFont = Str("codeFont", "Cascadia Code");
+            result._sansFont = Str("sansFont", string.Empty);
+            result._serifFont = Str("serifFont", string.Empty);
+            result._codeFont = Str("codeFont", string.Empty);
             result._lineWidth = Str("lineWidth", "Narrow") == "Wide" ? "Wide" : "Narrow";
             result._columnCount = Math.Clamp(Json.Int(Json.Get(node, "columnCount"), 2), 2, 5);
             result._restoreLastSession = Json.Bool(Json.Get(node, "restoreLastSession"));
@@ -225,6 +239,12 @@ public sealed class Preferences : INotifyPropertyChanged
             result._graphViewStyle = NormalizeGraphViewStyle(Str("graphViewStyle", "Topographical"));
             if (Json.Get(node, "graphCenterGravity") is JsonValue gv && gv.TryGetValue<double>(out var gVal))
                 result._graphCenterGravity = Math.Clamp((float)gVal, -1f, 1f);
+            if (Json.Get(node, "pageSurfaceOpacity") is JsonValue pv && pv.TryGetValue<double>(out var pVal))
+                result._pageSurfaceOpacity = Math.Clamp((float)pVal, 0f, 1f);
+            else if (Json.Get(node, "editorSurfaceOpacity") is JsonValue ev && ev.TryGetValue<double>(out var eVal))
+                result._pageSurfaceOpacity = Math.Clamp((float)eVal, 0f, 1f);
+            if (Json.Get(node, "backgroundGrain") is JsonValue bgv && bgv.TryGetValue<double>(out var bgVal))
+                result._backgroundGrain = Math.Clamp((float)bgVal, 0f, 1f);
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
         return result;
@@ -252,35 +272,39 @@ public sealed class Preferences : INotifyPropertyChanged
 
     private readonly object _saveGate = new();
 
+    private static readonly System.Text.Json.JsonSerializerOptions SaveJsonOptions = new() { WriteIndented = true };
+
     private void Save()
     {
         try
         {
-            var node = new JsonObject
-            {
-                ["fontFamily"] = _fontFamily,
-                ["sansFont"] = _sansFont,
-                ["serifFont"] = _serifFont,
-                ["codeFont"] = _codeFont,
-                ["lineWidth"] = _lineWidth,
-                ["columnCount"] = _columnCount,
-                ["restoreLastSession"] = _restoreLastSession,
-                ["lastDocumentPath"] = _lastDocumentPath,
-                ["expandExplorerOnLaunch"] = _expandExplorerOnLaunch,
-                ["settingsActiveSection"] = _settingsActiveSection,
-                ["showBlockDebugBorders"] = _showBlockDebugBorders,
-                ["theme"] = _theme,
-                ["wallpaperPath"] = _wallpaperPath,
-                ["backgroundGradient"] = _backgroundGradient,
-                ["navPaneCollapsed"] = _navPaneCollapsed,
-                ["reduceMotion"] = _reduceMotion,
-                ["pageTransitionStyle"] = _pageTransitionStyle,
-                ["graphViewStyle"] = _graphViewStyle,
-                ["graphCenterGravity"] = _graphCenterGravity
-            };
-            var json = node.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
             lock (_saveGate)
             {
+                var node = new JsonObject
+                {
+                    ["fontFamily"] = _fontFamily,
+                    ["sansFont"] = _sansFont,
+                    ["serifFont"] = _serifFont,
+                    ["codeFont"] = _codeFont,
+                    ["lineWidth"] = _lineWidth,
+                    ["columnCount"] = _columnCount,
+                    ["restoreLastSession"] = _restoreLastSession,
+                    ["lastDocumentPath"] = _lastDocumentPath,
+                    ["expandExplorerOnLaunch"] = _expandExplorerOnLaunch,
+                    ["settingsActiveSection"] = _settingsActiveSection,
+                    ["showBlockDebugBorders"] = _showBlockDebugBorders,
+                    ["theme"] = _theme,
+                    ["wallpaperPath"] = _wallpaperPath,
+                    ["backgroundGradient"] = _backgroundGradient,
+                    ["navPaneCollapsed"] = _navPaneCollapsed,
+                    ["reduceMotion"] = _reduceMotion,
+                    ["pageTransitionStyle"] = _pageTransitionStyle,
+                    ["graphViewStyle"] = _graphViewStyle,
+                    ["graphCenterGravity"] = _graphCenterGravity,
+                    ["pageSurfaceOpacity"] = _pageSurfaceOpacity,
+                    ["backgroundGrain"] = _backgroundGrain
+                };
+                var json = node.ToJsonString(SaveJsonOptions);
                 var dir = Path.GetDirectoryName(PathValue);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 var tmp = PathValue + ".tmp";

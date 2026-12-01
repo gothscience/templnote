@@ -29,7 +29,7 @@ public static partial class MarkdownParser
     private static partial Regex FootnoteDefRegex();
     [GeneratedRegex(@"<summary>(.*?)</summary>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex SummaryRegex();
-    [GeneratedRegex(@"^\s*-\s*\[\+\]\s+(.*)$")]
+    [GeneratedRegex(@"^\s*-\s*\[([+\-])\]\s+(.*)$")]
     private static partial Regex ToggleRegex();
     [GeneratedRegex(@"^!\[([^\]]*)\]\(([^)]+)\)$")]
     private static partial Regex ImageRegex();
@@ -149,7 +149,7 @@ public static partial class MarkdownParser
     public static JsonArray Blocks(string markdown)
     {
         var blocks = new JsonArray();
-        var lines = markdown.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        var lines = markdown.Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
         var paragraph = new List<string>();
         var columnsId = string.Empty;
         var currentColumnId = string.Empty;
@@ -229,12 +229,23 @@ public static partial class MarkdownParser
                 || trimmed.StartsWith("~~~", StringComparison.Ordinal))
             {
                 FlushParagraph();
-                var marker = trimmed.StartsWith("```", StringComparison.Ordinal) ? "```" : "~~~";
-                var language = trimmed[marker.Length..].Trim();
+                var fenceChar = trimmed[0];
+                var fenceLen = 0;
+                while (fenceLen < trimmed.Length && trimmed[fenceLen] == fenceChar) fenceLen++;
+                var language = trimmed[fenceLen..].Trim();
                 var code = new List<string>();
                 ++i;
-                while (i < lines.Length && !lines[i].Trim().StartsWith(marker, StringComparison.Ordinal))
-                    code.Add(lines[i++]);
+                while (i < lines.Length)
+                {
+                    var closeTrim = lines[i].Trim();
+                    var closeLen = 0;
+                    while (closeLen < closeTrim.Length && closeTrim[closeLen] == fenceChar) closeLen++;
+                    if (closeLen >= fenceLen && closeLen == closeTrim.Length) break;
+                    var rawCodeLine = lines[i++];
+                    if (parent.Length > 0 && rawCodeLine.StartsWith("  ", StringComparison.Ordinal))
+                        rawCodeLine = rawCodeLine[2..];
+                    code.Add(rawCodeLine);
+                }
                 var body = string.Join('\n', code);
                 if (language.Equals("mermaid", StringComparison.OrdinalIgnoreCase))
                     blocks.Add(MakeBlock("diagram", body, 0, null, parent));
@@ -290,7 +301,10 @@ public static partial class MarkdownParser
                 continue;
             }
 
-            if (trimmed.StartsWith('|'))
+            if (trimmed.StartsWith('|')
+                && i + 1 < lines.Length
+                && lines[i + 1].Trim().StartsWith('|')
+                && IsSeparatorRow(TableCells(lines[i + 1])))
             {
                 FlushParagraph();
                 var tableLines = new List<List<string>>();
@@ -324,6 +338,17 @@ public static partial class MarkdownParser
                 continue;
             }
 
+            static void CollectQuotedLines(string[] srcLines, ref int idx, List<string> target)
+            {
+                while (idx < srcLines.Length && srcLines[idx].Trim().StartsWith('>'))
+                {
+                    var quoted = srcLines[idx].Trim()[1..];
+                    if (quoted.StartsWith(' ')) quoted = quoted[1..];
+                    target.Add(quoted);
+                    ++idx;
+                }
+            }
+
             var callout = CalloutRegex().Match(trimmed);
             if (callout.Success)
             {
@@ -331,12 +356,9 @@ public static partial class MarkdownParser
                 var calloutLines = new List<string>();
                 var inlineText = callout.Groups[2].Value.Trim();
                 if (inlineText.Length > 0) calloutLines.Add(inlineText);
-                while (i + 1 < lines.Length && lines[i + 1].Trim().StartsWith('>'))
-                {
-                    var quoted = lines[++i].Trim()[1..];
-                    if (quoted.StartsWith(' ')) quoted = quoted[1..];
-                    calloutLines.Add(quoted);
-                }
+                ++i;
+                CollectQuotedLines(lines, ref i, calloutLines);
+                --i;
                 var text = string.Join('\n', calloutLines);
                 blocks.Add(MakeBlock("callout", text, 0,
                     new Dictionary<string, object?> { ["calloutType"] = callout.Groups[1].Value }, parent));
@@ -347,13 +369,7 @@ public static partial class MarkdownParser
             {
                 FlushParagraph();
                 var quote = new List<string>();
-                while (i < lines.Length && lines[i].Trim().StartsWith('>'))
-                {
-                    var quoted = lines[i].Trim()[1..];
-                    if (quoted.StartsWith(' ')) quoted = quoted[1..];
-                    quote.Add(quoted);
-                    ++i;
-                }
+                CollectQuotedLines(lines, ref i, quote);
                 --i;
                 blocks.Add(MakeBlock("quote", string.Join('\n', quote), 0, null, parent));
                 continue;
@@ -363,8 +379,9 @@ public static partial class MarkdownParser
             if (toggle.Success)
             {
                 FlushParagraph();
-                blocks.Add(MakeBlock("toggle", toggle.Groups[1].Value.Trim(), 0,
-                    new Dictionary<string, object?> { ["collapsed"] = true }, parent));
+                var collapsed = toggle.Groups[1].Value == "+";
+                blocks.Add(MakeBlock("toggle", toggle.Groups[2].Value.Trim(), 0,
+                    new Dictionary<string, object?> { ["collapsed"] = collapsed }, parent));
                 continue;
             }
 

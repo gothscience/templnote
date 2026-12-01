@@ -95,6 +95,13 @@ internal static unsafe class DWriteCom
         return ((delegate* unmanaged[Stdcall]<nint, int, int>)vtbl[5])(textFormatOrLayout, wordWrapping);
     }
 
+    private static int SetRangeInt(nint textLayout, int slot, int value, uint start, uint length)
+    {
+        var vtbl = *(nint**)textLayout;
+        var range = new DWriteTextRange { StartPosition = start, Length = length };
+        return ((delegate* unmanaged[Stdcall]<nint, int, DWriteTextRange, int>)vtbl[slot])(textLayout, value, range);
+    }
+
     public static int SetFontFamilyName(nint textLayout, string fontFamily, uint start, uint length)
     {
         var vtbl = *(nint**)textLayout;
@@ -105,20 +112,10 @@ internal static unsafe class DWriteCom
     }
 
     public static int SetFontWeight(nint textLayout, int weight, uint start, uint length)
-    {
-        var vtbl = *(nint**)textLayout;
-        // IDWriteTextLayout::SetFontWeight is vtable slot 32
-        var range = new DWriteTextRange { StartPosition = start, Length = length };
-        return ((delegate* unmanaged[Stdcall]<nint, int, DWriteTextRange, int>)vtbl[32])(textLayout, weight, range);
-    }
+        => SetRangeInt(textLayout, 32, weight, start, length);
 
     public static int SetFontStyle(nint textLayout, int style, uint start, uint length)
-    {
-        var vtbl = *(nint**)textLayout;
-        // IDWriteTextLayout::SetFontStyle is vtable slot 33
-        var range = new DWriteTextRange { StartPosition = start, Length = length };
-        return ((delegate* unmanaged[Stdcall]<nint, int, DWriteTextRange, int>)vtbl[33])(textLayout, style, range);
-    }
+        => SetRangeInt(textLayout, 33, style, start, length);
 
     public static int SetFontSize(nint textLayout, float size, uint start, uint length)
     {
@@ -129,20 +126,10 @@ internal static unsafe class DWriteCom
     }
 
     public static int SetUnderline(nint textLayout, bool hasUnderline, uint start, uint length)
-    {
-        var vtbl = *(nint**)textLayout;
-        // IDWriteTextLayout::SetUnderline is vtable slot 36
-        var range = new DWriteTextRange { StartPosition = start, Length = length };
-        return ((delegate* unmanaged[Stdcall]<nint, int, DWriteTextRange, int>)vtbl[36])(textLayout, hasUnderline ? 1 : 0, range);
-    }
+        => SetRangeInt(textLayout, 36, hasUnderline ? 1 : 0, start, length);
 
     public static int SetStrikethrough(nint textLayout, bool hasStrike, uint start, uint length)
-    {
-        var vtbl = *(nint**)textLayout;
-        // IDWriteTextLayout::SetStrikethrough is vtable slot 37
-        var range = new DWriteTextRange { StartPosition = start, Length = length };
-        return ((delegate* unmanaged[Stdcall]<nint, int, DWriteTextRange, int>)vtbl[37])(textLayout, hasStrike ? 1 : 0, range);
-    }
+        => SetRangeInt(textLayout, 37, hasStrike ? 1 : 0, start, length);
 
     public static int SetDrawingEffect(nint textLayout, nint effectBrush, uint start, uint length)
     {

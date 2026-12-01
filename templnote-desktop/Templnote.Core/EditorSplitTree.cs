@@ -149,10 +149,19 @@ public sealed class EditorWorkspaceTree<TTab> where TTab : class
     public void SetActivePane(PaneNode<TTab> pane)
     {
         if (ReferenceEquals(_activePane, pane)) return;
+        if (!ContainsNode(_root, pane)) return;
         _activePane.IsFocused = false;
         _activePane = pane;
         _activePane.IsFocused = true;
         ActivePaneChanged?.Invoke(pane);
+    }
+
+    private static bool ContainsNode(SplitTreeNode<TTab> root, PaneNode<TTab> target)
+    {
+        if (ReferenceEquals(root, target)) return true;
+        if (root is SplitNode<TTab> split)
+            return ContainsNode(split.First, target) || ContainsNode(split.Second, target);
+        return false;
     }
 
     public void OpenTab(PaneNode<TTab> pane, TTab tab, bool activate = true)
@@ -160,8 +169,10 @@ public sealed class EditorWorkspaceTree<TTab> where TTab : class
         if (!pane.Tabs.Contains(tab))
             pane.Tabs.Add(tab);
         if (activate)
+        {
             pane.ActiveTab = tab;
-        SetActivePane(pane);
+            SetActivePane(pane);
+        }
     }
 
     public PaneNode<TTab> SplitPane(PaneNode<TTab> target, SplitOrientation orientation, TTab? initialTab = null, bool activateNewPane = true)

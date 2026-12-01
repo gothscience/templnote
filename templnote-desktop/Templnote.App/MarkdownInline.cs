@@ -103,6 +103,7 @@ public sealed partial class InlineTextModel
 
     public string Raw { get; }
     public IReadOnlyList<InlineSpan> Spans { get; }
+    public IReadOnlyList<int> Revealed { get; }
     public string Display { get; }
     public IReadOnlyList<int> RawToDisplay { get; }
     public IReadOnlyList<int> DisplayToRaw { get; }
@@ -115,26 +116,12 @@ public sealed partial class InlineTextModel
     {
         Raw = raw;
         Spans = spans;
+        Revealed = revealed;
         Display = display;
         RawToDisplay = rawToDisplay;
         DisplayToRaw = displayToRaw;
         Runs = runs;
         Hidden = hidden;
-    }
-
-    /// <summary>Rebuild the raw markdown from the edited display text, keeping
-    /// the syntax of spans that are currently hidden.</summary>
-    public string ToRawText(string display)
-    {
-        var sb = new System.Text.StringBuilder(Raw.Length);
-        var d = 0;
-        for (var i = 0; i < Raw.Length; ++i)
-        {
-            if (Hidden[i]) sb.Append(Raw[i]);
-            else if (d < display.Length) sb.Append(display[d++]);
-        }
-        while (d < display.Length) sb.Append(display[d++]);
-        return sb.ToString();
     }
 
     public static InlineTextModel Parse(string raw, IReadOnlyList<int> revealed)
@@ -161,7 +148,7 @@ public sealed partial class InlineTextModel
                         if (match.Groups[g].Success) { group = match.Groups[g]; break; }
                     }
                     if (group is null || group.Length == 0) continue;
-                    if (spec.Open > 0 && match.Length <= spec.Open + group.Length) continue;
+                    if (spec.Open > 0 && spec.Format != "escape" && match.Length <= spec.Open + group.Length) continue;
                     var open = Math.Min(spec.Open, group.Index - match.Index);
                     var close = Math.Max(0, match.Length - open - group.Length);
                     var index = start + match.Index;
@@ -172,7 +159,14 @@ public sealed partial class InlineTextModel
             }
         }
         spans.Sort((a, b) => a.RawStart.CompareTo(b.RawStart));
+        return BuildFromSpans(raw, spans, revealed);
+    }
 
+    public InlineTextModel WithRevealed(IReadOnlyList<int> revealed)
+        => BuildFromSpans(Raw, Spans, revealed);
+
+    private static InlineTextModel BuildFromSpans(string raw, IReadOnlyList<InlineSpan> spans, IReadOnlyList<int> revealed)
+    {
         var hidden = new bool[raw.Length];
         for (var i = 0; i < spans.Count; ++i)
         {
@@ -242,37 +236,6 @@ public sealed partial class InlineTextModel
         var end = rawToDisplay[Math.Min(rawStart + length, rawToDisplay.Count - 1)];
         if (end <= start) return;
         runs.Add(new SyntaxRun(start, end - start, format, isSyntax));
-    }
-
-    /// <summary>Splice a display-text edit into the raw markdown. Only the
-    /// exact inserted/deleted range is mapped, so hidden syntax elsewhere in
-    /// the block cannot shift.</summary>
-    public static string ApplyDisplayEdit(InlineTextModel model, string oldDisplay, string newDisplay)
-    {
-        if (oldDisplay == newDisplay) return model.Raw;
-        var prefix = 0;
-        while (prefix < oldDisplay.Length && prefix < newDisplay.Length
-               && oldDisplay[prefix] == newDisplay[prefix]) prefix++;
-        var oldSuffix = 0;
-        var newSuffix = 0;
-        while (oldSuffix < oldDisplay.Length - prefix && newSuffix < newDisplay.Length - prefix
-               && oldDisplay[oldDisplay.Length - 1 - oldSuffix] == newDisplay[newDisplay.Length - 1 - newSuffix])
-        { oldSuffix++; newSuffix++; }
-        var rawStart = model.ToRaw(prefix);
-        var rawEnd = model.ToRaw(oldDisplay.Length - oldSuffix);
-        var inserted = newDisplay[prefix..(newDisplay.Length - newSuffix)];
-        if (inserted.Length == 0)
-        {
-            foreach (var span in model.Spans)
-            {
-                if (rawStart == span.RawStart && rawEnd == span.RawEnd - span.CloseLength)
-                {
-                    rawEnd = span.RawEnd;
-                    break;
-                }
-            }
-        }
-        return model.Raw[..rawStart] + inserted + model.Raw[rawEnd..];
     }
 
     /// <summary>Map a display caret position to a raw caret position.</summary>

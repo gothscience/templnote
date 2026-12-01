@@ -8,24 +8,41 @@ namespace Templnote.App.Views;
 /// </summary>
 internal sealed class HomePreviewCache
 {
-    private readonly Dictionary<string, (DateTime LastWriteUtc, string Snippet)> _cache =
+    private readonly Dictionary<string, (DateTime CheckedUtc, DateTime LastWriteUtc, string Snippet)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
 
-    public string GetSnippet(string path)
+    private (DateTime LastWriteUtc, string Snippet) GetOrRefresh(string path)
     {
-        if (string.IsNullOrEmpty(path) || !File.Exists(path))
-            return string.Empty;
+        if (string.IsNullOrEmpty(path))
+            return (DateTime.MinValue, string.Empty);
+
+        var now = DateTime.UtcNow;
+        if (_cache.TryGetValue(path, out var entry) && (now - entry.CheckedUtc).TotalMilliseconds < 1000)
+            return (entry.LastWriteUtc, entry.Snippet);
+
+        if (!File.Exists(path))
+        {
+            _cache.Remove(path);
+            return (DateTime.MinValue, string.Empty);
+        }
 
         var lastWrite = File.GetLastWriteTimeUtc(path);
-        if (_cache.TryGetValue(path, out var entry) && entry.LastWriteUtc == lastWrite)
-            return entry.Snippet;
+        if (entry.LastWriteUtc == lastWrite && entry.CheckedUtc != default)
+        {
+            _cache[path] = (now, lastWrite, entry.Snippet);
+            return (lastWrite, entry.Snippet);
+        }
 
         var snippet = ExtractSnippet(path);
         if (_cache.Count >= 256)
             _cache.Clear();
-        _cache[path] = (lastWrite, snippet);
-        return snippet;
+        _cache[path] = (now, lastWrite, snippet);
+        return (lastWrite, snippet);
     }
+
+    public string GetSnippet(string path) => GetOrRefresh(path).Snippet;
+
+    public DateTime GetLastWriteUtc(string path) => GetOrRefresh(path).LastWriteUtc;
 
     public static string FormatRelativeTime(DateTime lastWriteLocal)
     {

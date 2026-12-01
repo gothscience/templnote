@@ -22,13 +22,6 @@ public sealed class CommandMenuItemViewModel : BaseViewModel
         get => _isSelected;
         set => SetProperty(ref _isSelected, value);
     }
-
-    private bool _isHovered;
-    public bool IsHovered
-    {
-        get => _isHovered;
-        set => SetProperty(ref _isHovered, value);
-    }
 }
 
 /// <summary>Search, grouping and wrap-around selection for the slash menu.</summary>
@@ -98,36 +91,6 @@ public sealed class CommandMenuViewModel : BaseViewModel
     {
         if (_selectable.Count == 0) return;
         SetSelected(BlockCatalog.WrapIndex(_selectedIndex + delta, _selectable.Count));
-    }
-
-    public void Select(CommandMenuItemViewModel item)
-    {
-        var index = _selectable.IndexOf(item);
-        if (index >= 0) SetSelected(index);
-    }
-
-    /// <summary>Hover moves the selection too, so keyboard and mouse can never
-    /// point at two different rows.</summary>
-    public void Hover(CommandMenuItemViewModel? item)
-    {
-        foreach (var candidate in _selectable)
-            candidate.IsHovered = ReferenceEquals(candidate, item);
-        if (item is not null) Select(item);
-    }
-
-    public void ClearHover()
-    {
-        foreach (var candidate in _selectable) candidate.IsHovered = false;
-    }
-
-    public void SelectFirst()
-    {
-        if (_selectable.Count > 0) SetSelected(0);
-    }
-
-    public void SelectLast()
-    {
-        if (_selectable.Count > 0) SetSelected(_selectable.Count - 1);
     }
 
     private void SetSelected(int index)

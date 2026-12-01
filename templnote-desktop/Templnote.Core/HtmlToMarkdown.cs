@@ -6,17 +6,15 @@ public static partial class HtmlToMarkdown
 {
     [GeneratedRegex(@"<(?!(?:/?(?:u|sub|sup))\b)[^>]*>", RegexOptions.IgnoreCase)]
     private static partial Regex TagRegex();
-    [GeneratedRegex(@"&#(\d+);")]
-    private static partial Regex NumericEntityRegex();
-    [GeneratedRegex(@"<li[^>]*>(.*?)</li>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<li[^>]*>(.*?)</li>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex ListItemRegex();
-    [GeneratedRegex(@"<tr[^>]*>(.*?)</tr>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<tr[^>]*>(.*?)</tr>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex TableRowRegex();
-    [GeneratedRegex(@"<t[hd][^>]*>(.*?)</t[hd]>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<t[hd][^>]*>(.*?)</t[hd]>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex TableCellRegex();
-    [GeneratedRegex(@"<code[^>]*>(.*?)</code>", RegexOptions.Singleline)]
+    [GeneratedRegex(@"<code[^>]*>(.*?)</code>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex CodeRegex();
-    [GeneratedRegex(@"class=""language-([^"" ]+)""")]
+    [GeneratedRegex(@"class=""language-([^"" ]+)""", RegexOptions.IgnoreCase)]
     private static partial Regex LanguageRegex();
     [GeneratedRegex(@"<(script|style)[^>]*>.*?</\1>", RegexOptions.Singleline | RegexOptions.IgnoreCase)]
     private static partial Regex ScriptStyleRegex();
@@ -66,20 +64,7 @@ public static partial class HtmlToMarkdown
         => PreservedTagSanitizeRegex().Replace(TagRegex().Replace(text, string.Empty), m => "<" + m.Groups[1].Value.ToLowerInvariant() + ">");
 
     private static string DecodeEntities(string text)
-    {
-        var value = text
-            .Replace("&nbsp;", " ", StringComparison.Ordinal)
-            .Replace("&amp;", "&", StringComparison.Ordinal)
-            .Replace("&lt;", "<", StringComparison.Ordinal)
-            .Replace("&gt;", ">", StringComparison.Ordinal)
-            .Replace("&quot;", "\"", StringComparison.Ordinal)
-            .Replace("&apos;", "'", StringComparison.Ordinal)
-            .Replace("&#39;", "'", StringComparison.Ordinal);
-        return NumericEntityRegex().Replace(value, match =>
-            int.TryParse(match.Groups[1].Value, out var code) && code is > 0 and <= 0x10ffff
-                ? char.ConvertFromUtf32(code)
-                : match.Value);
-    }
+        => System.Net.WebUtility.HtmlDecode(text).Replace('\u00A0', ' ');
 
     private static string InnerText(string html) => DecodeEntities(StripTags(html)).Trim();
 
@@ -88,7 +73,7 @@ public static partial class HtmlToMarkdown
         var match = attribute.Match(tag.Value);
         if (!match.Success) return string.Empty;
         for (var i = 1; i <= 3; ++i)
-            if (match.Groups[i].Success) return DecodeEntities(match.Groups[i].Value);
+            if (match.Groups[i].Success) return match.Groups[i].Value;
         return string.Empty;
     }
 
@@ -126,7 +111,8 @@ public static partial class HtmlToMarkdown
     private static string ConvertCodeBlock(string html)
     {
         var match = CodeRegex().Match(html);
-        var body = DecodeEntities(match.Success ? match.Groups[1].Value : html);
+        var inner = match.Success ? match.Groups[1].Value : TagRegex().Replace(html, string.Empty);
+        var body = DecodeEntities(StripTags(inner));
         var language = LanguageRegex().Match(html);
         return "```" + (language.Success ? language.Groups[1].Value : string.Empty) + "\n" + body.Trim() + "\n```\n";
     }
@@ -141,9 +127,10 @@ public static partial class HtmlToMarkdown
         var end = EndHtmlRegex().Match(header);
         if (!start.Success || !end.Success
             || !int.TryParse(start.Groups[1].Value, out var startAt)
-            || !int.TryParse(end.Groups[1].Value, out var endAt)
-            || startAt < 0 || endAt < startAt || endAt > html.Length) return html;
-        return html.Substring(startAt, endAt - startAt);
+            || !int.TryParse(end.Groups[1].Value, out var endAt)) return html;
+        var utf8 = System.Text.Encoding.UTF8.GetBytes(html);
+        if (startAt < 0 || endAt < startAt || endAt > utf8.Length) return html;
+        return System.Text.Encoding.UTF8.GetString(utf8, startAt, endAt - startAt);
     }
 
     public static string Convert(string html)
@@ -183,14 +170,20 @@ public static partial class HtmlToMarkdown
         {
             var group = match.Groups[1].Success ? match.Groups[1]
                 : match.Groups[2].Success ? match.Groups[2] : match.Groups[3];
-            return "[" + match.Groups[4].Value + "](" + DecodeEntities(group.Value) + ")";
+            return "[" + match.Groups[4].Value + "](" + group.Value + ")";
         });
         source = ImageRegex().Replace(source, match =>
             "![" + AttributeValue(match, AltRegex()) + "](" + AttributeValue(match, SrcRegex()) + ")");
         source = StrongRegex().Replace(source, "**$2**");
         source = EmRegex().Replace(source, "*$2*");
         source = StrikeRegex().Replace(source, "~~$2~~");
-        source = CodeRegex().Replace(source, "`$1`");
+        var inlineCodes = new List<string>();
+        var inlineCodeMarker = token + "IC\uE001";
+        source = CodeRegex().Replace(source, m =>
+        {
+            inlineCodes.Add("`" + DecodeEntities(m.Groups[1].Value) + "`");
+            return inlineCodeMarker;
+        });
         source = StripTags(source);
         source = DecodeEntities(source);
 
@@ -215,6 +208,7 @@ public static partial class HtmlToMarkdown
             }
             return sb.ToString();
         }
+        source = Restore(source, inlineCodeMarker, inlineCodes);
         source = Restore(source, codeMarker, codeBlocks);
         source = Restore(source, tableMarker, tables);
         source = Restore(source, ulistMarker, unorderedLists);

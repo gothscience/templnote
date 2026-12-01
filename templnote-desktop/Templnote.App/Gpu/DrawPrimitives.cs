@@ -48,32 +48,6 @@ public static unsafe class GpuDraw
         gpu.Context->DrawEllipse(&e, (ID2D1Brush*)gpu.GetBrush(color.ToD2D()), strokeWidth, null);
     }
 
-    public static void FillRadialGlow(GpuDevice gpu, float cx, float cy, float radius, GpuColor centerColor, GpuColor edgeColor)
-    {
-        if (radius <= 0.5f) return;
-        var stops = stackalloc GradientStop[2];
-        stops[0] = new GradientStop(0f, centerColor.ToD2D());
-        stops[1] = new GradientStop(1f, edgeColor.ToD2D());
-
-        Silk.NET.Core.Native.ComPtr<ID2D1GradientStopCollection> stopColl = default;
-        if (gpu.Context->CreateGradientStopCollection(stops, 2, Gamma.Gamma22, ExtendMode.Clamp, ref stopColl) < 0)
-            return;
-
-        var rgProps = new RadialGradientBrushProperties(
-            new Vector2D<float>(cx, cy),
-            new Vector2D<float>(0f, 0f),
-            radius,
-            radius);
-        Silk.NET.Core.Native.ComPtr<ID2D1RadialGradientBrush> brush = default;
-        if (gpu.Context->CreateRadialGradientBrush(&rgProps, null, stopColl, ref brush) >= 0)
-        {
-            var e = new Ellipse(new Vector2D<float>(cx, cy), radius, radius);
-            gpu.Context->FillEllipse(&e, (ID2D1Brush*)brush.Handle);
-            brush.Dispose();
-        }
-        stopColl.Dispose();
-    }
-
     public static void DrawBezier(GpuDevice gpu, float x0, float y0, float cx1, float cy1, float cx2, float cy2, float x1, float y1, GpuColor color, float strokeWidth = 1f)
     {
         // Subdivide cubic Bezier into smooth line segments so we don't allocate path geometries per edge.
@@ -92,7 +66,7 @@ public static unsafe class GpuDraw
         }
     }
 
-    public static void FillNeumorphicRaised(GpuDevice gpu, GpuRect rect, float radius, Templnote.App.Ui.ThemePalette theme, GpuColor? fill = null)
+    public static void FillNeumorphicRaised(GpuDevice gpu, GpuRect rect, float radius, Templnote.App.Ui.ThemePalette theme, GpuColor? fill = null, float meshOpacity = 0.55f)
     {
         var s = theme.NeuShadow;
         var h = theme.NeuHighlight;
@@ -119,6 +93,33 @@ public static unsafe class GpuDraw
                 new GpuColor(s.R, s.G, s.B, alpha));
         }
         FillRoundedRect(gpu, rect, radius, fill ?? theme.TabActiveBackground);
+        FillMeshOverlay(gpu, rect, theme, meshOpacity, radius);
+    }
+
+    /// <summary>
+    /// Overlays the active background mesh gradient onto a UI element at a subtle opacity, clipped to rounded corners.
+    /// Uses a cached bitmap brush + FillRoundedRectangle to avoid per-frame geometry and layer allocations.
+    /// </summary>
+    public static void FillMeshOverlay(GpuDevice gpu, GpuRect rect, Templnote.App.Ui.ThemePalette theme, float opacity = 0.32f, float radius = 6f)
+    {
+        if (opacity <= 0.001f || theme.GetActiveGradient() is null || _meshBrush.Handle is null || rect.Width <= 0.5f || rect.Height <= 0.5f)
+            return;
+
+        var brush = (ID2D1Brush*)_meshBrush.Handle;
+        brush->SetOpacity(Math.Clamp(opacity, 0f, 1f));
+        var xform = new Matrix3X2<float>(rect.Width / 256f, 0f, 0f, rect.Height / 256f, rect.X, rect.Y);
+        brush->SetTransform(&xform);
+
+        var dst = new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
+        if (radius > 0.1f)
+        {
+            var rr = new RoundedRect(dst, radius, radius);
+            gpu.Context->FillRoundedRectangle(&rr, brush);
+        }
+        else
+        {
+            gpu.Context->FillRectangle(&dst, brush);
+        }
     }
 
     public static void FillNeumorphicInset(GpuDevice gpu, GpuRect rect, float radius, Templnote.App.Ui.ThemePalette theme, GpuColor? fill = null)
@@ -135,22 +136,210 @@ public static unsafe class GpuDraw
                 new GpuColor(s.R, s.G, s.B, alpha));
         }
         FillRoundedRect(gpu, rect, radius, fill ?? theme.HoverBackground);
+        FillMeshOverlay(gpu, rect, theme, 0.85f, radius);
     }
 
-    public static void FillGradientRect(GpuDevice gpu, GpuRect rect, GpuColor start, GpuColor end)
-        => FillLinearGradientRect(gpu, rect, start, end, horizontal: false);
+    /// <summary>
+    /// Centralized fill + mesh gradient overlay + border for interactive buttons, rows, and pills.
+    /// </summary>
+    public static void FillInteractiveSurface(
+        GpuDevice gpu,
+        GpuRect rect,
+        float radius,
+        Templnote.App.Ui.ThemePalette theme,
+        bool isSelected,
+        float hoverT = 0f,
+        bool drawBorder = true)
+    {
+        float t = isSelected ? 1f : Math.Clamp(hoverT, 0f, 1f);
+        if (t <= 0.01f)
+            return;
+
+        var hb = theme.GetGradientTint(theme.HoverBackground, 0.80f);
+        FillRoundedRect(gpu, rect, radius, new GpuColor(hb.R, hb.G, hb.B, hb.A * t));
+        FillMeshOverlay(gpu, rect, theme, t, radius);
+        if (drawBorder)
+            DrawRoundedRect(gpu, rect, radius, theme.Border, 1.25f);
+    }
 
     public static void FillHorizontalGradientRect(GpuDevice gpu, GpuRect rect, GpuColor leftColor, GpuColor rightColor)
         => FillLinearGradientRect(gpu, rect, leftColor, rightColor, horizontal: true);
 
+    private static Silk.NET.Core.Native.ComPtr<ID2D1BitmapBrush> _ditherBrush;
+    private static nint _ditherContextPtr;
+    private static Silk.NET.Core.Native.ComPtr<ID2D1Bitmap> _meshBmp;
+    private static Silk.NET.Core.Native.ComPtr<ID2D1BitmapBrush> _meshBrush;
+    private static nint _meshContextPtr;
+    private static GpuColor _meshStart;
+    private static GpuColor _meshEnd;
+
+    public static void ReleaseDeviceResources()
+    {
+        _ditherBrush.Dispose();
+        _ditherBrush = default;
+        _ditherContextPtr = 0;
+        _meshBrush.Dispose();
+        _meshBrush = default;
+        _meshBmp.Dispose();
+        _meshBmp = default;
+        _meshContextPtr = 0;
+    }
+
+    public static void FillMeshGradient(GpuDevice gpu, GpuRect rect, GpuColor start, GpuColor end, float grain = 0.30f)
+    {
+        var bmp = GetOrCreateMeshBitmap(gpu, start, end);
+        if (bmp is not null)
+        {
+            var dst = new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
+            gpu.Context->DrawBitmap(bmp, &dst, 1f, BitmapInterpolationMode.Linear, null);
+
+            if (grain > 0.001f)
+            {
+                var dither = GetDitherBrush(gpu);
+                if (dither is not null)
+                {
+                    ((ID2D1Brush*)dither)->SetOpacity(Math.Clamp(grain, 0f, 1f) * 0.03f);
+                    gpu.Context->FillRectangle(&dst, (ID2D1Brush*)dither);
+                }
+            }
+            return;
+        }
+        FillLinearGradientRect(gpu, rect, start, end, horizontal: false);
+    }
+
+    private static ID2D1Bitmap* GetOrCreateMeshBitmap(GpuDevice gpu, GpuColor start, GpuColor end)
+    {
+        var ctxPtr = (nint)gpu.Context;
+        if (_meshContextPtr == ctxPtr && _meshBmp.Handle is not null &&
+            GpuColor.Close(_meshStart, start) && GpuColor.Close(_meshEnd, end))
+        {
+            return _meshBmp.Handle;
+        }
+
+        _meshBrush.Dispose();
+        _meshBrush = default;
+        _meshBmp.Dispose();
+        _meshBmp = default;
+        _meshContextPtr = ctxPtr;
+        _meshStart = start;
+        _meshEnd = end;
+
+        const int size = 256;
+        var pixels = stackalloc Half[size * size * 4];
+
+        // Convert endpoints to Oklab once for perceptual interpolation.
+        ToOklab(start, out float l0, out float a0, out float b0);
+        ToOklab(end, out float l1, out float a1, out float b1);
+
+        // Midpoint shifted slightly brighter/more saturated for a vibrant radial glow.
+        float midL = MathF.Min(1f, (l0 + l1) * 0.5f + 0.08f);
+        float midA = (a0 + a1) * 0.5f * 1.25f;
+        float midB = (b0 + b1) * 0.5f * 1.25f;
+
+        for (int y = 0; y < size; y++)
+        {
+            float v = y / (float)(size - 1);
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)(size - 1);
+
+                // Smooth diagonal base in Oklab
+                float diag = Math.Clamp(u * 0.6f + v * 0.4f, 0f, 1f);
+                float t = diag * diag * (3f - 2f * diag);
+
+                float l = l0 + (l1 - l0) * t;
+                float a = a0 + (a1 - a0) * t;
+                float b = b0 + (b1 - b0) * t;
+                float alpha = start.A + (end.A - start.A) * t;
+
+                // Soft radial mesh glow 1 (upper-left)
+                float dx1 = u - 0.18f;
+                float dy1 = v - 0.22f;
+                float g1 = MathF.Exp(-(dx1 * dx1 + dy1 * dy1) * 3.8f);
+                l += (l0 + 0.08f - l) * (g1 * 0.45f);
+                a += (a0 * 1.25f - a) * (g1 * 0.45f);
+                b += (b0 * 1.25f - b) * (g1 * 0.45f);
+
+                // Soft radial mesh glow 2 (center-right)
+                float dx2 = u - 0.78f;
+                float dy2 = v - 0.72f;
+                float g2 = MathF.Exp(-(dx2 * dx2 + dy2 * dy2) * 3.2f);
+                l += (midL - l) * (g2 * 0.35f);
+                a += (midA - a) * (g2 * 0.35f);
+                b += (midB - b) * (g2 * 0.35f);
+
+                FromOklab(l, a, b, out float r, out float g, out float bl);
+
+                // Premultiply alpha for D2D 16-bit float bitmap
+                int idx = (y * size + x) * 4;
+                pixels[idx + 0] = (Half)(Math.Clamp(r, 0f, 1f) * alpha);
+                pixels[idx + 1] = (Half)(Math.Clamp(g, 0f, 1f) * alpha);
+                pixels[idx + 2] = (Half)(Math.Clamp(bl, 0f, 1f) * alpha);
+                pixels[idx + 3] = (Half)Math.Clamp(alpha, 0f, 1f);
+            }
+        }
+
+        var bmpProps = new BitmapProperties(
+            new Silk.NET.Direct2D.PixelFormat(Format.FormatR16G16B16A16Float, Silk.NET.Direct2D.AlphaMode.Premultiplied),
+            96f, 96f);
+        gpu.Context->CreateBitmap(new Vector2D<uint>(size, size), pixels, size * 8, &bmpProps, _meshBmp.GetAddressOf());
+        if (_meshBmp.Handle is not null)
+        {
+            var bbProps = new BitmapBrushProperties(ExtendMode.Clamp, ExtendMode.Clamp, BitmapInterpolationMode.Linear);
+            var brushProps = new BrushProperties(1f, Matrix3X2<float>.Identity);
+            gpu.Context->CreateBitmapBrush(_meshBmp.Handle, &bbProps, &brushProps, _meshBrush.GetAddressOf());
+        }
+        return _meshBmp.Handle;
+    }
+
+    private static void ToOklab(GpuColor c, out float L, out float a, out float b)
+    {
+        float r = GpuColor.SrgbToLinear(c.R);
+        float g = GpuColor.SrgbToLinear(c.G);
+        float bl = GpuColor.SrgbToLinear(c.B);
+
+        float l = MathF.Cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * bl);
+        float m = MathF.Cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * bl);
+        float s = MathF.Cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * bl);
+
+        L = 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s;
+        a = 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s;
+        b = 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s;
+    }
+
+    private static void FromOklab(float L, float a, float b, out float r, out float g, out float bl)
+    {
+        float l_ = L + 0.3963377774f * a + 0.2158037573f * b;
+        float m_ = L - 0.1055613458f * a - 0.0638541728f * b;
+        float s_ = L - 0.0894841775f * a - 1.2914855480f * b;
+
+        float l = l_ * l_ * l_;
+        float m = m_ * m_ * m_;
+        float s = s_ * s_ * s_;
+
+        r = +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+        g = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+        bl = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+    }
+
     private static void FillLinearGradientRect(GpuDevice gpu, GpuRect rect, GpuColor start, GpuColor end, bool horizontal)
     {
-        var stops = stackalloc GradientStop[2];
-        stops[0] = new GradientStop(0f, start.ToD2D());
-        stops[1] = new GradientStop(1f, end.ToD2D());
+        const int stopCount = 9;
+        var stops = stackalloc GradientStop[stopCount];
+        for (int i = 0; i < stopCount; i++)
+        {
+            float t = i / (float)(stopCount - 1);
+            float s = t * t * (3f - 2f * t);
+            var c = new GpuColor(
+                start.R + (end.R - start.R) * s,
+                start.G + (end.G - start.G) * s,
+                start.B + (end.B - start.B) * s,
+                start.A + (end.A - start.A) * s);
+            stops[i] = new GradientStop(t, c.ToD2D());
+        }
 
         Silk.NET.Core.Native.ComPtr<ID2D1GradientStopCollection> stopColl = default;
-        if (gpu.Context->CreateGradientStopCollection(stops, 2, Gamma.Gamma22, ExtendMode.Clamp, ref stopColl) < 0)
+        if (gpu.Context->CreateGradientStopCollection(stops, stopCount, Gamma.Gamma10, ExtendMode.Clamp, ref stopColl) < 0)
             return;
 
         var lgProps = new LinearGradientBrushProperties(
@@ -162,8 +351,52 @@ public static unsafe class GpuDraw
             var r = new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height);
             gpu.Context->FillRectangle(&r, (ID2D1Brush*)brush.Handle);
             brush.Dispose();
+
+            var dither = GetDitherBrush(gpu);
+            if (dither is not null)
+                gpu.Context->FillRectangle(&r, (ID2D1Brush*)dither);
         }
         stopColl.Dispose();
+    }
+
+    private static ID2D1BitmapBrush* GetDitherBrush(GpuDevice gpu)
+    {
+        var ctxPtr = (nint)gpu.Context;
+        if (_ditherContextPtr == ctxPtr && _ditherBrush.Handle is not null)
+            return _ditherBrush.Handle;
+
+        _ditherBrush.Dispose();
+        _ditherBrush = default;
+        _ditherContextPtr = ctxPtr;
+
+        const int size = 64;
+        var pixels = stackalloc byte[size * size * 4];
+        uint state = 0x9E3779B9u;
+        for (int i = 0; i < size * size; i++)
+        {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            byte v = (byte)(state & 0xFF);
+            int idx = i * 4;
+            pixels[idx + 0] = v;
+            pixels[idx + 1] = v;
+            pixels[idx + 2] = v;
+            pixels[idx + 3] = 255;
+        }
+
+        var bmpProps = new BitmapProperties(
+            new Silk.NET.Direct2D.PixelFormat(Format.FormatB8G8R8A8Unorm, Silk.NET.Direct2D.AlphaMode.Premultiplied),
+            96f, 96f);
+        Silk.NET.Core.Native.ComPtr<ID2D1Bitmap> bmp = default;
+        if (gpu.Context->CreateBitmap(new Vector2D<uint>(size, size), pixels, size * 4, &bmpProps, bmp.GetAddressOf()) < 0)
+            return null;
+
+        var bbProps = new BitmapBrushProperties(ExtendMode.Wrap, ExtendMode.Wrap, BitmapInterpolationMode.NearestNeighbor);
+        var brushProps = new BrushProperties(0.018f, Matrix3X2<float>.Identity);
+        gpu.Context->CreateBitmapBrush(bmp.Handle, &bbProps, &brushProps, _ditherBrush.GetAddressOf());
+        bmp.Dispose();
+        return _ditherBrush.Handle;
     }
 
     public static void PushClip(GpuDevice gpu, GpuRect rect)

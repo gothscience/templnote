@@ -18,11 +18,12 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     private readonly SyncManager _sync;
     private readonly Action<Action>? _uiDispatch;
     private readonly Dictionary<string, DocumentSessionViewModel> _openDocuments = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, Dictionary<string, string>> _indexedTextByPath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _lifecycleGate = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private volatile bool _disposed;
 
     private readonly bool _suppressPreferenceWrites;
     private DocumentSessionViewModel? _activeDocument;
-    private string _lastTheme = string.Empty;
     private string _status = string.Empty;
 
     public bool IsInitialLoadPending { get; private set; }
@@ -33,7 +34,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         _suppressPreferenceWrites = suppressPreferenceWrites;
 
         _plugins = new PluginManager(deferInit: _uiDispatch is not null);
-        _search = new SearchIndex(AppPaths.DocumentsDirectory());
+        _search = new SearchIndex(AppPaths.DocumentsDirectory(), enableWatcher: true);
         Documents = new ObservableCollection<DocumentItem>();
         ExplorerItems = new ObservableCollection<ExplorerItem>();
         SearchResults = new ObservableCollection<SearchResult>();
@@ -46,7 +47,6 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         _sync = new SyncManager();
 
         Preferences.Instance.Changed += OnPreferencesChanged;
-        _lastTheme = Preferences.Instance.Theme;
 
         var startupDocPath = initialDocumentPath ??
             (Preferences.Instance.RestoreLastSession ? Preferences.Instance.LastDocumentPath : null);
@@ -70,17 +70,32 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                 var fullPath = Path.GetFullPath(startupDocPath!);
                 _ = Task.Run(() =>
                 {
+                    if (_disposed) return;
                     var session = CreateAndRegisterSession();
-                    var ok = session.LoadFromDisk(fullPath);
+                    var ok = !_disposed && session.LoadFromDisk(fullPath);
                     _uiDispatch(() =>
                     {
+                        if (_disposed) { session.Dispose(); IsInitialLoadPending = false; return; }
                         if (ok)
                         {
-                            _openDocuments[fullPath] = session;
-                            Workspace.OpenDocument(session);
+                            DocumentSessionViewModel targetSession;
+                            lock (_openDocuments)
+                            {
+                                if (_openDocuments.TryGetValue(fullPath, out var existing))
+                                {
+                                    session.Dispose();
+                                    targetSession = existing;
+                                }
+                                else
+                                {
+                                    _openDocuments[fullPath] = session;
+                                    targetSession = session;
+                                }
+                            }
+                            Workspace.OpenDocument(targetSession);
                             if (!_suppressPreferenceWrites)
-                                Preferences.Instance.LastDocumentPath = session.DocumentPath ?? fullPath;
-                            Status = "Opened " + session.CurrentTitle;
+                                Preferences.Instance.LastDocumentPath = targetSession.DocumentPath ?? fullPath;
+                            Status = "Opened " + targetSession.CurrentTitle;
                         }
                         else
                         {
@@ -89,63 +104,64 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                         }
                         IsInitialLoadPending = false;
                     });
-                });
+                }, _disposeCts.Token);
             }
 
             _ = Task.Run(() =>
             {
                 try
                 {
-                    var directory = AppPaths.DocumentsDirectory();
-                    var docs = Directory.EnumerateFiles(directory, "*.templnote", SearchOption.AllDirectories)
-                        .OrderBy(p => p)
-                        .ToList();
+                    if (_disposed) return;
+                    var docs = EnumerateDocumentPaths().ToList();
                     _uiDispatch(() =>
                     {
-                        Documents.Clear();
-                        foreach (var path in docs) Documents.Add(new DocumentItem { Path = path });
-                        OnPropertyChanged(nameof(Documents));
-                        RefreshExplorer();
+                        if (_disposed) return;
+                        ApplyDocumentList(docs);
                     });
                 }
                 catch (Exception ex) { Diagnostics.Error("Document scan failed: " + ex.Message); }
-            });
+            }, _disposeCts.Token);
             _ = Task.Run(() =>
             {
                 try
                 {
+                    if (_disposed) return;
                     _plugins.Initialize();
-                    _uiDispatch(RefreshPlugins);
+                    _uiDispatch(() => { if (!_disposed) RefreshPlugins(); });
                 }
                 catch (Exception ex) { Diagnostics.Error("Plugin init failed: " + ex.Message); }
-            });
+            }, _disposeCts.Token);
         }
 
         _ = Task.Run(() =>
         {
             try
             {
-                var host = new EditorHost();
-                host.Session.LightweightHistory = true;
-                host.AutoCommit = false;
-                var control = new ControlServer(host, AppPaths.ConfigDirectory());
-                _controlHost = host;
-                _control = control;
+                lock (_lifecycleGate)
+                {
+                    if (_disposed) return;
+                    var host = new EditorHost();
+                    host.Session.LightweightHistory = true;
+                    host.AutoCommit = false;
+                    var control = new ControlServer(host, AppPaths.ConfigDirectory());
+                    _controlHost = host;
+                    _control = control;
 
-                if (!control.Start(0, out var controlError))
-                    Diagnostics.Error("Control server did not start: " + controlError);
-                _sync.SetAuthToken(control.Token);
-                _sync.Gate = host.SyncRoot;
-                _sync.RemoteOpsMerged += OnRemoteOpsMerged;
-                host.Sync = _sync;
-                if (!_sync.Running && !_sync.StartServer())
-                    Diagnostics.Error("Sync server did not start.");
+                    if (!control.Start(0, out var controlError))
+                        Diagnostics.Error("Control server did not start: " + controlError);
+                    _sync.SetAuthToken(control.Token);
+                    _sync.Gate = host.SyncRoot;
+                    _sync.RemoteOpsMerged += OnRemoteOpsMerged;
+                    host.Sync = _sync;
+                    if (!_sync.Running && !_sync.StartServer())
+                        Diagnostics.Error("Sync server did not start.");
+                }
             }
             catch (Exception ex)
             {
                 Diagnostics.Error("Server startup failed: " + ex.Message);
             }
-        });
+        }, _disposeCts.Token);
     }
 
     public EditorWorkspaceViewModel Workspace { get; }
@@ -180,11 +196,8 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     public string LastSavedStatus => _activeDocument?.LastSavedStatus ?? string.Empty;
     public bool IsDirty => _activeDocument?.IsDirty ?? false;
     public bool HasUnsavedChanges => _activeDocument?.HasUnsavedChanges ?? false;
-    public bool HasAnyUnsavedChanges => _openDocuments.Values.Any(d => d.HasUnsavedChanges);
     public string Status { get => _status; set => SetProperty(ref _status, value); }
-    public bool HasSearchResults => SearchResults.Count > 0;
     public PluginManager PluginManager => _plugins;
-    public IReadOnlyList<ActiveTheme> ActiveThemes => _plugins.ActiveThemes;
     public Preferences Preferences => Preferences.Instance;
     public double EditorWidth => Preferences.Instance.LineWidth == "Wide" ? 1180 : 860;
 
@@ -214,45 +227,47 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
 
     private void OnTabDocumentClosed(DocumentSessionViewModel doc)
     {
-        if (doc.HasUnsavedChanges)
+        if (doc.HasUnsavedChanges && doc.DocumentPath is { } dp && File.Exists(dp))
             doc.SaveSync();
         if (doc.DocumentPath is { } path)
         {
             var full = Path.GetFullPath(path);
-            _openDocuments.Remove(full);
-            lock (_indexedTextByPath) _indexedTextByPath.Remove(path);
+            lock (_openDocuments) _openDocuments.Remove(full);
         }
         doc.Dispose();
     }
 
+    private DocumentSessionViewModel[] SnapshotOpenDocuments()
+    {
+        lock (_openDocuments) return _openDocuments.Values.ToArray();
+    }
+
     private void OnRemoteOpsMerged(int count)
     {
-        DocumentSessionViewModel[] snapshot;
-        lock (_openDocuments) snapshot = _openDocuments.Values.ToArray();
-        foreach (var doc in snapshot)
+        foreach (var doc in SnapshotOpenDocuments())
             doc.OnRemoteOpsMerged();
     }
 
     private void OnPreferencesChanged()
     {
         OnPropertyChanged(nameof(EditorWidth));
-        if (_lastTheme != Preferences.Instance.Theme)
-            _lastTheme = Preferences.Instance.Theme;
-        DocumentSessionViewModel[] snapshot;
-        lock (_openDocuments) snapshot = _openDocuments.Values.ToArray();
-        foreach (var doc in snapshot)
+        foreach (var doc in SnapshotOpenDocuments())
             doc.NotifyPreferencesChanged();
     }
 
-    public void RefreshDocuments()
+    private static IEnumerable<string> EnumerateDocumentPaths() =>
+        Directory.EnumerateFiles(AppPaths.DocumentsDirectory(), "*.templnote", SearchOption.AllDirectories)
+            .OrderBy(p => p);
+
+    private void ApplyDocumentList(IEnumerable<string> paths)
     {
         Documents.Clear();
-        var directory = AppPaths.DocumentsDirectory();
-        foreach (var path in Directory.EnumerateFiles(directory, "*.templnote", SearchOption.AllDirectories).OrderBy(p => p))
-            Documents.Add(new DocumentItem { Path = path });
+        foreach (var path in paths) Documents.Add(new DocumentItem { Path = path });
         OnPropertyChanged(nameof(Documents));
         RefreshExplorer();
     }
+
+    public void RefreshDocuments() => ApplyDocumentList(EnumerateDocumentPaths());
 
     public void RefreshExplorer()
     {
@@ -320,11 +335,11 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         return session;
     }
 
-    public string? CreateDocumentInExplorer(string? targetDirectory = null)
+    private string? CreateAndExpandInExplorer(string title, string? targetDirectory)
     {
         var resolvedDirectory = ResolveTargetDirectory(targetDirectory);
         using var tempHost = new EditorHost();
-        var path = tempHost.CreateDocument("Untitled", resolvedDirectory);
+        var path = tempHost.CreateDocument(title, resolvedDirectory);
         if (path is null) { Status = "Could not create document."; return null; }
         RefreshDocuments();
         var root = Path.GetFullPath(AppPaths.DocumentsDirectory());
@@ -333,7 +348,13 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             var folder = ExplorerItems.FirstOrDefault(i => i.IsFolder && string.Equals(i.Path, resolvedDirectory, StringComparison.OrdinalIgnoreCase));
             if (folder is not null) folder.IsExpanded = true;
         }
-        Status = "Created " + Path.GetFileName(path);
+        return path;
+    }
+
+    public string? CreateDocumentInExplorer(string? targetDirectory = null)
+    {
+        var path = CreateAndExpandInExplorer("Untitled", targetDirectory);
+        if (path is not null) Status = "Created " + Path.GetFileName(path);
         return path;
     }
 
@@ -351,17 +372,8 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
 
     public bool NewDocument(string title, string? targetDirectory = null, PaneNode<EditorTabItem>? targetPane = null)
     {
-        var root = Path.GetFullPath(AppPaths.DocumentsDirectory());
-        var resolvedDirectory = ResolveTargetDirectory(targetDirectory);
-        using var tempHost = new EditorHost();
-        var path = tempHost.CreateDocument(title, resolvedDirectory);
-        if (path is null) { Status = "Could not create document."; return false; }
-        RefreshDocuments();
-        if (resolvedDirectory is not null && !string.Equals(resolvedDirectory, root, StringComparison.OrdinalIgnoreCase))
-        {
-            var folder = ExplorerItems.FirstOrDefault(i => i.IsFolder && string.Equals(i.Path, resolvedDirectory, StringComparison.OrdinalIgnoreCase));
-            if (folder is not null) folder.IsExpanded = true;
-        }
+        var path = CreateAndExpandInExplorer(title, targetDirectory);
+        if (path is null) return false;
         LoadDocument(path, targetPane);
         Status = "Created " + Path.GetFileName(path);
         return true;
@@ -370,8 +382,11 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     public DocumentSessionViewModel? GetOrOpenDocument(string path)
     {
         var fullPath = Path.GetFullPath(path);
-        if (_openDocuments.TryGetValue(fullPath, out var existing))
-            return existing;
+        lock (_openDocuments)
+        {
+            if (_openDocuments.TryGetValue(fullPath, out var existing))
+                return existing;
+        }
 
         var session = CreateAndRegisterSession();
         if (!session.LoadFromDisk(fullPath))
@@ -380,7 +395,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             Status = "Could not open document.";
             return null;
         }
-        _openDocuments[fullPath] = session;
+        lock (_openDocuments) _openDocuments[fullPath] = session;
         return session;
     }
 
@@ -426,24 +441,38 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             {
                 var root = AppPaths.DocumentsDirectory();
                 targetPath = AppPaths.UniqueDirectoryPath(root, sanitized);
+                List<KeyValuePair<string, DocumentSessionViewModel>> movedDocs;
+                lock (_openDocuments)
+                {
+                    movedDocs = _openDocuments
+                        .Where(kv => kv.Key.StartsWith(item.Path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                }
+                foreach (var (_, doc) in movedDocs)
+                    if (doc.HasUnsavedChanges) doc.SaveSync();
                 Directory.Move(item.Path, targetPath);
-                var movedDocs = _openDocuments
-                    .Where(kv => kv.Key.StartsWith(item.Path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    .ToList();
                 foreach (var (oldPath, doc) in movedDocs)
                 {
                     var relative = Path.GetRelativePath(item.Path, oldPath);
                     var newDocPath = Path.Combine(targetPath, relative);
-                    _openDocuments.Remove(oldPath);
+                    lock (_openDocuments) _openDocuments.Remove(oldPath);
                     if (File.Exists(newDocPath))
                     {
                         doc.LoadFromDisk(newDocPath);
-                        _openDocuments[Path.GetFullPath(newDocPath)] = doc;
+                        lock (_openDocuments) _openDocuments[Path.GetFullPath(newDocPath)] = doc;
                     }
                     else
                     {
-                        doc.Dispose();
+                        foreach (var pane in Workspace.Tree.AllPanes().ToList())
+                            foreach (var tab in pane.Tabs.Where(t => ReferenceEquals(t.Document, doc)).ToList())
+                                Workspace.CloseTab(pane, tab);
                     }
+                }
+                if (!_suppressPreferenceWrites && Preferences.Instance.LastDocumentPath is { } lp
+                    && lp.StartsWith(item.Path + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    var relLast = Path.GetRelativePath(item.Path, lp);
+                    Preferences.Instance.LastDocumentPath = Path.Combine(targetPath, relLast);
                 }
             }
             else
@@ -451,15 +480,20 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                 var parent = Path.GetDirectoryName(item.Path) ?? AppPaths.DocumentsDirectory();
                 targetPath = AppPaths.UniqueDocumentPath(parent, sanitized);
                 var oldFull = Path.GetFullPath(item.Path);
-                if (_openDocuments.TryGetValue(oldFull, out var openDoc) && openDoc.HasUnsavedChanges)
+                DocumentSessionViewModel? openDoc;
+                lock (_openDocuments) _openDocuments.TryGetValue(oldFull, out openDoc);
+                if (openDoc is not null && openDoc.HasUnsavedChanges)
                     openDoc.SaveSync();
                 File.Move(item.Path, targetPath);
                 if (openDoc is not null)
                 {
-                    _openDocuments.Remove(oldFull);
+                    lock (_openDocuments) _openDocuments.Remove(oldFull);
                     openDoc.LoadFromDisk(targetPath);
-                    _openDocuments[Path.GetFullPath(targetPath)] = openDoc;
+                    lock (_openDocuments) _openDocuments[Path.GetFullPath(targetPath)] = openDoc;
                 }
+                if (!_suppressPreferenceWrites
+                    && string.Equals(Preferences.Instance.LastDocumentPath, oldFull, StringComparison.OrdinalIgnoreCase))
+                    Preferences.Instance.LastDocumentPath = Path.GetFullPath(targetPath);
             }
 
             RefreshDocuments();
@@ -553,12 +587,10 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         {
             try
             {
-                _search.UpsertDocumentBlocks(path, title, snapshot);
-                lock (_indexedTextByPath)
+                lock (_lifecycleGate)
                 {
-                    var indexed = new Dictionary<string, string>(snapshot.Count, StringComparer.Ordinal);
-                    foreach (var (id, text) in snapshot) indexed[id] = text;
-                    _indexedTextByPath[path] = indexed;
+                    if (!_disposed)
+                        _search.UpsertDocumentBlocks(path, title, snapshot);
                 }
             }
             catch (Exception ex) { Diagnostics.Error("IndexDocument failed: " + ex.Message); }
@@ -574,66 +606,62 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         {
             try
             {
-                lock (_indexedTextByPath)
+                lock (_lifecycleGate)
                 {
-                    if (!_indexedTextByPath.TryGetValue(path, out var indexed))
-                    {
-                        indexed = new Dictionary<string, string>(StringComparer.Ordinal);
-                        _indexedTextByPath[path] = indexed;
-                    }
-                    _search.UpsertBlock(path, title, blockId, text);
-                    indexed[blockId] = text;
+                    if (!_disposed)
+                        _search.UpsertBlock(path, title, blockId, text);
                 }
             }
             catch (Exception ex) { Diagnostics.Error("IndexSingleBlock failed: " + ex.Message); }
         });
     }
 
-    public string HtmlToMarkdown(string html) => HtmlToMarkdownConverter.Convert(html);
-
-    public string ExportMarkdown() => ActiveDocument?.ExportMarkdown() ?? string.Empty;
-
     public void Save(bool auto = false) => ActiveDocument?.Save(auto);
 
     public void SaveAll()
     {
-        foreach (var doc in _openDocuments.Values)
+        foreach (var doc in SnapshotOpenDocuments())
             if (doc.HasUnsavedChanges) doc.SaveSync();
-    }
-
-    public void DiscardAllChanges()
-    {
-        foreach (var doc in _openDocuments.Values)
-            if (doc.HasUnsavedChanges) doc.DiscardChanges();
     }
 
     public void Search(string text)
     {
         SearchResults.Clear();
         foreach (var result in _search.Search(text).Results) SearchResults.Add(result);
-        OnPropertyChanged(nameof(HasSearchResults));
         Status = $"{SearchResults.Count} results";
     }
 
     public void SyncSearchIndex()
     {
         _search.SyncIncremental();
-        foreach (var doc in _openDocuments.Values)
+        foreach (var doc in SnapshotOpenDocuments())
             IndexDocument(doc);
     }
 
     public void Dispose()
     {
-        Preferences.Instance.Changed -= OnPreferencesChanged;
-        Workspace.ActiveContextChanged -= OnWorkspaceActiveContextChanged;
-        Workspace.TabDocumentClosed -= OnTabDocumentClosed;
-        if (_activeDocument is not null)
-            _activeDocument.PropertyChanged -= OnActiveDocumentPropertyChanged;
-        _sync.RemoteOpsMerged -= OnRemoteOpsMerged;
-        foreach (var doc in _openDocuments.Values) doc.Dispose();
-        _openDocuments.Clear();
-        _control?.Dispose();
-        _sync.Dispose();
-        _controlHost?.Dispose();
+        lock (_lifecycleGate)
+        {
+            _disposed = true;
+            _disposeCts.Cancel();
+            _disposeCts.Dispose();
+            Preferences.Instance.Changed -= OnPreferencesChanged;
+            Workspace.ActiveContextChanged -= OnWorkspaceActiveContextChanged;
+            Workspace.TabDocumentClosed -= OnTabDocumentClosed;
+            if (_activeDocument is not null)
+                _activeDocument.PropertyChanged -= OnActiveDocumentPropertyChanged;
+            _sync.RemoteOpsMerged -= OnRemoteOpsMerged;
+            DocumentSessionViewModel[] snapshot;
+            lock (_openDocuments)
+            {
+                snapshot = _openDocuments.Values.ToArray();
+                _openDocuments.Clear();
+            }
+            foreach (var doc in snapshot) doc.Dispose();
+            _control?.Dispose();
+            _sync.Dispose();
+            _search.Dispose();
+            _controlHost?.Dispose();
+        }
     }
 }

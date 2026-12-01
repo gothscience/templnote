@@ -11,7 +11,22 @@ public readonly record struct GpuRect(float X, float Y, float Width, float Heigh
 
 public readonly record struct GpuColor(float R, float G, float B, float A = 1f)
 {
-    public D3Dcolorvalue ToD2D() => new(R, G, B, A);
+    public D3Dcolorvalue ToD2D() => new(SrgbToLinear(R), SrgbToLinear(G), SrgbToLinear(B), A);
+
+    public static float SrgbToLinear(float c) =>
+        c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+
+    public static bool Close(GpuColor a, GpuColor b, float eps = 0.0005f) =>
+        MathF.Abs(a.R - b.R) < eps &&
+        MathF.Abs(a.G - b.G) < eps &&
+        MathF.Abs(a.B - b.B) < eps &&
+        MathF.Abs(a.A - b.A) < eps;
+
+    public static GpuColor Lerp(GpuColor a, GpuColor b, float t) => new(
+        a.R + (b.R - a.R) * t,
+        a.G + (b.G - a.G) * t,
+        a.B + (b.B - a.B) * t,
+        a.A + (b.A - a.A) * t);
 
     public static GpuColor FromHex(uint rgb, float alpha = 1f) => new(
         ((rgb >> 16) & 0xFF) / 255f,

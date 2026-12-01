@@ -107,10 +107,8 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     }
 
     public bool HasUnsavedChanges => IsDirty || _host.IsModified;
-    public bool HasBlocks => Blocks.Count > 0;
-    public int LastFormatStart { get; private set; }
-    public int LastFormatEnd { get; private set; }
     public double EditorWidth => Preferences.Instance.LineWidth == "Wide" ? 1180 : 860;
+    private long _editVersion;
 
     /// <summary>Raised before saving so all attached EditorSurfaceControls flush
     /// any queued TextBox text before committing.</summary>
@@ -143,21 +141,18 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         _uiDispatch(() => { if (!_disposed) action(); });
     }
 
+    private void ApplyRemotePatchOnUI() => RunOnUI(() =>
+    {
+        lock (_host.SyncRoot) { SyncBlocks(); NormalizeMarkdownPrefixes(); }
+        IsDirty = true;
+    });
+
     private void OnHostPatch(Patch patch)
     {
-        if (!_localEdit) RunOnUI(() =>
-        {
-            lock (_host.SyncRoot) { SyncBlocks(); NormalizeMarkdownPrefixes(); }
-            IsDirty = true;
-        });
+        if (!_localEdit) ApplyRemotePatchOnUI();
     }
 
-    private void OnSessionRemotePatch(Patch patch)
-        => RunOnUI(() =>
-        {
-            lock (_host.SyncRoot) { SyncBlocks(); NormalizeMarkdownPrefixes(); }
-            IsDirty = true;
-        });
+    private void OnSessionRemotePatch(Patch patch) => ApplyRemotePatchOnUI();
 
     public void OnRemoteOpsMerged()
         => RunOnUI(() =>
@@ -177,13 +172,17 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     {
         var previous = _localEdit;
         _localEdit = true;
-        try { return _host.ApplyCommand(command, null, coalesce); }
+        try
+        {
+            var ok = _host.ApplyCommand(command, null, coalesce);
+            if (ok) Interlocked.Increment(ref _editVersion);
+            return ok;
+        }
         finally { _localEdit = previous; }
     }
 
     public void BeginUndoGroup() => _host.BeginUndoGroup();
     public void EndUndoGroup() => _host.EndUndoGroup();
-    public void BreakUndoCoalesce() => _host.BreakUndoCoalesce();
 
     public void SetSelection(string blockId, int anchor, int head, bool updateLatestHistory = false)
     {
@@ -194,7 +193,10 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     public bool LoadFromDisk(string path)
     {
+        _autosaveTimer?.Stop();
         if (!_host.LoadFromDisk(path)) { Status = "Could not open document."; return false; }
+        Interlocked.Increment(ref _editVersion);
+        IsDirty = false;
         SyncBlocks();
         OnPropertyChanged(nameof(DocumentPath));
         OnPropertyChanged(nameof(CurrentTitle));
@@ -230,28 +232,11 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     public void NotifyPreferencesChanged()
     {
         OnPropertyChanged(nameof(EditorWidth));
-        UpdateColumnGuides();
         foreach (var block in Blocks)
         {
             block.NotifyFontChanged();
             block.NotifyDebugBorderChanged();
         }
-    }
-
-    public void DiscardChanges()
-    {
-        _autosaveTimer?.Stop();
-        var path = _host.DocumentPath;
-        if (path is not null && !_host.LoadFromDisk(path))
-        {
-            Status = "Could not discard changes.";
-            return;
-        }
-        IsDirty = false;
-        SyncBlocks();
-        OnPropertyChanged(nameof(CurrentTitle));
-        OnPropertyChanged(nameof(CurrentRelativePath));
-        Status = "Changes discarded";
     }
 
     private static string GroupOf(string type) => type switch
@@ -269,46 +254,67 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         return type == "heading" ? 20 : 14;
     }
 
+    private static bool TryParseMarkdownPrefix(string text, out string type, out string remaining,
+        out int level, out bool? isChecked, JsonObject metadata, bool requireCodeLanguage = false)
+    {
+        type = string.Empty;
+        remaining = string.Empty;
+        level = 0;
+        isChecked = null;
+
+        var hashes = text.TakeWhile(c => c == '#').Count();
+        if (hashes is >= 1 and <= 6 && text.Length > hashes && text[hashes] == ' ')
+        {
+            type = "heading"; level = hashes; remaining = text[(hashes + 1)..];
+            return true;
+        }
+        if (text.StartsWith("> [!", StringComparison.Ordinal) && text.Contains(']'))
+        {
+            var end = text.IndexOf(']');
+            metadata["calloutType"] = text[4..end].ToLowerInvariant();
+            type = "callout"; remaining = text[(end + 1)..].TrimStart();
+            return true;
+        }
+        if ((text.StartsWith("```", StringComparison.Ordinal) || text.StartsWith("~~~", StringComparison.Ordinal))
+            && (!requireCodeLanguage || text.Length > 3))
+        {
+            var language = text[3..].Trim();
+            if (language.Length > 0) metadata["codeLanguage"] = language;
+            type = "code"; remaining = string.Empty;
+            return true;
+        }
+        if (text.StartsWith("- [+] ", StringComparison.Ordinal))
+        { type = "toggle"; remaining = text[6..]; metadata["collapsed"] = false; return true; }
+        if (text.StartsWith("- [ ] ", StringComparison.Ordinal))
+        { type = "todo"; remaining = text[6..]; return true; }
+        if (text.StartsWith("- [] ", StringComparison.Ordinal))
+        { type = "todo"; remaining = text[5..]; return true; }
+        if (text.StartsWith("- [x] ", StringComparison.OrdinalIgnoreCase))
+        { type = "todo"; remaining = text[6..]; isChecked = true; return true; }
+        if (text.Length >= 2 && text[1] == ' ' && text[0] is '-' or '*' or '+')
+        { type = "bullet"; remaining = text[2..]; return true; }
+        if (text.StartsWith("> ", StringComparison.Ordinal))
+        { type = "quote"; remaining = text[2..]; return true; }
+        if (text.TrimEnd() is "---" or "***" or "___")
+        { type = "divider"; remaining = string.Empty; return true; }
+        var dot = text.IndexOf(". ", StringComparison.Ordinal);
+        if (dot > 0 && text[..dot].All(char.IsDigit))
+        { type = "numberedList"; remaining = text[(dot + 2)..]; return true; }
+        return false;
+    }
+
     private void NormalizeMarkdownPrefixes()
     {
         var commands = new List<JsonObject>();
         foreach (var block in Blocks.Where(b => b.Type == "paragraph").ToList())
         {
             var text = block.Text;
-            string type;
-            string remaining;
+            var metadata = new JsonObject();
+            string type, remaining;
             int level = 0;
             bool? isChecked = null;
-            var metadata = new JsonObject();
 
-            var hashes = text.TakeWhile(c => c == '#').Count();
-            if (hashes is >= 1 and <= 6 && text.Length > hashes && text[hashes] == ' ')
-            {
-                type = "heading"; level = hashes; remaining = text[(hashes + 1)..];
-            }
-            else if (text.StartsWith("> [!", StringComparison.Ordinal) && text.Contains(']'))
-            {
-                var end = text.IndexOf(']');
-                metadata["calloutType"] = text[4..end].ToLowerInvariant();
-                type = "callout"; remaining = text[(end + 1)..].TrimStart();
-            }
-            else if (text.StartsWith("```", StringComparison.Ordinal) || text.StartsWith("~~~", StringComparison.Ordinal))
-            {
-                var language = text[3..].Trim();
-                if (language.Length > 0) metadata["codeLanguage"] = language;
-                type = "code"; remaining = string.Empty;
-            }
-            else if (text.StartsWith("- [+] ", StringComparison.Ordinal))
-            { type = "toggle"; remaining = text[6..]; metadata["collapsed"] = false; }
-            else if (text.StartsWith("- [ ] ", StringComparison.Ordinal))
-            { type = "todo"; remaining = text[6..]; }
-            else if (text.StartsWith("- [x] ", StringComparison.OrdinalIgnoreCase))
-            { type = "todo"; remaining = text[6..]; isChecked = true; }
-            else if (text.Length >= 2 && text[1] == ' ' && text[0] is '-' or '*' or '+')
-            { type = "bullet"; remaining = text[2..]; }
-            else if (text.StartsWith("> ", StringComparison.Ordinal))
-            { type = "quote"; remaining = text[2..]; }
-            else if (text.StartsWith("![", StringComparison.Ordinal) && text.Contains("](") && text.EndsWith(')'))
+            if (text.StartsWith("![", StringComparison.Ordinal) && text.Contains("](") && text.EndsWith(')'))
             {
                 var split = text.IndexOf("](", StringComparison.Ordinal);
                 remaining = text[2..split];
@@ -318,15 +324,8 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             else if (text.StartsWith("$$", StringComparison.Ordinal) && text.EndsWith("$$", StringComparison.Ordinal)
                      && text.Length > 4)
             { type = "math"; remaining = text[2..^2].Trim(); }
-            else if (text.TrimEnd() is "---" or "***" or "___")
-            { type = "divider"; remaining = string.Empty; }
-            else
-            {
-                var dot = text.IndexOf(". ", StringComparison.Ordinal);
-                if (dot > 0 && text[..dot].All(char.IsDigit))
-                { type = "numberedList"; remaining = text[(dot + 2)..]; }
-                else continue;
-            }
+            else if (!TryParseMarkdownPrefix(text, out type, out remaining, out level, out isChecked, metadata))
+                continue;
 
             commands.Add(new JsonObject
             {
@@ -352,8 +351,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         if (sourceBlocks.Count == 0)
         {
             if (Blocks.Count > 0) Blocks.Clear();
-            UpdateColumnGuides();
-            OnPropertyChanged(nameof(HasBlocks));
             BlocksSynced?.Invoke(this);
             return;
         }
@@ -389,8 +386,11 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
                 if (blockById.TryGetValue(src.Id, out var existing))
                 {
                     existing.Sync(src);
-                    var current = Blocks.IndexOf(existing);
-                    if (current >= 0 && current != index) Blocks.Move(current, index);
+                    if (index >= Blocks.Count || !ReferenceEquals(Blocks[index], existing))
+                    {
+                        var current = Blocks.IndexOf(existing);
+                        if (current >= 0 && current != index) Blocks.Move(current, Math.Min(index, Blocks.Count - 1));
+                    }
                 }
                 else
                 {
@@ -454,23 +454,14 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             block.SetChildOpacity(dimmed ? 0.35 : 1.0);
         }
 
-        UpdateColumnGuides();
-        OnPropertyChanged(nameof(HasBlocks));
         BlocksSynced?.Invoke(this);
     }
 
-    private void UpdateColumnGuides()
+    private int IndexOfBlockId(string id)
     {
-        var usable = Math.Max(320, EditorWidth - 112);
-        foreach (var block in Blocks.Where(b => b.HasColumns))
-        {
-            var count = Math.Clamp(block.ColumnCount == 0 ? 2 : block.ColumnCount, 2, 5);
-            block.SetColumnGroups(Enumerable.Range(0, count).Select(i => new ColumnGroupViewModel
-            {
-                Label = $"Column {i + 1}",
-                Width = usable / count
-            }));
-        }
+        for (int i = 0; i < Blocks.Count; i++)
+            if (Blocks[i].Id == id) return i;
+        return -1;
     }
 
     public void SetBlockText(BlockViewModel block, string text, bool coalesce = false)
@@ -608,8 +599,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     public void ToggleFormat(string blockId, int start, int end, string format)
     {
-        var block = Blocks.FirstOrDefault(b => b.Id == blockId);
-        var predicted = block is null ? null : Commands.ToggleFormat(block.Text, start, end, format);
         var applied = ApplyLocal(new JsonObject
         {
             ["type"] = "toggleFormat", ["blockId"] = blockId,
@@ -620,8 +609,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             Status = "Could not apply format.";
             return;
         }
-        LastFormatStart = predicted?.Start ?? Math.Min(start, end);
-        LastFormatEnd = predicted?.End ?? LastFormatStart;
         SyncBlocks();
         IsDirty = true;
     }
@@ -665,8 +652,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         Status = "Imported markdown";
     }
 
-    public string HtmlToMarkdown(string html) => HtmlToMarkdownConverter.Convert(html);
-
     public void ClearBlockFormat(string id, int start, int end)
     {
         var block = Blocks.FirstOrDefault(b => b.Id == id);
@@ -686,8 +671,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             s = Math.Clamp(result.Start, 0, text.Length);
             e = Math.Clamp(result.End, s, text.Length);
         }
-        LastFormatStart = s;
-        LastFormatEnd = e;
         if (text != block.Text) SetBlockText(block, text);
     }
 
@@ -769,7 +752,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     public void DeleteBlock(string id)
     {
-        var index = Blocks.ToList().FindIndex(b => b.Id == id);
+        var index = IndexOfBlockId(id);
         if (index < 0) return;
         RemoveBlock(id);
         var focus = Blocks.Count == 0 ? string.Empty
@@ -811,14 +794,14 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             {
                 var end = text.IndexOf(']');
                 var kind = text[2..end].ToLowerInvariant();
-                var remaining = text[(end + 1)..].TrimStart();
+                var calloutRemaining = text[(end + 1)..].TrimStart();
                 BeginUndoGroup();
                 try
                 {
                     SetBlockType(block.Id, Option("callout").Name);
-                    SetBlockText(block, remaining);
+                    SetBlockText(block, calloutRemaining);
                     SetBlockMetadata(block.Id, "calloutType", kind);
-                    RequestFocus(block.Id, remaining.Length);
+                    RequestFocus(block.Id, calloutRemaining.Length);
                     return true;
                 }
                 finally { EndUndoGroup(); }
@@ -828,15 +811,14 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
         if (block.Type != "paragraph") return false;
 
-        var hashes = text.TakeWhile(c => c == '#').Count();
-        if (hashes is >= 1 and <= 6 && text.Length > hashes && text[hashes] == ' ')
-            return Convert(Option($"heading:{hashes}"), text[(hashes + 1)..]);
+        var meta = new JsonObject();
+        if (!TryParseMarkdownPrefix(text, out var type, out var remaining, out var level, out var isChecked, meta, requireCodeLanguage: true))
+            return false;
 
-        var divider = text.TrimEnd();
-        if (divider is "---" or "***" or "___")
+        BeginUndoGroup();
+        try
         {
-            BeginUndoGroup();
-            try
+            if (type == "divider")
             {
                 SetBlockText(block, string.Empty);
                 SetBlockType(block.Id, Option("divider").Name);
@@ -844,166 +826,25 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
                 RequestFocus(LastInsertedBlockId, 0);
                 return true;
             }
-            finally { EndUndoGroup(); }
-        }
-        if (text.StartsWith("> [!", StringComparison.Ordinal) && text.Contains(']'))
-        {
-            var end = text.IndexOf(']');
-            var kind = text[4..end].ToLowerInvariant();
-            var remaining = text[(end + 1)..].TrimStart();
-            BeginUndoGroup();
-            try
+            SetBlockType(block.Id, type, level);
+            SetBlockText(block, remaining);
+            if (isChecked is true) SetChecked(block, true);
+            foreach (var kv in meta)
             {
-                SetBlockType(block.Id, Option("callout").Name);
-                SetBlockText(block, remaining);
-                SetBlockMetadata(block.Id, "calloutType", kind);
-                RequestFocus(block.Id, remaining.Length);
-                return true;
+                if (kv.Key == "calloutType" && kv.Value is JsonValue cv && cv.TryGetValue<string>(out var ct))
+                    SetBlockMetadata(block.Id, "calloutType", ct);
+                else if (kv.Key == "codeLanguage" && kv.Value is JsonValue lv && lv.TryGetValue<string>(out var cl))
+                    SetBlockMetadata(block.Id, "codeLanguage", cl);
             }
-            finally { EndUndoGroup(); }
-        }
-        if ((text.StartsWith("```", StringComparison.Ordinal) || text.StartsWith("~~~", StringComparison.Ordinal)) && text.Length > 3)
-        {
-            var language = text[3..].Trim();
-            BeginUndoGroup();
-            try
-            {
-                SetBlockType(block.Id, Option("code").Name);
-                SetBlockText(block, string.Empty);
-                if (language.Length > 0) SetBlockMetadata(block.Id, "codeLanguage", language);
-                RequestFocus(block.Id, 0);
-                return true;
-            }
-            finally { EndUndoGroup(); }
-        }
-        if (text.StartsWith("- [+] ", StringComparison.Ordinal))
-            return Convert(Option("toggle"), text[6..]);
-        if (text.StartsWith("> ", StringComparison.Ordinal)) return Convert(Option("quote"), text[2..]);
-        if (text.StartsWith("- [ ] ", StringComparison.Ordinal)) return Convert(Option("todo"), text[6..]);
-        if (text.StartsWith("- [] ", StringComparison.Ordinal)) return Convert(Option("todo"), text[5..]);
-        if (text.StartsWith("- [x] ", StringComparison.OrdinalIgnoreCase)) return Convert(Option("todo"), text[6..], checkedState: true);
-        foreach (var marker in new[] { "- ", "* ", "+ " })
-            if (text.StartsWith(marker, StringComparison.Ordinal)) return Convert(Option("bullet"), text[2..]);
-        var dot = text.IndexOf(". ");
-        if (dot > 0 && text[..dot].All(char.IsDigit)) return Convert(Option("numberedList"), text[(dot + 2)..]);
-        return false;
-    }
-
-    public void ImportMarkdownAt(string markdown, string blockId, int start, int end)
-    {
-        if (_host.Session.ToJson()["blocks"] is not JsonArray array) return;
-        string prefix = string.Empty, suffix = string.Empty;
-        foreach (var node in array)
-        {
-            if (node is not JsonObject b || Json.Str(Json.Get(b, "id")) != blockId) continue;
-            var text = Json.Str(Json.Get(b, "text"));
-            prefix = text[..Math.Clamp(start, 0, text.Length)];
-            suffix = text[Math.Clamp(end, start, text.Length)..];
-            break;
-        }
-        var sourceBlock = Blocks.FirstOrDefault(b => b.Id == blockId);
-        if (sourceBlock is null) return;
-        BeginUndoGroup();
-        try
-        {
-            SetBlockText(sourceBlock, prefix);
-            var parsed = MarkdownParser.Parse(markdown);
-            var afterId = blockId;
-            var known = IdSet(Blocks);
-            foreach (var node in parsed["blocks"] as JsonArray ?? new JsonArray())
-            {
-                if (node is not JsonObject source) continue;
-                var command = new JsonObject
-                {
-                    ["type"] = "insertBlock",
-                    ["afterId"] = afterId,
-                    ["blockType"] = BlockCatalog.ToInt(Json.Str(Json.Get(source, "type"))),
-                    ["text"] = Json.Str(Json.Get(source, "text")),
-                    ["headingLevel"] = Json.Int(Json.Get(source, "headingLevel")),
-                    ["metadata"] = Json.Get(source, "metadata")?.DeepClone() ?? new JsonObject()
-                };
-                if (!ApplyLocal(command)) continue;
-                if (_host.Session.ToJson()["blocks"] is JsonArray current)
-                    foreach (var candidate in current)
-                    {
-                        var id = Json.Str(Json.Get(candidate as JsonObject, "id"));
-                        if (id.Length > 0 && known.Add(id)) afterId = id;
-                    }
-            }
-            SyncBlocks();
-            if (suffix.Length > 0)
-            {
-                AddBlock("paragraph", afterId);
-                var tail = Blocks.FirstOrDefault(b => b.Id == LastInsertedBlockId);
-                if (tail is not null) SetBlockText(tail, suffix);
-            }
-            var last = Blocks.LastOrDefault();
-            if (last is not null) RequestFocus(last.Id, -1);
+            RequestFocus(block.Id, remaining.Length);
+            return true;
         }
         finally { EndUndoGroup(); }
     }
 
-    public void AddTable()
-        => ImportMarkdown("| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n|  |  |  |\n", append: true);
-
-    public void AddColumns(int count = 0)
-    {
-        if (!EnsureDocument()) return;
-        if (count == 0) count = Preferences.Instance.ColumnCount;
-        count = Math.Clamp(count, 2, 5);
-        var layoutCommand = new JsonObject
-        {
-            ["type"] = "insertBlock",
-            ["afterId"] = Blocks.LastOrDefault()?.Id ?? string.Empty,
-            ["blockType"] = 12,
-            ["text"] = string.Empty,
-            ["metadata"] = new JsonObject { ["columns"] = count }
-        };
-        var before = IdSet(Blocks);
-        if (!ApplyLocal(layoutCommand)) { Status = "Could not add columns."; return; }
-        SyncBlocks();
-        var layoutId = Blocks.FirstOrDefault(b => !before.Contains(b.Id))?.Id ?? string.Empty;
-        if (layoutId.Length == 0) { Status = "Could not add columns."; return; }
-        AddColumnChildren(layoutId, count);
-        IsDirty = true;
-        Status = $"Added {count} columns";
-    }
-
-    public void AddColumnChildren(string layoutId, int count = 0)
-    {
-        var layout = Blocks.FirstOrDefault(b => b.Id == layoutId);
-        if (layout?.HasColumns != true) return;
-        if (count <= 0) count = Preferences.Instance.ColumnCount;
-        count = Math.Clamp(count, 2, 5);
-        SetBlockMetadata(layoutId, "columns", count);
-        var after = layoutId;
-        var existing = Blocks.Where(b => b.ParentId == layoutId).ToList();
-        for (var i = existing.Count; i < count; ++i)
-        {
-            var beforeColumn = IdSet(Blocks);
-            if (!ApplyLocal(new JsonObject
-            {
-                ["type"] = "insertBlock", ["afterId"] = after,
-                ["blockType"] = (int)BlockType.Column, ["text"] = string.Empty,
-                ["metadata"] = new JsonObject { ["width"] = 160, ["parentId"] = layoutId }
-            })) break;
-            SyncBlocks();
-            var columnId = Blocks.FirstOrDefault(b => !beforeColumn.Contains(b.Id))?.Id ?? string.Empty;
-            if (columnId.Length == 0) break;
-            after = columnId;
-            ApplyLocal(new JsonObject
-            {
-                ["type"] = "insertBlock", ["afterId"] = after,
-                ["blockType"] = (int)BlockType.Paragraph, ["text"] = string.Empty,
-                ["metadata"] = new JsonObject { ["parentId"] = columnId }
-            });
-            SyncBlocks();
-        }
-    }
-
     public void IndentBlock(string id, int delta)
     {
-        var index = Blocks.ToList().FindIndex(b => b.Id == id);
+        var index = IndexOfBlockId(id);
         if (index < 0) return;
         var block = Blocks[index];
         if (delta > 0)
@@ -1032,68 +873,70 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     private JsonObject? CurrentMetadata(string blockId, string key)
     {
-        if (_host.Session.ToJson()["blocks"] is not JsonArray blocks) return null;
-        foreach (var node in blocks)
-        {
-            if (node is not JsonObject block
-                || !string.Equals(Json.Str(Json.Get(block, "id")), blockId, StringComparison.Ordinal)) continue;
-            if (Json.Get(block, "metadata") is not JsonObject metadata) return null;
-            return Json.Get(metadata, key)?.DeepClone() as JsonObject;
-        }
-        return null;
+        var block = _host.Session.Document.FindBlock(blockId);
+        if (block is null || !block.Metadata.TryGetValue(key, out var val) || val is null) return null;
+        return Json.FromVariant(val) as JsonObject;
+    }
+
+    private void UpdateTableMetadata(string blockId, Func<JsonObject, bool> mutate, string? status = null)
+    {
+        var table = CurrentMetadata(blockId, "table");
+        if (table is null || !mutate(table)) return;
+        SetBlockMetadata(blockId, "table", Json.ToVariantMap(table));
+        if (status is not null) Status = status;
     }
 
     public void SetTableCell(string blockId, string rowId, string columnId, string text)
     {
         var block = Blocks.FirstOrDefault(b => b.Id == blockId);
         if (block?.Type != "table") return;
-        var table = CurrentMetadata(blockId, "table");
-        if (table is null || Json.Get(table, "rows") is not JsonArray rows) return;
-        foreach (var node in rows)
+        UpdateTableMetadata(blockId, table =>
         {
-            if (node is not JsonObject row
-                || !string.Equals(Json.Str(Json.Get(row, "id")), rowId, StringComparison.Ordinal)) continue;
-            if (Json.Get(row, "cells") is not JsonObject cells) return;
-            cells[columnId] = text;
-            SetBlockMetadata(blockId, "table", Json.ToVariantMap(table));
-            return;
-        }
+            if (Json.Get(table, "rows") is not JsonArray rows) return false;
+            foreach (var node in rows)
+            {
+                if (node is not JsonObject row
+                    || !string.Equals(Json.Str(Json.Get(row, "id")), rowId, StringComparison.Ordinal)) continue;
+                if (Json.Get(row, "cells") is not JsonObject cells) return false;
+                cells[columnId] = text;
+                return true;
+            }
+            return false;
+        });
     }
 
     public void AddTableRow(string blockId)
     {
-        var table = CurrentMetadata(blockId, "table");
-        if (table is null) return;
-        if (Json.Get(table, "columns") is not JsonArray columns) return;
-        if (Json.Get(table, "rows") is not JsonArray rows) return;
-        var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
-        var index = 1;
-        foreach (var node in columns)
-            if (node is JsonObject column)
-                cells[Json.Str(Json.Get(column, "id"))] = string.Empty;
-        while (rows.Any(r => string.Equals(Json.Str(Json.Get(r as JsonObject, "id")), "r" + index, StringComparison.Ordinal)))
-            ++index;
-        rows.Add(new JsonObject { ["id"] = "r" + index, ["cells"] = Json.FromVariant(cells)?.DeepClone() });
-        SetBlockMetadata(blockId, "table", Json.ToVariantMap(table));
-        Status = "Row added";
+        UpdateTableMetadata(blockId, table =>
+        {
+            if (Json.Get(table, "columns") is not JsonArray columns || Json.Get(table, "rows") is not JsonArray rows) return false;
+            var cells = new Dictionary<string, object?>(StringComparer.Ordinal);
+            var index = 1;
+            foreach (var node in columns)
+                if (node is JsonObject column)
+                    cells[Json.Str(Json.Get(column, "id"))] = string.Empty;
+            while (rows.Any(r => string.Equals(Json.Str(Json.Get(r as JsonObject, "id")), "r" + index, StringComparison.Ordinal)))
+                ++index;
+            rows.Add(new JsonObject { ["id"] = "r" + index, ["cells"] = Json.FromVariant(cells)?.DeepClone() });
+            return true;
+        }, "Row added");
     }
 
     public void AddTableColumn(string blockId)
     {
-        var table = CurrentMetadata(blockId, "table");
-        if (table is null) return;
-        if (Json.Get(table, "columns") is not JsonArray columns) return;
-        if (Json.Get(table, "rows") is not JsonArray rows) return;
-        var index = columns.Count + 1;
-        var id = "c" + index;
-        while (columns.Any(c => string.Equals(Json.Str(Json.Get(c as JsonObject, "id")), id, StringComparison.Ordinal)))
-            id = "c" + ++index;
-        columns.Add(new JsonObject { ["id"] = id, ["width"] = 160 });
-        foreach (var node in rows)
-            if (node is JsonObject row && Json.Get(row, "cells") is JsonObject cells)
-                cells[id] = string.Empty;
-        SetBlockMetadata(blockId, "table", Json.ToVariantMap(table));
-        Status = "Column added";
+        UpdateTableMetadata(blockId, table =>
+        {
+            if (Json.Get(table, "columns") is not JsonArray columns || Json.Get(table, "rows") is not JsonArray rows) return false;
+            var index = columns.Count + 1;
+            var id = "c" + index;
+            while (columns.Any(c => string.Equals(Json.Str(Json.Get(c as JsonObject, "id")), id, StringComparison.Ordinal)))
+                id = "c" + ++index;
+            columns.Add(new JsonObject { ["id"] = id, ["width"] = 160 });
+            foreach (var node in rows)
+                if (node is JsonObject row && Json.Get(row, "cells") is JsonObject cells)
+                    cells[id] = string.Empty;
+            return true;
+        }, "Column added");
     }
 
     public void ToggleCollapsed(string blockId)
@@ -1107,26 +950,14 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     {
         var block = Blocks.FirstOrDefault(b => b.Id == blockId);
         if (block?.Type != "image") return;
-        ApplyLocal(new JsonObject
+        var trimmed = source.Trim();
+        if (!ApplyLocal(new JsonObject
         {
-            ["type"] = "setImageSource", ["blockId"] = blockId, ["imageSource"] = source.Trim()
-        });
-        block.ImageSource = source.Trim();
+            ["type"] = "setImageSource", ["blockId"] = blockId, ["imageSource"] = trimmed
+        })) return;
+        block.ImageSource = trimmed;
         IsDirty = true;
         Status = "Image updated";
-    }
-
-    public void SetImageWidth(string blockId, double ratio)
-    {
-        var block = Blocks.FirstOrDefault(b => b.Id == blockId);
-        if (block?.Type != "image") return;
-        ApplyLocal(new JsonObject
-        {
-            ["type"] = "setImageWidthRatio", ["blockId"] = blockId,
-            ["imageWidthRatio"] = Math.Clamp(ratio, 0.2, 1.0)
-        });
-        block.ImageWidthRatio = Math.Clamp(ratio, 0.2, 1.0);
-        IsDirty = true;
     }
 
     public void ApplyLink(string blockId, int start, int end, string url)
@@ -1141,44 +972,47 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
                          .Replace(")", "%29", StringComparison.Ordinal);
         var text = block.Text[..s] + "[" + label + "](" + safeUrl + ")" + block.Text[e..];
         SetBlockText(block, text);
-        LastFormatStart = s + 1;
-        LastFormatEnd = LastFormatStart + label.Length;
         Status = "Link inserted";
     }
 
-    public string ExportMarkdown()
+    private void ApplyUndoRedo(Func<bool> action, string label, string emptyStatus)
     {
-        BeforeSave?.Invoke();
-        if (_host.Session.ToJson()["blocks"] is not JsonArray blocks) return string.Empty;
-        var document = new JsonObject
+        bool ok;
+        var previous = _localEdit;
+        _localEdit = true;
+        try { ok = action(); }
+        finally { _localEdit = previous; }
+        if (!ok) { Status = emptyStatus; return; }
+        Interlocked.Increment(ref _editVersion);
+        SyncBlocks();
+        var sel = _host.Session.Selection;
+        if (!sel.Empty) RequestFocus(sel.BlockId, sel.Anchor, sel.Head);
+        IsDirty = true;
+        Status = label;
+    }
+
+    public void Undo() => ApplyUndoRedo(_host.Undo, "Undo", "Nothing to undo");
+    public void Redo() => ApplyUndoRedo(_host.Redo, "Redo", "Nothing to redo");
+
+    private void CompleteSaveOnUI(bool ok, bool auto, string time, long? expectedVersion = null)
+    {
+        if (expectedVersion is { } v && Interlocked.Read(ref _editVersion) != v)
+            return;
+        if (ok)
         {
-            ["format"] = "templnote",
-            ["version"] = 1,
-            ["blocks"] = blocks.DeepClone()
-        };
-        return MarkdownExporter.ToMarkdown(document);
-    }
-
-    public void Undo()
-    {
-        if (!_host.Undo()) { Status = "Nothing to undo"; return; }
-        SyncBlocks();
-        NormalizeMarkdownPrefixes();
-        var sel = _host.Session.Selection;
-        if (!sel.Empty) RequestFocus(sel.BlockId, sel.Anchor, sel.Head);
-        IsDirty = true;
-        Status = "Undo";
-    }
-
-    public void Redo()
-    {
-        if (!_host.Redo()) { Status = "Nothing to redo"; return; }
-        SyncBlocks();
-        NormalizeMarkdownPrefixes();
-        var sel = _host.Session.Selection;
-        if (!sel.Empty) RequestFocus(sel.BlockId, sel.Anchor, sel.Head);
-        IsDirty = true;
-        Status = "Redo";
+            if (!_host.IsModified)
+            {
+                IsDirty = false;
+                OnPropertyChanged(nameof(HasUnsavedChanges));
+            }
+            LastSavedStatus = $"Last saved at {time}";
+            Status = auto ? $"Saved automatically at {time}" : "Saved";
+            DocumentSaved?.Invoke(this, auto);
+        }
+        else
+        {
+            Status = string.IsNullOrEmpty(_host.LastError) ? "Save failed." : $"Save failed: {_host.LastError}";
+        }
     }
 
     public void Save(bool auto = false)
@@ -1192,30 +1026,14 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         }
         if (_host.DocumentPath is null && !EnsureDocument()) return;
 
+        var saveVersion = Interlocked.Read(ref _editVersion);
         // Commit on this document's dedicated background worker thread so
         // disk I/O never blocks the UI thread or other open panes.
         EnqueueWorker(() =>
         {
             var ok = _host.CommitPending(auto ? "autosave" : "user-save");
             var time = DateTime.Now.ToString("HH:mm");
-            RunOnUI(() =>
-            {
-                if (ok)
-                {
-                    if (!_host.IsModified)
-                    {
-                        IsDirty = false;
-                        OnPropertyChanged(nameof(HasUnsavedChanges));
-                    }
-                    LastSavedStatus = $"Last saved at {time}";
-                    Status = auto ? $"Saved automatically at {time}" : "Saved";
-                    DocumentSaved?.Invoke(this, auto);
-                }
-                else
-                {
-                    Status = string.IsNullOrEmpty(_host.LastError) ? "Save failed." : $"Save failed: {_host.LastError}";
-                }
-            });
+            RunOnUI(() => CompleteSaveOnUI(ok, auto, time, saveVersion));
         });
     }
 
@@ -1228,13 +1046,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         if (_host.DocumentPath is null && !EnsureDocument()) return false;
         var ok = _host.CommitPending("user-save");
         if (ok)
-        {
-            IsDirty = false;
-            OnPropertyChanged(nameof(HasUnsavedChanges));
-            LastSavedStatus = $"Last saved at {DateTime.Now:HH:mm}";
-            Status = "Saved";
-            DocumentSaved?.Invoke(this, false);
-        }
+            CompleteSaveOnUI(true, false, DateTime.Now.ToString("HH:mm"));
         return ok;
     }
 

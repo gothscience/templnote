@@ -6,28 +6,17 @@ internal static unsafe class Win32
 {
     public const int WM_DESTROY = 0x0002;
     public const int WM_SIZE = 0x0005;
-    public const int WM_SETFOCUS = 0x0007;
-    public const int WM_KILLFOCUS = 0x0008;
-    public const int WM_CLOSE = 0x0010;
     public const int WM_PAINT = 0x000F;
     public const int WM_ERASEBKGND = 0x0014;
     public const int WM_DPICHANGED = 0x02E0;
     public const int WM_NCCALCSIZE = 0x0083;
     public const int WM_NCHITTEST = 0x0084;
     public const int WM_KEYDOWN = 0x0100;
-    public const int WM_KEYUP = 0x0101;
     public const int WM_CHAR = 0x0102;
-    public const int WM_SYSKEYDOWN = 0x0104;
     public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_LBUTTONUP = 0x0202;
-    public const int WM_RBUTTONDOWN = 0x0204;
-    public const int WM_RBUTTONUP = 0x0205;
-    public const int WM_MBUTTONDOWN = 0x0207;
-    public const int WM_MBUTTONUP = 0x0208;
     public const int WM_MOUSEWHEEL = 0x020A;
-    public const int WM_IME_STARTCOMPOSITION = 0x010D;
-    public const int WM_IME_COMPOSITION = 0x010F;
 
     public const int HTCLIENT = 1;
     public const int HTCAPTION = 2;
@@ -41,11 +30,8 @@ internal static unsafe class Win32
     public const int HTBOTTOMRIGHT = 17;
 
     public const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;
-    public const uint WS_VISIBLE = 0x10000000;
     public const int SW_SHOW = 5;
-    public const int SW_MINIMIZE = 6;
-    public const int SW_MAXIMIZE = 3;
-    public const int SW_RESTORE = 9;
+    public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
 
     public const int VK_BACK = 0x08;
     public const int VK_TAB = 0x09;
@@ -102,6 +88,24 @@ internal static unsafe class Win32
     public struct RECT { public int left, top, right, bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct NCCALCSIZE_PARAMS
+    {
+        public RECT rgrc0;
+        public RECT rgrc1;
+        public RECT rgrc2;
+        public nint lppos;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct MARGINS { public int cxLeftWidth, cxRightWidth, cyTopHeight, cyBottomHeight; }
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -119,7 +123,6 @@ internal static unsafe class Win32
     [DllImport("user32.dll")] public static extern bool ShowWindow(nint hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(nint hWnd, nint hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool UpdateWindow(nint hWnd);
-    [DllImport("user32.dll")] public static extern bool DestroyWindow(nint hWnd);
     [DllImport("user32.dll")] public static extern void PostQuitMessage(int nExitCode);
     [DllImport("user32.dll")] public static extern nint DefWindowProcW(nint hWnd, uint msg, nint wParam, nint lParam);
     [DllImport("user32.dll")] public static extern int GetMessageW(MSG* lpMsg, nint hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
@@ -159,9 +162,19 @@ internal static unsafe class Win32
     [DllImport("kernel32.dll")] public static extern bool GlobalUnlock(nint hMem);
     [DllImport("kernel32.dll")] public static extern nint GlobalAlloc(uint uFlags, nuint dwBytes);
 
+    private static bool TryOpenClipboard(nint hWnd)
+    {
+        for (var i = 0; i < 5; i++)
+        {
+            if (OpenClipboard(hWnd)) return true;
+            Thread.Sleep(10);
+        }
+        return false;
+    }
+
     public static string? GetClipboardText(nint hWnd)
     {
-        if (!OpenClipboard(hWnd)) return null;
+        if (!TryOpenClipboard(hWnd)) return null;
         try
         {
             var h = GetClipboardData(13); // CF_UNICODETEXT
@@ -176,7 +189,7 @@ internal static unsafe class Win32
 
     public static void SetClipboardText(nint hWnd, string text)
     {
-        if (!OpenClipboard(hWnd)) return;
+        if (!TryOpenClipboard(hWnd)) return;
         try
         {
             EmptyClipboard();
@@ -287,15 +300,14 @@ internal static unsafe class Win32
     }
 
     [DllImport("user32.dll")] public static extern bool InvalidateRect(nint hWnd, RECT* lpRect, bool bErase);
-    [DllImport("user32.dll")] public static extern bool ValidateRect(nint hWnd, RECT* lpRect);
     [DllImport("user32.dll")] public static extern bool GetClientRect(nint hWnd, RECT* lpRect);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(nint hWnd, RECT* lpRect);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern short GetKeyState(int nVirtKey);
     [DllImport("user32.dll")] public static extern bool IsZoomed(nint hWnd);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SetWindowTextW(nint hWnd, string lpString);
+    [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfoW(nint hMonitor, MONITORINFO* lpmi);
     [DllImport("user32.dll")] public static extern nint LoadCursorW(nint hInstance, nint lpCursorName);
-    [DllImport("user32.dll")] public static extern nint SetCursor(nint hCursor);
     [DllImport("user32.dll")] public static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern nint GetModuleHandleW(string? lpModuleName);
 

@@ -1,13 +1,19 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using Templnote.Engine;
+using Templnote.Store;
 
 namespace Templnote.Core;
 
 public sealed class SearchResult
 {
+    public IndexedItemKind Kind { get; set; } = IndexedItemKind.Note;
     public string DocumentPath { get; set; } = string.Empty;
+    public string RelativePath { get; set; } = string.Empty;
     public string DocumentTitle { get; set; } = string.Empty;
+    public string Extension { get; set; } = string.Empty;
+    public long SizeBytes { get; set; }
     public string BlockId { get; set; } = string.Empty;
     public string BlockText { get; set; } = string.Empty;
     public string Snippet { get; set; } = string.Empty;
@@ -24,110 +30,217 @@ public sealed class SearchOutcome
     public bool Truncated { get; set; }
 }
 
-/// <summary>In-memory derived index over all .templnote blocks.</summary>
-public sealed partial class SearchIndex
+/// <summary>
+/// Tier 1 hybrid search engine:
+/// - In-memory hot metadata list for sub-millisecond filename/folder matching (1-2+ chars)
+/// - SQLite WAL + FTS5 trigram index for O(k) arbitrary character search across all text (3+ chars)
+/// - Optional FileSystemWatcher with debounced background incremental sync
+/// </summary>
+public sealed class SearchIndex : IDisposable
 {
-    [GeneratedRegex(@"[\p{L}\p{N}_]+")]
-    private static partial Regex TokenRegex();
-    private sealed class IndexedBlock
+    private const long MaxTextFileBytes = 2 * 1024 * 1024; // 2 MB cap per plain-text file
+
+    private static readonly HashSet<string> TextExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        public string Path { get; init; } = string.Empty;
-        public string Title { get; init; } = string.Empty;
-        public string BlockId { get; init; } = string.Empty;
-        public string Text { get; init; } = string.Empty;
-        public List<(string Text, int Start, int Length)> Tokens { get; init; } = new();
-    }
+        ".md", ".txt", ".srt", ".vtt", ".json", ".csv", ".tsv", ".log",
+        ".yaml", ".yml", ".xml", ".html", ".htm", ".css", ".js", ".ts",
+        ".cs", ".py", ".fountain", ".tex", ".bib", ".ini", ".toml"
+    };
+
+    private static readonly HashSet<string> MediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v",
+        ".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a",
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".tiff",
+        ".pdf"
+    };
 
     private readonly object _gate = new();
-    private readonly List<IndexedBlock> _blocks = new();
-    private readonly Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)> _fileCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SearchDatabase _db;
+    private readonly List<IndexedItemMeta> _hotItems = new();
+    private readonly Dictionary<string, IndexedItemMeta> _itemCache = new(StringComparer.OrdinalIgnoreCase);
+    private int _blockCount;
+
+    private readonly FileSystemWatcher? _watcher;
+    private readonly object _debounceGate = new();
+    private CancellationTokenSource? _debounceCts;
+    private bool _disposed;
+
     public string DocumentsRoot { get; }
+    public string DatabasePath => _db.DbPath;
 
-    public SearchIndex(string documentsRoot) => DocumentsRoot = documentsRoot;
+    public SearchIndex(string documentsRoot, string? dbPath = null, bool enableWatcher = false)
+    {
+        DocumentsRoot = Path.GetFullPath(documentsRoot);
+        var resolvedDbPath = dbPath ?? DefaultDbPath(DocumentsRoot);
+        _db = new SearchDatabase(resolvedDbPath);
 
-    public int Count { get { lock (_gate) return _blocks.Count; } }
+        // Warm in-memory hot metadata from existing SQLite index immediately
+        RefreshHotCacheFromDb();
+
+        if (enableWatcher && Directory.Exists(DocumentsRoot))
+        {
+            _watcher = new FileSystemWatcher(DocumentsRoot)
+            {
+                IncludeSubdirectories = true,
+                InternalBufferSize = 64 * 1024,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName |
+                               NotifyFilters.LastWrite | NotifyFilters.Size
+            };
+            _watcher.Created += OnFsEvent;
+            _watcher.Changed += OnFsEvent;
+            _watcher.Deleted += OnFsEvent;
+            _watcher.Renamed += OnFsRenamed;
+            _watcher.Error += (_, _) => ScheduleSync();
+            _watcher.EnableRaisingEvents = true;
+        }
+    }
+
+    public int Count
+    {
+        get { lock (_gate) return _blockCount; }
+    }
+
+    public int ItemCount
+    {
+        get { lock (_gate) return _hotItems.Count; }
+    }
+
+    private readonly object _syncGate = new();
 
     public void SyncIncremental()
     {
-        if (!Directory.Exists(DocumentsRoot)) return;
-        // Read documents outside the lock so a long disk scan cannot block searches.
-        Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)> cacheCopy;
-        lock (_gate) cacheCopy = new Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)>(_fileCache, StringComparer.OrdinalIgnoreCase);
+        if (_disposed || !Directory.Exists(DocumentsRoot)) return;
 
-        var fresh = new List<IndexedBlock>();
-        var nextCache = new Dictionary<string, (long Ticks, List<IndexedBlock> Blocks)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var path in Directory.EnumerateFiles(DocumentsRoot, "*.templnote", SearchOption.AllDirectories))
+        lock (_syncGate)
         {
+        Dictionary<string, IndexedItemMeta> cacheCopy;
+        lock (_gate) cacheCopy = new Dictionary<string, IndexedItemMeta>(_itemCache, StringComparer.OrdinalIgnoreCase);
+
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var upserts = new List<(IndexedItemMeta Meta, IReadOnlyList<(string BlockId, string Body)> Blocks)>();
+        var dirs = EnumerateSafeDirectories(DocumentsRoot).ToList();
+
+        // 1. Enumerate folders
+        foreach (var dir in dirs)
+        {
+            seenPaths.Add(dir);
             try
             {
-                var ticks = File.GetLastWriteTimeUtc(path).Ticks;
-                if (cacheCopy.TryGetValue(path, out var cached) && cached.Ticks == ticks)
+                var info = new DirectoryInfo(dir);
+                var ticks = info.LastWriteTimeUtc.Ticks;
+                if (cacheCopy.TryGetValue(dir, out var cached) &&
+                    cached.Kind == IndexedItemKind.Folder &&
+                    cached.MtimeTicks == ticks)
                 {
-                    nextCache[path] = cached;
-                    fresh.AddRange(cached.Blocks);
                     continue;
                 }
-                var node = Json.Parse(File.ReadAllText(path));
-                if (node is not JsonObject obj || Json.Get(obj, "blocks") is not JsonArray blocks) continue;
-                var title = Path.GetFileNameWithoutExtension(path);
-                var docBlocks = new List<IndexedBlock>();
-                foreach (var value in blocks)
-                {
-                    if (value is not JsonObject block) continue;
-                    var id = Json.Str(Json.Get(block, "id"));
-                    var text = Json.Str(Json.Get(block, "text"));
-                    if (id.Length == 0) continue;
-                    docBlocks.Add(new IndexedBlock
-                    {
-                        Path = path, Title = title, BlockId = id, Text = text, Tokens = Tokenize(text)
-                    });
-                }
-                nextCache[path] = (ticks, docBlocks);
-                fresh.AddRange(docBlocks);
+
+                var rel = Path.GetRelativePath(DocumentsRoot, dir);
+                var parent = Path.GetDirectoryName(rel) ?? string.Empty;
+                var meta = new IndexedItemMeta(0, IndexedItemKind.Folder, dir, rel, info.Name, parent, string.Empty, 0, ticks);
+                upserts.Add((meta, Array.Empty<(string, string)>()));
             }
-            catch { /* unreadable documents are skipped by the derived index */ }
+            catch { /* skip inaccessible directory */ }
         }
-        lock (_gate)
+
+        // 2. Enumerate files (.templnote, text, media, other)
+        foreach (var file in EnumerateSafeFiles(DocumentsRoot, dirs))
         {
-            _fileCache.Clear();
-            foreach (var pair in nextCache) _fileCache[pair.Key] = pair.Value;
-            _blocks.Clear();
-            _blocks.AddRange(fresh);
+            seenPaths.Add(file);
+            try
+            {
+                var info = new FileInfo(file);
+                var ticks = info.LastWriteTimeUtc.Ticks;
+                var size = info.Length;
+                var kind = ClassifyFile(info.Extension);
+
+                if (cacheCopy.TryGetValue(file, out var cached) &&
+                    cached.Kind == kind &&
+                    cached.MtimeTicks == ticks &&
+                    cached.SizeBytes == size)
+                {
+                    continue;
+                }
+
+                var rel = Path.GetRelativePath(DocumentsRoot, file);
+                var parent = Path.GetDirectoryName(rel) ?? string.Empty;
+                var name = kind == IndexedItemKind.Note
+                    ? Path.GetFileNameWithoutExtension(file)
+                    : info.Name;
+                var meta = new IndexedItemMeta(0, kind, file, rel, name, parent, info.Extension, size, ticks);
+                var blocks = ExtractBlocks(file, kind, size);
+                upserts.Add((meta, blocks));
+            }
+            catch { /* skip unreadable file */ }
         }
+
+        // 3. Detect deletions
+        var deletes = new List<string>();
+        foreach (var oldPath in cacheCopy.Keys)
+        {
+            if (!seenPaths.Contains(oldPath))
+                deletes.Add(oldPath);
+        }
+
+        // 4. Commit to SQLite WAL
+        if (upserts.Count > 0 || deletes.Count > 0)
+        {
+            _db.ApplyBatch(upserts, deletes);
+            RefreshHotCacheFromDb();
+        }
+        }
+    }
+
+    private IndexedItemMeta BuildNoteMeta(string path, string title)
+    {
+        var full = Path.GetFullPath(path);
+        var rel = SafeRelativePath(full);
+        var parent = Path.GetDirectoryName(rel) ?? string.Empty;
+        var info = new FileInfo(full);
+        var exists = info.Exists;
+        return new IndexedItemMeta(
+            0,
+            IndexedItemKind.Note,
+            full,
+            rel,
+            title,
+            parent,
+            info.Extension,
+            exists ? info.Length : 0,
+            exists ? info.LastWriteTimeUtc.Ticks : DateTime.UtcNow.Ticks);
     }
 
     public void UpsertBlock(string path, string title, string blockId, string text)
     {
-        lock (_gate)
+        if (_disposed) return;
+        lock (_syncGate)
         {
-            _blocks.RemoveAll(b => string.Equals(b.Path, path, StringComparison.OrdinalIgnoreCase) && b.BlockId == blockId);
-            _blocks.Add(new IndexedBlock { Path = path, Title = title, BlockId = blockId, Text = text, Tokens = Tokenize(text) });
-            _fileCache.Remove(path);
+            var meta = BuildNoteMeta(path, title);
+            _db.UpsertSingleBlock(meta, blockId, text);
+            RefreshHotCacheFromDb();
         }
     }
 
     public void UpsertDocumentBlocks(string path, string title, IReadOnlyList<(string Id, string Text)> blocks)
     {
-        var built = new List<IndexedBlock>(blocks.Count);
-        for (var i = 0; i < blocks.Count; i++)
+        if (_disposed) return;
+        lock (_syncGate)
         {
-            var (id, text) = blocks[i];
-            built.Add(new IndexedBlock { Path = path, Title = title, BlockId = id, Text = text, Tokens = Tokenize(text) });
-        }
-        lock (_gate)
-        {
-            _blocks.RemoveAll(b => string.Equals(b.Path, path, StringComparison.OrdinalIgnoreCase));
-            _blocks.AddRange(built);
-            _fileCache.Remove(path);
+            var meta = BuildNoteMeta(path, title);
+            _db.ApplyBatch(new[] { (meta, blocks) }, Array.Empty<string>());
+            RefreshHotCacheFromDb();
         }
     }
 
     public void RemoveDocument(string path)
     {
-        lock (_gate)
+        if (_disposed) return;
+        lock (_syncGate)
         {
-            _blocks.RemoveAll(b => string.Equals(b.Path, path, StringComparison.OrdinalIgnoreCase));
-            _fileCache.Remove(path);
+            var full = Path.GetFullPath(path);
+            _db.RemoveByPath(full);
+            RefreshHotCacheFromDb();
         }
     }
 
@@ -135,79 +248,300 @@ public sealed partial class SearchIndex
     {
         var outcome = new SearchOutcome();
         var terms = query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-        if (terms.Length == 0) return outcome;
-        IndexedBlock[] snapshot;
-        lock (_gate) snapshot = _blocks.ToArray();
+        if (terms.Length == 0 || _disposed) return outcome;
+
+        IndexedItemMeta[] hotSnapshot;
+        lock (_gate) hotSnapshot = _hotItems.ToArray();
 
         var perDocument = new Dictionary<string, SearchResult>(StringComparer.OrdinalIgnoreCase);
         var docMatchCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var block in snapshot)
+
+        // 1. Always search in-memory hot metadata (filenames, folder names, relative paths) in < 1 ms
+        foreach (var item in hotSnapshot)
         {
-            var tokens = block.Tokens;
-            var allMatched = true;
-            foreach (var term in terms)
-            {
-                var matched = false;
-                for (var i = 0; i < tokens.Count; i++)
-                {
-                    if (tokens[i].Text.StartsWith(term, StringComparison.OrdinalIgnoreCase))
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) { allMatched = false; break; }
-            }
-            if (!allMatched) continue;
+            if (!MatchesAllTerms(item.Name, item.RelativePath, terms)) continue;
 
-            docMatchCounts.TryGetValue(block.Path, out var docCount);
-            docMatchCounts[block.Path] = docCount + 1;
+            docMatchCounts.TryGetValue(item.Path, out var cnt);
+            docMatchCounts[item.Path] = cnt + 1;
 
-            var rank = terms.Length + (block.Text.Contains(terms[0], StringComparison.OrdinalIgnoreCase) ? 1.0 : 0.0);
-            if (!perDocument.TryGetValue(block.Path, out var existing) || rank > existing.Rank)
+            var rank = ScoreMetadataMatch(item, terms);
+            var ranges = FindRanges(item.Name, terms);
+            var result = new SearchResult
             {
-                var ranges = new List<(int Start, int Length)>(terms.Length);
-                foreach (var term in terms)
+                Kind = item.Kind,
+                DocumentPath = item.Path,
+                RelativePath = item.RelativePath,
+                DocumentTitle = item.Name,
+                Extension = item.Extension,
+                SizeBytes = item.SizeBytes,
+                BlockId = string.Empty,
+                BlockText = item.RelativePath,
+                Snippet = item.RelativePath,
+                MatchCount = Math.Max(1, ranges.Count),
+                Rank = rank
+            };
+            result.Ranges.AddRange(ranges);
+            result.SnippetRanges.AddRange(FindRanges(item.RelativePath, terms));
+            perDocument[item.Path] = result;
+        }
+
+        // 2. For 3+ char terms, query SQLite FTS5 trigram across all block/text content
+        var trigramTerms = terms.Where(t => t.Length >= 3).ToArray();
+        if (trigramTerms.Length > 0)
+        {
+            var hits = _db.QueryTrigram(trigramTerms, limit: 250);
+            foreach (var hit in hits)
+            {
+                if (!MatchesAllTerms(hit.Body, hit.Title, terms)) continue;
+
+                docMatchCounts.TryGetValue(hit.Path, out var cnt);
+                docMatchCounts[hit.Path] = cnt + 1;
+
+                var ranges = FindRanges(hit.Body, terms);
+                var rank = 10.0 + terms.Length + (hit.Body.Contains(terms[0], StringComparison.OrdinalIgnoreCase) ? 1.0 : 0.0);
+
+                if (!perDocument.TryGetValue(hit.Path, out var existing))
                 {
-                    for (var i = 0; i < tokens.Count; i++)
+                    var kind = SearchDatabase.ParseKind(hit.Kind);
+                    var rel = SafeRelativePath(hit.Path);
+                    var result = new SearchResult
                     {
-                        if (tokens[i].Text.StartsWith(term, StringComparison.OrdinalIgnoreCase))
-                        {
-                            ranges.Add((tokens[i].Start, tokens[i].Length));
-                            break;
-                        }
-                    }
+                        Kind = kind,
+                        DocumentPath = hit.Path,
+                        RelativePath = rel,
+                        DocumentTitle = hit.Title,
+                        Extension = Path.GetExtension(hit.Path),
+                        BlockId = hit.BlockId,
+                        BlockText = hit.Body,
+                        MatchCount = ranges.Count,
+                        Rank = rank
+                    };
+                    result.Ranges.AddRange(ranges);
+                    result.Snippet = MakeSnippet(hit.Body, ranges, result.SnippetRanges);
+                    perDocument[hit.Path] = result;
                 }
-                var result = new SearchResult
+                else if (existing.BlockId.Length == 0 || rank > existing.Rank)
                 {
-                    DocumentPath = block.Path,
-                    DocumentTitle = block.Title,
-                    BlockId = block.BlockId,
-                    BlockText = block.Text,
-                    MatchCount = ranges.Count,
-                    Rank = rank
-                };
-                result.Ranges.AddRange(ranges);
-                result.Snippet = MakeSnippet(block.Text, ranges, result.SnippetRanges);
-                perDocument[block.Path] = result;
+                    existing.BlockId = hit.BlockId;
+                    existing.BlockText = hit.Body;
+                    existing.MatchCount = ranges.Count;
+                    existing.Ranges.Clear();
+                    existing.Ranges.AddRange(ranges);
+                    existing.SnippetRanges.Clear();
+                    existing.Snippet = MakeSnippet(hit.Body, ranges, existing.SnippetRanges);
+                    if (rank > existing.Rank) existing.Rank = rank;
+                }
             }
         }
 
         foreach (var result in perDocument.Values)
+        {
             if (docMatchCounts.TryGetValue(result.DocumentPath, out var count))
                 result.DocumentMatchCount = count;
+        }
 
         outcome.Results.AddRange(perDocument.Values.OrderByDescending(r => r.Rank).Take(200));
         outcome.Truncated = perDocument.Count > 200;
         return outcome;
     }
 
-    private static List<(string Text, int Start, int Length)> Tokenize(string text)
+    private void RefreshHotCacheFromDb()
     {
-        var tokens = new List<(string, int, int)>();
-        foreach (Match match in TokenRegex().Matches(text))
-            tokens.Add((match.Value, match.Index, match.Length));
-        return tokens;
+        var refreshed = _db.LoadAllItems();
+        var count = _db.GetBlockCount();
+        lock (_gate)
+        {
+            _itemCache.Clear();
+            _hotItems.Clear();
+            foreach (var pair in refreshed)
+            {
+                _itemCache[pair.Key] = pair.Value;
+                _hotItems.Add(pair.Value);
+            }
+            _blockCount = count;
+        }
+    }
+
+    private void OnFsEvent(object sender, FileSystemEventArgs e) => ScheduleSync();
+    private void OnFsRenamed(object sender, RenamedEventArgs e) => ScheduleSync();
+
+    private void ScheduleSync()
+    {
+        if (_disposed) return;
+        CancellationToken token;
+        lock (_debounceGate)
+        {
+            _debounceCts?.Cancel();
+            _debounceCts?.Dispose();
+            _debounceCts = new CancellationTokenSource();
+            token = _debounceCts.Token;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(150, token);
+                if (!token.IsCancellationRequested && !_disposed)
+                    SyncIncremental();
+            }
+            catch (OperationCanceledException) { }
+            catch { /* background watcher errors must not crash the app */ }
+        }, token);
+    }
+
+    private static IndexedItemKind ClassifyFile(string ext)
+    {
+        if (ext.Equals(".templnote", StringComparison.OrdinalIgnoreCase)) return IndexedItemKind.Note;
+        if (TextExtensions.Contains(ext)) return IndexedItemKind.Text;
+        if (MediaExtensions.Contains(ext)) return IndexedItemKind.Media;
+        return IndexedItemKind.Other;
+    }
+
+    private static IReadOnlyList<(string BlockId, string Body)> ExtractBlocks(string path, IndexedItemKind kind, long sizeBytes)
+    {
+        if (kind == IndexedItemKind.Note)
+        {
+            var node = Json.Parse(File.ReadAllText(path));
+            if (node is not JsonObject obj || Json.Get(obj, "blocks") is not JsonArray blocks)
+                return Array.Empty<(string, string)>();
+
+            var list = new List<(string, string)>(blocks.Count);
+            foreach (var value in blocks)
+            {
+                if (value is not JsonObject block) continue;
+                var id = Json.Str(Json.Get(block, "id"));
+                var text = Json.Str(Json.Get(block, "text"));
+                if (id.Length == 0) continue;
+                list.Add((id, text));
+            }
+            return list;
+        }
+
+        if (kind == IndexedItemKind.Text && sizeBytes <= MaxTextFileBytes)
+        {
+            var list = new List<(string, string)>();
+            var lineNum = 0;
+            foreach (var line in File.ReadLines(path))
+            {
+                lineNum++;
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                list.Add(($"L{lineNum}", line));
+            }
+            return list;
+        }
+
+        return Array.Empty<(string, string)>();
+    }
+
+    private static IEnumerable<string> EnumerateSafeDirectories(string root)
+    {
+        var stack = new Stack<string>();
+        stack.Push(root);
+        while (stack.Count > 0)
+        {
+            var current = stack.Pop();
+            IEnumerable<string> subdirs;
+            try { subdirs = Directory.EnumerateDirectories(current); }
+            catch { continue; }
+
+            foreach (var dir in subdirs)
+            {
+                var name = Path.GetFileName(dir);
+                if (name.StartsWith('.') || name.Equals("node_modules", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                yield return dir;
+                stack.Push(dir);
+            }
+        }
+    }
+
+    private static IEnumerable<string> EnumerateSafeFiles(string root, IEnumerable<string> subdirs)
+    {
+        IEnumerable<string> rootFiles;
+        try { rootFiles = Directory.EnumerateFiles(root, "*", SearchOption.TopDirectoryOnly); }
+        catch { rootFiles = Array.Empty<string>(); }
+
+        foreach (var file in rootFiles)
+        {
+            if (!Path.GetFileName(file).StartsWith('.'))
+                yield return file;
+        }
+
+        foreach (var dir in subdirs)
+        {
+            IEnumerable<string> files;
+            try { files = Directory.EnumerateFiles(dir, "*", SearchOption.TopDirectoryOnly); }
+            catch { continue; }
+
+            foreach (var file in files)
+            {
+                if (!Path.GetFileName(file).StartsWith('.'))
+                    yield return file;
+            }
+        }
+    }
+
+    private string SafeRelativePath(string fullPath)
+    {
+        try { return Path.GetRelativePath(DocumentsRoot, fullPath); }
+        catch { return fullPath; }
+    }
+
+    private static bool MatchesAllTerms(string primary, string secondary, string[] terms)
+    {
+        var pSpan = primary.AsSpan();
+        var sSpan = secondary.AsSpan();
+        foreach (var term in terms)
+        {
+            var tSpan = term.AsSpan();
+            if (pSpan.IndexOf(tSpan, StringComparison.OrdinalIgnoreCase) < 0 &&
+                sSpan.IndexOf(tSpan, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static double ScoreMetadataMatch(IndexedItemMeta item, string[] terms)
+    {
+        var first = terms[0];
+        double score = 40.0;
+        if (item.Name.Equals(first, StringComparison.OrdinalIgnoreCase))
+            score = 100.0;
+        else if (item.Name.StartsWith(first, StringComparison.OrdinalIgnoreCase))
+            score = 80.0;
+        else if (item.Name.Contains(first, StringComparison.OrdinalIgnoreCase))
+            score = 60.0;
+
+        if (item.Kind == IndexedItemKind.Note) score += 2.0;
+        else if (item.Kind == IndexedItemKind.Folder) score += 1.0;
+
+        return score + terms.Length * 0.5;
+    }
+
+    private static List<(int Start, int Length)> FindRanges(string text, string[] terms)
+    {
+        var ranges = new List<(int Start, int Length)>(terms.Length);
+        var span = text.AsSpan();
+        foreach (var term in terms)
+        {
+            if (term.Length == 0) continue;
+            var tSpan = term.AsSpan();
+            var pos = 0;
+            var hits = 0;
+            while (pos < span.Length && hits < 16)
+            {
+                var idx = span[pos..].IndexOf(tSpan, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) break;
+                var abs = pos + idx;
+                ranges.Add((abs, term.Length));
+                pos = abs + term.Length;
+                hits++;
+            }
+        }
+        return ranges;
     }
 
     private static string MakeSnippet(string text, List<(int Start, int Length)> ranges,
@@ -225,5 +559,29 @@ public sealed partial class SearchIndex
             if (range.Start >= from && range.Start + range.Length <= to)
                 snippetRanges.Add((prefix.Length + range.Start - from, range.Length));
         return prefix + snippet + suffix;
+    }
+
+    private static string DefaultDbPath(string documentsRoot)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(documentsRoot.ToLowerInvariant()));
+        var hash = Convert.ToHexString(bytes)[..16].ToLowerInvariant();
+        return Path.Combine(AppPaths.CacheDirectory(), "index", $"{hash}.db");
+    }
+
+    public void Dispose()
+    {
+        lock (_syncGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            lock (_debounceGate)
+            {
+                _debounceCts?.Cancel();
+                _debounceCts?.Dispose();
+                _debounceCts = null;
+            }
+            _watcher?.Dispose();
+            _db.Dispose();
+        }
     }
 }

@@ -19,8 +19,10 @@ TestResults/
 *.coverage
 *.coveragexml
 *.log
+*.log.old
 *.cache
 *.tmp
+*.tnlock
 *.swp
 .idea/
 *.nupkg
@@ -34,5 +36,8 @@ BundleArtifacts/
 *.appx
 *.msix
 *.msixbundle
-*.db
+*.db*
 *.sqlite*
+
+# Rust / Cargo build outputs
+target/

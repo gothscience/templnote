@@ -61,7 +61,10 @@ public sealed class ControlServer : IDisposable
     public bool Start(ushort requestedPort, out string error)
     {
         error = string.Empty;
-        if (_listener is not null) return true;
+        lock (_gate)
+        {
+            if (_listener is not null) return true;
+        }
         Directory.CreateDirectory(_configDir);
         var requested = requestedPort == 0 ? 47519 : (int)requestedPort;
         if (File.Exists(EndpointPath))
@@ -78,28 +81,37 @@ public sealed class ControlServer : IDisposable
         }
         if (_token.Length == 0) _token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
 
+        TcpListener listener;
         try
         {
-            _listener = new TcpListener(IPAddress.Loopback, requested);
-            _listener.Start();
+            listener = new TcpListener(IPAddress.Loopback, requested);
+            listener.Start();
         }
         catch (SocketException) when (requestedPort == 0)
         {
-            try { _listener = new TcpListener(IPAddress.Loopback, 0); _listener.Start(); }
+            try { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); }
             catch (Exception ex) { error = ex.Message; return false; }
         }
         catch (Exception ex) { error = ex.Message; return false; }
 
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var descriptor = new JsonObject
         {
             ["port"] = Port,
             ["token"] = _token,
             ["host"] = "127.0.0.1"
         };
-        File.WriteAllText(EndpointPath, descriptor.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-        _cancellation = new CancellationTokenSource();
-        _ = Task.Run(() => AcceptLoop(_listener, _cancellation.Token));
+        var endpointJson = descriptor.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+        var endpointTmp = EndpointPath + ".tmp";
+        File.WriteAllText(endpointTmp, endpointJson);
+        File.Move(endpointTmp, EndpointPath, overwrite: true);
+        var cts = new CancellationTokenSource();
+        lock (_gate)
+        {
+            _listener = listener;
+            _cancellation = cts;
+        }
+        _ = Task.Run(() => AcceptLoop(listener, cts.Token));
         return true;
     }
 
@@ -175,6 +187,15 @@ public sealed class ControlServer : IDisposable
         }
     }
 
+    private static string DecodeLine(MemoryStream ms)
+    {
+        var len = (int)ms.Length;
+        var data = ms.GetBuffer();
+        if (len > 0 && data[len - 1] == (byte)'\r') len--;
+        var text = Encoding.UTF8.GetString(data, 0, len);
+        return text.Length > 0 && text[0] == '\uFEFF' ? text[1..] : text;
+    }
+
     private static async Task<(string? Line, bool TooLarge)> ReadLineLimitedAsync(Client client, Stream stream, int maxBytes, CancellationToken ct)
     {
         using var ms = new MemoryStream();
@@ -186,7 +207,7 @@ public sealed class ControlServer : IDisposable
                 client.ReadOffset = 0;
                 client.ReadCount = await stream.ReadAsync(buf.AsMemory(0, buf.Length), ct);
                 if (client.ReadCount == 0)
-                    return ms.Length == 0 ? (null, false) : (Encoding.UTF8.GetString(ms.ToArray()), false);
+                    return ms.Length == 0 ? (null, false) : (DecodeLine(ms), false);
             }
 
             var available = client.ReadCount - client.ReadOffset;
@@ -197,12 +218,7 @@ public sealed class ControlServer : IDisposable
                 if (ms.Length + chunk > maxBytes) return (null, true);
                 ms.Write(buf, client.ReadOffset, chunk);
                 client.ReadOffset = nl + 1;
-                var len = (int)ms.Length;
-                var data = ms.GetBuffer();
-                if (len > 0 && data[len - 1] == (byte)'\r') len--;
-                var text = Encoding.UTF8.GetString(data, 0, len);
-                if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
-                return (text, false);
+                return (DecodeLine(ms), false);
             }
 
             if (ms.Length + available > maxBytes) return (null, true);
@@ -268,7 +284,9 @@ public sealed class ControlServer : IDisposable
         var method = Json.Str(Json.Get(request, "method"));
         var parameters = Json.Get(request, "params") as JsonObject ?? new JsonObject();
         var mutating = method is "apply" or "cancel" or "import_markdown" || method.StartsWith("stream_", StringComparison.Ordinal);
-        if (mutating && _host.DocumentPath is null) return Reply(false, new JsonObject(), "no document is open");
+        bool hasDoc;
+        lock (_host.SyncRoot) hasDoc = _host.DocumentPath is not null;
+        if (mutating && !hasDoc) return Reply(false, new JsonObject(), "no document is open");
 
         switch (method)
         {
@@ -307,26 +325,32 @@ public sealed class ControlServer : IDisposable
                 if (mode.Length == 0) mode = "replace";
                 var parsed = MarkdownParser.Parse(markdown);
                 var blocks = parsed["blocks"] as JsonArray ?? new JsonArray();
-                if (mode == "append")
+                string importError;
+                int importedCount;
+                lock (_host.SyncRoot)
                 {
-                    var combined = new JsonArray();
-                    if (_host.Session.ToJson()["blocks"] is JsonArray existing)
-                        foreach (var block in existing) if (block is not null) combined.Add(block.DeepClone());
-                    foreach (var block in blocks) if (block is not null) combined.Add(block.DeepClone());
-                    parsed["blocks"] = combined;
+                    if (mode == "append")
+                    {
+                        var combined = new JsonArray();
+                        if (_host.Session.ToJson()["blocks"] is JsonArray existing)
+                            foreach (var block in existing) if (block is not null) combined.Add(block.DeepClone());
+                        foreach (var block in blocks) if (block is not null) combined.Add(block.DeepClone());
+                        parsed["blocks"] = combined;
+                    }
+                    var command = new JsonObject
+                    {
+                        ["type"] = "applyJson",
+                        ["text"] = Json.Serialize(parsed),
+                        ["actor"] = AgentActor.ToJson()
+                    };
+                    if (!_host.ApplyCommands(new[] { command }, "harness-import", AgentActor, out importError))
+                        return Reply(false, new JsonObject(), importError);
+                    importedCount = ((JsonArray)parsed["blocks"]!).Count;
                 }
-                var command = new JsonObject
-                {
-                    ["type"] = "applyJson",
-                    ["text"] = Json.Serialize(parsed),
-                    ["actor"] = AgentActor.ToJson()
-                };
-                if (!_host.ApplyCommands(new[] { command }, "harness-import", AgentActor, out var importError))
-                    return Reply(false, new JsonObject(), importError);
                 return Reply(true, new JsonObject
                 {
                     ["revision"] = _host.LoadedRevision,
-                    ["blocks"] = ((JsonArray)parsed["blocks"]!).Count
+                    ["blocks"] = importedCount
                 }, string.Empty);
             case "stream_start":
                 return StartStream(id);
@@ -348,7 +372,10 @@ public sealed class ControlServer : IDisposable
                         }
                         else _flushTimer ??= new Timer(_ =>
                         {
-                            lock (_streamGate) FlushStream();
+                            lock (_streamGate)
+                            {
+                                if (_streaming && !FlushStream()) TeardownStream();
+                            }
                         }, null, FlushIntervalMs, Timeout.Infinite);
                     }
                     return Reply(true, new JsonObject { ["buffered"] = _streamBuffer.Length }, string.Empty);
@@ -360,12 +387,14 @@ public sealed class ControlServer : IDisposable
                     if (!FlushStream())
                     {
                         TeardownStream();
+                        _host.CancelPending();
                         return Reply(false, new JsonObject(), "stream insert failed");
                     }
                     _host.AutoCommit = _autoCommitBeforeStream;
                     if (!_host.CommitPending("harness-stream"))
                     {
                         TeardownStream();
+                        _host.CancelPending();
                         return Reply(false, new JsonObject(), "commit failed");
                     }
                     _streaming = false;
@@ -398,6 +427,7 @@ public sealed class ControlServer : IDisposable
             _flushTimer = null;
             _streamBuffer.Clear();
             _streaming = false;
+            _host.IsStreaming = false;
             _host.AutoCommit = _autoCommitBeforeStream;
         }
     }
@@ -415,8 +445,11 @@ public sealed class ControlServer : IDisposable
         _flushTimer = null;
         _streamBuffer.Clear();
         var lastId = string.Empty;
-        if (_host.Session.ToJson()["blocks"] is JsonArray blocks && blocks.Count > 0)
-            lastId = Json.Str(Json.Get(blocks[^1] as JsonObject, "id"));
+        lock (_host.SyncRoot)
+        {
+            if (_host.Session.ToJson()["blocks"] is JsonArray blocks && blocks.Count > 0)
+                lastId = Json.Str(Json.Get(blocks[^1] as JsonObject, "id"));
+        }
         var command = new JsonObject
         {
             ["type"] = "insertBlock",
@@ -432,11 +465,15 @@ public sealed class ControlServer : IDisposable
             _host.AutoCommit = previous;
             return new JsonObject { ["id"] = id?.DeepClone(), ["ok"] = false, ["error"] = "could not create stream block" };
         }
-        if (_host.Session.ToJson()["blocks"] is JsonArray after && after.Count > 0)
-            _streamBlockId = Json.Str(Json.Get(after[^1] as JsonObject, "id"));
+        lock (_host.SyncRoot)
+        {
+            if (_host.Session.ToJson()["blocks"] is JsonArray after && after.Count > 0)
+                _streamBlockId = Json.Str(Json.Get(after[^1] as JsonObject, "id"));
+        }
         _streamPosition = 0;
         _autoCommitBeforeStream = previous;
         _streaming = true;
+        _host.IsStreaming = true;
         return new JsonObject
         {
             ["id"] = id?.DeepClone(),
@@ -475,13 +512,17 @@ public sealed class ControlServer : IDisposable
             _flushTimer?.Dispose();
             _flushTimer = null;
         }
-        _cancellation?.Cancel();
-        _cancellation?.Dispose();
-        _cancellation = null;
-        _listener?.Stop();
-        _listener = null;
         Client[] clients;
-        lock (_gate) { clients = _clients.ToArray(); _clients.Clear(); }
+        lock (_gate)
+        {
+            _cancellation?.Cancel();
+            _cancellation?.Dispose();
+            _cancellation = null;
+            _listener?.Stop();
+            _listener = null;
+            clients = _clients.ToArray();
+            _clients.Clear();
+        }
         foreach (var client in clients)
         {
             try { client.Cancellation.Cancel(); } catch (ObjectDisposedException) { }

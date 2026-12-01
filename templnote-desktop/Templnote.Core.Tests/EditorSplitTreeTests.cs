@@ -93,4 +93,18 @@ public sealed class EditorSplitTreeTests
         split.Ratio = 0.99;
         Assert.Equal(0.9, split.Ratio, 3);
     }
+
+    [Fact]
+    public void OpenTab_BackgroundDoesNotStealActivePane()
+    {
+        var tree = new EditorWorkspaceTree<FakeTab>();
+        var left = tree.ActivePane;
+        var right = tree.SplitPane(left, SplitOrientation.Vertical, new FakeTab("R1"));
+        Assert.Same(right, tree.ActivePane);
+
+        var bgTab = new FakeTab("L2");
+        tree.OpenTab(left, bgTab, activate: false);
+        Assert.Same(right, tree.ActivePane);
+        Assert.Contains(bgTab, left.Tabs);
+    }
 }

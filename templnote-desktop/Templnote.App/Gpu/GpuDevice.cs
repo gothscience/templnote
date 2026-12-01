@@ -90,7 +90,7 @@ public sealed unsafe class GpuDevice : IDisposable
         {
             Width = _width,
             Height = _height,
-            Format = Format.FormatB8G8R8A8Unorm,
+            Format = Format.FormatR16G16B16A16Float,
             Stereo = 0,
             SampleDesc = new SampleDesc(1, 0),
             BufferUsage = DXGI.DXGI.UsageRenderTargetOutput,
@@ -145,7 +145,7 @@ public sealed unsafe class GpuDevice : IDisposable
 
         var props = new BitmapProperties1
         {
-            PixelFormat = new D2D.PixelFormat(Format.FormatB8G8R8A8Unorm, D2D.AlphaMode.Premultiplied),
+            PixelFormat = new D2D.PixelFormat(Format.FormatR16G16B16A16Float, D2D.AlphaMode.Premultiplied),
             DpiX = _dpi,
             DpiY = _dpi,
             BitmapOptions = BitmapOptions.Target | BitmapOptions.CannotDraw
@@ -215,6 +215,7 @@ public sealed unsafe class GpuDevice : IDisposable
 
     public void Dispose()
     {
+        GpuDraw.ReleaseDeviceResources();
         _d2dContext.SetTarget((ID2D1Image*)null);
         foreach (var b in _effectBrushes.Values)
             b.Dispose();

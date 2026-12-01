@@ -23,6 +23,7 @@ public sealed class SyncManager : IDisposable
         public int SentGeneration { get; set; }
         public CancellationTokenSource Cancellation { get; } = new();
         public SemaphoreSlim SendLock { get; } = new(1, 1);
+        public SemaphoreSlim OpsSendLock { get; } = new(1, 1);
     }
 
     private readonly object _gate = new();
@@ -69,15 +70,26 @@ public sealed class SyncManager : IDisposable
 
     public bool StartServer()
     {
-        lock (_gate) _stopped = false;
         try
         {
-            var address = string.IsNullOrEmpty(_host) ? IPAddress.Loopback : IPAddress.Parse(_host);
-            var listener = new TcpListener(address, _port);
-            listener.Start();
-            _listener = listener;
-            _listenerCancellation = new CancellationTokenSource();
-            _ = Task.Run(() => AcceptLoop(listener, _listenerCancellation.Token));
+            lock (_gate)
+            {
+                _stopped = false;
+                if (_listener is not null)
+                {
+                    _listenerCancellation?.Cancel();
+                    _listenerCancellation?.Dispose();
+                    _listenerCancellation = null;
+                    _listener.Stop();
+                    _listener = null;
+                }
+                var address = string.IsNullOrEmpty(_host) ? IPAddress.Loopback : IPAddress.Parse(_host);
+                var listener = new TcpListener(address, _port);
+                listener.Start();
+                _listener = listener;
+                _listenerCancellation = new CancellationTokenSource();
+                _ = Task.Run(() => AcceptLoop(listener, _listenerCancellation.Token));
+            }
             RunningChanged?.Invoke();
             return true;
         }
@@ -113,16 +125,20 @@ public sealed class SyncManager : IDisposable
             SyncError?.Invoke("Invalid sync peer address");
             return;
         }
-        try
+        _ = Task.Run(async () =>
         {
-            var client = new TcpClient();
-            client.Connect(host, port);
-            var peer = AddPeer(client);
-            _ = Task.Run(() => ReceiveLoop(peer));
-            PeersChanged?.Invoke();
-            BeginHandshake(peer);
-        }
-        catch (Exception ex) { SyncError?.Invoke(ex.Message); }
+            try
+            {
+                var client = new TcpClient();
+                await client.ConnectAsync(host, port);
+                if (_stopped) { client.Dispose(); return; }
+                var peer = AddPeer(client);
+                _ = Task.Run(() => ReceiveLoop(peer));
+                PeersChanged?.Invoke();
+                BeginHandshake(peer);
+            }
+            catch (Exception ex) { SyncError?.Invoke(ex.Message); }
+        });
     }
 
     private Peer AddPeer(TcpClient client)
@@ -205,70 +221,90 @@ public sealed class SyncManager : IDisposable
     private void SendOps(Peer peer)
     {
         if (!peer.Authenticated) return;
-        CrdtDocumentState? state;
-        lock (_gate) state = _state;
-        if (state is null) return;
-        IReadOnlyList<Op> all;
-        List<Op> pending;
-        int total;
-        lock (_gate)
+        try { peer.OpsSendLock.Wait(peer.Cancellation.Token); }
+        catch (OperationCanceledException) { return; }
+        catch (ObjectDisposedException) { return; }
+        try
         {
-            all = state.OpSetPeek();
-            total = all.Count;
-            // Undo/redo/cancel rebuild the op set; an index cursor is invalid
-            // whenever that generation changes.
-            if (peer.SentGeneration != state.Generation)
+            CrdtDocumentState? state;
+            lock (_gate) state = _state;
+            if (state is null) return;
+            IReadOnlyList<Op> all;
+            List<Op> pending;
+            int total;
+            lock (Gate)
             {
-                peer.SentGeneration = state.Generation;
-                peer.SentOps = 0;
+                lock (_gate)
+                {
+                    if (!ReferenceEquals(_state, state)) return;
+                    all = state.OpSetPeek();
+                    total = all.Count;
+                    // Undo/redo/cancel rebuild the op set; an index cursor is invalid
+                    // whenever that generation changes.
+                    if (peer.SentGeneration != state.Generation)
+                    {
+                        peer.SentGeneration = state.Generation;
+                        peer.SentOps = 0;
+                    }
+                    if (peer.SentOps >= total) return;
+                    // Clone only the slice actually being sent.
+                    pending = all.Skip(peer.SentOps).Select(o => o.Clone()).ToList();
+                }
             }
-            if (peer.SentOps >= total) return;
-            // Clone only the slice actually being sent.
-            pending = all.Skip(peer.SentOps).Select(o => o.Clone()).ToList();
-        }
 
-        var batch = new List<JsonObject>();
-        var estimated = 64;
-        var allSent = true;
-        void Flush()
-        {
-            if (batch.Count == 0) return;
-            var array = new JsonArray();
-            foreach (var item in batch) array.Add((JsonNode?)item);
-            var message = new JsonObject { ["type"] = "ops", ["ops"] = array };
-            var payload = Json.Serialize(message);
-            if (Encoding.UTF8.GetByteCount(payload) <= MaxFrameSize)
+            var batch = new List<JsonObject>();
+            var estimated = 64;
+            var allSent = true;
+            void Flush()
             {
-                if (!SendFrame(peer, payload)) allSent = false;
+                if (batch.Count == 0) return;
+                var array = new JsonArray();
+                foreach (var item in batch) array.Add((JsonNode?)item);
+                var message = new JsonObject { ["type"] = "ops", ["ops"] = array };
+                var payload = Json.Serialize(message);
+                if (Encoding.UTF8.GetByteCount(payload) <= MaxFrameSize)
+                {
+                    if (!SendFrame(peer, payload)) allSent = false;
+                }
+                else if (batch.Count == 1)
+                {
+                    SyncError?.Invoke("Sync op too large to transmit.");
+                    allSent = false;
+                }
+                else
+                {
+                    array.Clear(); // detach items before splitting
+                    var mid = batch.Count / 2;
+                    var left = batch.Take(mid).ToList();
+                    var right = batch.Skip(mid).ToList();
+                    batch = left; Flush();
+                    batch = right; Flush();
+                }
+                batch.Clear();
+                estimated = 64;
             }
-            else if (batch.Count == 1)
-            {
-                SyncError?.Invoke("Sync op too large to transmit.");
-                allSent = false;
-            }
-            else
-            {
-                array.Clear(); // detach items before splitting
-                var mid = batch.Count / 2;
-                var left = batch.Take(mid).ToList();
-                var right = batch.Skip(mid).ToList();
-                batch = left; Flush();
-                batch = right; Flush();
-            }
-            batch.Clear();
-            estimated = 64;
-        }
 
-        foreach (var op in pending)
-        {
-            var json = op.ToJson();
-            var size = Encoding.UTF8.GetByteCount(Json.Serialize(json)) + 1;
-            if (batch.Count > 0 && (batch.Count >= MaxOpsPerFrame || estimated + size > MaxFrameSize)) Flush();
-            batch.Add(json);
-            estimated += size;
+            foreach (var op in pending)
+            {
+                var json = op.ToJson();
+                var size = Encoding.UTF8.GetByteCount(Json.Serialize(json)) + 1;
+                if (batch.Count > 0 && (batch.Count >= MaxOpsPerFrame || estimated + size > MaxFrameSize)) Flush();
+                batch.Add(json);
+                estimated += size;
+            }
+            Flush();
+            if (allSent)
+            {
+                lock (_gate)
+                {
+                    if (ReferenceEquals(_state, state)) peer.SentOps = total;
+                }
+            }
         }
-        Flush();
-        if (allSent) lock (_gate) peer.SentOps = total;
+        finally
+        {
+            try { peer.OpsSendLock.Release(); } catch (ObjectDisposedException) { }
+        }
     }
 
     private async Task ReceiveLoop(Peer peer)
@@ -313,6 +349,7 @@ public sealed class SyncManager : IDisposable
             try { peer.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
             peer.Cancellation.Dispose();
             peer.SendLock.Dispose();
+            peer.OpsSendLock.Dispose();
             peer.Client.Close();
             if (removed) PeersChanged?.Invoke();
         }
@@ -381,7 +418,10 @@ public sealed class SyncManager : IDisposable
         lock (_gate) state = _state;
         if (state is null) return true;
         int added;
-        lock (_gate) added = state.Merge(remote);
+        lock (Gate)
+        {
+            lock (_gate) added = state.Merge(remote);
+        }
         if (added > 0)
         {
             RemoteOpsMerged?.Invoke(added);
@@ -401,18 +441,23 @@ public sealed class SyncManager : IDisposable
 
     public void Stop()
     {
-        _stopped = true;
-        _listenerCancellation?.Cancel();
-        _listenerCancellation?.Dispose();
-        _listenerCancellation = null;
-        _listener?.Stop();
-        _listener = null;
         Peer[] peers;
-        lock (_gate) { peers = _peers.ToArray(); _peers.Clear(); }
+        lock (_gate)
+        {
+            _stopped = true;
+            _listenerCancellation?.Cancel();
+            _listenerCancellation?.Dispose();
+            _listenerCancellation = null;
+            _listener?.Stop();
+            _listener = null;
+            peers = _peers.ToArray();
+            _peers.Clear();
+        }
         foreach (var peer in peers)
         {
             try { peer.Cancellation.Cancel(); } catch (ObjectDisposedException) { }
             peer.Client.Close();
+            peer.OpsSendLock.Dispose();
         }
         RunningChanged?.Invoke();
         PeersChanged?.Invoke();

@@ -419,4 +419,103 @@ public sealed class CoreTests : IDisposable
         var invalid = "StartHTML:999\r\nEndHTML:1\r\n<html>x</html>";
         Assert.Equal(invalid, HtmlToMarkdown.StripHtmlHeaders(invalid));
     }
+
+    [Fact]
+    public void SearchIndexIndexesFoldersMediaTextAndArbitrarySubstrings()
+    {
+        var scriptsDir = Path.Combine(_dir, "ScriptsFolder");
+        Directory.CreateDirectory(scriptsDir);
+        var notePath = Path.Combine(scriptsDir, "SceneOne.templnote");
+        File.WriteAllText(notePath, new JsonObject
+        {
+            ["id"] = "s1",
+            ["blocks"] = new JsonArray
+            {
+                new JsonObject { ["id"] = "b1", ["type"] = "paragraph", ["text"] = "Cinematography stabilization test" }
+            }
+        }.ToJsonString());
+        var srtPath = Path.Combine(scriptsDir, "dialogue.srt");
+        File.WriteAllText(srtPath, "1\n00:00:01,000 --> 00:00:03,000\nSubterranean resonance");
+        var videoPath = Path.Combine(scriptsDir, "broll_night_01.mp4");
+        File.WriteAllBytes(videoPath, new byte[] { 0, 1, 2, 3 });
+
+        using var index = new SearchIndex(_dir, Path.Combine(_dir, "test_index.db"));
+        index.SyncIncremental();
+
+        // 1-2 char query matches filenames/folders in RAM, not block body
+        var shortFolder = index.Search("Sc");
+        Assert.Contains(shortFolder.Results, r => r.DocumentTitle == "ScriptsFolder");
+        Assert.Contains(shortFolder.Results, r => r.DocumentTitle == "SceneOne");
+        Assert.Empty(index.Search("ma").Results); // "Cinematography" is only in block body
+
+        // 3+ char mid-word substring matches across .templnote, .srt, and .mp4 filename
+        var midNote = index.Search("tograp");
+        Assert.Contains(midNote.Results, r => r.DocumentPath == notePath && r.BlockId == "b1");
+
+        var midSrt = index.Search("terrane");
+        Assert.Contains(midSrt.Results, r => r.DocumentPath == srtPath);
+
+        var mediaHit = index.Search("broll");
+        Assert.Contains(mediaHit.Results, r => r.DocumentPath == videoPath && r.Kind == Templnote.Store.IndexedItemKind.Media);
+
+        // Deleting a file removes it on next incremental sync
+        File.Delete(srtPath);
+        index.SyncIncremental();
+        Assert.DoesNotContain(index.Search("terrane").Results, r => r.DocumentPath == srtPath);
+    }
+
+    [Fact]
+    public async Task SearchIndexWatcherDetectsNewFiles()
+    {
+        var dbPath = Path.Combine(_dir, "watcher_index.db");
+        using var index = new SearchIndex(_dir, dbPath, enableWatcher: true);
+        index.SyncIncremental();
+
+        var notePath = Path.Combine(_dir, "LiveNote.txt");
+        File.WriteAllText(notePath, "Quantum entanglement notes");
+
+        var found = false;
+        for (var i = 0; i < 30; i++)
+        {
+            await Task.Delay(100);
+            if (index.Search("entangle").Results.Any(r => r.DocumentPath == notePath))
+            {
+                found = true;
+                break;
+            }
+        }
+        Assert.True(found);
+    }
+
+    [Fact]
+    public void HtmlToMarkdownHandlesEntitiesInlineCodeAndUtf8Offsets()
+    {
+        Assert.Equal("`&lt;`", HtmlToMarkdown.Convert("<CODE>&amp;lt;</CODE>"));
+        Assert.Equal("`List<int>`", HtmlToMarkdown.Convert("<code>List<int></code>"));
+        Assert.Equal("- One", HtmlToMarkdown.Convert("<UL><LI>One</LI></UL>"));
+
+        const string body = "<html><body>Hello — world</body></html>";
+        var prefix = "Version:0.9\r\nStartHTML:";
+        var bodyStartByte = System.Text.Encoding.UTF8.GetByteCount(prefix + "00000000\r\nEndHTML:00000000\r\n");
+        var bodyEndByte = bodyStartByte + System.Text.Encoding.UTF8.GetByteCount(body);
+        var cfHtml = $"{prefix}{bodyStartByte:D8}\r\nEndHTML:{bodyEndByte:D8}\r\n{body}";
+        Assert.Equal("Hello — world", HtmlToMarkdown.Convert(cfHtml));
+    }
+
+    [Fact]
+    public void MarkdownRoundTripsExpandedToggleNestedFenceAndNonTablePipe()
+    {
+        var md = "- [-] Expanded toggle\n\n````csharp\n```\nnested\n```\n````\n\n| just a line starting with pipe";
+        var parsed = MarkdownParser.Parse(md);
+        var blocks = parsed["blocks"]!.AsArray();
+        Assert.Equal("toggle", blocks[0]!["type"]!.GetValue<string>());
+        Assert.False(blocks[0]!["metadata"]!["collapsed"]!.GetValue<bool>());
+        Assert.Equal("code", blocks[1]!["type"]!.GetValue<string>());
+        Assert.Contains("```", blocks[1]!["text"]!.GetValue<string>());
+        Assert.Equal("paragraph", blocks[2]!["type"]!.GetValue<string>());
+
+        var exported = MarkdownExporter.ToMarkdown(parsed);
+        Assert.Contains("- [-] Expanded toggle", exported);
+        Assert.Contains("````csharp", exported);
+    }
 }

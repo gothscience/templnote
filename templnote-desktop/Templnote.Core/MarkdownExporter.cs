@@ -30,8 +30,8 @@ public static class MarkdownExporter
         }
 
         var output = new StringBuilder();
-        var openColumnsId = string.Empty;
-        var openColumnsDepth = 0;
+        var openColumns = new Stack<(string Id, int Depth)>();
+        var visitedColumns = new HashSet<string>(StringComparer.Ordinal);
         var previousType = string.Empty;
         var previousDepth = 0;
 
@@ -40,13 +40,11 @@ public static class MarkdownExporter
             var type = Json.Str(Json.Get(block, "type"));
             var id = Json.Str(Json.Get(block, "id"));
             var depth = depths.TryGetValue(id, out var value) ? value : 0;
-            var columnsRoot = ColumnsRoot(block, byId);
-            if (openColumnsId.Length > 0
-                && !string.Equals(openColumnsId, columnsRoot, StringComparison.Ordinal))
+            while (openColumns.Count > 0 && !IsDescendantOfColumns(block, openColumns.Peek().Id, byId, visitedColumns))
             {
+                var (_, colDepth) = openColumns.Pop();
                 if (output.Length > 0) output.Append('\n');
-                output.Append(Indent(":::", openColumnsDepth));
-                openColumnsId = string.Empty;
+                output.Append(Indent(":::", colDepth));
             }
 
             if (output.Length > 0)
@@ -60,16 +58,14 @@ public static class MarkdownExporter
             previousType = type;
             previousDepth = depth;
             if (type == "columns")
-            {
-                openColumnsId = id;
-                openColumnsDepth = depth;
-            }
+                openColumns.Push((id.Length > 0 ? id : "__columns__", depth));
         }
 
-        if (openColumnsId.Length > 0)
+        while (openColumns.Count > 0)
         {
+            var (_, colDepth) = openColumns.Pop();
             if (output.Length > 0) output.Append('\n');
-            output.Append(Indent(":::", openColumnsDepth));
+            output.Append(Indent(":::", colDepth));
         }
         return output.ToString().TrimEnd();
     }
@@ -94,21 +90,25 @@ public static class MarkdownExporter
         return depth;
     }
 
-    private static string ColumnsRoot(JsonObject block, Dictionary<string, JsonObject> byId)
+    private static bool IsDescendantOfColumns(JsonObject block, string targetColumnsId,
+        Dictionary<string, JsonObject> byId, HashSet<string> visited)
     {
-        var visited = new HashSet<string>(StringComparer.Ordinal);
+        visited.Clear();
         var current = block;
         for (var guard = 0; guard < 64; ++guard)
         {
             var id = Json.Str(Json.Get(current, "id"));
-            if (!visited.Add(id)) return string.Empty;
+            if (!visited.Add(id)) return false;
             if (string.Equals(Json.Str(Json.Get(current, "type")), "columns", StringComparison.Ordinal))
-                return id.Length > 0 ? id : "__columns__";
+            {
+                var colId = id.Length > 0 ? id : "__columns__";
+                if (string.Equals(colId, targetColumnsId, StringComparison.Ordinal)) return true;
+            }
             var parentId = Json.Str(Json.Get(current, "parentId"));
-            if (parentId.Length == 0 || !byId.TryGetValue(parentId, out var parent)) return string.Empty;
+            if (parentId.Length == 0 || !byId.TryGetValue(parentId, out var parent)) return false;
             current = parent;
         }
-        return string.Empty;
+        return false;
     }
 
     private static string Indent(string markdown, int level)
@@ -117,6 +117,21 @@ public static class MarkdownExporter
         var prefix = new string(' ', level * 2);
         return string.Join('\n', markdown.Split('\n')
             .Select(line => line.Length > 0 ? prefix + line : line));
+    }
+
+    private static string FenceFor(string text)
+    {
+        var maxRun = 0;
+        var run = 0;
+        foreach (var ch in text)
+        {
+            if (ch == '`')
+            {
+                if (++run > maxRun) maxRun = run;
+            }
+            else run = 0;
+        }
+        return new string('`', Math.Max(3, maxRun + 1));
     }
 
     private static string ListIndent(JsonObject? metadata)
@@ -147,7 +162,8 @@ public static class MarkdownExporter
             case "code":
             {
                 var language = Json.Str(Json.Get(metadata, "codeLanguage"));
-                return "```" + language + "\n" + text + "\n```";
+                var fence = FenceFor(text);
+                return fence + language + "\n" + text + "\n" + fence;
             }
             case "divider": return "---";
             case "callout":

@@ -22,7 +22,21 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         GpuRect TextRect,
         GpuRect RowRect,
         nint Layout,
-        float FontSize);
+        float FontSize,
+        int DocIndex);
+
+    private sealed record CachedFormattedLayout(
+        string Text,
+        string Prefix,
+        string Font,
+        float FontSize,
+        int WidthBucket,
+        bool Bold,
+        string Align,
+        int RevealedHash,
+        bool IsDark,
+        uint AccentRgb,
+        nint Layout);
 
     private sealed record CachedBlockHeight(
         float Width,
@@ -34,6 +48,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     private readonly List<BlockHitBox> _blockHitBoxes = new();
     private readonly Dictionary<string, CachedBlockHeight> _heightCache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CachedFormattedLayout> _formattedLayoutCache = new(StringComparer.Ordinal);
     private readonly List<(GpuRect Rect, Action OnClick)> _overlayTargets = new();
     private readonly List<(GpuRect Rect, string BlockId)> _dragHandles = new();
     private readonly CommandMenuViewModel _commandMenu = new();
@@ -45,6 +60,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     private int _selectionAnchor;
     private bool _isSelectingText;
     private float _scrollY;
+    private bool _scrollToFocusedBlock;
 
     // Table cell editing state
     private string _editingTableBlockId = string.Empty;
@@ -75,14 +91,20 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     public DocumentSessionViewModel? Document => _document;
 
-    public void Dispose() => ClearHitBoxes();
-
-    private void ClearHitBoxes()
+    private void ClearFormattedLayoutCache()
     {
-        foreach (var hb in _blockHitBoxes)
-            if (hb.Layout != 0) DWriteCom.Release(hb.Layout);
-        _blockHitBoxes.Clear();
+        foreach (var entry in _formattedLayoutCache.Values)
+            if (entry.Layout != 0) DWriteCom.Release(entry.Layout);
+        _formattedLayoutCache.Clear();
     }
+
+    public void Dispose()
+    {
+        _blockHitBoxes.Clear();
+        ClearFormattedLayoutCache();
+    }
+
+    private void ClearHitBoxes() => _blockHitBoxes.Clear();
 
     private void ApplyPendingFocus(DocumentSessionViewModel? doc)
     {
@@ -99,6 +121,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 : Math.Clamp(doc.PendingFocusAnchor, 0, target.Text.Length);
             _caretIndex = pos;
             _selectionAnchor = anchor;
+            _scrollToFocusedBlock = true;
         }
         doc.ClearFocusRequest();
     }
@@ -112,6 +135,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
         _document = doc;
         _heightCache.Clear();
+        ClearFormattedLayoutCache();
         _scrollY = 0;
         _maxScrollY = 0;
         _slashMenuOpen = false;
@@ -131,21 +155,20 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     public void Render(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme, bool isActivePane = true)
     {
-        var clip = new Box2D<float>(bounds.X, bounds.Y, bounds.X + bounds.Width, bounds.Y + bounds.Height);
-        gpu.Context->PushAxisAlignedClip(&clip, AntialiasMode.PerPrimitive);
+        GpuDraw.PushClip(gpu, bounds);
         try
         {
             RenderCore(gpu, cache, icons, images, bounds, theme, isActivePane);
         }
         finally
         {
-            gpu.Context->PopAxisAlignedClip();
+            GpuDraw.PopClip(gpu);
         }
     }
 
     private void RenderCore(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme, bool isActivePane)
     {
-        GpuDraw.FillRoundedRect(gpu, bounds, 6f, theme.SurfaceBackground);
+        GpuDraw.FillRoundedRect(gpu, bounds, 6f, theme.GetPageSurfaceBackground(Preferences.Instance.PageSurfaceOpacity));
         GpuDraw.DrawRoundedRect(gpu, bounds, 6f, theme.Border);
 
         ClearHitBoxes();
@@ -173,14 +196,16 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var y = bounds.Y + 28f - _scrollY;
 
         GpuRect? focusedBlockRect = null;
+        float? focusedBlockAbsY = null;
         float caretScreenX = 0, caretScreenY = 0;
 
         var viewTop = bounds.Y;
         var viewBottom = bounds.Y + bounds.Height;
         const float overscan = 120f;
 
-        foreach (var block in _document.Blocks)
+        for (var docIndex = 0; docIndex < _document.Blocks.Count; docIndex++)
         {
+            var block = _document.Blocks[docIndex];
             var fontSize = (float)block.FontSize;
             var isBold = block.IsBold;
             var fontName = block.FontFamily;
@@ -198,6 +223,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                     continue;
                 }
                 var tableH = RenderTableBlock(gpu, cache, block, textX, y, textW, theme);
+                var tableRowRect = new GpuRect(paperX + 8f, y, paperWidth - 16f, tableH);
+                _blockHitBoxes.Add(new BlockHitBox(block, new GpuRect(textX, y, textW, tableH), tableRowRect, 0, fontSize, docIndex));
                 _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, false, fontName, fontSize, tableH);
                 y += tableH + (float)block.BlockSpacing;
                 continue;
@@ -211,6 +238,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                     continue;
                 }
                 var imgH = RenderImageBlock(gpu, cache, images, block, textX, y, textW, theme);
+                var imgRowRect = new GpuRect(paperX + 8f, y, paperWidth - 16f, imgH);
+                _blockHitBoxes.Add(new BlockHitBox(block, new GpuRect(textX, y, textW, imgH), imgRowRect, 0, fontSize, docIndex));
                 _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, false, fontName, fontSize, imgH);
                 y += imgH + (float)block.BlockSpacing;
                 continue;
@@ -218,10 +247,12 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
             var isFocused = block.Id == _focusedBlockId;
             block.IsFocused = isFocused;
+            if (isFocused)
+                focusedBlockAbsY = y + _scrollY;
             if (isFocused && block.IsListLike)
             {
-                textX -= 24f;
-                textW += 24f;
+                textX -= 8f;
+                textW += 8f;
             }
 
             float knownH;
@@ -262,7 +293,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
             var rowRect = new GpuRect(paperX + 8f, y, paperWidth - 16f, textH);
             var textRect = new GpuRect(textX, y, textW, textH);
-            _blockHitBoxes.Add(new BlockHitBox(block, textRect, rowRect, layout, fontSize));
+            _blockHitBoxes.Add(new BlockHitBox(block, textRect, rowRect, layout, fontSize, docIndex));
 
             if (rowRect.Y + rowRect.Height >= bounds.Y && rowRect.Y <= bounds.Y + bounds.Height)
             {
@@ -390,7 +421,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                         var pulse = MotionEngine.IsReducedMotion
                             ? 1f
                             : 0.4f + 0.6f * (0.5f + 0.5f * MathF.Cos(Environment.TickCount64 * 0.0045f));
-                        if (!MotionEngine.IsReducedMotion)
+                        if (isActivePane && !MotionEngine.IsReducedMotion)
                             Program.Motion.RequestFrame();
                         var caretColor = new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, theme.Accent.A * pulse);
                         GpuDraw.DrawLine(gpu, drawX, drawY, drawX, drawY + ch, caretColor, 1.5f);
@@ -403,7 +434,23 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
         var contentHeight = (y + _scrollY) - (bounds.Y + 28f);
         _maxScrollY = Math.Max(0f, contentHeight - bounds.Height + 120f);
+        var prevScrollY = _scrollY;
+        if (_scrollToFocusedBlock)
+        {
+            _scrollToFocusedBlock = false;
+            if (focusedBlockAbsY is { } absY)
+            {
+                var screenY = absY - _scrollY;
+                if (screenY < bounds.Y + 40f || screenY > bounds.Y + bounds.Height - 40f)
+                {
+                    var desiredY = bounds.Y + bounds.Height * 0.35f;
+                    _scrollY = Math.Clamp(absY - desiredY, 0f, _maxScrollY);
+                }
+            }
+        }
         if (_scrollY > _maxScrollY) _scrollY = _maxScrollY;
+        if (MathF.Abs(_scrollY - prevScrollY) > 0.5f)
+            Program.Motion.RequestFrame();
 
         // Drag-to-reorder drop indicator
         if (_draggingBlockId is not null)
@@ -415,7 +462,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             RenderSelectionToolbar(gpu, cache, icons, fRect, caretScreenX, bounds, theme);
 
         if (_linkInputOpen && focusedBlockRect is { } lRect)
-            RenderLinkUrlPrompt(gpu, cache, lRect, theme);
+            RenderLinkUrlPrompt(gpu, cache, lRect, bounds, theme);
 
         if (_slashMenuOpen && _commandMenu.Items.Count > 0)
             RenderSlashMenu(gpu, cache, caretScreenX, caretScreenY, bounds, theme);
@@ -597,9 +644,35 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     {
         var prefix = FocusedSyntaxPrefix(block);
         var text = prefix + block.DisplayText;
+        var widthBucket = Math.Max(1, (int)MathF.Round(maxWidth));
+        var normFont = TextLayoutCache.NormalizeFontName(fontName);
+        var revHash = new HashCode();
+        foreach (var idx in block.Inline.Revealed) revHash.Add(idx);
+        var revealedHash = revHash.ToHashCode();
+        var accentRgb = (uint)((int)(theme.Accent.R * 255f) << 16 | (int)(theme.Accent.G * 255f) << 8 | (int)(theme.Accent.B * 255f));
+
+        if (_formattedLayoutCache.TryGetValue(block.Id, out var cached) &&
+            cached.Layout != 0 &&
+            string.Equals(cached.Text, text, StringComparison.Ordinal) &&
+            string.Equals(cached.Prefix, prefix, StringComparison.Ordinal) &&
+            string.Equals(cached.Font, normFont, StringComparison.Ordinal) &&
+            Math.Abs(cached.FontSize - fontSize) < 0.05f &&
+            cached.WidthBucket == widthBucket &&
+            cached.Bold == isBold &&
+            string.Equals(cached.Align, block.Align, StringComparison.Ordinal) &&
+            cached.RevealedHash == revealedHash &&
+            cached.IsDark == theme.IsDark &&
+            cached.AccentRgb == accentRgb)
+        {
+            return cached.Layout;
+        }
+
+        if (cached is not null && cached.Layout != 0)
+            DWriteCom.Release(cached.Layout);
+
         var runs = block.Inline.Runs;
         var fmt = cache.GetFormat(fontName, fontSize, isBold, false);
-        var layout = cache.CreateLayout(text.Length == 0 ? " " : text, fmt, maxWidth);
+        var layout = cache.CreateLayout(text.Length == 0 ? " " : text, fmt, widthBucket);
 
         DWriteCom.SetTextAlignment(layout, block.Align switch { "center" => 2, "right" => 1, _ => 0 });
 
@@ -670,6 +743,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 }
             }
         }
+        _formattedLayoutCache[block.Id] = new CachedFormattedLayout(
+            text, prefix, normFont, fontSize, widthBucket, isBold, block.Align, revealedHash, theme.IsDark, accentRgb, layout);
         return layout;
     }
 
@@ -712,7 +787,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var barX = Program.Motion.Damp("editor.selBarX", targetBarX, 16f);
         var barY = Program.Motion.Spring("editor.selBarSpringY", targetBarY, 320f, 18f);
         var barRect = new GpuRect(barX, barY, barW, barH);
-        GpuDraw.FillNeumorphicRaised(gpu, barRect, 6f, theme);
+        GpuDraw.FillNeumorphicRaised(gpu, barRect, 6f, theme, meshOpacity: 0.85f);
 
         var actions = new (string Icon, string Format, bool IsAlign)[]
         {
@@ -735,12 +810,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             bool isActive = focusedBlock is not null && (isAlign
                 ? focusedBlock.Align == fmt
                 : focusedBlock.Inline.Spans.Any(s => s.Format == fmt && s.RawEnd > SelStart && s.RawStart < SelEnd));
+            var ht = Program.Motion.Damp($"selbar.{fmt}", btnRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
 
+            GpuDraw.FillInteractiveSurface(gpu, btnRect, 4f, theme, isActive, ht);
             if (isActive)
-            {
-                GpuDraw.FillNeumorphicInset(gpu, btnRect, 4f, theme);
                 GpuDraw.FillRoundedRect(gpu, new GpuRect(btnRect.X + 6f, btnRect.Y + btnRect.Height - 3f, btnRect.Width - 12f, 3f), 1.5f, theme.Accent);
-            }
             icons.DrawIcon(icon, btnRect.X + 6f, btnRect.Y + 4f, 16f, isActive ? theme.Accent : theme.TextPrimary);
             var captured = fmt;
             var align = isAlign;
@@ -755,13 +829,15 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
         // Clear Format button
         var clearRect = new GpuRect(bx, barRect.Y + 4f, 28f, 26f);
+        var clearHt = Program.Motion.Damp("selbar.clear", clearRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+        GpuDraw.FillInteractiveSurface(gpu, clearRect, 4f, theme, false, clearHt);
         GpuDraw.DrawText(gpu, cache, "×", new GpuRect(clearRect.X + 9f, clearRect.Y + 4f, 14f, 18f), theme.TextSecondary, 13f);
         _overlayTargets.Add((clearRect, () => _document?.ClearBlockFormat(_focusedBlockId, SelStart, SelEnd)));
     }
 
-    private void RenderLinkUrlPrompt(GpuDevice gpu, TextLayoutCache cache, GpuRect blockRect, ThemePalette theme)
+    private void RenderLinkUrlPrompt(GpuDevice gpu, TextLayoutCache cache, GpuRect blockRect, GpuRect bounds, ThemePalette theme)
     {
-        var rect = new GpuRect(blockRect.X, Math.Max(40f, blockRect.Y - 40f), 280f, 30f);
+        var rect = new GpuRect(blockRect.X, Math.Max(bounds.Y + 4f, blockRect.Y - 40f), 280f, 30f);
         GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.TabActiveBackground);
         GpuDraw.DrawRoundedRect(gpu, rect, 6f, theme.Accent);
         var text = _linkUrlInput.Length == 0 ? "Paste URL and press Enter…" : _linkUrlInput;
@@ -781,7 +857,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var menuY = Program.Motion.Spring("editor.slashMenuSpringY", targetMenuY, 320f, 18f);
         var menuX = Math.Clamp(caretX, bounds.X + 4f, Math.Max(bounds.X + 4f, bounds.X + bounds.Width - 224f));
         var menuRect = new GpuRect(menuX, menuY, 220f, menuH);
-        GpuDraw.FillNeumorphicRaised(gpu, menuRect, 6f, theme);
+        GpuDraw.FillNeumorphicRaised(gpu, menuRect, 6f, theme, meshOpacity: 0.85f);
 
         var start = Math.Clamp(_slashScrollOffset, 0, Math.Max(0, _commandMenu.Items.Count - count));
         for (int i = 0; i < count; i++)
@@ -792,8 +868,13 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             {
                 var selY = Program.Motion.Damp("editor.slashSelY", rowRect.Y, 22f);
                 var selRect = new GpuRect(rowRect.X, selY, rowRect.Width, rowRect.Height);
-                GpuDraw.FillNeumorphicInset(gpu, selRect, 4f, theme);
+                GpuDraw.FillInteractiveSurface(gpu, selRect, 4f, theme, true);
                 GpuDraw.FillRoundedRect(gpu, new GpuRect(selRect.X, selRect.Y + 4f, 3f, selRect.Height - 8f), 1.5f, theme.Accent);
+            }
+            else if (!item.IsHeader)
+            {
+                var ht = Program.Motion.Damp($"slash.hover.{item.Label}", rowRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                GpuDraw.FillInteractiveSurface(gpu, rowRect, 4f, theme, false, ht);
             }
             GpuDraw.DrawText(gpu, cache, item.Label, new GpuRect(rowRect.X + 8f, rowRect.Y + 5f, rowRect.Width - 16f, 18f),
                 item.IsHeader ? theme.TextMuted : theme.TextPrimary, 12f, bold: item.IsHeader);
@@ -815,7 +896,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             : Math.Max(bounds.Y + 4f, caretY - menuH - 4f);
         var menuX = Math.Clamp(caretX, bounds.X + 4f, Math.Max(bounds.X + 4f, bounds.X + bounds.Width - 224f));
         var menuRect = new GpuRect(menuX, menuY, 220f, menuH);
-        GpuDraw.FillNeumorphicRaised(gpu, menuRect, 6f, theme);
+        GpuDraw.FillNeumorphicRaised(gpu, menuRect, 6f, theme, meshOpacity: 0.85f);
 
         for (int i = 0; i < count; i++)
         {
@@ -869,11 +950,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             }
         }
 
-        foreach (var (rect, onClick) in _overlayTargets)
+        for (int i = _overlayTargets.Count - 1; i >= 0; i--)
         {
-            if (rect.Contains(x, y))
+            if (_overlayTargets[i].Rect.Contains(x, y))
             {
-                onClick();
+                _overlayTargets[i].OnClick();
                 return true;
             }
         }
@@ -888,12 +969,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 _linkMenuOpen = false;
                 _linkInputOpen = false;
 
-                var localX = Math.Max(0f, x - hb.TextRect.X);
-                var localY = Math.Max(0f, y - hb.TextRect.Y);
-                if (DWriteCom.HitTestPoint(hb.Layout, localX, localY, out var trailing, out _, out var hm) >= 0)
+                if (TryHitTestRawPos(hb, x, y, out var rawPos))
                 {
-                    var dispPos = (int)hm.TextPosition + (trailing ? 1 : 0);
-                    var rawPos = HitTestToRawPos(hb.Block, dispPos);
                     _caretIndex = _selectionAnchor = rawPos;
                     _isSelectingText = true;
 
@@ -940,22 +1017,54 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         return false;
     }
 
+    private static bool TryHitTestRawPos(BlockHitBox hb, float x, float y, out int rawPos)
+    {
+        rawPos = 0;
+        if (hb.Layout == 0) return false;
+        var localX = Math.Max(0f, x - hb.TextRect.X);
+        var localY = Math.Max(0f, y - hb.TextRect.Y);
+        if (DWriteCom.HitTestPoint(hb.Layout, localX, localY, out var trailing, out _, out var hm) < 0)
+            return false;
+        var dispPos = (int)hm.TextPosition + (trailing ? 1 : 0);
+        rawPos = HitTestToRawPos(hb.Block, dispPos);
+        return true;
+    }
+
+    private float _hoverX = -1f;
+    private float _hoverY = -1f;
+    private int _lastOverlayHoverIdx = -1;
+
     public bool OnPointerMove(float x, float y)
     {
+        _hoverX = x;
+        _hoverY = y;
         if (_draggingBlockId is not null)
         {
             _dragPointerY = y;
             return true;
         }
-        if (!_isSelectingText) return false;
-        var hb = _blockHitBoxes.FirstOrDefault(b => b.Block.Id == _focusedBlockId);
-        if (hb is null) return false;
-        var localX = Math.Max(0f, x - hb.TextRect.X);
-        var localY = Math.Max(0f, y - hb.TextRect.Y);
-        if (DWriteCom.HitTestPoint(hb.Layout, localX, localY, out var trailing, out _, out var hm) >= 0)
+        if (!_isSelectingText)
         {
-            var dispPos = (int)hm.TextPosition + (trailing ? 1 : 0);
-            _caretIndex = HitTestToRawPos(hb.Block, dispPos);
+            int overIdx = -1;
+            for (int i = _overlayTargets.Count - 1; i >= 0; i--)
+            {
+                if (_overlayTargets[i].Rect.Contains(x, y))
+                {
+                    overIdx = i;
+                    break;
+                }
+            }
+            if (overIdx != _lastOverlayHoverIdx)
+            {
+                _lastOverlayHoverIdx = overIdx;
+                return true;
+            }
+            return overIdx >= 0;
+        }
+        var hb = _blockHitBoxes.FirstOrDefault(b => b.Block.Id == _focusedBlockId);
+        if (hb is not null && TryHitTestRawPos(hb, x, y, out var rawPos))
+        {
+            _caretIndex = rawPos;
             return true;
         }
         return false;
@@ -965,11 +1074,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     {
         if (_draggingBlockId is not null && _document is not null)
         {
-            var dest = 0;
+            var dest = _blockHitBoxes.Count > 0 ? _blockHitBoxes[0].DocIndex : 0;
             foreach (var hb in _blockHitBoxes)
             {
                 if (_dragPointerY > hb.RowRect.Y + hb.RowRect.Height * 0.5f)
-                    dest++;
+                    dest = hb.DocIndex + 1;
             }
             _document.MoveBlockToParent(_draggingBlockId, string.Empty, dest);
             _draggingBlockId = null;
@@ -1100,6 +1209,16 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
     }
 
+    private bool DeleteSelectionIfAny(BlockViewModel block)
+    {
+        if (!HasSelection || _document is null) return false;
+        var s = Math.Max(0, SelStart);
+        var e = Math.Max(s, SelEnd);
+        if (e > s) _document.SetBlockText(block, block.Text.Remove(s, e - s));
+        _caretIndex = _selectionAnchor = s;
+        return true;
+    }
+
     public bool OnKeyDown(int vk, bool ctrl, bool shift)
     {
         if (_document is null) return false;
@@ -1172,6 +1291,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         if (ctrl && vk == 'I') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "italic"); return true; }
         if (ctrl && vk == 'U') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "underline"); return true; }
         if (ctrl && vk == 'E') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "code"); return true; }
+        if (vk == Win32.VK_ESCAPE && HasSelection) { _selectionAnchor = _caretIndex; return true; }
         if (ctrl && vk == 'C' && HasSelection)
         {
             var s = Math.Max(0, SelStart);
@@ -1209,14 +1329,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
         if (vk == Win32.VK_BACK)
         {
-            if (HasSelection)
-            {
-                var s = Math.Max(0, SelStart);
-                var e = Math.Max(s, SelEnd);
-                if (e > s) _document.SetBlockText(block, block.Text.Remove(s, e - s));
-                _caretIndex = _selectionAnchor = s;
-                return true;
-            }
+            if (DeleteSelectionIfAny(block)) return true;
             if (_caretIndex < 0)
             {
                 var prefix = FocusedSyntaxPrefix(block);
@@ -1251,14 +1364,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
         if (vk == Win32.VK_DELETE)
         {
-            if (HasSelection)
-            {
-                var s = Math.Max(0, SelStart);
-                var e = Math.Max(s, SelEnd);
-                if (e > s) _document.SetBlockText(block, block.Text.Remove(s, e - s));
-                _caretIndex = _selectionAnchor = s;
-                return true;
-            }
+            if (DeleteSelectionIfAny(block)) return true;
             if (_caretIndex < 0)
             {
                 var prefix = FocusedSyntaxPrefix(block);
@@ -1333,23 +1439,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
         if (vk == Win32.VK_HOME) { _caretIndex = -FocusedSyntaxPrefix(block).Length; if (!shift) _selectionAnchor = _caretIndex; return true; }
         if (vk == Win32.VK_END) { _caretIndex = block.Text.Length; if (!shift) _selectionAnchor = _caretIndex; return true; }
-        if (vk == Win32.VK_UP)
+        if (vk is Win32.VK_UP or Win32.VK_DOWN)
         {
+            int dir = vk == Win32.VK_UP ? -1 : 1;
             var idx = _document.Blocks.IndexOf(block);
-            for (var j = idx - 1; j >= 0; --j)
-            {
-                if (!_document.Blocks[j].IsEditable) continue;
-                var target = _document.Blocks[j];
-                _focusedBlockId = target.Id;
-                _caretIndex = _selectionAnchor = Math.Clamp(_caretIndex, -FocusedSyntaxPrefix(target).Length, target.Text.Length);
-                break;
-            }
-            return true;
-        }
-        if (vk == Win32.VK_DOWN)
-        {
-            var idx = _document.Blocks.IndexOf(block);
-            for (var j = idx + 1; j < _document.Blocks.Count; ++j)
+            for (var j = idx + dir; j >= 0 && j < _document.Blocks.Count; j += dir)
             {
                 if (!_document.Blocks[j].IsEditable) continue;
                 var target = _document.Blocks[j];

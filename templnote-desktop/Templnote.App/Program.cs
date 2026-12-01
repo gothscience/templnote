@@ -191,8 +191,11 @@ public static unsafe class Program
         }
 
         Templnote.Core.Preferences.Instance.Changed -= SyncDwmTheme;
+        _hwnd = 0;
         ViewModel.SaveAll();
         ViewModel.Dispose();
+        while (UiQueue.TryDequeue(out var leftover))
+            leftover();
         _shell.Dispose();
         if (hIcon != 0) Win32.DestroyIcon(hIcon);
         _wallpaperCache.Dispose();
@@ -215,7 +218,18 @@ public static unsafe class Program
         switch (msg)
         {
             case Win32.WM_NCCALCSIZE:
-                if (wParam != 0) return 0;
+                if (wParam != 0)
+                {
+                    if (Win32.IsZoomed(hWnd))
+                    {
+                        var ncp = (Win32.NCCALCSIZE_PARAMS*)lParam;
+                        var mon = Win32.MonitorFromWindow(hWnd, Win32.MONITOR_DEFAULTTONEAREST);
+                        Win32.MONITORINFO mi = new() { cbSize = (uint)sizeof(Win32.MONITORINFO) };
+                        if (mon != 0 && Win32.GetMonitorInfoW(mon, &mi))
+                            ncp->rgrc0 = mi.rcWork;
+                    }
+                    return 0;
+                }
                 break;
             case Win32.WM_NCHITTEST:
                 if (_gpu is not null)
@@ -224,19 +238,22 @@ public static unsafe class Program
                     Win32.GetWindowRect(hWnd, &wr);
                     int sx = Win32.LowWord(lParam);
                     int sy = Win32.HighWord(lParam);
-                    const int border = 6;
-                    bool left = sx < wr.left + border;
-                    bool right = sx >= wr.right - border;
-                    bool top = sy < wr.top + border;
-                    bool bottom = sy >= wr.bottom - border;
-                    if (top && left) return Win32.HTTOPLEFT;
-                    if (top && right) return Win32.HTTOPRIGHT;
-                    if (bottom && left) return Win32.HTBOTTOMLEFT;
-                    if (bottom && right) return Win32.HTBOTTOMRIGHT;
-                    if (left) return Win32.HTLEFT;
-                    if (right) return Win32.HTRIGHT;
-                    if (top) return Win32.HTTOP;
-                    if (bottom) return Win32.HTBOTTOM;
+                    if (!Win32.IsZoomed(hWnd))
+                    {
+                        const int border = 6;
+                        bool left = sx < wr.left + border;
+                        bool right = sx >= wr.right - border;
+                        bool top = sy < wr.top + border;
+                        bool bottom = sy >= wr.bottom - border;
+                        if (top && left) return Win32.HTTOPLEFT;
+                        if (top && right) return Win32.HTTOPRIGHT;
+                        if (bottom && left) return Win32.HTBOTTOMLEFT;
+                        if (bottom && right) return Win32.HTBOTTOMRIGHT;
+                        if (left) return Win32.HTLEFT;
+                        if (right) return Win32.HTRIGHT;
+                        if (top) return Win32.HTTOP;
+                        if (bottom) return Win32.HTBOTTOM;
+                    }
 
                     var scale = 96f / _gpu.Dpi;
                     var lx = (sx - wr.left) * scale;
@@ -307,7 +324,11 @@ public static unsafe class Program
                 }
                 return 0;
             case Win32.WM_LBUTTONUP:
-                _shell?.OnPointerUp(ViewModel);
+                if (_shell is not null)
+                {
+                    _shell.OnPointerUp(ViewModel);
+                    Win32.InvalidateRect(hWnd, null, false);
+                }
                 return 0;
             case Win32.WM_MOUSEWHEEL:
                 if (_shell is not null)

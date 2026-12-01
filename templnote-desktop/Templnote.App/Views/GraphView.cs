@@ -111,7 +111,7 @@ public sealed class GraphView
         if (!reduceMotion || settling || _draggedIndex >= 0)
             Program.Motion.RequestFrame();
 
-        GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.SurfaceBackground);
+        GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.GetPageSurfaceBackground(Templnote.Core.Preferences.Instance.PageSurfaceOpacity));
         GpuDraw.PushClip(gpu, rect);
 
         var style = vm.Preferences.GraphViewStyle;
@@ -125,7 +125,7 @@ public sealed class GraphView
                 DrawConstellationBackground(gpu, rect, cx, cy, theme, (float)now, reduceMotion);
                 break;
             case "Tree":
-                DrawTreeBackground(gpu, rect, cx, cy, theme);
+                DrawTreeBackground(gpu, cx, cy, theme);
                 break;
             default:
                 DrawTopographicalBackground(gpu, rect, cx, cy, theme);
@@ -136,7 +136,7 @@ public sealed class GraphView
         DrawEdges(gpu, cx, cy, theme, style, (float)now, reduceMotion);
 
         // 3. Nodes
-        DrawNodes(gpu, cache, cx, cy, theme, style, (float)now, reduceMotion);
+        DrawNodes(gpu, cache, cx, cy, theme, style);
 
         GpuDraw.PopClip(gpu);
 
@@ -144,9 +144,15 @@ public sealed class GraphView
         DrawHud(gpu, cache, vm, rect, theme, style);
     }
 
+    public void InvalidateDocuments() => _lastDocSignature = string.Empty;
+
     private void SyncDocuments(IReadOnlyList<DocumentItem> docs)
     {
-        var sig = string.Join("|", docs.Select(d => d.Path));
+        var hc = new HashCode();
+        hc.Add(docs.Count);
+        for (int i = 0; i < docs.Count; i++)
+            hc.Add(docs[i].Path, StringComparer.OrdinalIgnoreCase);
+        var sig = hc.ToHashCode().ToString();
         if (sig == _lastDocSignature) return;
         _lastDocSignature = sig;
 
@@ -448,7 +454,7 @@ public sealed class GraphView
         }
     }
 
-    private void DrawTreeBackground(GpuDevice gpu, GpuRect rect, float cx, float cy, ThemePalette theme)
+    private void DrawTreeBackground(GpuDevice gpu, float cx, float cy, ThemePalette theme)
     {
         // Subtle radial guide rings from graph center
         var (ox, oy) = WorldToScreen(0f, 0f, cx, cy);
@@ -502,17 +508,19 @@ public sealed class GraphView
         }
     }
 
-    private void DrawNodes(GpuDevice gpu, TextLayoutCache cache, float cx, float cy, ThemePalette theme, string style, float time, bool reduceMotion)
+    private readonly HashSet<int> _hoverNeighbors = new();
+
+    private void DrawNodes(GpuDevice gpu, TextLayoutCache cache, float cx, float cy, ThemePalette theme, string style)
     {
         bool hasHover = _hoveredIndex >= 0;
-        HashSet<int>? neighbors = null;
+        _hoverNeighbors.Clear();
         if (hasHover)
         {
-            neighbors = [_hoveredIndex];
+            _hoverNeighbors.Add(_hoveredIndex);
             foreach (var e in _edges)
             {
-                if (e.A == _hoveredIndex) neighbors.Add(e.B);
-                else if (e.B == _hoveredIndex) neighbors.Add(e.A);
+                if (e.A == _hoveredIndex) _hoverNeighbors.Add(e.B);
+                else if (e.B == _hoveredIndex) _hoverNeighbors.Add(e.A);
             }
         }
 
@@ -521,8 +529,7 @@ public sealed class GraphView
             var n = _nodes[i];
             var (sx, sy) = WorldToScreen(n.X + n.FloatX, n.Y + n.FloatY, cx, cy);
             float r = n.Radius * _zoom;
-            bool isHovered = i == _hoveredIndex;
-            bool isNeighbor = neighbors?.Contains(i) ?? false;
+            bool isNeighbor = hasHover && _hoverNeighbors.Contains(i);
             float dim = !hasHover || isNeighbor ? 1f : 0.22f;
 
             var nodeBase = n.GroupColor ?? theme.Accent;
@@ -586,10 +593,10 @@ public sealed class GraphView
             float t = Math.Clamp((_centerGravity - minG) / (maxG - minG), 0f, 1f);
             var fillW = track.Width * t;
             if (fillW > 0.5f)
-                GpuDraw.FillRoundedRect(gpu, new GpuRect(track.X, track.Y, fillW, track.Height), 2f, theme.Accent);
+                GpuDraw.FillRoundedRect(gpu, new GpuRect(track.X, track.Y, fillW, track.Height), 2f, theme.GetAccentColor());
 
             float thumbX = track.X + fillW;
-            GpuDraw.FillCircle(gpu, thumbX, track.Y + 2f, 6f, theme.Accent);
+            GpuDraw.FillCircle(gpu, thumbX, track.Y + 2f, 6f, theme.GetAccentColor());
             GpuDraw.DrawCircle(gpu, thumbX, track.Y + 2f, 6f, GpuColor.FromHex(0xFFFFFF, 0.85f), 1.2f);
         }
         else
@@ -615,10 +622,10 @@ public sealed class GraphView
         {
             var pill = new GpuRect(bx, hud.Y + 4f, w, 26f);
             bool active = style == id;
-            if (active)
-                GpuDraw.FillRoundedRect(gpu, pill, 7f, theme.Accent);
+            var pillHt = Program.Motion.Damp($"graph.hud.{id}", pill.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+            GpuDraw.FillInteractiveSurface(gpu, pill, 7f, theme, active, pillHt);
             GpuDraw.DrawText(gpu, cache, label, new GpuRect(pill.X + 8f, pill.Y + 5f, w - 12f, 16f),
-                active ? GpuColor.FromHex(0xFFFFFF, 1f) : theme.TextSecondary, 11.5f, bold: active);
+                active ? theme.TextPrimary : theme.TextSecondary, 11.5f, bold: active);
             var captured = id;
             _hudTargets.Add((pill, () => vm.Preferences.GraphViewStyle = captured));
             bx += w + 4f;
@@ -627,6 +634,8 @@ public sealed class GraphView
         // Divider + Fit button
         GpuDraw.DrawLine(gpu, bx + 2f, hud.Y + 7f, bx + 2f, hud.Y + 27f, theme.Border, 1f);
         var fitBtn = new GpuRect(bx + 8f, hud.Y + 4f, 62f, 26f);
+        var fitHt = Program.Motion.Damp("graph.hud.fit", fitBtn.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+        GpuDraw.FillInteractiveSurface(gpu, fitBtn, 7f, theme, false, fitHt);
         GpuDraw.DrawText(gpu, cache, "Fit", new GpuRect(fitBtn.X + 22f, fitBtn.Y + 5f, 32f, 16f), theme.TextPrimary, 11.5f);
         _hudTargets.Add((fitBtn, FitCamera));
     }
@@ -666,7 +675,7 @@ public sealed class GraphView
         var cy = _lastRect.Y + _lastRect.Height * 0.5f;
         for (int i = _nodes.Count - 1; i >= 0; i--)
         {
-            var (sx, sy) = WorldToScreen(_nodes[i].X, _nodes[i].Y, cx, cy);
+            var (sx, sy) = WorldToScreen(_nodes[i].X + _nodes[i].FloatX, _nodes[i].Y + _nodes[i].FloatY, cx, cy);
             float hitR = MathF.Max(12f, _nodes[i].Radius * _zoom + 4f);
             float dx = x - sx;
             float dy = y - sy;
@@ -726,15 +735,27 @@ public sealed class GraphView
         return true;
     }
 
+    private float _hoverX = -1f;
+    private float _hoverY = -1f;
+    private int _lastHudHoverIdx = -1;
+
     public bool OnPointerMove(float x, float y)
     {
+        _hoverX = x;
+        _hoverY = y;
         if (_isDraggingSlider)
         {
             UpdateGravityFromPointer(x);
             return true;
         }
 
-        if (!_lastRect.Contains(x, y) && _draggedIndex < 0 && !_isPanning) return false;
+        if (!_lastRect.Contains(x, y) && _draggedIndex < 0 && !_isPanning)
+        {
+            bool cleared = _hoveredIndex >= 0 || _lastHudHoverIdx >= 0;
+            _hoveredIndex = -1;
+            _lastHudHoverIdx = -1;
+            return cleared;
+        }
 
         float dx = x - _lastPointerX;
         float dy = y - _lastPointerY;
@@ -764,8 +785,21 @@ public sealed class GraphView
             return true;
         }
 
-        _hoveredIndex = HitTestNode(x, y);
-        return _hoveredIndex >= 0;
+        int hudIdx = -1;
+        for (int i = _hudTargets.Count - 1; i >= 0; i--)
+        {
+            if (_hudTargets[i].Rect.Contains(x, y))
+            {
+                hudIdx = i;
+                break;
+            }
+        }
+        bool hudChanged = hudIdx != _lastHudHoverIdx;
+        _lastHudHoverIdx = hudIdx;
+
+        int prevHover = _hoveredIndex;
+        _hoveredIndex = hudIdx >= 0 ? -1 : HitTestNode(x, y);
+        return _hoveredIndex >= 0 || _hoveredIndex != prevHover || hudChanged || hudIdx >= 0;
     }
 
     public bool OnPointerUp(Action<string> openDocument)

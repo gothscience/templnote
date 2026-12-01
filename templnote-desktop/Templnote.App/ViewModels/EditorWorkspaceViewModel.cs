@@ -60,10 +60,15 @@ public sealed class EditorWorkspaceViewModel : BaseViewModel
         Tree.ActivePaneChanged += pane =>
         {
             OnPropertyChanged(nameof(ActivePane));
-            OnPropertyChanged(nameof(ActiveTab));
-            OnPropertyChanged(nameof(ActiveDocument));
-            ActiveContextChanged?.Invoke();
+            NotifyActiveContextChanged();
         };
+    }
+
+    private void NotifyActiveContextChanged()
+    {
+        OnPropertyChanged(nameof(ActiveTab));
+        OnPropertyChanged(nameof(ActiveDocument));
+        ActiveContextChanged?.Invoke();
     }
 
     public SplitTreeNode<EditorTabItem> Root => Tree.Root;
@@ -81,11 +86,11 @@ public sealed class EditorWorkspaceViewModel : BaseViewModel
 
     public void SelectTab(PaneNode<EditorTabItem> pane, EditorTabItem tab)
     {
+        var paneChanged = !ReferenceEquals(Tree.ActivePane, pane);
         pane.ActiveTab = tab;
         Tree.SetActivePane(pane);
-        OnPropertyChanged(nameof(ActiveTab));
-        OnPropertyChanged(nameof(ActiveDocument));
-        ActiveContextChanged?.Invoke();
+        if (!paneChanged)
+            NotifyActiveContextChanged();
     }
 
     public EditorTabItem OpenDocument(DocumentSessionViewModel document, PaneNode<EditorTabItem>? targetPane = null)
@@ -98,10 +103,10 @@ public sealed class EditorWorkspaceViewModel : BaseViewModel
             return existing;
         }
         var tab = new EditorTabItem(document);
+        var paneChanged = !ReferenceEquals(Tree.ActivePane, pane);
         Tree.OpenTab(pane, tab, activate: true);
-        OnPropertyChanged(nameof(ActiveTab));
-        OnPropertyChanged(nameof(ActiveDocument));
-        ActiveContextChanged?.Invoke();
+        if (!paneChanged)
+            NotifyActiveContextChanged();
         return tab;
     }
 
@@ -110,9 +115,7 @@ public sealed class EditorWorkspaceViewModel : BaseViewModel
         var doc = document ?? pane.ActiveTab?.Document;
         var initialTab = doc is not null ? new EditorTabItem(doc) : null;
         var newPane = Tree.SplitPane(pane, orientation, initialTab, activateNewPane: true);
-        OnPropertyChanged(nameof(ActiveTab));
-        OnPropertyChanged(nameof(ActiveDocument));
-        ActiveContextChanged?.Invoke();
+        NotifyActiveContextChanged();
         return newPane;
     }
 
@@ -127,25 +130,7 @@ public sealed class EditorWorkspaceViewModel : BaseViewModel
         if (!stillOpen)
             TabDocumentClosed?.Invoke(doc);
 
-        OnPropertyChanged(nameof(ActiveTab));
-        OnPropertyChanged(nameof(ActiveDocument));
-        ActiveContextChanged?.Invoke();
-    }
-
-    public void CloseOtherTabs(PaneNode<EditorTabItem> pane, EditorTabItem keepTab)
-    {
-        var others = pane.Tabs.Where(t => !ReferenceEquals(t, keepTab)).ToList();
-        foreach (var tab in others) CloseTab(pane, tab);
-    }
-
-    public void MoveTab(PaneNode<EditorTabItem> source, EditorTabItem tab, PaneNode<EditorTabItem> target, int insertIndex = -1)
-    {
-        if (Tree.MoveTab(source, tab, target, insertIndex))
-        {
-            OnPropertyChanged(nameof(ActiveTab));
-            OnPropertyChanged(nameof(ActiveDocument));
-            ActiveContextChanged?.Invoke();
-        }
+        NotifyActiveContextChanged();
     }
 
     public void CycleTab(int delta)

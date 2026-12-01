@@ -8,6 +8,43 @@ public sealed class ThemePalette
     public bool IsDark { get; init; }
     public GpuColor WindowBackground { get; init; }
     public GpuColor SurfaceBackground { get; init; }
+
+    /// <summary>
+    /// Returns the page-level surface background with the user's configured opacity.
+    /// </summary>
+    public GpuColor GetPageSurfaceBackground(float opacity)
+    {
+        var baseColor = IsDark ? GpuColor.FromHex(0x09090D, 1f) : SurfaceBackground;
+        return new GpuColor(baseColor.R, baseColor.G, baseColor.B, Math.Clamp(opacity, 0f, 1f));
+    }
+
+    /// <summary>
+    /// Returns the major color from the active gradient, or the default theme accent.
+    /// </summary>
+    public GpuColor GetAccentColor() =>
+        GetActiveGradient() is { } grad
+            ? new GpuColor(grad.Start.R, grad.Start.G, grad.Start.B, 1f)
+            : Accent;
+
+    /// <summary>
+    /// Subtly tints a UI element color toward the active background gradient, if one is selected.
+    /// </summary>
+    public GpuColor GetGradientTint(GpuColor baseColor, float strength = 0.38f)
+    {
+        if (GetActiveGradient() is not { } grad)
+            return baseColor;
+
+        float tr = grad.Start.R + (grad.End.R - grad.Start.R) * 0.35f;
+        float tg = grad.Start.G + (grad.End.G - grad.Start.G) * 0.35f;
+        float tb = grad.Start.B + (grad.End.B - grad.Start.B) * 0.35f;
+        float s = Math.Clamp(strength, 0f, 1f);
+
+        return new GpuColor(
+            baseColor.R + (tr - baseColor.R) * s,
+            baseColor.G + (tg - baseColor.G) * s,
+            baseColor.B + (tb - baseColor.B) * s,
+            baseColor.A);
+    }
     public GpuColor TabActiveBackground { get; init; }
     public GpuColor HoverBackground { get; init; }
     public GpuColor Border { get; init; }
@@ -23,11 +60,11 @@ public sealed class ThemePalette
 
     public static readonly (string Key, string Name, GpuColor LightStart, GpuColor LightEnd, GpuColor DarkStart, GpuColor DarkEnd)[] GradientPresets =
     {
-        ("ocean", "Ocean", GpuColor.FromHex(0xA8DAFF, 0.35f), GpuColor.FromHex(0xC4B5FD, 0.35f), GpuColor.FromHex(0x0F3460, 0.45f), GpuColor.FromHex(0x2C1E52, 0.45f)),
-        ("sunset", "Sunset", GpuColor.FromHex(0xFFC4A8, 0.35f), GpuColor.FromHex(0xFDA4AF, 0.35f), GpuColor.FromHex(0x5C2218, 0.45f), GpuColor.FromHex(0x4C1D3D, 0.45f)),
-        ("forest", "Forest", GpuColor.FromHex(0xA7F3D0, 0.35f), GpuColor.FromHex(0xBAE6FD, 0.35f), GpuColor.FromHex(0x103D2E, 0.45f), GpuColor.FromHex(0x12344A, 0.45f)),
-        ("lavender", "Lavender", GpuColor.FromHex(0xE9D5FF, 0.35f), GpuColor.FromHex(0xFBCFE8, 0.35f), GpuColor.FromHex(0x3B1D56, 0.45f), GpuColor.FromHex(0x53193F, 0.45f)),
-        ("aurora", "Aurora", GpuColor.FromHex(0x99F6E4, 0.35f), GpuColor.FromHex(0xDDD6FE, 0.35f), GpuColor.FromHex(0x114441, 0.45f), GpuColor.FromHex(0x31225C, 0.45f))
+        ("ocean", "Ocean", GpuColor.FromHex(0x7DD3FC, 0.55f), GpuColor.FromHex(0xA78BFA, 0.55f), GpuColor.FromHex(0x0E4F8A, 0.78f), GpuColor.FromHex(0x3B1D7A, 0.78f)),
+        ("sunset", "Sunset", GpuColor.FromHex(0xFDBA74, 0.55f), GpuColor.FromHex(0xF472B6, 0.55f), GpuColor.FromHex(0x8C2D19, 0.78f), GpuColor.FromHex(0x6E1B55, 0.78f)),
+        ("forest", "Forest", GpuColor.FromHex(0x6EE7B7, 0.55f), GpuColor.FromHex(0x38BDF8, 0.55f), GpuColor.FromHex(0x0D5C43, 0.78f), GpuColor.FromHex(0x134B6E, 0.78f)),
+        ("lavender", "Lavender", GpuColor.FromHex(0xD8B4FE, 0.55f), GpuColor.FromHex(0xF472B6, 0.55f), GpuColor.FromHex(0x582182, 0.78f), GpuColor.FromHex(0x7A1E5A, 0.78f)),
+        ("aurora", "Aurora", GpuColor.FromHex(0x5EEAD4, 0.55f), GpuColor.FromHex(0xC084FC, 0.55f), GpuColor.FromHex(0x0F6862, 0.78f), GpuColor.FromHex(0x4A2582, 0.78f))
     };
 
     public (GpuColor Start, GpuColor End)? GetActiveGradient()

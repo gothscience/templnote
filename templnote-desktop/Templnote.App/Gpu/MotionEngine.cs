@@ -348,15 +348,7 @@ public sealed class MotionEngine
         };
     }
 
-    private static bool ColorsClose(GpuColor a, GpuColor b) =>
-        MathF.Abs(a.R - b.R) < 0.002f &&
-        MathF.Abs(a.G - b.G) < 0.002f &&
-        MathF.Abs(a.B - b.B) < 0.002f &&
-        MathF.Abs(a.A - b.A) < 0.002f;
+    private static bool ColorsClose(GpuColor a, GpuColor b) => GpuColor.Close(a, b, 0.002f);
 
-    private static GpuColor LerpColor(GpuColor a, GpuColor b, float t) => new(
-        a.R + (b.R - a.R) * t,
-        a.G + (b.G - a.G) * t,
-        a.B + (b.B - a.B) * t,
-        a.A + (b.A - a.A) * t);
+    private static GpuColor LerpColor(GpuColor a, GpuColor b, float t) => GpuColor.Lerp(a, b, t);
 }

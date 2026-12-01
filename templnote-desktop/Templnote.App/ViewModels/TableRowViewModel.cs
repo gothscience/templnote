@@ -12,8 +12,6 @@ public sealed class TableCellViewModel : BaseViewModel
     public string ColumnId { get; init; } = string.Empty;
     public int ColumnIndex { get; init; }
 
-    public string Key => RowId + "|" + ColumnId;
-
     public string Text
     {
         get => _text;
@@ -25,24 +23,4 @@ public sealed class TableRowViewModel
 {
     public string Id { get; set; } = string.Empty;
     public ObservableCollection<TableCellViewModel> Cells { get; } = new();
-}
-
-/// <summary>One visible column of a columns layout. Child blocks stay in the
-/// flat document list; this group only drives the header/guide visuals.</summary>
-public sealed class ColumnGroupViewModel : BaseViewModel
-{
-    private string _label = string.Empty;
-    private double _width;
-
-    public string Label
-    {
-        get => _label;
-        set => SetProperty(ref _label, value);
-    }
-
-    public double Width
-    {
-        get => _width;
-        set => SetProperty(ref _width, value);
-    }
 }

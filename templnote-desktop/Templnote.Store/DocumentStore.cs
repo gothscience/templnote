@@ -27,7 +27,6 @@ public sealed class CommitResult
 public sealed class PatchEntry
 {
     public int Sequence { get; set; }
-    public string Path { get; set; } = string.Empty;
     public int Revision { get; set; }
     public Patch Patch { get; set; } = new();
     public long TimestampMs { get; set; }
@@ -41,7 +40,9 @@ public sealed class DocumentStore : IDisposable
     private const long MaxDocumentBytes = 64L * 1024 * 1024;
     private const int CheckpointEvery = 10;
     private static readonly JsonSerializerOptions IndentedOptions = new() { WriteIndented = true };
-    private static readonly ConcurrentDictionary<string, byte> InitializedSchemas = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string NormalizePath(string path)
+        => string.IsNullOrEmpty(path) ? path : Path.GetFullPath(path);
 
     private readonly string _journalPath;
     private readonly SqliteConnection _connection;
@@ -60,10 +61,9 @@ public sealed class DocumentStore : IDisposable
             ? Path.Combine(AppPaths.CacheDirectory(), "journal.sqlite")
             : journalPath;
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_journalPath))!);
-        _connection = new SqliteConnection("Data Source=" + _journalPath);
+        _connection = new SqliteConnection("Data Source=" + _journalPath + ";Pooling=False");
         _connection.Open();
-        if (InitializedSchemas.TryAdd(Path.GetFullPath(_journalPath), 0))
-            EnsureSchema();
+        EnsureSchema();
     }
 
     private void EnsureSchema()
@@ -135,11 +135,12 @@ public sealed class DocumentStore : IDisposable
                 return Result<StoredDocument>.Failure("Invalid document: missing 'blocks' array");
 
             var fileRevision = Json.Int(Json.Get(obj, RevisionKey));
-            var journal = ReadJournalState(path);
+            var normalized = NormalizePath(path);
+            var journal = ReadJournalState(normalized);
             return Result<StoredDocument>.Success(new StoredDocument
             {
                 Document = obj,
-                Path = path,
+                Path = normalized,
                 Revision = Math.Max(fileRevision, journal.Revision),
                 Lamport = Json.ULong(Json.Get(obj, LamportKey))
             });
@@ -160,7 +161,7 @@ public sealed class DocumentStore : IDisposable
             var bytes = File.ReadAllBytes(path);
             if (!session.LoadUtf8Json(bytes, out var fileRevision, out var lamport, out var error))
                 return Result<(int, ulong)>.Failure(error);
-            var journal = ReadJournalState(path);
+            var journal = ReadJournalState(NormalizePath(path));
             return Result<(int, ulong)>.Success((Math.Max(fileRevision, journal.Revision), lamport));
         }
         catch (Exception ex)
@@ -257,6 +258,9 @@ public sealed class DocumentStore : IDisposable
     public Result<CommitResult> Commit(string path, int expectedRevision, JsonObject document,
         Patch patch, ulong lamport, string label = "", bool force = false)
     {
+        path = NormalizePath(path);
+        var dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         using var fileLock = new FileLock(path + LockSuffix);
         if (!fileLock.Locked)
             return Result<CommitResult>.Failure("Document is locked by another writer.");
@@ -282,7 +286,12 @@ public sealed class DocumentStore : IDisposable
                 {
                     if (File.Exists(path)) File.Delete(path);
                 }
-                else File.WriteAllBytes(path, previousBytes);
+                else
+                {
+                    var tmp = path + ".restore.tmp";
+                    File.WriteAllBytes(tmp, previousBytes);
+                    File.Move(tmp, path, overwrite: true);
+                }
             }
             catch { /* best effort; the journal is still consistent */ }
         }
@@ -337,6 +346,7 @@ public sealed class DocumentStore : IDisposable
 
     public List<SnapshotInfo> Versions(string path)
     {
+        path = NormalizePath(path);
         lock (_dbGate)
         {
             var versions = new List<SnapshotInfo>();
@@ -362,6 +372,7 @@ public sealed class DocumentStore : IDisposable
 
     public Result<JsonObject> SnapshotDocument(string path, string snapshotId)
     {
+        path = NormalizePath(path);
         lock (_dbGate)
         {
             using var cmd = _connection.CreateCommand();
@@ -395,6 +406,7 @@ public sealed class DocumentStore : IDisposable
 
     public List<PatchEntry> Patches(string path)
     {
+        path = NormalizePath(path);
         lock (_dbGate)
         {
             var entries = new List<PatchEntry>();
@@ -425,7 +437,7 @@ public sealed class DocumentStore : IDisposable
             if (!info.Exists || info.Length > MaxDocumentBytes) return -1;
             var node = Json.Parse(File.ReadAllText(path));
             var fileRevision = Json.Int(Json.Get(node as JsonObject, RevisionKey));
-            return Math.Max(fileRevision, ReadJournalState(path).Revision);
+            return Math.Max(fileRevision, ReadJournalState(NormalizePath(path)).Revision);
         }
         catch { return -1; }
     }
@@ -447,6 +459,7 @@ public sealed class DocumentStore : IDisposable
 
     public int PruneJournal(string path)
     {
+        path = NormalizePath(path);
         lock (_dbGate)
         {
             using var transaction = _connection.BeginTransaction();
@@ -470,15 +483,8 @@ public sealed class DocumentStore : IDisposable
         }
     }
 
-    public bool Vacuum()
-    {
-        try { Execute("VACUUM"); return true; }
-        catch { return false; }
-    }
-
     public void Dispose()
     {
-        SqliteConnection.ClearPool(_connection);
         _connection.Close();
         _connection.Dispose();
     }

@@ -11,11 +11,13 @@ public sealed class EditorHost : IDisposable
     private readonly object _gate = new();
     private readonly List<Op> _pendingOps = new();
     private bool _modified;
+    private bool _suppressBroadcast;
 
     public EditorSession Session { get; } = new();
     public string? DocumentPath { get; private set; }
     public int LoadedRevision { get; private set; }
     public bool AutoCommit { get; set; } = true;
+    public bool IsStreaming { get; set; }
     public bool IsModified => _modified;
     public SyncManager? Sync { get; set; }
 
@@ -53,15 +55,15 @@ public sealed class EditorHost : IDisposable
 
         var loaded = _store.Load(path);
         if (!loaded.Ok) return false;
-        if (!Session.LoadJson(loaded.Value.Document, out _)) return false;
+        var crdt = new CrdtDocumentState();
+        if (!crdt.Load(loaded.Value.Document, out _)) return false;
         DocumentPath = path;
         LoadedRevision = loaded.Value.Revision;
         _modified = false;
         _pendingOps.Clear();
-        var crdt = new CrdtDocumentState();
-        crdt.Load(loaded.Value.Document, out _);
         // Make the CRDT state the session's backing store so local edits
         // are recorded in the op set that SyncManager broadcasts.
+        Sync.Gate = _gate;
         Session.SetDocumentState(crdt);
         Sync.SetState(crdt);
         if (!Sync.Running) Sync.StartServer();
@@ -113,7 +115,7 @@ public sealed class EditorHost : IDisposable
             // PatchApplied is raised by the session event subscribed in the
             // constructor, so undo/redo and remote patches are published too.
             // CRDT-backed sessions already contain these ops; push them to peers.
-            Sync?.Broadcast();
+            if (!_suppressBroadcast) Sync?.Broadcast();
             return true;
         }
     }
@@ -125,8 +127,14 @@ public sealed class EditorHost : IDisposable
     {
         lock (_gate)
         {
+            var preStepHistory = Session.CaptureHistory();
             if (!step()) return false;
             _modified = true;
+            if (AutoCommit && !CommitPending("editor"))
+            {
+                CancelPending(preStepHistory);
+                return false;
+            }
             Sync?.Broadcast();
             return true;
         }
@@ -134,7 +142,6 @@ public sealed class EditorHost : IDisposable
 
     public void BeginUndoGroup() { lock (_gate) Session.BeginUndoGroup(); }
     public void EndUndoGroup() { lock (_gate) Session.EndUndoGroup(); }
-    public void BreakUndoCoalesce() { lock (_gate) Session.BreakUndoCoalesce(); }
 
     public bool ApplyCommands(IEnumerable<JsonObject> commands, string label, Actor? actor, out string error)
     {
@@ -144,26 +151,35 @@ public sealed class EditorHost : IDisposable
         var list = commands as IList<JsonObject> ?? commands.ToList();
         if (list.Count == 0) { error = "no commands"; return false; }
         var previous = AutoCommit;
+        var previousSuppress = _suppressBroadcast;
+        var preBatchHistory = Session.CaptureHistory();
         AutoCommit = false;
-        foreach (var command in list)
+        _suppressBroadcast = true;
+        try
         {
-            if (!ApplyCommand(command, actor))
+            foreach (var command in list)
             {
-                CancelPending();
-                AutoCommit = previous;
-                error = "command rejected";
+                if (!ApplyCommand(command, actor))
+                {
+                    CancelPending(preBatchHistory);
+                    error = "command rejected";
+                    return false;
+                }
+            }
+            if (previous && !CommitPending(label))
+            {
+                CancelPending(preBatchHistory);
+                error = "commit failed";
                 return false;
             }
+            Sync?.Broadcast();
+            return true;
         }
-        if (previous && !CommitPending(label))
+        finally
         {
-            CancelPending();
+            _suppressBroadcast = previousSuppress;
             AutoCommit = previous;
-            error = "commit failed";
-            return false;
         }
-        AutoCommit = previous;
-        return true;
         }
     }
 
@@ -192,15 +208,17 @@ public sealed class EditorHost : IDisposable
         }
     }
 
-    public bool CancelPending()
+    public bool CancelPending() => CancelPending(null);
+
+    private bool CancelPending(object? restoreHistory)
     {
         lock (_gate)
         {
             _pendingOps.Clear();
             if (DocumentPath is null) return true;
-            var history = Session.CaptureHistory();
             if (!LoadFromDisk(DocumentPath)) return false;
-            Session.RestoreHistory(history);
+            if (restoreHistory is not null)
+                Session.RestoreHistory(restoreHistory);
             return true;
         }
     }
@@ -227,7 +245,7 @@ public sealed class EditorHost : IDisposable
                 ["revision"] = LoadedRevision,
                 ["blocks"] = Session.ToJson()["blocks"]?.DeepClone() ?? new JsonArray(),
                 ["autoCommit"] = AutoCommit,
-                ["streaming"] = false
+                ["streaming"] = IsStreaming
             };
     }
 
