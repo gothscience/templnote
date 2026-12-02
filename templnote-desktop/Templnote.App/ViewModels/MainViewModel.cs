@@ -19,7 +19,25 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
     private FileSystemWatcher? _vaultWatcher;
     private System.Timers.Timer? _watcherDebounceTimer;
     public HarnessClient Harness { get; } = new();
-    public string? StatusNotification { get; set; }
+    private string? _statusNotification;
+    public int StatusNotificationId { get; private set; }
+    public event Action<string, string>? NotificationRaised;
+
+    public string? StatusNotification
+    {
+        get => _statusNotification;
+        set
+        {
+            _statusNotification = value;
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                StatusNotificationId++;
+                NotificationRaised?.Invoke("Templnote", value);
+            }
+        }
+    }
+
+    public event Action<DocumentSessionViewModel, IReadOnlyList<(string Id, string Text)>>? DocumentTypewriterRequested;
 
     public List<SnapshotInfo> ActiveDocumentVersions()
     {
@@ -67,6 +85,15 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
 
         Workspace.ActiveContextChanged += OnWorkspaceActiveContextChanged;
         Workspace.TabDocumentClosed += OnTabDocumentClosed;
+
+        Harness.ApprovalRequested += tool =>
+        {
+            var msg = $"Permission needed: Allow {tool}?";
+            if (_uiDispatch is not null)
+                _uiDispatch(() => StatusNotification = msg);
+            else
+                StatusNotification = msg;
+        };
 
         _sync = new SyncManager();
 
@@ -749,9 +776,20 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         lock (_openDocuments)
             _openDocuments.TryGetValue(full, out openDoc);
         if (openDoc is not null)
+        {
+            IReadOnlyList<(string Id, string Text)>? before = null;
+            if (Preferences.Instance.TypewriterAiEdits && op is "import_markdown" or "patch_markdown" or "apply")
+                before = openDoc.Blocks.Select(b => (b.Id, b.Text)).ToList();
             openDoc.LoadFromDisk(full);
+            if (before is not null)
+                DocumentTypewriterRequested?.Invoke(openDoc, before);
+        }
         else if (op == "create_open")
+        {
             LoadDocument(full);
+            if (Preferences.Instance.TypewriterAiEdits && _activeDocument is { } createdDoc)
+                DocumentTypewriterRequested?.Invoke(createdDoc, Array.Empty<(string, string)>());
+        }
         StatusNotification = $"AI updated {Path.GetFileName(path)} ({op})";
     }
 

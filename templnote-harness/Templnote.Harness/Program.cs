@@ -50,10 +50,42 @@ void EmitStatus()
     {
         ["event"] = "status",
         ["hasApiKey"] = vault.HasSecret(OpenRouterClient.ApiKeySecretName),
+        ["hasOpenRouterKey"] = vault.HasSecret(OpenRouterClient.ApiKeySecretName),
+        ["hasGoogleKey"] = vault.HasSecret(GeminiClient.ApiKeySecretName),
         ["mcpServers"] = servers,
         ["mcpToolCount"] = mcp.Tools.Count,
         ["automations"] = autoArr
     });
+}
+
+async Task FetchAndEmitModelsAsync(string provider)
+{
+    try
+    {
+        var (models, error) = await agent.FetchProviderModelsAsync(provider);
+        var arr = new JsonArray();
+        foreach (var (id, name) in models)
+            arr.Add(new JsonObject { ["id"] = id, ["name"] = name });
+        var ev = new JsonObject
+        {
+            ["event"] = "provider_models",
+            ["provider"] = provider,
+            ["models"] = arr
+        };
+        if (!string.IsNullOrWhiteSpace(error))
+            ev["error"] = error;
+        Emit(ev);
+    }
+    catch (Exception ex)
+    {
+        Emit(new JsonObject
+        {
+            ["event"] = "provider_models",
+            ["provider"] = provider,
+            ["models"] = new JsonArray(),
+            ["error"] = ex.Message
+        });
+    }
 }
 
 string? line;
@@ -71,20 +103,54 @@ while ((line = await Console.In.ReadLineAsync()) is not null)
     switch (method)
     {
         case "configure":
+        {
+            var targetProvider = p["provider"]?.GetValue<string>() ?? "openrouter";
+            var secretName = string.Equals(targetProvider, "google", StringComparison.OrdinalIgnoreCase)
+                ? GeminiClient.ApiKeySecretName
+                : OpenRouterClient.ApiKeySecretName;
+            bool keyUpdated = false;
+            if (p["clearProvider"]?.GetValue<string>() is string clearProv && !string.IsNullOrWhiteSpace(clearProv))
+            {
+                var clearSecret = string.Equals(clearProv, "google", StringComparison.OrdinalIgnoreCase)
+                    ? GeminiClient.ApiKeySecretName
+                    : OpenRouterClient.ApiKeySecretName;
+                vault.DeleteSecret(clearSecret);
+            }
             if (p["apiKey"]?.GetValue<string>() is string key && !string.IsNullOrWhiteSpace(key))
-                vault.SetSecret(OpenRouterClient.ApiKeySecretName, key.Trim());
+            {
+                vault.SetSecret(secretName, key.Trim());
+                keyUpdated = true;
+            }
             if (p["modelId"]?.GetValue<string>() is string model)
                 agent.ModelId = model.Trim();
+            if (p["modelProvider"]?.GetValue<string>() is string mp && !string.IsNullOrWhiteSpace(mp))
+                agent.ModelProvider = mp.Trim().ToLowerInvariant();
             if (p["approvalMode"]?.GetValue<string>() is string mode)
                 agent.ApprovalMode = mode == "auto" ? ApprovalMode.AutoApprove : ApprovalMode.AskBeforeEditing;
             Emit(new JsonObject
             {
                 ["event"] = "configured",
                 ["hasApiKey"] = vault.HasSecret(OpenRouterClient.ApiKeySecretName),
+                ["hasOpenRouterKey"] = vault.HasSecret(OpenRouterClient.ApiKeySecretName),
+                ["hasGoogleKey"] = vault.HasSecret(GeminiClient.ApiKeySecretName),
                 ["modelId"] = agent.ModelId,
+                ["modelProvider"] = agent.ModelProvider,
                 ["approvalMode"] = agent.ApprovalMode == ApprovalMode.AutoApprove ? "auto" : "ask"
             });
+            if (keyUpdated)
+            {
+                var prov = targetProvider.ToLowerInvariant();
+                _ = Task.Run(async () => await FetchAndEmitModelsAsync(prov));
+            }
             break;
+        }
+
+        case "fetch_models":
+        {
+            var prov = (p["provider"]?.GetValue<string>() ?? "openrouter").ToLowerInvariant();
+            _ = Task.Run(async () => await FetchAndEmitModelsAsync(prov));
+            break;
+        }
 
         case "run_prompt":
         {

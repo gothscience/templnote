@@ -120,4 +120,47 @@ public sealed class OpenRouterClient
             }
         }
     }
+
+    public async Task<(List<(string Id, string Name)> Models, string? Error)> FetchModelsAsync(CancellationToken ct = default)
+    {
+        var apiKey = _vault.GetSecret(ApiKeySecretName);
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return (new List<(string, string)>(), "OpenRouter API key is not configured.");
+
+        var (models, error, status) = await FetchModelsFromUrlAsync("https://openrouter.ai/api/v1/models/user", apiKey, ct);
+        if (error is not null && status == System.Net.HttpStatusCode.NotFound)
+            (models, error, _) = await FetchModelsFromUrlAsync("https://openrouter.ai/api/v1/models", apiKey, ct);
+
+        return (models, error);
+    }
+
+    private async Task<(List<(string Id, string Name)> Models, string? Error, System.Net.HttpStatusCode Status)> FetchModelsFromUrlAsync(
+        string url, string apiKey, CancellationToken ct)
+    {
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://templnote.app");
+        req.Headers.TryAddWithoutValidation("X-Title", "Templnote");
+
+        using var resp = await _http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+            return (new List<(string, string)>(), $"OpenRouter HTTP {(int)resp.StatusCode}", resp.StatusCode);
+
+        var json = await resp.Content.ReadAsStringAsync(ct);
+        var root = JsonNode.Parse(json);
+        var data = root?["data"] as JsonArray;
+        var list = new List<(string Id, string Name)>();
+        if (data is not null)
+        {
+            foreach (var item in data)
+            {
+                var id = item?["id"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(id)) continue;
+                var name = item?["name"]?.GetValue<string>();
+                list.Add((id, string.IsNullOrWhiteSpace(name) ? id : name));
+            }
+        }
+        list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        return (list, null, resp.StatusCode);
+    }
 }

@@ -152,6 +152,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         _heightCache.Clear();
         ClearFormattedLayoutCache();
         _scrollY = 0;
+        Program.Motion.SetScroll($"editor.{_instanceId}.scrollY", 0f);
         _maxScrollY = 0;
         _slashMenuOpen = false;
         _linkMenuOpen = false;
@@ -167,6 +168,127 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     private int SelStart => Math.Min(_caretIndex, _selectionAnchor);
     private int SelEnd => Math.Max(_caretIndex, _selectionAnchor);
     private bool HasSelection => _caretIndex != _selectionAnchor;
+
+    private sealed record TypewriterEntry(string BlockId, int StartVisible, int TargetLength);
+    private readonly List<TypewriterEntry> _twQueue = new();
+    private readonly Dictionary<string, int> _twBlockLimits = new(StringComparer.Ordinal);
+    private int _twIndex;
+    private int _twVisibleChars;
+    private double _twCharAcc;
+    private double _twPauseRemaining;
+    private long _twLastTickMs;
+    private bool _twUserScrolled;
+
+    public bool IsTypewriterActive => _twQueue.Count > 0 && _twIndex < _twQueue.Count;
+
+    public void StartTypewriterReveal(IReadOnlyList<(string Id, string Text)> beforeBlocks)
+    {
+        if (_document is null || !Preferences.Instance.TypewriterAiEdits || MotionEngine.IsReducedMotion)
+        {
+            CompleteTypewriterReveal();
+            return;
+        }
+
+        _twQueue.Clear();
+        _twBlockLimits.Clear();
+
+        var beforeById = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (id, text) in beforeBlocks)
+            beforeById[id] = text;
+
+        var blocks = _document.Blocks;
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            var b = blocks[i];
+            if (b.Type is "image" or "divider") continue;
+
+            string prevText = string.Empty;
+            if (beforeById.TryGetValue(b.Id, out var byIdText))
+                prevText = byIdText;
+            else if (i < beforeBlocks.Count)
+                prevText = beforeBlocks[i].Text;
+
+            int commonPrefix = 0;
+            int minLen = Math.Min(prevText.Length, b.DisplayText.Length);
+            while (commonPrefix < minLen && prevText[commonPrefix] == b.DisplayText[commonPrefix])
+                commonPrefix++;
+
+            if (commonPrefix < b.DisplayText.Length)
+                _twQueue.Add(new TypewriterEntry(b.Id, commonPrefix, b.DisplayText.Length));
+        }
+
+        if (_twQueue.Count == 0)
+            return;
+
+        _twIndex = 0;
+        _twVisibleChars = _twQueue[0].StartVisible;
+        _twCharAcc = 0;
+        _twPauseRemaining = 0.14;
+        _twLastTickMs = Environment.TickCount64;
+        _twUserScrolled = false;
+
+        for (int i = 0; i < _twQueue.Count; i++)
+            _twBlockLimits[_twQueue[i].BlockId] = _twQueue[i].StartVisible;
+        Program.Motion.RequestFrame();
+    }
+
+    public void CompleteTypewriterReveal()
+    {
+        _twQueue.Clear();
+        _twBlockLimits.Clear();
+        _twIndex = 0;
+        _twCharAcc = 0;
+        _twPauseRemaining = 0;
+    }
+
+    private void AdvanceTypewriter()
+    {
+        if (!IsTypewriterActive) return;
+
+        var now = Environment.TickCount64;
+        var dt = Math.Clamp((now - _twLastTickMs) / 1000.0, 0.0, 0.1);
+        _twLastTickMs = now;
+
+        if (_twPauseRemaining > 0)
+        {
+            _twPauseRemaining = Math.Max(0, _twPauseRemaining - dt);
+            Program.Motion.RequestFrame();
+            return;
+        }
+
+        var cur = _twQueue[_twIndex];
+        _twCharAcc += dt * 110.0;
+        int step = (int)_twCharAcc;
+        if (step <= 0)
+        {
+            Program.Motion.RequestFrame();
+            return;
+        }
+        _twCharAcc -= step;
+        _twVisibleChars += step;
+
+        if (_twVisibleChars >= cur.TargetLength)
+        {
+            _twBlockLimits.Remove(cur.BlockId);
+            _twIndex++;
+            if (_twIndex < _twQueue.Count)
+            {
+                _twVisibleChars = _twQueue[_twIndex].StartVisible;
+                _twPauseRemaining = 0.25;
+                _twBlockLimits[_twQueue[_twIndex].BlockId] = _twVisibleChars;
+                Program.Motion.RequestFrame();
+            }
+            else
+            {
+                CompleteTypewriterReveal();
+            }
+        }
+        else
+        {
+            _twBlockLimits[cur.BlockId] = _twVisibleChars;
+            Program.Motion.RequestFrame();
+        }
+    }
 
     public void Render(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache images, GpuRect bounds, ThemePalette theme, bool isActivePane = true)
     {
@@ -189,6 +311,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         ClearHitBoxes();
         _overlayTargets.Clear();
         _dragHandles.Clear();
+        _scrollY = Program.Motion.Scroll($"editor.{_instanceId}.scrollY", 0f, _maxScrollY);
+        AdvanceTypewriter();
+        string? activeTwBlockId = IsTypewriterActive ? _twQueue[_twIndex].BlockId : null;
+        float? activeTwBottomAbsY = null;
 
         if (_document is null)
         {
@@ -217,6 +343,13 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var viewTop = bounds.Y;
         var viewBottom = bounds.Y + bounds.Height;
         const float overscan = 120f;
+
+        float topFadeH = Math.Clamp(_scrollY / 24f, 0f, 1f) * 34f;
+        float botFadeH = Math.Clamp((_maxScrollY - _scrollY) / 24f, 0f, 1f) * 34f;
+        var fadeBounds = new GpuRect(bounds.X + 1f, bounds.Y + 1f, Math.Max(0f, bounds.Width - 2f), Math.Max(0f, bounds.Height - 2f));
+        bool edgeLayerPushed = GpuDraw.PushVerticalEdgeFadeLayer(gpu, fadeBounds, topFadeH, botFadeH);
+        try
+        {
 
         for (var docIndex = 0; docIndex < _document.Blocks.Count; docIndex++)
         {
@@ -442,9 +575,32 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                         GpuDraw.DrawLine(gpu, drawX, drawY, drawX, drawY + ch, caretColor, 1.5f);
                     }
                 }
+                if (block.Id == activeTwBlockId && _twBlockLimits.TryGetValue(block.Id, out var twCap))
+                {
+                    var pLen = FocusedSyntaxPrefix(block).Length;
+                    var twPos = (uint)Math.Clamp(pLen + twCap, 0, pLen + block.DisplayText.Length);
+                    if (DWriteCom.HitTestTextPosition(layout, twPos, false, out var tcx, out var tcy, out var thm) >= 0)
+                    {
+                        var tx = textX + tcx;
+                        var ty = y + tcy;
+                        var tch = Math.Max(fontSize + 4f, thm.Height);
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(tx - 1f, ty, 3f, tch), 1.5f, theme.Accent);
+                        activeTwBottomAbsY = y + _scrollY + textH;
+                    }
+                }
             }
 
             y += textH + (float)block.BlockSpacing;
+        }
+
+        if (activeTwBottomAbsY is { } twAbsY && !_twUserScrolled)
+        {
+            var twScreenBottom = twAbsY - _scrollY;
+            if (twScreenBottom > bounds.Y + bounds.Height - 56f)
+            {
+                _scrollY = Math.Max(0f, twAbsY - (bounds.Y + bounds.Height - 72f));
+                Program.Motion.SetScroll($"editor.{_instanceId}.scrollY", _scrollY);
+            }
         }
 
         var contentHeight = (y + _scrollY) - (bounds.Y + 28f);
@@ -460,10 +616,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 {
                     var desiredY = bounds.Y + bounds.Height * 0.35f;
                     _scrollY = Math.Clamp(absY - desiredY, 0f, _maxScrollY);
+                    Program.Motion.SetScroll($"editor.{_instanceId}.scrollY", _scrollY);
                 }
             }
         }
-        if (_scrollY > _maxScrollY) _scrollY = _maxScrollY;
         if (MathF.Abs(_scrollY - prevScrollY) > 0.5f)
             Program.Motion.RequestFrame();
 
@@ -471,6 +627,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         if (_draggingBlockId is not null)
         {
             GpuDraw.FillRect(gpu, new GpuRect(paperX + 24f, _dragPointerY, paperWidth - 48f, 2f), theme.Accent);
+        }
+        }
+        finally
+        {
+            if (edgeLayerPushed) GpuDraw.PopLayer(gpu);
         }
 
         if (HasSelection && focusedBlockRect is { } fRect)
@@ -484,6 +645,37 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
         if (_linkMenuOpen && _linkMatches.Count > 0)
             RenderLinkMenu(gpu, cache, caretScreenX, caretScreenY, bounds, theme);
+
+        bool aiThinking = Program.ViewModel.Harness.ActiveSession.IsRunning &&
+                          string.Equals(_document.DocumentPath, Program.ViewModel.ActiveDocument?.DocumentPath, StringComparison.OrdinalIgnoreCase);
+        if (IsTypewriterActive || aiThinking)
+        {
+            var pillText = IsTypewriterActive && _twPauseRemaining <= 0
+                ? "AI writing…"
+                : "AI is thinking…";
+            float pillW = IsTypewriterActive ? 168f : 126f;
+            var pillRect = new GpuRect(bounds.X + bounds.Width - pillW - 18f, bounds.Y + 14f, pillW, 28f);
+            GpuDraw.FillRoundedRect(gpu, pillRect, 14f, theme.SurfaceBackground with { A = 1f });
+            GpuDraw.FillNeumorphicRaised(gpu, pillRect, 14f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+            GpuDraw.DrawRoundedRect(gpu, pillRect, 14f, theme.Border, 1f);
+
+            var pulse = MotionEngine.IsReducedMotion
+                ? 1f
+                : 0.45f + 0.55f * (0.5f + 0.5f * MathF.Sin(Environment.TickCount64 * 0.006f));
+            if (!MotionEngine.IsReducedMotion)
+                Program.Motion.RequestFrame();
+            GpuDraw.FillRoundedRect(gpu, new GpuRect(pillRect.X + 11f, pillRect.Y + 10f, 8f, 8f), 4f, theme.Accent with { A = pulse });
+            GpuDraw.DrawText(gpu, cache, pillText, new GpuRect(pillRect.X + 24f, pillRect.Y + 6f, 96f, 16f), theme.TextPrimary, 11.5f, bold: true);
+
+            if (IsTypewriterActive)
+            {
+                var skipRect = new GpuRect(pillRect.X + pillW - 44f, pillRect.Y + 4f, 38f, 20f);
+                var skipHt = Program.Motion.Damp($"editor.{_instanceId}.twskip", skipRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                GpuDraw.FillInteractiveSurface(gpu, skipRect, 10f, theme, false, skipHt);
+                GpuDraw.DrawText(gpu, cache, "Skip", new GpuRect(skipRect.X + 7f, skipRect.Y + 2f, 28f, 16f), theme.Accent, 11f, bold: true);
+                _overlayTargets.Add((skipRect, CompleteTypewriterReveal));
+            }
+        }
     }
 
     private float[] GetTableColumnWidths(string blockId, int cols, float tableW)
@@ -783,7 +975,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     private unsafe nint CreateFormattedLayout(GpuDevice gpu, TextLayoutCache cache, BlockViewModel block, string fontName, float fontSize, float maxWidth, bool isBold, ThemePalette theme)
     {
         var prefix = FocusedSyntaxPrefix(block);
-        var text = prefix + block.DisplayText;
+        var rawDisplay = block.DisplayText;
+        if (_twBlockLimits.TryGetValue(block.Id, out var twCap) && twCap < rawDisplay.Length)
+            rawDisplay = rawDisplay[..Math.Clamp(twCap, 0, rawDisplay.Length)];
+        var text = prefix + rawDisplay;
         var widthBucket = Math.Max(1, (int)MathF.Round(maxWidth));
         var normFont = TextLayoutCache.NormalizeFontName(fontName);
         var revHash = new HashCode();
@@ -1113,6 +1308,9 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             }
         }
 
+        if (IsTypewriterActive)
+            CompleteTypewriterReveal();
+
         _editingTableBlockId = string.Empty;
         foreach (var hb in _blockHitBoxes)
         {
@@ -1263,12 +1461,14 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             return;
         }
         if (HasSelection || _linkMenuOpen || _linkInputOpen) return;
-        _scrollY = Math.Clamp(_scrollY - delta * 0.4f, 0f, _maxScrollY);
+        if (IsTypewriterActive) _twUserScrolled = true;
+        Program.Motion.AddScrollImpulse($"editor.{_instanceId}.scrollY", -delta * 0.45f, 0f, _maxScrollY);
     }
 
     public bool OnChar(char ch)
     {
         if (_document is null || char.IsControl(ch)) return false;
+        if (IsTypewriterActive) CompleteTypewriterReveal();
 
         if (_linkInputOpen)
         {
@@ -1390,6 +1590,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     public bool OnKeyDown(int vk, bool ctrl, bool shift)
     {
         if (_document is null) return false;
+        if (IsTypewriterActive) CompleteTypewriterReveal();
 
         if (_linkInputOpen)
         {

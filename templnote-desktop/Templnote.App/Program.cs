@@ -178,6 +178,17 @@ public static unsafe class Program
                 Win32.InvalidateRect(_hwnd, null, false);
             }
         }, initialDocumentPath: benchDocPath, suppressPreferenceWrites: benchMode);
+        ViewModel.NotificationRaised += (title, msg) =>
+        {
+            if (_hwnd == 0) return;
+            void ShowIfUnfocused()
+            {
+                if (!Win32.IsWindowFocused(_hwnd))
+                    Win32.ShowSystemNotification(_hwnd, title, msg);
+            }
+            UiQueue.Enqueue(ShowIfUnfocused);
+            Win32.PostMessageW(_hwnd, 0x8000, 0, 0);
+        };
         var msViewModelReady = ElapsedMs(startTicks);
         _shell = new AppShell(forceEditorPage: benchDocPath is not null);
 
@@ -344,7 +355,7 @@ public static unsafe class Program
                     }
                 }
                 Win32.EndPaint(hWnd, &ps);
-                if (Motion.HasActiveAnimations)
+                if (Motion.HasActiveAnimations || (!string.IsNullOrEmpty(ViewModel?.StatusNotification) && _shell is { IsToastHovered: false }))
                     Win32.InvalidateRect(hWnd, null, false);
                 return 0;
             case Win32.WM_LBUTTONDOWN:
@@ -404,7 +415,15 @@ public static unsafe class Program
                 return 0;
             case 0x8000: // WM_APP wake-up for UiQueue
                 return 0;
+            case Win32.WM_TRAYICON:
+            {
+                var evt = (int)lParam.ToInt64();
+                if (evt is Win32.NIN_BALLOONUSERCLICK or 0x0202 /* WM_LBUTTONUP */)
+                    Win32.FocusWindow(hWnd);
+                return 0;
+            }
             case Win32.WM_DESTROY:
+                Win32.RemoveTrayIcon(hWnd);
                 Win32.PostQuitMessage(0);
                 return 0;
         }

@@ -165,6 +165,106 @@ public static unsafe class GpuDraw
     public static void FillHorizontalGradientRect(GpuDevice gpu, GpuRect rect, GpuColor leftColor, GpuColor rightColor)
         => FillLinearGradientRect(gpu, rect, leftColor, rightColor, horizontal: true);
 
+    public static void FillVerticalGradientRect(GpuDevice gpu, GpuRect rect, GpuColor topColor, GpuColor bottomColor)
+        => FillLinearGradientRect(gpu, rect, topColor, bottomColor, horizontal: false);
+
+    private static Silk.NET.Core.Native.ComPtr<ID2D1LinearGradientBrush> _edgeFadeBrush;
+    private static nint _edgeFadeContextPtr;
+    private static float _edgeFadeTopQ = -1f;
+    private static float _edgeFadeBotQ = -1f;
+    private static float _edgeFadeHeight = -1f;
+
+    public static bool PushVerticalEdgeFadeLayer(GpuDevice gpu, GpuRect rect, float topFadeH, float bottomFadeH)
+    {
+        if (rect.Height <= 4f || (topFadeH <= 0.5f && bottomFadeH <= 0.5f))
+            return false;
+
+        var ctxPtr = (nint)gpu.Context;
+        float topQ = MathF.Round(topFadeH * 2f) * 0.5f;
+        float botQ = MathF.Round(bottomFadeH * 2f) * 0.5f;
+        float hQ = MathF.Round(rect.Height);
+
+        if (_edgeFadeContextPtr != ctxPtr || _edgeFadeBrush.Handle is null ||
+            MathF.Abs(_edgeFadeTopQ - topQ) > 0.1f ||
+            MathF.Abs(_edgeFadeBotQ - botQ) > 0.1f ||
+            MathF.Abs(_edgeFadeHeight - hQ) > 0.5f)
+        {
+            _edgeFadeBrush.Dispose();
+            _edgeFadeBrush = default;
+            _edgeFadeContextPtr = ctxPtr;
+            _edgeFadeTopQ = topQ;
+            _edgeFadeBotQ = botQ;
+            _edgeFadeHeight = hQ;
+
+            float tTop = Math.Clamp(topQ / rect.Height, 0f, 0.45f);
+            float tBot = Math.Clamp(botQ / rect.Height, 0f, 0.45f);
+            var stopList = new List<GradientStop>(12);
+
+            if (tTop > 0.001f)
+            {
+                const int n = 5;
+                for (int i = 0; i <= n; i++)
+                {
+                    float u = i / (float)n;
+                    float a = u * u * (3f - 2f * u);
+                    stopList.Add(new GradientStop(u * tTop, new GpuColor(1f, 1f, 1f, a).ToD2D()));
+                }
+            }
+            else
+            {
+                stopList.Add(new GradientStop(0f, new GpuColor(1f, 1f, 1f, 1f).ToD2D()));
+            }
+
+            if (tBot > 0.001f)
+            {
+                float startBot = 1f - tBot;
+                const int n = 5;
+                for (int i = 0; i <= n; i++)
+                {
+                    float u = i / (float)n;
+                    float a = 1f - (u * u * (3f - 2f * u));
+                    stopList.Add(new GradientStop(startBot + u * tBot, new GpuColor(1f, 1f, 1f, a).ToD2D()));
+                }
+            }
+            else
+            {
+                stopList.Add(new GradientStop(1f, new GpuColor(1f, 1f, 1f, 1f).ToD2D()));
+            }
+
+            var stops = stackalloc GradientStop[stopList.Count];
+            for (int i = 0; i < stopList.Count; i++) stops[i] = stopList[i];
+
+            Silk.NET.Core.Native.ComPtr<ID2D1GradientStopCollection> stopColl = default;
+            if (gpu.Context->CreateGradientStopCollection(stops, (uint)stopList.Count, Gamma.Gamma22, ExtendMode.Clamp, ref stopColl) < 0)
+                return false;
+
+            var lgProps = new LinearGradientBrushProperties(
+                new Vector2D<float>(0f, 0f),
+                new Vector2D<float>(0f, rect.Height));
+            gpu.Context->CreateLinearGradientBrush(&lgProps, null, stopColl, ref _edgeFadeBrush);
+            stopColl.Dispose();
+        }
+
+        if (_edgeFadeBrush.Handle is null)
+            return false;
+
+        var brushXform = new Matrix3X2<float>(1f, 0f, 0f, 1f, rect.X, rect.Y);
+        _edgeFadeBrush.Handle->SetTransform(&brushXform);
+
+        var lp = new LayerParameters(
+            new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height),
+            null,
+            AntialiasMode.PerPrimitive,
+            Matrix3X2<float>.Identity,
+            1f,
+            (ID2D1Brush*)_edgeFadeBrush.Handle,
+            LayerOptions.None);
+        gpu.Context->PushLayer(&lp, (ID2D1Layer*)null);
+        return true;
+    }
+
+    public static void PopLayer(GpuDevice gpu) => gpu.Context->PopLayer();
+
     private static Silk.NET.Core.Native.ComPtr<ID2D1BitmapBrush> _ditherBrush;
     private static nint _ditherContextPtr;
     private static Silk.NET.Core.Native.ComPtr<ID2D1Bitmap> _meshBmp;
@@ -344,7 +444,7 @@ public static unsafe class GpuDraw
 
         var lgProps = new LinearGradientBrushProperties(
             new Vector2D<float>(rect.X, rect.Y),
-            new Vector2D<float>(rect.X + rect.Width, horizontal ? rect.Y : rect.Y + rect.Height));
+            new Vector2D<float>(horizontal ? rect.X + rect.Width : rect.X, horizontal ? rect.Y : rect.Y + rect.Height));
         Silk.NET.Core.Native.ComPtr<ID2D1LinearGradientBrush> brush = default;
         if (gpu.Context->CreateLinearGradientBrush(&lgProps, null, stopColl, ref brush) >= 0)
         {

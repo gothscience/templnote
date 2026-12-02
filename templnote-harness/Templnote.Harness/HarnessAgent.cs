@@ -24,12 +24,14 @@ public sealed class HarnessAgent
     }
 
     private readonly OpenRouterClient _client;
+    private readonly GeminiClient _gemini;
     private readonly Func<string, JsonObject, CancellationToken, Task<JsonObject>> _toolExecutor;
     private readonly McpClientManager? _mcp;
     private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingApprovals = new();
     private readonly ConcurrentDictionary<string, ChatSessionState> _sessions = new();
 
     public string ModelId { get; set; } = string.Empty;
+    public string ModelProvider { get; set; } = "openrouter";
     public ApprovalMode ApprovalMode { get; set; } = ApprovalMode.AskBeforeEditing;
 
     public void ResetChat(string? chatId = null)
@@ -72,9 +74,20 @@ public sealed class HarnessAgent
         McpClientManager? mcp = null)
     {
         _client = new OpenRouterClient(vault, httpClient);
+        _gemini = new GeminiClient(vault, httpClient);
         _toolExecutor = toolExecutor;
         _mcp = mcp;
     }
+
+    public Task<(List<(string Id, string Name)> Models, string? Error)> FetchProviderModelsAsync(string provider, CancellationToken ct = default)
+        => string.Equals(provider, "google", StringComparison.OrdinalIgnoreCase)
+            ? _gemini.FetchModelsAsync(ct)
+            : _client.FetchModelsAsync(ct);
+
+    private IAsyncEnumerable<OpenRouterStreamEvent> StreamActiveAsync(JsonArray messages, JsonArray? tools, CancellationToken ct)
+        => string.Equals(ModelProvider, "google", StringComparison.OrdinalIgnoreCase)
+            ? _gemini.StreamChatAsync(ModelId, messages, ct)
+            : _client.StreamChatAsync(ModelId, messages, tools, ct);
 
     public void ResolveApproval(string approvalId, bool approved)
     {
@@ -108,7 +121,7 @@ public sealed class HarnessAgent
 
         if (string.IsNullOrWhiteSpace(ModelId))
         {
-            EmitWithChat(new JsonObject { ["event"] = "task_error", ["taskId"] = taskId, ["error"] = "No Model ID configured. Open AI Settings (⚙) to set a Model ID and API key." });
+            EmitWithChat(new JsonObject { ["event"] = "task_error", ["taskId"] = taskId, ["error"] = "No model selected. Connect a provider and enable a model in Settings." });
             return;
         }
         EmitWithChat(new JsonObject { ["event"] = "task_started", ["taskId"] = taskId, ["title"] = Truncate(userPrompt, 48) });
@@ -169,7 +182,7 @@ public sealed class HarnessAgent
                 var toolCalls = new Dictionary<int, (string Id, string Name, StringBuilder Args)>();
                 string? streamError = null;
 
-                await foreach (var ev in _client.StreamChatAsync(ModelId, messages, tools, ct))
+                await foreach (var ev in StreamActiveAsync(messages, tools, ct))
                 {
                     if (ev.Error is not null)
                     {
@@ -284,7 +297,7 @@ public sealed class HarnessAgent
                 ["content"] = "Step limit reached. Briefly summarize what you completed and any remaining work."
             });
             var wrapBuf = new StringBuilder();
-            await foreach (var ev in _client.StreamChatAsync(ModelId, messages, new JsonArray(), ct))
+            await foreach (var ev in StreamActiveAsync(messages, new JsonArray(), ct))
             {
                 if (ev.Error is not null) break;
                 if (ev.TextDelta is not null)
@@ -457,7 +470,7 @@ public sealed class HarnessAgent
                 }
             };
             var sb = new StringBuilder();
-            await foreach (var ev in _client.StreamChatAsync(ModelId, titleMessages, new JsonArray(), ct))
+            await foreach (var ev in StreamActiveAsync(titleMessages, new JsonArray(), ct))
             {
                 if (ev.Error is not null) return;
                 if (ev.TextDelta is not null) sb.Append(ev.TextDelta);
@@ -484,7 +497,12 @@ public sealed class HarnessAgent
         var lower = name.ToLowerInvariant();
         return lower.Contains("write") || lower.Contains("create") || lower.Contains("send")
             || lower.Contains("post") || lower.Contains("update") || lower.Contains("delete")
-            || lower.Contains("remove") || lower.Contains("add") || lower.Contains("edit");
+            || lower.Contains("remove") || lower.Contains("add") || lower.Contains("edit")
+            || lower.Contains("exec") || lower.Contains("run") || lower.Contains("shell")
+            || lower.Contains("eval") || lower.Contains("deploy") || lower.Contains("merge")
+            || lower.Contains("patch") || lower.Contains("set") || lower.Contains("restore")
+            || lower.Contains("upload") || lower.Contains("move") || lower.Contains("rename")
+            || lower.Contains("publish") || lower.Contains("sync") || lower.Contains("import");
     }
 
     private static JsonObject TryParseJsonObject(string raw)

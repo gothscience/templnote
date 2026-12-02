@@ -28,6 +28,7 @@ public sealed class Preferences : INotifyPropertyChanged
     private bool _restoreLastSession = false;
     private string _lastDocumentPath = string.Empty;
     private bool _expandExplorerOnLaunch = true;
+    private bool _typewriterAiEdits = true;
     private string _settingsActiveSection = string.Empty;
     private bool _showBlockDebugBorders;
     private string _theme = string.Empty;
@@ -108,6 +109,13 @@ public sealed class Preferences : INotifyPropertyChanged
     {
         get => _expandExplorerOnLaunch;
         set => Set(ref _expandExplorerOnLaunch, value);
+    }
+
+    /// <summary>Animate AI document edits in a typewriter manner.</summary>
+    public bool TypewriterAiEdits
+    {
+        get => _typewriterAiEdits;
+        set => Set(ref _typewriterAiEdits, value);
     }
 
     public string SettingsActiveSection
@@ -235,6 +243,7 @@ public sealed class Preferences : INotifyPropertyChanged
             result._restoreLastSession = Json.Bool(Json.Get(node, "restoreLastSession"));
             result._lastDocumentPath = Json.Str(Json.Get(node, "lastDocumentPath"));
             result._expandExplorerOnLaunch = Json.Bool(Json.Get(node, "expandExplorerOnLaunch")) || !node.ContainsKey("expandExplorerOnLaunch");
+            result._typewriterAiEdits = Json.Bool(Json.Get(node, "typewriterAiEdits")) || !node.ContainsKey("typewriterAiEdits");
             result._settingsActiveSection = Json.Str(Json.Get(node, "settingsActiveSection"));
             result._showBlockDebugBorders = Json.Bool(Json.Get(node, "showBlockDebugBorders"));
             result._theme = Json.Str(Json.Get(node, "theme"));
@@ -300,6 +309,7 @@ public sealed class Preferences : INotifyPropertyChanged
                     ["restoreLastSession"] = _restoreLastSession,
                     ["lastDocumentPath"] = _lastDocumentPath,
                     ["expandExplorerOnLaunch"] = _expandExplorerOnLaunch,
+                    ["typewriterAiEdits"] = _typewriterAiEdits,
                     ["settingsActiveSection"] = _settingsActiveSection,
                     ["showBlockDebugBorders"] = _showBlockDebugBorders,
                     ["theme"] = _theme,

@@ -106,6 +106,7 @@ public sealed class ControlServer : IDisposable
         var endpointTmp = EndpointPath + ".tmp";
         File.WriteAllText(endpointTmp, endpointJson);
         File.Move(endpointTmp, EndpointPath, overwrite: true);
+        RestrictFileToCurrentUser(EndpointPath);
         var cts = new CancellationTokenSource();
         lock (_gate)
         {
@@ -114,6 +115,25 @@ public sealed class ControlServer : IDisposable
         }
         _ = Task.Run(() => AcceptLoop(listener, cts.Token));
         return true;
+    }
+
+    private static void RestrictFileToCurrentUser(string path)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            var identity = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+            if (identity is null) return;
+            var fi = new FileInfo(path);
+            var sec = new System.Security.AccessControl.FileSecurity();
+            sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            sec.AddAccessRule(new System.Security.AccessControl.FileSystemAccessRule(
+                identity,
+                System.Security.AccessControl.FileSystemRights.FullControl,
+                System.Security.AccessControl.AccessControlType.Allow));
+            fi.SetAccessControl(sec);
+        }
+        catch { }
     }
 
     private async Task AcceptLoop(TcpListener listener, CancellationToken token)

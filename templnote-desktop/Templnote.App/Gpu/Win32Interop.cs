@@ -468,6 +468,99 @@ internal static unsafe class Win32
 
     [DllImport("user32.dll")] public static extern bool InvalidateRect(nint hWnd, RECT* lpRect, bool bErase);
     [DllImport("user32.dll")] public static extern bool GetClientRect(nint hWnd, RECT* lpRect);
+    [DllImport("user32.dll")] public static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(nint hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(nint hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint LoadIconW(nint hInstance, nint lpIconName);
+
+    public const int WM_TRAYICON = 0x8001;
+    public const int NIN_BALLOONUSERCLICK = 0x0405;
+    private const int SW_RESTORE = 9;
+    private static bool _trayRegistered;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NOTIFYICONDATAW
+    {
+        public uint cbSize;
+        public nint hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public nint hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
+        public uint uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public nint hBalloonIcon;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);
+
+    public static bool IsWindowFocused(nint hWnd) => hWnd != 0 && GetForegroundWindow() == hWnd;
+
+    public static void FocusWindow(nint hWnd)
+    {
+        if (hWnd == 0) return;
+        if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+        SetForegroundWindow(hWnd);
+    }
+
+    public static void ShowSystemNotification(nint hWnd, string title, string message)
+    {
+        if (hWnd == 0 || string.IsNullOrWhiteSpace(message)) return;
+        const uint NIM_ADD = 0x00;
+        const uint NIM_MODIFY = 0x01;
+        const uint NIF_MESSAGE = 0x01;
+        const uint NIF_ICON = 0x02;
+        const uint NIF_TIP = 0x04;
+        const uint NIF_INFO = 0x10;
+        const uint NIIF_INFO = 0x01;
+
+        var safeTitle = title.Length > 63 ? title[..63] : title;
+        var safeMsg = message.Length > 255 ? message[..255] : message;
+
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = hWnd,
+            uID = 1,
+            uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO,
+            uCallbackMessage = WM_TRAYICON,
+            hIcon = LoadIconW(0, 32512), // IDI_APPLICATION
+            szTip = "Templnote",
+            szInfoTitle = safeTitle,
+            szInfo = safeMsg,
+            uTimeoutOrVersion = 5000,
+            dwInfoFlags = NIIF_INFO
+        };
+
+        if (!_trayRegistered)
+        {
+            _trayRegistered = Shell_NotifyIconW(NIM_ADD, ref nid);
+        }
+        else
+        {
+            Shell_NotifyIconW(NIM_MODIFY, ref nid);
+        }
+    }
+
+    public static void RemoveTrayIcon(nint hWnd)
+    {
+        if (!_trayRegistered || hWnd == 0) return;
+        var nid = new NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NOTIFYICONDATAW>(),
+            hWnd = hWnd,
+            uID = 1
+        };
+        Shell_NotifyIconW(0x02 /* NIM_DELETE */, ref nid);
+        _trayRegistered = false;
+    }
     [DllImport("user32.dll")] public static extern bool GetWindowRect(nint hWnd, RECT* lpRect);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern short GetKeyState(int nVirtKey);

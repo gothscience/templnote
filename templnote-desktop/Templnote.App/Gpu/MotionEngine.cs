@@ -245,9 +245,20 @@ public sealed class MotionEngine
         }
         else
         {
-            state.Velocity += delta * 9.5f;
+            max = MathF.Max(min, max);
+            bool overscrolling = (state.Position < min && delta < 0f) || (state.Position > max && delta > 0f);
+            float scale = overscrolling ? 3.2f : 9.5f;
+            state.Velocity += delta * scale;
         }
         _scrolls[key] = state;
+    }
+
+    /// <summary>
+    /// Sets an inertial scroll channel position directly and clears velocity.
+    /// </summary>
+    public void SetScroll(string key, float position)
+    {
+        _scrolls[key] = new ScrollState { Position = position, Velocity = 0f };
     }
 
     /// <summary>
@@ -273,6 +284,17 @@ public sealed class MotionEngine
 
         var dt = DeltaTime;
         state.Position += state.Velocity * dt;
+        const float maxOverscroll = 56f;
+        if (state.Position < min - maxOverscroll)
+        {
+            state.Position = min - maxOverscroll;
+            if (state.Velocity < 0f) state.Velocity = 0f;
+        }
+        else if (state.Position > max + maxOverscroll)
+        {
+            state.Position = max + maxOverscroll;
+            if (state.Velocity > 0f) state.Velocity = 0f;
+        }
 
         // Exponential friction decay
         state.Velocity *= MathF.Exp(-8.5f * dt);

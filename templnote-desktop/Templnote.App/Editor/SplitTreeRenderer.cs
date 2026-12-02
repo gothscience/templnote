@@ -302,6 +302,15 @@ public sealed class SplitTreeRenderer : IDisposable
     public GpuEditorSurface? ActiveSurface(EditorWorkspaceViewModel workspace)
         => _surfaces.TryGetValue(workspace.ActivePane.Id, out var s) ? s : null;
 
+    public void StartTypewriterForDocument(DocumentSessionViewModel doc, IReadOnlyList<(string Id, string Text)> beforeBlocks)
+    {
+        foreach (var surface in _surfaces.Values)
+        {
+            if (ReferenceEquals(surface.Document, doc))
+                surface.StartTypewriterReveal(beforeBlocks);
+        }
+    }
+
     public bool OnPointerDown(float x, float y)
     {
         if (RenamingTab is not null && !_renamingTabRect.Contains(x, y))

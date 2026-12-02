@@ -62,14 +62,35 @@ public sealed class AppShell : IDisposable
     private string _settingsSection = "General";
     private string _settingsSearch = string.Empty;
     private string _activeSettingsField = string.Empty;
+    private string? _connectProviderModal;
+    private bool _connectProviderKeyVisible;
+    private GpuRect _connectProviderModalRect;
+    private string? _providerMenuOpen;
+    private GpuRect _providerMenuRect;
+    private string _modelsSearch = string.Empty;
+    private readonly HashSet<string> _expandedModelProviders = new(StringComparer.OrdinalIgnoreCase) { "openrouter", "google" };
+    private bool _aiModelPickerOpen;
+    private GpuRect _aiModelPickerRect;
+    private string _aiModelPickerSearch = string.Empty;
+    private float _aiModelPickerScrollY;
+    private float _aiModelPickerMaxScroll;
+    private float _aiModelPickerListHeight;
+    private int _aiModelPickerSelected;
+    private readonly List<(float Y, float Height)> _aiModelPickerRowBounds = new();
     private float _hoverX = -1f;
     private float _hoverY = -1f;
     private int _lastHoveredIndex = -1;
+    private MainViewModel? _wiredTypewriterVm;
 
     public void Dispose() => _splitRenderer.Dispose();
 
     public void Render(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm, float width, float height)
     {
+        if (!ReferenceEquals(_wiredTypewriterVm, vm))
+        {
+            _wiredTypewriterVm = vm;
+            vm.DocumentTypewriterRequested += (doc, before) => _splitRenderer.StartTypewriterForDocument(doc, before);
+        }
         var theme = ThemePalette.Current;
         _clickTargets.Clear();
 
@@ -127,11 +148,12 @@ public sealed class AppShell : IDisposable
         {
             _prevPage = _lastPage;
             _lastPage = _activePage;
-            Program.Motion.Snap("shell.pageT", 0f);
+            Program.Motion.Snap("shell.pageSpring", 0f);
         }
 
-        var pageT = Program.Motion.Tween("shell.pageT", 1f, 0.50f, Easing.CubicOut);
-        if (pageT < 0.999f && _prevPage is { } prev && !MotionEngine.IsReducedMotion)
+        var pageSpring = Program.Motion.Spring("shell.pageSpring", 100f, stiffness: 160f, damping: 22f);
+        var pageT = pageSpring / 100f;
+        if (pageSpring < 99.9f && _prevPage is { } prev && !MotionEngine.IsReducedMotion)
         {
             RenderPageTransition(gpu, cache, icons, wallpaper, vm, prev, _activePage, contentRect, theme, vm.Preferences.PageTransitionStyle, pageT);
         }
@@ -165,6 +187,9 @@ public sealed class AppShell : IDisposable
 
         if (_versionHistoryOpen)
             RenderVersionHistoryModal(gpu, cache, vm, width, height, theme);
+
+        if (_connectProviderModal is not null)
+            RenderConnectProviderModal(gpu, cache, icons, vm, width, height, theme);
 
         if (_previewImagePath is not null)
             RenderImageLightbox(gpu, cache, wallpaper, width, height, theme);
@@ -202,7 +227,7 @@ public sealed class AppShell : IDisposable
                 RenderGraph(gpu, cache, vm, contentRect, theme);
                 break;
             case AppPageKind.Settings:
-                RenderSettings(gpu, cache, vm, contentRect, theme);
+                RenderSettings(gpu, cache, icons, vm, contentRect, theme);
                 break;
         }
         if (!recordTargets && _clickTargets.Count > savedCount)
@@ -231,67 +256,96 @@ public sealed class AppShell : IDisposable
         static void SetTransform(GpuDevice g, System.Numerics.Matrix3x2 mat) =>
             g.Context->SetTransform((Silk.NET.Maths.Matrix3X2<float>*)&mat);
 
+        static int PageOrder(AppPageKind p) => p switch
+        {
+            AppPageKind.Home => 0,
+            AppPageKind.Editor => 1,
+            AppPageKind.Graph => 2,
+            AppPageKind.Settings => 3,
+            _ => 1
+        };
+
+        void RenderPageTransformed(AppPageKind page, System.Numerics.Matrix3x2 transform, float opacity, bool recordTargets, float dimAlpha = 0f)
+        {
+            var layerBounds = new Silk.NET.Maths.Box2D<float>(contentRect.X, contentRect.Y, contentRect.X + contentRect.Width, contentRect.Y + contentRect.Height);
+            var layerParams = new Silk.NET.Direct2D.LayerParameters
+            {
+                ContentBounds = layerBounds,
+                GeometricMask = null,
+                MaskAntialiasMode = Silk.NET.Direct2D.AntialiasMode.PerPrimitive,
+                MaskTransform = new Silk.NET.Maths.Matrix3X2<float>(1f, 0f, 0f, 1f, 0f, 0f),
+                Opacity = Math.Clamp(opacity, 0f, 1f),
+                OpacityBrush = null,
+                LayerOptions = Silk.NET.Direct2D.LayerOptions.None
+            };
+            gpu.Context->PushLayer(&layerParams, (Silk.NET.Direct2D.ID2D1Layer*)null);
+            SetTransform(gpu, transform);
+            try
+            {
+                RenderPage(gpu, cache, icons, wallpaper, vm, page, contentRect, theme, recordTargets);
+                if (dimAlpha > 0.005f)
+                    GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, Math.Clamp(dimAlpha, 0f, 0.6f)));
+            }
+            finally
+            {
+                SetTransform(gpu, System.Numerics.Matrix3x2.Identity);
+                gpu.Context->PopLayer();
+            }
+        }
+
+        float dir = PageOrder(next) >= PageOrder(prev) ? 1f : -1f;
+        float fadeT = Math.Clamp(t, 0f, 1f);
+
         try
         {
             if (style == "Overlay")
             {
-                RenderPage(gpu, cache, icons, wallpaper, vm, prev, contentRect, theme, recordTargets: false);
-                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.28f * t));
+                // Outgoing page recedes with subtle parallax & scale
+                var outTransform =
+                    System.Numerics.Matrix3x2.CreateScale(1f - 0.03f * fadeT, 1f - 0.03f * fadeT, new System.Numerics.Vector2(cx, cy)) *
+                    System.Numerics.Matrix3x2.CreateTranslation(-dir * contentRect.Width * 0.14f * t, 0f);
+                RenderPageTransformed(prev, outTransform, 1f - 0.65f * fadeT, recordTargets: false, dimAlpha: 0.22f * fadeT);
 
-                var offsetX = contentRect.Width * 0.55f * (1f - t);
-                var layerBounds = new Silk.NET.Maths.Box2D<float>(contentRect.X, contentRect.Y, contentRect.X + contentRect.Width, contentRect.Y + contentRect.Height);
-                var layerParams = new Silk.NET.Direct2D.LayerParameters
-                {
-                    ContentBounds = layerBounds,
-                    GeometricMask = null,
-                    MaskAntialiasMode = Silk.NET.Direct2D.AntialiasMode.PerPrimitive,
-                    MaskTransform = new Silk.NET.Maths.Matrix3X2<float>(1f, 0f, 0f, 1f, 0f, 0f),
-                    Opacity = t,
-                    OpacityBrush = null,
-                    LayerOptions = Silk.NET.Direct2D.LayerOptions.None
-                };
-                gpu.Context->PushLayer(&layerParams, (Silk.NET.Direct2D.ID2D1Layer*)null);
-                SetTransform(gpu, System.Numerics.Matrix3x2.CreateTranslation(offsetX, 0f));
-                try
-                {
-                    RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme, recordTargets: true);
-                }
-                finally
-                {
-                    SetTransform(gpu, System.Numerics.Matrix3x2.Identity);
-                    gpu.Context->PopLayer();
-                }
+                // Soft leading-edge shadow on the incoming sheet
+                var offsetX = dir * contentRect.Width * 0.42f * (1f - t);
+                const float shadowW = 28f;
+                float edgeX = dir > 0 ? contentRect.X + offsetX : contentRect.X + contentRect.Width + offsetX;
+                var shadowRect = dir > 0
+                    ? new GpuRect(edgeX - shadowW, contentRect.Y, shadowW, contentRect.Height)
+                    : new GpuRect(edgeX, contentRect.Y, shadowW, contentRect.Height);
+                var shadowDark = new GpuColor(0f, 0f, 0f, 0.22f * (1f - fadeT));
+                var shadowClear = new GpuColor(0f, 0f, 0f, 0f);
+                GpuDraw.FillHorizontalGradientRect(gpu, shadowRect, dir > 0 ? shadowClear : shadowDark, dir > 0 ? shadowDark : shadowClear);
+
+                // Incoming page slides in smoothly
+                var inTransform = System.Numerics.Matrix3x2.CreateTranslation(offsetX, 0f);
+                RenderPageTransformed(next, inTransform, MathF.Min(1f, fadeT * 1.25f), recordTargets: true);
             }
             else if (style == "Cube3D")
             {
-                var angle = t * (MathF.PI * 0.5f);
-                var outScaleX = MathF.Max(0.01f, MathF.Cos(angle));
-                var inScaleX = MathF.Max(0.01f, MathF.Sin(angle));
+                float leftX = contentRect.X;
+                float rightX = contentRect.X + contentRect.Width;
+                float outAnchorX = dir > 0 ? leftX : rightX;
+                float inAnchorX = dir > 0 ? rightX : leftX;
 
-                // Outgoing face hinges on left edge
-                var mOut = System.Numerics.Matrix3x2.CreateScale(outScaleX, 1f - 0.14f * t, new System.Numerics.Vector2(contentRect.X, cy))
-                           * System.Numerics.Matrix3x2.CreateTranslation(-contentRect.Width * 0.18f * t, 0f);
-                SetTransform(gpu, mOut);
-                RenderPage(gpu, cache, icons, wallpaper, vm, prev, contentRect, theme, recordTargets: false);
-                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.32f * t));
+                var outScaleX = MathF.Max(0.005f, 1f - fadeT);
+                var inScaleX = MathF.Max(0.005f, fadeT);
 
-                // Incoming face hinges on right edge
-                var rightEdge = contentRect.X + contentRect.Width;
-                var mIn = System.Numerics.Matrix3x2.CreateScale(inScaleX, 0.86f + 0.14f * t, new System.Numerics.Vector2(rightEdge, cy));
-                SetTransform(gpu, mIn);
-                RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme, recordTargets: true);
-                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.32f * (1f - t)));
+                var mOut = System.Numerics.Matrix3x2.CreateScale(outScaleX, 1f - 0.06f * fadeT, new System.Numerics.Vector2(outAnchorX, cy));
+                RenderPageTransformed(prev, mOut, 1f - 0.35f * fadeT, recordTargets: false, dimAlpha: 0.28f * fadeT);
+
+                var mIn = System.Numerics.Matrix3x2.CreateScale(inScaleX, 0.94f + 0.06f * fadeT, new System.Numerics.Vector2(inAnchorX, cy));
+                RenderPageTransformed(next, mIn, 0.65f + 0.35f * fadeT, recordTargets: true, dimAlpha: 0.28f * (1f - fadeT));
             }
             else // DepthZoom
             {
-                var outScale = 1f - 0.08f * t;
-                SetTransform(gpu, System.Numerics.Matrix3x2.CreateScale(outScale, outScale, new System.Numerics.Vector2(cx, cy)));
-                RenderPage(gpu, cache, icons, wallpaper, vm, prev, contentRect, theme, recordTargets: false);
-                GpuDraw.FillRect(gpu, contentRect, new GpuColor(0f, 0f, 0f, 0.25f * t));
+                var outScale = 1f - 0.035f * fadeT;
+                var mOut = System.Numerics.Matrix3x2.CreateScale(outScale, outScale, new System.Numerics.Vector2(cx, cy));
+                RenderPageTransformed(prev, mOut, 1f - fadeT, recordTargets: false, dimAlpha: 0.16f * fadeT);
 
-                var inScale = 0.88f + 0.12f * t;
-                SetTransform(gpu, System.Numerics.Matrix3x2.CreateScale(inScale, inScale, new System.Numerics.Vector2(cx, cy)));
-                RenderPage(gpu, cache, icons, wallpaper, vm, next, contentRect, theme, recordTargets: true);
+                var inScale = 0.965f + 0.035f * t;
+                var mIn = System.Numerics.Matrix3x2.CreateScale(inScale, inScale, new System.Numerics.Vector2(cx, cy));
+                RenderPageTransformed(next, mIn, fadeT, recordTargets: true);
             }
         }
         finally
@@ -1111,7 +1165,7 @@ public sealed class AppShell : IDisposable
         ThemePalette theme)
     {
         // Dimmed backdrop
-        GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.25f));
+        GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.65f));
 
         const float inputH = 44f;
         const float rowH = 34f;
@@ -1129,8 +1183,8 @@ public sealed class AppShell : IDisposable
         _globalSearchModalRect = new GpuRect(modalX, modalY, modalW, modalH);
 
         // Subtle shadow + card background
-        GpuDraw.FillRoundedRect(gpu, new GpuRect(modalX + 2f, modalY + 4f, modalW, modalH), 10f, new GpuColor(0f, 0f, 0f, 0.18f));
-        GpuDraw.FillRoundedRect(gpu, _globalSearchModalRect, 10f, theme.SurfaceBackground);
+        GpuDraw.FillRoundedRect(gpu, new GpuRect(modalX + 2f, modalY + 4f, modalW, modalH), 10f, new GpuColor(0f, 0f, 0f, 0.25f));
+        GpuDraw.FillRoundedRect(gpu, _globalSearchModalRect, 10f, theme.SurfaceBackground with { A = 1f });
         GpuDraw.FillMeshOverlay(gpu, _globalSearchModalRect, theme, 0.28f);
         GpuDraw.DrawRoundedRect(gpu, _globalSearchModalRect, 10f, theme.Border, 1f);
 
@@ -1285,7 +1339,7 @@ public sealed class AppShell : IDisposable
         _graphView.Render(gpu, cache, vm, rect, theme);
     }
 
-    private void RenderSettings(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, GpuRect rect, ThemePalette theme)
+    private void RenderSettings(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, GpuRect rect, ThemePalette theme)
     {
         GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.GetPageSurfaceBackground(vm.Preferences.PageSurfaceOpacity));
 
@@ -1307,7 +1361,7 @@ public sealed class AppShell : IDisposable
         _clickTargets.Add((searchBox, () => _activeSettingsField = "SettingsSearch"));
 
         float sy = sideRect.Y + 92f;
-        foreach (var sec in new[] { "General", "Appearance", "Developer" })
+        foreach (var sec in new[] { "General", "Appearance", "Providers", "Models", "Developer" })
         {
             var secRect = new GpuRect(sideRect.X + 10, sy, sideW - 20, 30);
             var secHt = Program.Motion.Damp($"settings.sec.{sec}", secRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
@@ -1315,7 +1369,13 @@ public sealed class AppShell : IDisposable
             GpuDraw.DrawText(gpu, cache, sec, new GpuRect(secRect.X + 10, secRect.Y + 6, secRect.Width - 20, 20),
                 _settingsSection == sec ? theme.TextPrimary : theme.TextSecondary, 13f, bold: _settingsSection == sec);
             var captured = sec;
-            _clickTargets.Add((secRect, () => { _settingsSection = captured; _activeSettingsField = string.Empty; }));
+            _clickTargets.Add((secRect, () =>
+            {
+                _settingsSection = captured;
+                _activeSettingsField = string.Empty;
+                _settingsScrollTarget = 0f;
+                _providerMenuOpen = null;
+            }));
             sy += 34f;
         }
 
@@ -1346,6 +1406,8 @@ public sealed class AppShell : IDisposable
             {
                 "General" => "Startup and general behavior",
                 "Appearance" => "Customize theme, fonts, gradient and wallpaper",
+                "Providers" => "Connect and manage model providers",
+                "Models" => "Choose which models appear in model picker",
                 _ => "Developer and diagnostic options"
             };
         GpuDraw.DrawText(gpu, cache, subtitle, new GpuRect(contentX, y, contentW, 20), theme.TextSecondary, 12.5f);
@@ -1389,10 +1451,11 @@ public sealed class AppShell : IDisposable
             bool m1 = MatchesSearch("Open last document on startup", "Otherwise opens the homepage on launch");
             bool m2 = MatchesSearch("Reduce motion", "Disable custom UI and page switching animations");
             bool m3 = MatchesSearch("Page switching animation", "Choose how pages transition");
-            int genCount = (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0);
+            bool m4 = MatchesSearch("Typewriter AI edits", "Animate AI document edits character by character");
+            int genCount = (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0) + (m4 ? 1 : 0);
             if (genCount > 0)
             {
-                float genH = genCount * 62f + 14f;
+                float genH = genCount * 64f + 14f;
                 var cardRect = new GpuRect(contentX, y, contentW, genH);
                 GpuDraw.FillRoundedRect(gpu, cardRect, 8f, theme.TabActiveBackground);
                 GpuDraw.DrawRoundedRect(gpu, cardRect, 8f, theme.Border);
@@ -1432,6 +1495,13 @@ public sealed class AppShell : IDisposable
                     DrawOptionPills("settings.trans", transRow.X + transRow.Width - 268f, transRow.Y + 10f,
                         [("DepthZoom", "Depth Zoom", 84f), ("Overlay", "Overlay", 84f), ("Cube3D", "3D Cube", 84f)],
                         vm.Preferences.PageTransitionStyle, !motionOff, id => vm.Preferences.PageTransitionStyle = id);
+                    gy += 64f;
+                }
+                if (m4)
+                {
+                    if (m1 || m2 || m3) GpuDraw.DrawLine(gpu, cardRect.X + 16f, gy - 8f, cardRect.X + cardRect.Width - 16f, gy - 8f, theme.Border, 0.5f);
+                    DrawToggleRow("Typewriter AI edits", "Animate AI document edits character by character",
+                        vm.Preferences.TypewriterAiEdits, () => vm.Preferences.TypewriterAiEdits = !vm.Preferences.TypewriterAiEdits);
                 }
                 y += genH + (isSearching ? 16f : 0f);
             }
@@ -1627,6 +1697,260 @@ public sealed class AppShell : IDisposable
             else y += 548f;
             }
         }
+        if (_settingsSection == "Providers" || isSearching)
+        {
+            var allProviders = new (string Id, string Name, string Desc, string Icon)[]
+            {
+                ("google", "Google", "Gemini models for fast, structured responses", "ic_fluent_sparkle_16_regular.svg"),
+                ("openrouter", "OpenRouter", "Access all supported models from one provider", "ic_fluent_flow_16_regular.svg")
+            };
+
+            if (MatchesSearch("Providers", "Connect and manage model providers OpenRouter Google API key"))
+            {
+                GpuDraw.DrawText(gpu, cache, "Connected providers", new GpuRect(contentX, y, contentW, 20f), theme.TextPrimary, 13f, bold: true);
+                y += 28f;
+
+                var connected = allProviders.Where(p => vm.Harness.IsProviderConnected(p.Id)).ToList();
+                if (connected.Count == 0)
+                {
+                    var emptyCard = new GpuRect(contentX, y, contentW, 50f);
+                    GpuDraw.FillNeumorphicRaised(gpu, emptyCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                    GpuDraw.DrawRoundedRect(gpu, emptyCard, 8f, theme.Border);
+                    GpuDraw.DrawText(gpu, cache, "No connected providers", new GpuRect(emptyCard.X + 16f, emptyCard.Y + 15f, emptyCard.Width - 32f, 20f), theme.TextMuted, 12.5f);
+                    y += 68f;
+                }
+                else
+                {
+                    float rowH = 52f;
+                    var connCard = new GpuRect(contentX, y, contentW, connected.Count * rowH);
+                    GpuDraw.FillNeumorphicRaised(gpu, connCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                    GpuDraw.DrawRoundedRect(gpu, connCard, 8f, theme.Border);
+
+                    for (int i = 0; i < connected.Count; i++)
+                    {
+                        var (pid, pname, _, picon) = connected[i];
+                        var ry = y + i * rowH;
+                        if (i > 0)
+                            GpuDraw.DrawLine(gpu, contentX + 16f, ry, contentX + contentW - 16f, ry, theme.Border);
+
+                        icons.DrawIcon(picon, contentX + 16f, ry + 18f, 16f, theme.Accent);
+                        GpuDraw.DrawText(gpu, cache, pname, new GpuRect(contentX + 42f, ry + 16f, 120f, 20f), theme.TextPrimary, 13f, bold: true);
+
+                        var badgeRect = new GpuRect(contentX + 42f + Math.Min(110f, pname.Length * 8.5f + 12f), ry + 16f, 54f, 20f);
+                        GpuDraw.FillRoundedRect(gpu, badgeRect, 4f, theme.HoverBackground);
+                        GpuDraw.DrawRoundedRect(gpu, badgeRect, 4f, theme.Border, 1f);
+                        GpuDraw.DrawText(gpu, cache, "API key", new GpuRect(badgeRect.X + 8f, badgeRect.Y + 2f, 44f, 16f), theme.TextSecondary, 10.5f);
+
+                        GpuDraw.DrawText(gpu, cache, pname, new GpuRect(contentX + contentW - 140f, ry + 16f, 84f, 20f), theme.TextSecondary, 12f);
+
+                        var moreBtn = new GpuRect(contentX + contentW - 44f, ry + 12f, 28f, 28f);
+                        var moreHt = Program.Motion.Damp($"settings.prov.more.{pid}", moreBtn.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                        GpuDraw.FillInteractiveSurface(gpu, moreBtn, 6f, theme, _providerMenuOpen == pid, moreHt);
+                        GpuDraw.DrawText(gpu, cache, "•••", new GpuRect(moreBtn.X + 5f, moreBtn.Y + 5f, 22f, 18f), theme.TextSecondary, 11f);
+                        var capPid = pid;
+                        _clickTargets.Add((moreBtn, () =>
+                        {
+                            _providerMenuOpen = _providerMenuOpen == capPid ? null : capPid;
+                            _providerMenuRect = new GpuRect(moreBtn.X - 122f, moreBtn.Y + moreBtn.Height + 4f, 150f, 66f);
+                        }));
+                    }
+                    y += connected.Count * rowH + 18f;
+                }
+
+                GpuDraw.DrawText(gpu, cache, "Popular providers", new GpuRect(contentX, y, contentW, 20f), theme.TextPrimary, 13f, bold: true);
+                y += 28f;
+
+                var popular = allProviders.Where(p => !vm.Harness.IsProviderConnected(p.Id)).ToList();
+                if (popular.Count == 0)
+                {
+                    var allDoneCard = new GpuRect(contentX, y, contentW, 50f);
+                    GpuDraw.FillNeumorphicRaised(gpu, allDoneCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                    GpuDraw.DrawRoundedRect(gpu, allDoneCard, 8f, theme.Border);
+                    GpuDraw.DrawText(gpu, cache, "All available providers are connected", new GpuRect(allDoneCard.X + 16f, allDoneCard.Y + 15f, allDoneCard.Width - 32f, 20f), theme.TextMuted, 12.5f);
+                    y += 66f;
+                }
+                else
+                {
+                    float rowH = 66f;
+                    var popCard = new GpuRect(contentX, y, contentW, popular.Count * rowH);
+                    GpuDraw.FillNeumorphicRaised(gpu, popCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                    GpuDraw.DrawRoundedRect(gpu, popCard, 8f, theme.Border);
+
+                    for (int i = 0; i < popular.Count; i++)
+                    {
+                        var (pid, pname, pdesc, picon) = popular[i];
+                        var ry = y + i * rowH;
+                        if (i > 0)
+                            GpuDraw.DrawLine(gpu, contentX + 16f, ry, contentX + contentW - 16f, ry, theme.Border);
+
+                        icons.DrawIcon(picon, contentX + 16f, ry + 15f, 16f, theme.TextPrimary);
+                        GpuDraw.DrawText(gpu, cache, pname, new GpuRect(contentX + 42f, ry + 12f, 240f, 20f), theme.TextPrimary, 13f, bold: true);
+                        GpuDraw.DrawText(gpu, cache, pdesc, new GpuRect(contentX + 42f, ry + 34f, contentW - 160f, 18f), theme.TextSecondary, 11.5f);
+
+                        var connBtn = new GpuRect(contentX + contentW - 108f, ry + 18f, 92f, 30f);
+                        var connHt = Program.Motion.Damp($"settings.prov.conn.{pid}", connBtn.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                        GpuDraw.FillRoundedRect(gpu, connBtn, 6f, theme.SurfaceBackground);
+                        GpuDraw.FillInteractiveSurface(gpu, connBtn, 6f, theme, false, connHt);
+                        GpuDraw.DrawRoundedRect(gpu, connBtn, 6f, theme.Border);
+                        GpuDraw.DrawText(gpu, cache, "+  Connect", new GpuRect(connBtn.X + 13f, connBtn.Y + 6f, 76f, 18f), theme.TextPrimary, 12f, bold: true);
+                        var capPid = pid;
+                        _clickTargets.Add((connBtn, () =>
+                        {
+                            _connectProviderModal = capPid;
+                            _connectProviderKeyVisible = false;
+                            vm.Harness.ApiKeyInput = string.Empty;
+                            vm.Harness.FocusField("api_key");
+                            _providerMenuOpen = null;
+                        }));
+                    }
+                    y += popular.Count * rowH + 18f;
+                }
+            }
+        }
+        if (_settingsSection == "Models" || isSearching)
+        {
+            if (MatchesSearch("Models", "Choose which models appear in model picker OpenRouter Google"))
+            {
+                var mSearchBox = new GpuRect(contentX, y, contentW, 34f);
+                GpuDraw.FillNeumorphicRaised(gpu, mSearchBox, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                GpuDraw.DrawRoundedRect(gpu, mSearchBox, 8f, _activeSettingsField == "ModelsSearch" ? theme.Accent : theme.Border);
+                GpuDraw.DrawText(gpu, cache, "⌕", new GpuRect(mSearchBox.X + 12f, mSearchBox.Y + 7f, 16f, 20f), theme.TextMuted, 14f);
+                GpuDraw.DrawText(gpu, cache, _modelsSearch.Length == 0 ? "Search models" : _modelsSearch,
+                    new GpuRect(mSearchBox.X + 32f, mSearchBox.Y + 8f, mSearchBox.Width - 44f, 18f),
+                    _modelsSearch.Length == 0 ? theme.TextMuted : theme.TextPrimary, 12.5f);
+                _clickTargets.Add((mSearchBox, () => _activeSettingsField = "ModelsSearch"));
+                y += 48f;
+
+                var modelProviders = new (string Id, string Name, string Icon)[]
+                {
+                    ("openrouter", "OpenRouter", "ic_fluent_flow_16_regular.svg"),
+                    ("google", "Google", "ic_fluent_sparkle_16_regular.svg")
+                };
+
+                bool anyConnected = false;
+                foreach (var (pid, pname, picon) in modelProviders)
+                {
+                    if (!vm.Harness.IsProviderConnected(pid)) continue;
+                    anyConnected = true;
+
+                    bool expanded = _expandedModelProviders.Contains(pid);
+                    var hdrW = Math.Min(contentW, 180f);
+                    var hdrRect = new GpuRect(contentX, y, hdrW, 28f);
+                    var hdrHt = Program.Motion.Damp($"settings.models.hdr.{pid}", hdrRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                    GpuDraw.FillInteractiveSurface(gpu, hdrRect, 6f, theme, expanded, hdrHt, drawBorder: expanded);
+                    GpuDraw.DrawText(gpu, cache, expanded ? "⌄" : "›", new GpuRect(hdrRect.X + 8f, hdrRect.Y + (expanded ? 2f : 4f), 14f, 18f), theme.TextSecondary, 13f);
+                    icons.DrawIcon(picon, hdrRect.X + 24f, hdrRect.Y + 6f, 15f, theme.Accent);
+                    GpuDraw.DrawText(gpu, cache, pname, new GpuRect(hdrRect.X + 46f, hdrRect.Y + 5f, hdrRect.Width - 52f, 18f), theme.TextPrimary, 12.5f, bold: true);
+                    var capPid = pid;
+                    _clickTargets.Add((hdrRect, () =>
+                    {
+                        if (!_expandedModelProviders.Add(capPid))
+                            _expandedModelProviders.Remove(capPid);
+                    }));
+
+                    var refreshBtn = new GpuRect(contentX + contentW - 76f, y + 2f, 76f, 24f);
+                    var refHt = Program.Motion.Damp($"settings.models.ref.{pid}", refreshBtn.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                    GpuDraw.FillInteractiveSurface(gpu, refreshBtn, 6f, theme, false, refHt);
+                    GpuDraw.DrawRoundedRect(gpu, refreshBtn, 6f, theme.Border, 1f);
+                    GpuDraw.DrawText(gpu, cache, vm.Harness.IsProviderLoading(pid) ? "Syncing…" : "↻ Refresh",
+                        new GpuRect(refreshBtn.X + 9f, refreshBtn.Y + 4f, 62f, 16f), theme.TextSecondary, 11f);
+                    _clickTargets.Add((refreshBtn, () => vm.Harness.FetchModels(capPid)));
+                    y += 34f;
+
+                    if (!expanded) continue;
+
+                    if (vm.Harness.IsProviderLoading(pid))
+                    {
+                        var loadCard = new GpuRect(contentX, y, contentW, 44f);
+                        GpuDraw.FillNeumorphicRaised(gpu, loadCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.3f);
+                        GpuDraw.DrawRoundedRect(gpu, loadCard, 8f, theme.Border);
+                        GpuDraw.DrawText(gpu, cache, $"Loading {pname} models...", new GpuRect(loadCard.X + 14f, loadCard.Y + 12f, loadCard.Width - 28f, 20f), theme.TextMuted, 12f);
+                        y += 56f;
+                        continue;
+                    }
+
+                    var err = vm.Harness.GetProviderError(pid);
+                    var allModels = vm.Harness.GetProviderModels(pid);
+                    if (!string.IsNullOrWhiteSpace(err) && allModels.Count == 0)
+                    {
+                        var errCard = new GpuRect(contentX, y, contentW, 48f);
+                        GpuDraw.FillRoundedRect(gpu, errCard, 8f, new GpuColor(0.94f, 0.27f, 0.27f, 0.12f));
+                        GpuDraw.DrawRoundedRect(gpu, errCard, 8f, GpuColor.FromHex(0xEF4444), 1f);
+                        GpuDraw.DrawTextFadeRight(gpu, cache, err, new GpuRect(errCard.X + 14f, errCard.Y + 14f, errCard.Width - 104f, 20f), theme.TextPrimary, 12f);
+                        var retryBtn = new GpuRect(errCard.X + errCard.Width - 78f, errCard.Y + 10f, 66f, 28f);
+                        GpuDraw.FillRoundedRect(gpu, retryBtn, 6f, theme.HoverBackground);
+                        GpuDraw.DrawRoundedRect(gpu, retryBtn, 6f, theme.Border);
+                        GpuDraw.DrawText(gpu, cache, "Retry", new GpuRect(retryBtn.X + 17f, retryBtn.Y + 5f, 40f, 18f), theme.TextPrimary, 11.5f);
+                        _clickTargets.Add((retryBtn, () => vm.Harness.FetchModels(capPid)));
+                        y += 60f;
+                        continue;
+                    }
+
+                    var query = _modelsSearch.Trim();
+                    var filtered = string.IsNullOrEmpty(query)
+                        ? allModels
+                        : allModels.Where(m =>
+                            m.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                            m.Id.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+
+                    if (filtered.Count == 0)
+                    {
+                        var emptyCard = new GpuRect(contentX, y, contentW, 44f);
+                        GpuDraw.FillNeumorphicRaised(gpu, emptyCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.3f);
+                        GpuDraw.DrawRoundedRect(gpu, emptyCard, 8f, theme.Border);
+                        GpuDraw.DrawText(gpu, cache, "No matching models", new GpuRect(emptyCard.X + 14f, emptyCard.Y + 12f, emptyCard.Width - 28f, 20f), theme.TextMuted, 12f);
+                        y += 56f;
+                        continue;
+                    }
+
+                    const float mRowH = 40f;
+                    var listCard = new GpuRect(contentX, y, contentW, filtered.Count * mRowH);
+                    GpuDraw.FillNeumorphicRaised(gpu, listCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                    GpuDraw.DrawRoundedRect(gpu, listCard, 8f, theme.Border);
+
+                    for (int i = 0; i < filtered.Count; i++)
+                    {
+                        var ry = y + i * mRowH;
+                        if (ry + mRowH < contentViewport.Y || ry > contentViewport.Y + contentViewport.Height)
+                            continue;
+                        var m = filtered[i];
+                        if (i > 0)
+                            GpuDraw.DrawLine(gpu, contentX + 14f, ry, contentX + contentW - 14f, ry, theme.Border);
+
+                        GpuDraw.DrawTextFadeRight(gpu, cache, m.Name, new GpuRect(contentX + 16f, ry + 11f, contentW - 86f, 18f), theme.TextPrimary, 12.5f);
+
+                        var swRect = new GpuRect(contentX + contentW - 54f, ry + 10f, 38f, 20f);
+                        GpuDraw.FillRoundedRect(gpu, swRect, 10f, m.Enabled ? theme.Accent : theme.SurfaceBackground);
+                        if (m.Enabled)
+                            GpuDraw.FillMeshOverlay(gpu, swRect, theme, 0.35f, 10f);
+                        else
+                            GpuDraw.DrawRoundedRect(gpu, swRect, 10f, theme.Border, 1f);
+                        float knobX = m.Enabled ? swRect.X + swRect.Width - 18f : swRect.X + 2f;
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(knobX, swRect.Y + 2f, 16f, 16f), 8f, GpuColor.FromHex(0xFFFFFF));
+
+                        var capMid = m.Id;
+                        _clickTargets.Add((swRect, () => vm.Harness.ToggleModelEnabled(capPid, capMid)));
+                    }
+                    y += filtered.Count * mRowH + 18f;
+                }
+
+                if (!anyConnected)
+                {
+                    var noProvCard = new GpuRect(contentX, y, contentW, 74f);
+                    GpuDraw.FillNeumorphicRaised(gpu, noProvCard, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.35f);
+                    GpuDraw.DrawRoundedRect(gpu, noProvCard, 8f, theme.Border);
+                    GpuDraw.DrawText(gpu, cache, "No providers connected. Connect a provider first.",
+                        new GpuRect(noProvCard.X + 16f, noProvCard.Y + 14f, contentW - 140f, 20f), theme.TextSecondary, 12.5f);
+                    GpuDraw.DrawText(gpu, cache, "Once connected, your supported models will appear here.",
+                        new GpuRect(noProvCard.X + 16f, noProvCard.Y + 38f, contentW - 140f, 18f), theme.TextMuted, 11.5f);
+                    var goBtn = new GpuRect(noProvCard.X + noProvCard.Width - 116f, noProvCard.Y + 22f, 100f, 30f);
+                    GpuDraw.FillRoundedRect(gpu, goBtn, 6f, theme.Accent);
+                    GpuDraw.DrawText(gpu, cache, "Providers", new GpuRect(goBtn.X + 20f, goBtn.Y + 6f, 70f, 18f), GpuColor.FromHex(0xFFFFFF), 12f, bold: true);
+                    _clickTargets.Add((goBtn, () => { _settingsSection = "Providers"; _settingsScrollTarget = 0f; }));
+                    y += 88f;
+                }
+            }
+        }
         if (_settingsSection == "Developer" || isSearching)
         {
             if (MatchesSearch("Block Border Highlight", "Display visual debug borders around editor blocks"))
@@ -1650,6 +1974,38 @@ public sealed class AppShell : IDisposable
         finally
         {
             GpuDraw.PopClip(gpu);
+        }
+
+        if (_providerMenuOpen is not null)
+        {
+            var menu = _providerMenuRect;
+            GpuDraw.FillRoundedRect(gpu, menu, 8f, theme.SurfaceBackground with { A = 1f });
+            GpuDraw.FillNeumorphicRaised(gpu, menu, 8f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+            GpuDraw.DrawRoundedRect(gpu, menu, 8f, theme.Border, 1.25f);
+            var capProv = _providerMenuOpen;
+
+            var updRect = new GpuRect(menu.X + 6f, menu.Y + 6f, menu.Width - 12f, 26f);
+            var updHt = Program.Motion.Damp("prov.menu.upd", updRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+            GpuDraw.FillInteractiveSurface(gpu, updRect, 5f, theme, false, updHt);
+            GpuDraw.DrawText(gpu, cache, "Update API key", new GpuRect(updRect.X + 10f, updRect.Y + 5f, updRect.Width - 20f, 16f), theme.TextPrimary, 12f);
+            _clickTargets.Add((updRect, () =>
+            {
+                _connectProviderModal = capProv;
+                _connectProviderKeyVisible = false;
+                vm.Harness.ApiKeyInput = string.Empty;
+                vm.Harness.FocusField("api_key");
+                _providerMenuOpen = null;
+            }));
+
+            var disRect = new GpuRect(menu.X + 6f, menu.Y + 34f, menu.Width - 12f, 26f);
+            var disHt = Program.Motion.Damp("prov.menu.dis", disRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+            GpuDraw.FillInteractiveSurface(gpu, disRect, 5f, theme, false, disHt);
+            GpuDraw.DrawText(gpu, cache, "Disconnect", new GpuRect(disRect.X + 10f, disRect.Y + 5f, disRect.Width - 20f, 16f), GpuColor.FromHex(0xEF4444), 12f);
+            _clickTargets.Add((disRect, () =>
+            {
+                vm.Harness.DisconnectProvider(capProv);
+                _providerMenuOpen = null;
+            }));
         }
     }
 
@@ -1675,6 +2031,7 @@ public sealed class AppShell : IDisposable
     private GpuRect _aiContextMenuRect;
     private string? _previewImagePath;
     private GpuRect _previewImageModalRect;
+    private GpuRect _versionHistoryModalRect;
     private bool _aiChatAutoScroll = true;
 
     public void OnFilesDropped(MainViewModel vm, string[] files)
@@ -1695,35 +2052,82 @@ public sealed class AppShell : IDisposable
             vm.Preferences.PageSurfaceOpacity = t;
     }
 
+    private bool TryDispatchOverlayClick(GpuRect bounds, float x, float y)
+    {
+        for (var i = _clickTargets.Count - 1; i >= 0; i--)
+        {
+            var (rect, onClick) = _clickTargets[i];
+            if (bounds.Contains(rect.X + 1f, rect.Y + 1f) && rect.Contains(x, y))
+            {
+                onClick();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int FindOverlayHoveredIndex(GpuRect bounds, float x, float y)
+    {
+        for (var i = _clickTargets.Count - 1; i >= 0; i--)
+        {
+            var r = _clickTargets[i].Rect;
+            if (bounds.Contains(r.X + 1f, r.Y + 1f) && r.Contains(x, y))
+                return i;
+        }
+        return -1;
+    }
+
     public bool OnPointerDown(MainViewModel vm, float x, float y)
     {
         if (_previewImagePath is not null)
         {
-            for (var i = _clickTargets.Count - 1; i >= 0; i--)
-            {
-                var (rect, onClick) = _clickTargets[i];
-                if (rect.Contains(x, y))
-                {
-                    onClick();
-                    return true;
-                }
-            }
-            if (!_previewImageModalRect.Contains(x, y))
+            if (_previewImageModalRect.Contains(x, y))
+                TryDispatchOverlayClick(_previewImageModalRect, x, y);
+            else
                 _previewImagePath = null;
+            return true;
+        }
+        if (_versionHistoryOpen)
+        {
+            if (_versionHistoryModalRect.Contains(x, y))
+                TryDispatchOverlayClick(_versionHistoryModalRect, x, y);
+            else
+                _versionHistoryOpen = false;
+            return true;
+        }
+        if (_connectProviderModal is not null)
+        {
+            if (_connectProviderModalRect.Contains(x, y))
+                TryDispatchOverlayClick(_connectProviderModalRect, x, y);
+            else
+            {
+                _connectProviderModal = null;
+                vm.Harness.ApiKeyInput = string.Empty;
+            }
+            return true;
+        }
+        if (_providerMenuOpen is not null)
+        {
+            if (_providerMenuRect.Contains(x, y))
+                TryDispatchOverlayClick(_providerMenuRect, x, y);
+            else
+                _providerMenuOpen = null;
+            return true;
+        }
+        if (_aiModelPickerOpen)
+        {
+            if (_aiModelPickerRect.Contains(x, y))
+                TryDispatchOverlayClick(_aiModelPickerRect, x, y);
+            else
+                _aiModelPickerOpen = false;
             return true;
         }
         if (_aiContextMenuOpen)
         {
-            for (var i = _clickTargets.Count - 1; i >= 0; i--)
-            {
-                var (rect, onClick) = _clickTargets[i];
-                if (rect.Contains(x, y))
-                {
-                    onClick();
-                    return true;
-                }
-            }
-            _aiContextMenuOpen = false;
+            if (_aiContextMenuRect.Contains(x, y))
+                TryDispatchOverlayClick(_aiContextMenuRect, x, y);
+            else
+                _aiContextMenuOpen = false;
             return true;
         }
         if (!_explorerCollapsed && _explorerSplitDividerRect.Contains(x, y))
@@ -1735,16 +2139,9 @@ public sealed class AppShell : IDisposable
             _explorerFocused = false;
         if (_globalSearchOpen)
         {
-            for (var i = _clickTargets.Count - 1; i >= 0; i--)
-            {
-                var (rect, onClick) = _clickTargets[i];
-                if (rect.Contains(x, y))
-                {
-                    onClick();
-                    return true;
-                }
-            }
-            if (!_globalSearchModalRect.Contains(x, y))
+            if (_globalSearchModalRect.Contains(x, y))
+                TryDispatchOverlayClick(_globalSearchModalRect, x, y);
+            else
                 _globalSearchOpen = false;
             return true;
         }
@@ -1766,8 +2163,11 @@ public sealed class AppShell : IDisposable
 
     public bool OnPointerMove(MainViewModel vm, float x, float y)
     {
+        bool wasToastHovered = IsToastHovered;
         _hoverX = x;
         _hoverY = y;
+        if (wasToastHovered != IsToastHovered)
+            return true;
         if (_draggingSlider != 0)
         {
             UpdateSliderFromX(vm, x);
@@ -1780,6 +2180,31 @@ public sealed class AppShell : IDisposable
                 float topH = Math.Clamp(y - _explorerSidebarRect.Y, 140f, _explorerSidebarRect.Height - 140f);
                 vm.Preferences.ExplorerSplitRatio = topH / _explorerSidebarRect.Height;
             }
+            return true;
+        }
+        if (_connectProviderModal is not null)
+        {
+            _lastHoveredIndex = _connectProviderModalRect.Contains(x, y) ? FindOverlayHoveredIndex(_connectProviderModalRect, x, y) : -1;
+            return true;
+        }
+        if (_versionHistoryOpen)
+        {
+            _lastHoveredIndex = _versionHistoryModalRect.Contains(x, y) ? FindOverlayHoveredIndex(_versionHistoryModalRect, x, y) : -1;
+            return true;
+        }
+        if (_providerMenuOpen is not null && _providerMenuRect.Contains(x, y))
+        {
+            _lastHoveredIndex = FindOverlayHoveredIndex(_providerMenuRect, x, y);
+            return true;
+        }
+        if (_aiModelPickerOpen && _aiModelPickerRect.Contains(x, y))
+        {
+            _lastHoveredIndex = FindOverlayHoveredIndex(_aiModelPickerRect, x, y);
+            return true;
+        }
+        if (_aiContextMenuOpen && _aiContextMenuRect.Contains(x, y))
+        {
+            _lastHoveredIndex = FindOverlayHoveredIndex(_aiContextMenuRect, x, y);
             return true;
         }
         if (_activePage == AppPageKind.Editor && _splitRenderer.OnPointerMove(vm.Workspace, x, y))
@@ -1815,6 +2240,15 @@ public sealed class AppShell : IDisposable
 
     public void OnWheel(MainViewModel vm, int delta)
     {
+        if (_connectProviderModal is not null)
+            return;
+        if (_aiModelPickerOpen && _aiModelPickerRect.Contains(_hoverX, _hoverY))
+        {
+            _aiModelPickerScrollY = Math.Clamp(_aiModelPickerScrollY - delta * 0.4f, 0f, _aiModelPickerMaxScroll);
+            return;
+        }
+        if (_aiContextMenuOpen && _aiContextMenuRect.Contains(_hoverX, _hoverY))
+            return;
         if (!_explorerCollapsed && _explorerTopRect.Contains(_hoverX, _hoverY))
         {
             _explorerScrollTarget = Math.Clamp(_explorerScrollTarget - delta * 0.45f, 0f, _explorerMaxScroll);
@@ -1977,6 +2411,18 @@ public sealed class AppShell : IDisposable
         return true;
     }
 
+    private void EnsureModelPickerSelectionVisible()
+    {
+        if (_aiModelPickerSelected < 0 || _aiModelPickerSelected >= _aiModelPickerRowBounds.Count)
+            return;
+        var (ry, rh) = _aiModelPickerRowBounds[_aiModelPickerSelected];
+        if (ry < _aiModelPickerScrollY)
+            _aiModelPickerScrollY = ry;
+        else if (ry + rh > _aiModelPickerScrollY + _aiModelPickerListHeight)
+            _aiModelPickerScrollY = Math.Max(0f, ry + rh - _aiModelPickerListHeight);
+        _aiModelPickerScrollY = Math.Clamp(_aiModelPickerScrollY, 0f, _aiModelPickerMaxScroll);
+    }
+
     public bool OnChar(MainViewModel vm, char ch)
     {
         if (_activePage == AppPageKind.Editor && _splitRenderer.OnRenameChar(ch))
@@ -1993,12 +2439,20 @@ public sealed class AppShell : IDisposable
             switch (_activeSettingsField)
             {
                 case "SettingsSearch": _settingsSearch += ch; return true;
+                case "ModelsSearch": _modelsSearch += ch; return true;
                 case "UiFont": vm.Preferences.SansFont += ch; return true;
                 case "EditorFont": vm.Preferences.SerifFont += ch; return true;
                 case "CodeFont": vm.Preferences.CodeFont += ch; return true;
             }
         }
-        if ((vm.Harness.IsInlineEditOpen || vm.Harness.IsPanelOpen || vm.Harness.RenamingChatId is not null) && !string.IsNullOrEmpty(vm.Harness.ActiveInputField) && !char.IsControl(ch))
+        if (_aiModelPickerOpen && !char.IsControl(ch))
+        {
+            _aiModelPickerSearch += ch;
+            _aiModelPickerSelected = 0;
+            _aiModelPickerScrollY = 0f;
+            return true;
+        }
+        if ((vm.Harness.IsInlineEditOpen || vm.Harness.IsPanelOpen || vm.Harness.RenamingChatId is not null || _connectProviderModal is not null) && !string.IsNullOrEmpty(vm.Harness.ActiveInputField) && !char.IsControl(ch))
         {
             vm.Harness.InsertText(ch.ToString());
             return true;
@@ -2047,8 +2501,83 @@ public sealed class AppShell : IDisposable
             if (vm.Harness.IsInlineEditOpen) _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
             return true;
         }
-        if ((vm.Harness.IsInlineEditOpen || vm.Harness.IsPanelOpen || vm.Harness.RenamingChatId is not null) && !string.IsNullOrEmpty(vm.Harness.ActiveInputField))
+        if (_aiModelPickerOpen)
         {
+            var enabled = vm.Harness.GetEnabledModels();
+            var q = _aiModelPickerSearch.Trim();
+            var filtered = string.IsNullOrEmpty(q)
+                ? enabled
+                : enabled.Where(m => m.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || m.Id.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            if (vk == Win32.VK_ESCAPE)
+            {
+                _aiModelPickerOpen = false;
+                return true;
+            }
+            if (vk == Win32.VK_BACK)
+            {
+                if (_aiModelPickerSearch.Length > 0)
+                {
+                    _aiModelPickerSearch = _aiModelPickerSearch[..^1];
+                    _aiModelPickerSelected = 0;
+                    _aiModelPickerScrollY = 0f;
+                }
+                return true;
+            }
+            if (ctrl && vk == 'V')
+            {
+                var clip = Win32.GetClipboardText(Program.WindowHandle);
+                if (!string.IsNullOrEmpty(clip))
+                {
+                    _aiModelPickerSearch += clip.Replace("\r\n", "").Replace("\n", "").Replace("\r", "").Trim();
+                    _aiModelPickerSelected = 0;
+                    _aiModelPickerScrollY = 0f;
+                }
+                return true;
+            }
+            if (vk == Win32.VK_DOWN && filtered.Count > 0)
+            {
+                _aiModelPickerSelected = (_aiModelPickerSelected + 1) % filtered.Count;
+                EnsureModelPickerSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_UP && filtered.Count > 0)
+            {
+                _aiModelPickerSelected = (_aiModelPickerSelected - 1 + filtered.Count) % filtered.Count;
+                EnsureModelPickerSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_RETURN && filtered.Count > 0)
+            {
+                var idx = Math.Clamp(_aiModelPickerSelected, 0, filtered.Count - 1);
+                var chosen = filtered[idx];
+                vm.Harness.SelectModel(chosen.Provider, chosen.Id);
+                _aiModelPickerOpen = false;
+                return true;
+            }
+            return true;
+        }
+        if ((vm.Harness.IsInlineEditOpen || vm.Harness.IsPanelOpen || vm.Harness.RenamingChatId is not null || _connectProviderModal is not null) && !string.IsNullOrEmpty(vm.Harness.ActiveInputField))
+        {
+            if (_connectProviderModal is not null)
+            {
+                if (vk == Win32.VK_ESCAPE)
+                {
+                    _connectProviderModal = null;
+                    vm.Harness.ApiKeyInput = string.Empty;
+                    return true;
+                }
+                if (vk == Win32.VK_RETURN)
+                {
+                    if (!string.IsNullOrWhiteSpace(vm.Harness.ApiKeyInput))
+                    {
+                        vm.Harness.ConnectProvider(_connectProviderModal, vm.Harness.ApiKeyInput);
+                        _connectProviderModal = null;
+                        vm.Harness.ApiKeyInput = string.Empty;
+                    }
+                    return true;
+                }
+            }
             if (vk == Win32.VK_ESCAPE)
             {
                 if (vm.Harness.RenamingChatId is not null) vm.Harness.CancelRenameChat();
@@ -2212,7 +2741,29 @@ public sealed class AppShell : IDisposable
         if (ctrl && vk == 'S') { vm.Save(); return true; }
         if (_activePage == AppPageKind.Settings && !string.IsNullOrEmpty(_activeSettingsField))
         {
-            if (vk is Win32.VK_RETURN or Win32.VK_ESCAPE)
+            if (ctrl && vk == 'V')
+            {
+                var clip = Win32.GetClipboardText(Program.WindowHandle);
+                if (!string.IsNullOrEmpty(clip))
+                {
+                    var clean = clip.Replace("\r\n", "").Replace("\n", "").Replace("\r", "").Trim();
+                    switch (_activeSettingsField)
+                    {
+                        case "SettingsSearch": _settingsSearch += clean; return true;
+                        case "ModelsSearch": _modelsSearch += clean; return true;
+                        case "UiFont": vm.Preferences.SansFont += clean; return true;
+                        case "EditorFont": vm.Preferences.SerifFont += clean; return true;
+                        case "CodeFont": vm.Preferences.CodeFont += clean; return true;
+                    }
+                }
+                return true;
+            }
+            if (vk == Win32.VK_ESCAPE)
+            {
+                _activeSettingsField = string.Empty;
+                return true;
+            }
+            if (vk == Win32.VK_RETURN)
             {
                 _activeSettingsField = string.Empty;
                 return true;
@@ -2222,6 +2773,7 @@ public sealed class AppShell : IDisposable
                 switch (_activeSettingsField)
                 {
                     case "SettingsSearch" when _settingsSearch.Length > 0: _settingsSearch = _settingsSearch[..^1]; return true;
+                    case "ModelsSearch" when _modelsSearch.Length > 0: _modelsSearch = _modelsSearch[..^1]; return true;
                     case "UiFont" when vm.Preferences.SansFont.Length > 0: vm.Preferences.SansFont = vm.Preferences.SansFont[..^1]; return true;
                     case "EditorFont" when vm.Preferences.SerifFont.Length > 0: vm.Preferences.SerifFont = vm.Preferences.SerifFont[..^1]; return true;
                     case "CodeFont" when vm.Preferences.CodeFont.Length > 0: vm.Preferences.CodeFont = vm.Preferences.CodeFont[..^1]; return true;
@@ -2277,29 +2829,35 @@ public sealed class AppShell : IDisposable
                 hasText ? displayText : string.Empty,
                 Templnote.Core.Preferences.Instance.SansFont,
                 fontSize,
-                Math.Max(16f, textRect.Width),
+                multiline ? Math.Max(16f, textRect.Width) : 10000f,
                 noWrap: !multiline);
+
+            float hitX = 0f, hitY = 0f;
+            float scrollX = 0f;
+            if (focused && hasText)
+            {
+                var pos = (uint)Math.Clamp(vm.Harness.CaretPos, 0, displayText.Length);
+                if (DWriteCom.HitTestTextPosition(layout, pos, false, out hitX, out hitY, out _) >= 0 && !multiline && hitX > textRect.Width - 6f)
+                    scrollX = hitX - (textRect.Width - 6f);
+            }
 
             if (focused && vm.Harness.SelectAll && hasText &&
                 DWriteCom.HitTestTextPosition(layout, (uint)displayText.Length, false, out var selW, out _, out _) >= 0)
             {
-                var selRect = new GpuRect(textRect.X, textRect.Y, Math.Min(selW, textRect.Width), fontSize + 4f);
-                GpuDraw.FillRoundedRect(gpu, selRect, 3f, new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.25f));
+                var selRect = new GpuRect(textRect.X, textRect.Y, Math.Min(selW - scrollX, textRect.Width), fontSize + 4f);
+                if (selRect.Width > 0f)
+                    GpuDraw.FillRoundedRect(gpu, selRect, 3f, new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.25f));
             }
 
-            GpuDraw.DrawText(gpu, cache, shown, textRect, hasText ? theme.TextPrimary : theme.TextMuted, fontSize, ellipsis: !multiline);
+            var drawRect = scrollX > 0f
+                ? new GpuRect(textRect.X - scrollX, textRect.Y, textRect.Width + scrollX, textRect.Height)
+                : textRect;
+            GpuDraw.DrawText(gpu, cache, shown, drawRect, hasText ? theme.TextPrimary : theme.TextMuted, fontSize, ellipsis: !multiline && !focused);
 
             if (focused && (Environment.TickCount64 / 500) % 2 == 0)
             {
-                var pos = (uint)Math.Clamp(vm.Harness.CaretPos, 0, displayText.Length);
-                float cx = textRect.X;
-                float cy = textRect.Y + 1f;
-                if (hasText && DWriteCom.HitTestTextPosition(layout, pos, false, out var hitX, out var hitY, out _) >= 0)
-                {
-                    cx = textRect.X + hitX;
-                    cy = textRect.Y + hitY + 1f;
-                }
-                cx = Math.Min(cx, textRect.X + textRect.Width - 2f);
+                float cx = Math.Clamp(textRect.X + hitX - scrollX, textRect.X, textRect.X + textRect.Width - 2f);
+                float cy = textRect.Y + hitY + 1f;
                 GpuDraw.FillRect(gpu, new GpuRect(cx, cy, 1.5f, fontSize + 2f), theme.Accent);
             }
         }
@@ -2378,26 +2936,17 @@ public sealed class AppShell : IDisposable
         var iconCircle = new GpuRect(headerRect.X + 14f, headerRect.Y + 9f, 24f, 24f);
         DrawAiSparkleBadge(gpu, icons, iconCircle, theme, 14f);
         var headerTitle = activeSession.Title.Length > 24 ? activeSession.Title[..24] + "..." : activeSession.Title;
-        GpuDraw.DrawText(gpu, cache, headerTitle, new GpuRect(iconCircle.X + 32f, headerRect.Y + 12f, Math.Max(60f, headerRect.Width - 118f), 20f), theme.TextPrimary, 13f, bold: true);
+        GpuDraw.DrawText(gpu, cache, headerTitle, new GpuRect(iconCircle.X + 32f, headerRect.Y + 12f, Math.Max(60f, headerRect.Width - 96f), 20f), theme.TextPrimary, 13f, bold: true);
         if (activeSession.IsRunning)
-            GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + rect.Width - 76f, headerRect.Y + 18f, 6f, 6f), 3f, theme.Accent);
+            GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + rect.Width - 48f, headerRect.Y + 18f, 6f, 6f), 3f, theme.Accent);
 
-        var newChatBtn = new GpuRect(rect.X + rect.Width - 64f, headerRect.Y + 9f, 24f, 24f);
+        var newChatBtn = new GpuRect(rect.X + rect.Width - 36f, headerRect.Y + 9f, 24f, 24f);
         GpuDraw.FillInteractiveSurface(gpu, newChatBtn, 5f, theme, false);
         GpuDraw.DrawText(gpu, cache, "+", new GpuRect(newChatBtn.X + 7f, newChatBtn.Y + 2f, 14f, 18f), theme.TextSecondary, 14f);
         _clickTargets.Add((newChatBtn, () =>
         {
             vm.Harness.NewChat();
             _aiChatScrollY = 0f;
-        }));
-
-        var cfgBtn = new GpuRect(rect.X + rect.Width - 36f, headerRect.Y + 9f, 24f, 24f);
-        GpuDraw.FillInteractiveSurface(gpu, cfgBtn, 5f, theme, vm.Harness.IsConfigOpen);
-        icons.DrawIcon("ic_fluent_settings_16_regular.svg", cfgBtn.X + 4f, cfgBtn.Y + 4f, 16f, vm.Harness.IsConfigOpen ? theme.Accent : theme.TextSecondary);
-        _clickTargets.Add((cfgBtn, () =>
-        {
-            vm.Harness.IsConfigOpen = !vm.Harness.IsConfigOpen;
-            vm.Harness.ActiveInputField = vm.Harness.IsConfigOpen ? "model_id" : "panel_prompt";
         }));
 
         var attachments = vm.Harness.ActiveAttachments;
@@ -2438,22 +2987,46 @@ public sealed class AppShell : IDisposable
 
         // '+' Add Context button on bottom-left of composer
         var plusRect = new GpuRect(composerRect.X + 10f, composerRect.Y + composerH - 34f, 24f, 24f);
+        if (_aiContextMenuOpen)
+            _aiContextMenuRect = new GpuRect(plusRect.X - 2f, plusRect.Y - 116f, 184f, 110f);
         GpuDraw.FillInteractiveSurface(gpu, plusRect, 6f, theme, _aiContextMenuOpen);
         GpuDraw.DrawText(gpu, cache, "+", new GpuRect(plusRect.X + 7f, plusRect.Y + 2f, 14f, 18f),
             _aiContextMenuOpen ? theme.Accent : theme.TextSecondary, 14f);
-        _clickTargets.Add((plusRect, () => _aiContextMenuOpen = !_aiContextMenuOpen));
+        _clickTargets.Add((plusRect, () =>
+        {
+            _aiContextMenuOpen = !_aiContextMenuOpen;
+            if (_aiContextMenuOpen) _aiModelPickerOpen = false;
+        }));
 
-        // Model slug chip next to '+'
-        var shortModel = string.IsNullOrWhiteSpace(vm.Harness.ModelId)
-            ? "Set model"
-            : (vm.Harness.ModelId.Contains('/') ? vm.Harness.ModelId.Split('/')[^1] : vm.Harness.ModelId);
-        var modelChipRect = new GpuRect(composerRect.X + 38f, composerRect.Y + composerH - 32f, Math.Min(136f, composerRect.Width - 142f), 22f);
-        GpuDraw.DrawTextFadeRight(gpu, cache, shortModel, modelChipRect, theme.TextMuted, 11f);
+        // Model picker chip next to '+'
+        var shortModel = vm.Harness.GetModelDisplayName();
+        var modelChipRect = new GpuRect(composerRect.X + 38f, composerRect.Y + composerH - 33f, Math.Min(156f, composerRect.Width - 142f), 22f);
+        var modelChipHt = Program.Motion.Damp("ai.modelchip", modelChipRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+        GpuDraw.FillInteractiveSurface(gpu, modelChipRect, 6f, theme, _aiModelPickerOpen, modelChipHt, drawBorder: _aiModelPickerOpen);
+        GpuDraw.DrawTextFadeRight(gpu, cache, shortModel, new GpuRect(modelChipRect.X + 6f, modelChipRect.Y + 3f, modelChipRect.Width - 22f, 16f),
+            _aiModelPickerOpen ? theme.Accent : theme.TextSecondary, 11f);
+        GpuDraw.DrawText(gpu, cache, "⌄", new GpuRect(modelChipRect.X + modelChipRect.Width - 14f, modelChipRect.Y + 1f, 12f, 16f), theme.TextMuted, 11f);
         _clickTargets.Add((modelChipRect, () =>
         {
-            vm.Harness.IsConfigOpen = true;
-            vm.Harness.FocusField("model_id");
-            _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
+            _aiModelPickerOpen = !_aiModelPickerOpen;
+            if (_aiModelPickerOpen)
+            {
+                _aiContextMenuOpen = false;
+                _aiModelPickerSearch = string.Empty;
+                _aiModelPickerScrollY = 0f;
+                var enabled = vm.Harness.GetEnabledModels();
+                var activeIdx = -1;
+                for (int i = 0; i < enabled.Count; i++)
+                {
+                    if (string.Equals(enabled[i].Id, vm.Harness.ModelId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(enabled[i].Provider, vm.Harness.ModelProvider, StringComparison.OrdinalIgnoreCase))
+                    {
+                        activeIdx = i;
+                        break;
+                    }
+                }
+                _aiModelPickerSelected = Math.Max(0, activeIdx);
+            }
         }));
 
         var modeLabel = vm.Harness.AutoApprove ? "Auto" : "Ask";
@@ -2462,7 +3035,7 @@ public sealed class AppShell : IDisposable
         GpuDraw.DrawText(gpu, cache, modeLabel, new GpuRect(modeRect.X + 8f, modeRect.Y + 3f, 34f, 16f), vm.Harness.AutoApprove ? theme.Accent : theme.TextSecondary, 11f, bold: true);
         _clickTargets.Add((modeRect, () =>
         {
-            vm.Harness.Configure(null, vm.Harness.ModelId, !vm.Harness.AutoApprove);
+            vm.Harness.SetApprovalMode(!vm.Harness.AutoApprove);
         }));
 
         var sendPanelRect = new GpuRect(composerRect.X + composerRect.Width - 38f, composerRect.Y + composerH - 35f, 28f, 28f);
@@ -2537,56 +3110,7 @@ public sealed class AppShell : IDisposable
         }
 
         var bodyRect = new GpuRect(rect.X + 16f, bodyTop, rect.Width - 32f, Math.Max(40f, composerRect.Y - bodyTop - 8f));
-        if (vm.Harness.IsConfigOpen)
-        {
-            GpuDraw.DrawText(gpu, cache, "OpenRouter Setup", new GpuRect(bodyRect.X, bodyRect.Y, bodyRect.Width, 22f), theme.TextPrimary, 14f, bold: true);
-
-            GpuDraw.DrawText(gpu, cache, "Model ID", new GpuRect(bodyRect.X, bodyRect.Y + 32f, bodyRect.Width, 18f), theme.TextSecondary, 11.5f);
-            var modelBox = new GpuRect(bodyRect.X, bodyRect.Y + 52f, bodyRect.Width, 30f);
-            GpuDraw.FillInteractiveSurface(gpu, modelBox, 6f, theme, vm.Harness.ActiveInputField == "model_id");
-            GpuDraw.DrawRoundedRect(gpu, modelBox, 6f, theme.Border, 1f);
-            DrawAiTextField(gpu, cache, vm, new GpuRect(modelBox.X + 8f, modelBox.Y + 6f, modelBox.Width - 16f, 18f),
-                "model_id", vm.Harness.ModelId, "Enter model ID (e.g. openai/gpt-4o)", 12f, theme);
-            _clickTargets.Add((modelBox, () =>
-            {
-                vm.Harness.FocusField("model_id");
-                _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
-            }));
-
-            GpuDraw.DrawText(gpu, cache, "OpenRouter API Key (DPAPI encrypted)", new GpuRect(bodyRect.X, bodyRect.Y + 94f, bodyRect.Width, 18f), theme.TextSecondary, 11.5f);
-            var keyBox = new GpuRect(bodyRect.X, bodyRect.Y + 114f, bodyRect.Width, 30f);
-            GpuDraw.FillInteractiveSurface(gpu, keyBox, 6f, theme, vm.Harness.ActiveInputField == "api_key");
-            GpuDraw.DrawRoundedRect(gpu, keyBox, 6f, theme.Border, 1f);
-            var masked = vm.Harness.ApiKeyInput.Length == 0 ? string.Empty : new string('•', Math.Min(24, vm.Harness.ApiKeyInput.Length));
-            var keyPlaceholder = vm.Harness.HasSavedApiKey ? "Saved (DPAPI encrypted)" : "Paste sk-or-...";
-            DrawAiTextField(gpu, cache, vm, new GpuRect(keyBox.X + 8f, keyBox.Y + 6f, keyBox.Width - 16f, 18f),
-                "api_key", masked, keyPlaceholder, 12f, theme);
-            _clickTargets.Add((keyBox, () =>
-            {
-                vm.Harness.FocusField("api_key");
-                _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
-            }));
-
-            var saveBtn = new GpuRect(bodyRect.X, bodyRect.Y + 158f, 96f, 30f);
-            GpuDraw.FillRoundedRect(gpu, saveBtn, 6f, theme.Accent);
-            GpuDraw.DrawText(gpu, cache, "Save Key", new GpuRect(saveBtn.X + 18f, saveBtn.Y + 6f, 70f, 18f), GpuColor.FromHex(0xFFFFFF), 12f, bold: true);
-            _clickTargets.Add((saveBtn, () =>
-            {
-                vm.Harness.Configure(vm.Harness.ApiKeyInput, vm.Harness.ModelId, vm.Harness.AutoApprove);
-                vm.Harness.ApiKeyInput = string.Empty;
-                vm.Harness.IsConfigOpen = false;
-                vm.Harness.ActiveInputField = "panel_prompt";
-            }));
-
-            var mcpLine = $"MCP: {vm.Harness.ConnectedMcpServers.Count} servers ({vm.Harness.McpToolCount} tools)";
-            GpuDraw.DrawText(gpu, cache, mcpLine, new GpuRect(bodyRect.X, bodyRect.Y + 202f, bodyRect.Width, 18f), theme.TextSecondary, 11.5f);
-            var reloadBtn = new GpuRect(bodyRect.X, bodyRect.Y + 226f, 110f, 26f);
-            GpuDraw.FillRoundedRect(gpu, reloadBtn, 6f, theme.HoverBackground);
-            GpuDraw.DrawRoundedRect(gpu, reloadBtn, 6f, theme.Border, 1f);
-            GpuDraw.DrawText(gpu, cache, "Reload MCP", new GpuRect(reloadBtn.X + 14f, reloadBtn.Y + 4f, 90f, 18f), theme.TextPrimary, 11.5f);
-            _clickTargets.Add((reloadBtn, () => vm.Harness.ReloadMcp()));
-        }
-        else if (vm.Harness.Messages.Count > 0 || !string.IsNullOrEmpty(vm.Harness.PendingApprovalId))
+        if (vm.Harness.Messages.Count > 0 || !string.IsNullOrEmpty(vm.Harness.PendingApprovalId))
         {
             GpuDraw.PushClip(gpu, bodyRect);
             try
@@ -2757,12 +3281,142 @@ public sealed class AppShell : IDisposable
             }
         }
 
+        if (_aiModelPickerOpen)
+        {
+            var enabledModels = vm.Harness.GetEnabledModels();
+            var q = _aiModelPickerSearch.Trim();
+            var filtered = string.IsNullOrEmpty(q)
+                ? enabledModels
+                : enabledModels.Where(m => m.Name.Contains(q, StringComparison.OrdinalIgnoreCase) || m.Id.Contains(q, StringComparison.OrdinalIgnoreCase)).ToList();
+
+            float pickerW = Math.Min(296f, rect.Width - 20f);
+            float nameColW = Math.Max(80f, pickerW - 102f);
+            _aiModelPickerRowBounds.Clear();
+            float totalListH = 0f;
+            foreach (var m in filtered)
+            {
+                var ml = cache.GetOrCreateLayout(m.Name, Templnote.Core.Preferences.Instance.SansFont, 11.5f, nameColW, noWrap: false);
+                float mh = DWriteCom.GetMetrics(ml, out var mm) >= 0 ? mm.Height : 16f;
+                float rh = Math.Clamp(mh + 10f, 26f, 44f);
+                _aiModelPickerRowBounds.Add((totalListH, rh));
+                totalListH += rh + 2f;
+            }
+
+            float headerAndSearchH = enabledModels.Count > 0 ? 46f : 32f;
+            float listH = filtered.Count == 0 ? 44f : Math.Min(260f, Math.Max(32f, totalListH));
+            _aiModelPickerListHeight = listH;
+            _aiModelPickerMaxScroll = Math.Max(0f, totalListH - listH);
+            _aiModelPickerScrollY = Math.Clamp(_aiModelPickerScrollY, 0f, _aiModelPickerMaxScroll);
+
+            float pickerH = headerAndSearchH + listH + 8f;
+            float pickerX = Math.Max(rect.X + 8f, Math.Min(composerRect.X + 8f, rect.X + rect.Width - pickerW - 8f));
+            float pickerY = Math.Max(rect.Y + 48f, modelChipRect.Y - pickerH - 6f);
+            var pickerRect = new GpuRect(pickerX, pickerY, pickerW, pickerH);
+            _aiModelPickerRect = pickerRect;
+
+            GpuDraw.FillRoundedRect(gpu, pickerRect, 10f, theme.SurfaceBackground with { A = 1f });
+            GpuDraw.FillNeumorphicRaised(gpu, pickerRect, 10f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+            GpuDraw.DrawRoundedRect(gpu, pickerRect, 10f, theme.Border, 1.25f);
+
+            if (enabledModels.Count == 0)
+            {
+                GpuDraw.DrawText(gpu, cache, "Models", new GpuRect(pickerRect.X + 12f, pickerRect.Y + 8f, pickerRect.Width - 24f, 16f), theme.TextMuted, 11f);
+                var goSettingsRect = new GpuRect(pickerRect.X + 6f, pickerRect.Y + 28f, pickerRect.Width - 12f, 36f);
+                var goHt = Program.Motion.Damp("ai.mpick.empty", goSettingsRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                GpuDraw.FillInteractiveSurface(gpu, goSettingsRect, 6f, theme, false, goHt);
+                GpuDraw.DrawText(gpu, cache, "Configure providers & models in Settings", new GpuRect(goSettingsRect.X + 8f, goSettingsRect.Y + 9f, goSettingsRect.Width - 16f, 18f), theme.Accent, 11.5f);
+                _clickTargets.Add((goSettingsRect, () =>
+                {
+                    _aiModelPickerOpen = false;
+                    _activePage = AppPageKind.Settings;
+                    _settingsSection = vm.Harness.HasSavedApiKey ? "Models" : "Providers";
+                    _settingsScrollTarget = 0f;
+                }));
+            }
+            else
+            {
+                var searchRect = new GpuRect(pickerRect.X + 8f, pickerRect.Y + 8f, pickerRect.Width - 16f, 28f);
+                GpuDraw.FillRoundedRect(gpu, searchRect, 6f, theme.SurfaceBackground with { A = 1f });
+                GpuDraw.DrawRoundedRect(gpu, searchRect, 6f, theme.Accent, 1f);
+                GpuDraw.DrawText(gpu, cache, "⌕", new GpuRect(searchRect.X + 8f, searchRect.Y + 5f, 14f, 18f), theme.TextMuted, 12.5f);
+                GpuDraw.DrawTextFadeRight(gpu, cache,
+                    _aiModelPickerSearch.Length == 0 ? "Search models (↑↓ Enter)" : _aiModelPickerSearch,
+                    new GpuRect(searchRect.X + 24f, searchRect.Y + 6f, searchRect.Width - 32f, 16f),
+                    _aiModelPickerSearch.Length == 0 ? theme.TextMuted : theme.TextPrimary, 11.5f);
+
+                var listViewport = new GpuRect(pickerRect.X + 4f, pickerRect.Y + headerAndSearchH, pickerRect.Width - 8f, listH);
+                if (filtered.Count == 0)
+                {
+                    GpuDraw.DrawText(gpu, cache, "No matching models", new GpuRect(listViewport.X + 10f, listViewport.Y + 12f, listViewport.Width - 20f, 18f), theme.TextMuted, 11.5f);
+                }
+                else
+                {
+                    _aiModelPickerSelected = Math.Clamp(_aiModelPickerSelected, 0, filtered.Count - 1);
+                    GpuDraw.PushClip(gpu, listViewport);
+                    try
+                    {
+                        float scrollW = _aiModelPickerMaxScroll > 0f ? 6f : 0f;
+                        for (int i = 0; i < filtered.Count; i++)
+                        {
+                            var (relY, rowH) = _aiModelPickerRowBounds[i];
+                            float drawY = listViewport.Y + relY - _aiModelPickerScrollY;
+                            if (drawY + rowH < listViewport.Y || drawY > listViewport.Y + listViewport.Height)
+                                continue;
+
+                            var m = filtered[i];
+                            bool isSel = string.Equals(vm.Harness.ModelId, m.Id, StringComparison.OrdinalIgnoreCase) &&
+                                         string.Equals(vm.Harness.ModelProvider, m.Provider, StringComparison.OrdinalIgnoreCase);
+                            bool isKeySel = i == _aiModelPickerSelected;
+
+                            var itemRect = new GpuRect(listViewport.X + 2f, drawY, listViewport.Width - 4f - scrollW, rowH);
+                            var ht = Program.Motion.Damp($"ai.mpick.{m.Provider}.{m.Id}", itemRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                            GpuDraw.FillInteractiveSurface(gpu, itemRect, 6f, theme, isKeySel || isSel, ht);
+
+                            if (isSel)
+                                GpuDraw.DrawText(gpu, cache, "✓", new GpuRect(itemRect.X + 6f, itemRect.Y + 5f, 14f, 16f), theme.Accent, 11.5f, bold: true);
+
+                            GpuDraw.DrawText(gpu, cache, m.Name, new GpuRect(itemRect.X + 22f, itemRect.Y + 5f, nameColW, rowH - 8f),
+                                isSel ? theme.Accent : theme.TextPrimary, 11.5f, bold: isSel, ellipsis: false);
+
+                            var provTag = m.Provider == "google" ? "Google" : "OpenRouter";
+                            GpuDraw.DrawText(gpu, cache, provTag, new GpuRect(itemRect.X + itemRect.Width - 62f, itemRect.Y + 6f, 56f, 14f), theme.TextMuted, 10f);
+
+                            var capM = m;
+                            var hitRect = new GpuRect(
+                                itemRect.X,
+                                Math.Max(itemRect.Y, listViewport.Y),
+                                itemRect.Width,
+                                Math.Min(itemRect.Y + itemRect.Height, listViewport.Y + listViewport.Height) - Math.Max(itemRect.Y, listViewport.Y));
+                            if (hitRect.Height > 0f)
+                            {
+                                _clickTargets.Add((hitRect, () =>
+                                {
+                                    vm.Harness.SelectModel(capM.Provider, capM.Id);
+                                    _aiModelPickerOpen = false;
+                                }));
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        GpuDraw.PopClip(gpu);
+                    }
+
+                    if (_aiModelPickerMaxScroll > 0f)
+                    {
+                        float trackH = listViewport.Height - 4f;
+                        float thumbH = Math.Max(20f, trackH * (listH / totalListH));
+                        float thumbY = listViewport.Y + 2f + (_aiModelPickerScrollY / _aiModelPickerMaxScroll) * (trackH - thumbH);
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(listViewport.X + listViewport.Width - 5f, thumbY, 3f, thumbH), 1.5f, theme.Border);
+                    }
+                }
+            }
+        }
         if (_aiContextMenuOpen)
         {
-            var menuRect = new GpuRect(composerRect.X + 8f, composerRect.Y - 116f, 184f, 110f);
-            _aiContextMenuRect = menuRect;
-            GpuDraw.FillRoundedRect(gpu, menuRect, 10f, theme.TabActiveBackground with { A = 0.98f });
-            GpuDraw.FillNeumorphicRaised(gpu, menuRect, 10f, theme, theme.TabActiveBackground with { A = 0.98f }, meshOpacity: 0.55f);
+            var menuRect = _aiContextMenuRect;
+            GpuDraw.FillRoundedRect(gpu, menuRect, 10f, theme.SurfaceBackground with { A = 1f });
+            GpuDraw.FillNeumorphicRaised(gpu, menuRect, 10f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
             GpuDraw.DrawRoundedRect(gpu, menuRect, 10f, theme.Border, 1.25f);
             GpuDraw.DrawText(gpu, cache, "Add Context", new GpuRect(menuRect.X + 12f, menuRect.Y + 8f, menuRect.Width - 24f, 16f), theme.TextMuted, 11f);
 
@@ -2934,10 +3588,13 @@ public sealed class AppShell : IDisposable
 
     private void RenderVersionHistoryModal(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, float width, float height, ThemePalette theme)
     {
+        GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.65f));
         const float modalW = 460f;
         const float modalH = 380f;
         var rect = new GpuRect((width - modalW) * 0.5f, (height - modalH) * 0.5f, modalW, modalH);
-        GpuDraw.FillNeumorphicRaised(gpu, rect, 12f, theme, theme.TabActiveBackground, meshOpacity: 0.45f);
+        _versionHistoryModalRect = rect;
+        GpuDraw.FillRoundedRect(gpu, rect, 12f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.FillNeumorphicRaised(gpu, rect, 12f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
         GpuDraw.DrawRoundedRect(gpu, rect, 12f, theme.Border, 1.25f);
 
         GpuDraw.DrawText(gpu, cache, "Version History (Ctrl+H)", new GpuRect(rect.X + 16f, rect.Y + 14f, 260f, 22f), theme.TextPrimary, 14f, bold: true);
@@ -2974,17 +3631,160 @@ public sealed class AppShell : IDisposable
         }
     }
 
+    private void RenderConnectProviderModal(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, float width, float height, ThemePalette theme)
+    {
+        if (_connectProviderModal is null) return;
+        GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.65f));
+        const float mw = 460f;
+        const float mh = 216f;
+        var modal = new GpuRect((width - mw) * 0.5f, Math.Max(40f, (height - mh) * 0.36f), mw, mh);
+        _connectProviderModalRect = modal;
+        GpuDraw.FillRoundedRect(gpu, modal, 12f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.FillNeumorphicRaised(gpu, modal, 12f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+        GpuDraw.DrawRoundedRect(gpu, modal, 12f, theme.Border, 1.25f);
+
+        var provName = _connectProviderModal == "google" ? "Google" : "OpenRouter";
+        var provIcon = _connectProviderModal == "google" ? "ic_fluent_sparkle_16_regular.svg" : "ic_fluent_flow_16_regular.svg";
+        GpuDraw.DrawText(gpu, cache, "Connect   ›", new GpuRect(modal.X + 20f, modal.Y + 18f, 76f, 18f), theme.TextSecondary, 12.5f);
+        icons.DrawIcon(provIcon, modal.X + 94f, modal.Y + 19f, 15f, theme.Accent);
+        GpuDraw.DrawText(gpu, cache, provName, new GpuRect(modal.X + 115f, modal.Y + 18f, 180f, 18f), theme.TextPrimary, 13f, bold: true);
+
+        var closeModal = new GpuRect(modal.X + modal.Width - 36f, modal.Y + 14f, 24f, 24f);
+        var closeHt = Program.Motion.Damp("prov.modal.close", closeModal.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+        GpuDraw.FillInteractiveSurface(gpu, closeModal, 6f, theme, false, closeHt);
+        GpuDraw.DrawText(gpu, cache, "×", new GpuRect(closeModal.X + 7f, closeModal.Y + 2f, 14f, 18f), theme.TextSecondary, 14f);
+        _clickTargets.Add((closeModal, () =>
+        {
+            _connectProviderModal = null;
+            vm.Harness.ApiKeyInput = string.Empty;
+        }));
+
+        GpuDraw.DrawText(gpu, cache,
+            $"Enter your {provName} API key to connect your account and use {provName} models in Templnote.",
+            new GpuRect(modal.X + 20f, modal.Y + 46f, modal.Width - 40f, 34f), theme.TextSecondary, 12f);
+
+        GpuDraw.DrawText(gpu, cache, $"{provName} API key", new GpuRect(modal.X + 20f, modal.Y + 88f, modal.Width - 40f, 18f), theme.TextPrimary, 12f, bold: true);
+        var inputRect = new GpuRect(modal.X + 20f, modal.Y + 110f, modal.Width - 40f, 36f);
+        bool isFocused = vm.Harness.ActiveInputField == "api_key";
+        GpuDraw.FillRoundedRect(gpu, inputRect, 6f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.DrawRoundedRect(gpu, inputRect, 6f, isFocused ? theme.Accent : theme.Border, 1.5f);
+
+        var displayKey = _connectProviderKeyVisible
+            ? vm.Harness.ApiKeyInput
+            : new string('•', vm.Harness.ApiKeyInput.Length);
+        var textFieldRect = new GpuRect(inputRect.X + 12f, inputRect.Y + 9f, inputRect.Width - 62f, 18f);
+        DrawAiTextField(gpu, cache, vm, textFieldRect, "api_key", displayKey, "API key", 12.5f, theme);
+        _clickTargets.Add((inputRect, () =>
+        {
+            vm.Harness.FocusField("api_key");
+            _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
+        }));
+
+        var eyeBtn = new GpuRect(inputRect.X + inputRect.Width - 44f, inputRect.Y + 6f, 38f, 24f);
+        var eyeHt = Program.Motion.Damp("prov.modal.eye", eyeBtn.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+        GpuDraw.FillInteractiveSurface(gpu, eyeBtn, 5f, theme, _connectProviderKeyVisible, eyeHt);
+        GpuDraw.DrawText(gpu, cache, _connectProviderKeyVisible ? "Hide" : "Show",
+            new GpuRect(eyeBtn.X + 5f, eyeBtn.Y + 4f, 30f, 16f), theme.TextSecondary, 10.5f);
+        _clickTargets.Add((eyeBtn, () =>
+        {
+            _connectProviderKeyVisible = !_connectProviderKeyVisible;
+            vm.Harness.FocusField("api_key");
+        }));
+
+        bool canContinue = !string.IsNullOrWhiteSpace(vm.Harness.ApiKeyInput);
+        var contBtn = new GpuRect(modal.X + modal.Width - 108f, modal.Y + modal.Height - 48f, 88f, 32f);
+        GpuDraw.FillRoundedRect(gpu, contBtn, 6f, canContinue ? theme.Accent : theme.HoverBackground);
+        if (canContinue) GpuDraw.FillMeshOverlay(gpu, contBtn, theme, 0.35f, 6f);
+        else GpuDraw.DrawRoundedRect(gpu, contBtn, 6f, theme.Border);
+        GpuDraw.DrawText(gpu, cache, "Continue", new GpuRect(contBtn.X + 16f, contBtn.Y + 7f, 66f, 18f),
+            canContinue ? GpuColor.FromHex(0xFFFFFF) : theme.TextMuted, 12f, bold: true);
+        _clickTargets.Add((contBtn, () =>
+        {
+            if (!canContinue || _connectProviderModal is null) return;
+            vm.Harness.ConnectProvider(_connectProviderModal, vm.Harness.ApiKeyInput);
+            _connectProviderModal = null;
+            vm.Harness.ApiKeyInput = string.Empty;
+        }));
+    }
+
+    private int _toastId;
+    private double _toastRemainingSeconds = 5.0;
+    private long _toastLastTickMs;
+    private GpuRect _toastRect;
+    public bool IsToastHovered => _toastRect.Width > 0f && _toastRect.Contains(_hoverX, _hoverY);
+
     private void RenderToastNotification(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, float width, float height, ThemePalette theme)
     {
         var msg = vm.StatusNotification ?? string.Empty;
-        var toastW = Math.Clamp(msg.Length * 7f + 56f, 200f, 420f);
-        var rect = new GpuRect(width - toastW - 18f, height - 48f, toastW, 34f);
-        GpuDraw.FillNeumorphicRaised(gpu, rect, 8f, theme, theme.TabActiveBackground, meshOpacity: 0.4f);
-        GpuDraw.DrawRoundedRect(gpu, rect, 8f, theme.Accent, 1f);
-        GpuDraw.DrawText(gpu, cache, msg, new GpuRect(rect.X + 12f, rect.Y + 8f, toastW - 40f, 18f), theme.TextPrimary, 12f);
+        if (string.IsNullOrEmpty(msg))
+        {
+            _toastRect = default;
+            return;
+        }
 
-        var dismiss = new GpuRect(rect.X + toastW - 26f, rect.Y + 7f, 20f, 20f);
-        GpuDraw.DrawText(gpu, cache, "×", new GpuRect(dismiss.X + 4f, dismiss.Y + 1f, 12f, 16f), theme.TextSecondary, 12f);
-        _clickTargets.Add((dismiss, () => vm.StatusNotification = null));
+        if (vm.StatusNotificationId != _toastId)
+        {
+            _toastId = vm.StatusNotificationId;
+            _toastRemainingSeconds = 5.0;
+            _toastLastTickMs = Environment.TickCount64;
+        }
+
+        var toastW = Math.Clamp(msg.Length * 6.8f + 56f, 220f, Math.Min(420f, width - 36f));
+        var rect = new GpuRect(width - toastW - 18f, height - 54f, toastW, 40f);
+        _toastRect = rect;
+
+        bool isHovered = rect.Contains(_hoverX, _hoverY);
+        var now = Environment.TickCount64;
+        var dt = Math.Clamp((now - _toastLastTickMs) / 1000.0, 0.0, 0.25);
+        _toastLastTickMs = now;
+        if (!isHovered)
+        {
+            _toastRemainingSeconds -= dt;
+            if (_toastRemainingSeconds <= 0.0)
+            {
+                _toastRect = default;
+                vm.StatusNotification = null;
+                return;
+            }
+        }
+
+        GpuDraw.FillRoundedRect(gpu, rect, 8f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.FillNeumorphicRaised(gpu, rect, 8f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+        GpuDraw.DrawRoundedRect(gpu, rect, 8f, theme.Accent, 1f);
+
+        GpuDraw.PushClip(gpu, new GpuRect(rect.X + 2f, rect.Y + 2f, rect.Width - 4f, rect.Height - 4f));
+        try
+        {
+            float textRightPad = isHovered ? 38f : 14f;
+            var textRect = new GpuRect(rect.X + 12f, rect.Y + 9f, Math.Max(40f, toastW - 12f - textRightPad), 18f);
+            GpuDraw.DrawTextFadeRight(gpu, cache, msg, textRect, theme.TextPrimary, 12f);
+
+            if (isHovered)
+            {
+                var dismiss = new GpuRect(rect.X + toastW - 28f, rect.Y + 8f, 20f, 20f);
+                var disHt = Program.Motion.Damp("toast.dismiss", dismiss.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                GpuDraw.FillInteractiveSurface(gpu, dismiss, 5f, theme, false, disHt);
+                GpuDraw.DrawText(gpu, cache, "×", new GpuRect(dismiss.X + 5f, dismiss.Y + 1f, 12f, 16f), theme.TextSecondary, 12.5f);
+            }
+            _clickTargets.Add((rect, () =>
+            {
+                _toastRect = default;
+                vm.StatusNotification = null;
+            }));
+
+            float progress = (float)Math.Clamp(_toastRemainingSeconds / 5.0, 0.0, 1.0);
+            float trackW = Math.Max(20f, toastW - 16f);
+            var trackRect = new GpuRect(rect.X + 8f, rect.Y + rect.Height - 6f, trackW, 2.5f);
+            GpuDraw.FillRoundedRect(gpu, trackRect, 1.25f, theme.Border);
+            if (progress > 0.01f)
+            {
+                var fillRect = new GpuRect(trackRect.X, trackRect.Y, trackW * progress, 2.5f);
+                GpuDraw.FillRoundedRect(gpu, fillRect, 1.25f, theme.Accent);
+            }
+        }
+        finally
+        {
+            GpuDraw.PopClip(gpu);
+        }
     }
 }

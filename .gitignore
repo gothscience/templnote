@@ -43,3 +43,7 @@ BundleArtifacts/
 target/
 *.pdb
 ai-control.json
+secrets.bin
+harness-config.json
+harness-models.json
+harness-sessions.json

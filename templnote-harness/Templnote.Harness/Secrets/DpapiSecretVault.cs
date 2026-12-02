@@ -21,6 +21,7 @@ public sealed class DpapiSecretVault : ISecretVault
 {
     private readonly string _vaultPath;
     private readonly object _gate = new();
+    private Dictionary<string, string>? _cache;
 
     public DpapiSecretVault(string? vaultPath = null)
     {
@@ -33,7 +34,7 @@ public sealed class DpapiSecretVault : ISecretVault
     {
         lock (_gate)
         {
-            var map = LoadUnlocked();
+            var map = GetOrLoadUnlocked();
             return map.TryGetValue(key, out var val) && !string.IsNullOrEmpty(val) ? val : null;
         }
     }
@@ -44,7 +45,7 @@ public sealed class DpapiSecretVault : ISecretVault
     {
         lock (_gate)
         {
-            var map = LoadUnlocked();
+            var map = GetOrLoadUnlocked();
             map[key] = value;
             SaveUnlocked(map);
         }
@@ -54,11 +55,14 @@ public sealed class DpapiSecretVault : ISecretVault
     {
         lock (_gate)
         {
-            var map = LoadUnlocked();
+            var map = GetOrLoadUnlocked();
             if (map.Remove(key))
                 SaveUnlocked(map);
         }
     }
+
+    private Dictionary<string, string> GetOrLoadUnlocked()
+        => _cache ??= LoadUnlocked();
 
     private Dictionary<string, string> LoadUnlocked()
     {

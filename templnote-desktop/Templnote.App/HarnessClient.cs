@@ -11,6 +11,14 @@ public sealed class HarnessAttachment
     public required string Name { get; init; }
 }
 
+public sealed class ProviderModelInfo
+{
+    public required string Provider { get; init; } // "openrouter" | "google"
+    public required string Id { get; init; }
+    public required string Name { get; init; }
+    public bool Enabled { get; set; } = true;
+}
+
 public sealed class HarnessChatMessage
 {
     public required string Role { get; init; } // "user" | "assistant" | "tool"
@@ -123,7 +131,6 @@ public sealed class HarnessClient : IDisposable
 
     public bool IsPanelOpen { get; set; }
     public bool IsInlineEditOpen { get; set; }
-    public bool IsConfigOpen { get; set; }
     public string ActiveInputField { get; set; } = "panel_prompt";
     public int CaretPos { get; set; }
     public bool SelectAll { get; set; }
@@ -146,7 +153,6 @@ public sealed class HarnessClient : IDisposable
         "inline_prompt" => InlinePromptText,
         "panel_prompt" => PanelPromptText,
         "api_key" => ApiKeyInput,
-        "model_id" => ModelId,
         "rename_chat" => RenameChatText,
         _ => string.Empty
     };
@@ -158,7 +164,6 @@ public sealed class HarnessClient : IDisposable
             case "inline_prompt": InlinePromptText = value; break;
             case "panel_prompt": PanelPromptText = value; break;
             case "api_key": ApiKeyInput = value; break;
-            case "model_id": ModelId = value; break;
             case "rename_chat": RenameChatText = value; break;
         }
         CaretPos = Math.Clamp(CaretPos, 0, value.Length);
@@ -207,11 +212,72 @@ public sealed class HarnessClient : IDisposable
     }
     public string LastOutput { get { lock (_gate) return GetOrCreateActiveLocked().LastOutput; } }
     public string ModelId { get; set; } = string.Empty;
+    public string ModelProvider { get; set; } = "openrouter";
     public bool AutoApprove { get; set; }
-    public bool HasSavedApiKey { get; private set; }
+    public bool HasOpenRouterKey { get; private set; }
+    public bool HasGoogleKey { get; private set; }
+    public bool HasSavedApiKey => HasOpenRouterKey || HasGoogleKey;
+
+    private readonly Dictionary<string, List<ProviderModelInfo>> _providerModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, bool> _providerModelsLoading = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string?> _providerModelsError = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _disabledModels = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool IsProviderConnected(string provider) =>
+        string.Equals(provider, "google", StringComparison.OrdinalIgnoreCase) ? HasGoogleKey : HasOpenRouterKey;
+
+    public bool IsProviderLoading(string provider)
+    {
+        lock (_gate) return _providerModelsLoading.TryGetValue(provider, out var v) && v;
+    }
+
+    public string? GetProviderError(string provider)
+    {
+        lock (_gate) return _providerModelsError.TryGetValue(provider, out var v) ? v : null;
+    }
+
+    public IReadOnlyList<ProviderModelInfo> GetProviderModels(string provider)
+    {
+        lock (_gate) return _providerModels.TryGetValue(provider, out var list) ? list.ToArray() : Array.Empty<ProviderModelInfo>();
+    }
+
+    public IReadOnlyList<ProviderModelInfo> GetEnabledModels()
+    {
+        lock (_gate)
+        {
+            var result = new List<ProviderModelInfo>();
+            foreach (var prov in new[] { "openrouter", "google" })
+            {
+                if (!IsProviderConnected(prov)) continue;
+                if (_providerModels.TryGetValue(prov, out var list))
+                {
+                    foreach (var m in list)
+                        if (m.Enabled) result.Add(m);
+                }
+            }
+            return result;
+        }
+    }
+
+    public string GetModelDisplayName()
+    {
+        if (string.IsNullOrWhiteSpace(ModelId)) return "Select model";
+        lock (_gate)
+        {
+            if (_providerModels.TryGetValue(ModelProvider, out var list))
+            {
+                var match = list.FirstOrDefault(m => string.Equals(m.Id, ModelId, StringComparison.OrdinalIgnoreCase));
+                if (match is not null) return match.Name;
+            }
+        }
+        return ModelId.Contains('/') ? ModelId.Split('/')[^1] : ModelId;
+    }
 
     private static string ConfigFilePath =>
         Path.Combine(Templnote.Engine.AppPaths.ConfigDirectory(), "harness-config.json");
+
+    private static string ModelsCacheFilePath =>
+        Path.Combine(Templnote.Engine.AppPaths.ConfigDirectory(), "harness-models.json");
 
     private static string SessionsFilePath =>
         Path.Combine(Templnote.Engine.AppPaths.ConfigDirectory(), "harness-sessions.json");
@@ -219,6 +285,7 @@ public sealed class HarnessClient : IDisposable
     public HarnessClient()
     {
         LoadLocalConfig();
+        LoadModelsCache();
         LoadSessions();
         if (_sessions.Count == 0)
         {
@@ -256,8 +323,16 @@ public sealed class HarnessClient : IDisposable
             if (!File.Exists(ConfigFilePath)) return;
             if (JsonNode.Parse(File.ReadAllText(ConfigFilePath)) is not JsonObject obj) return;
             ModelId = obj["modelId"]?.GetValue<string>() ?? string.Empty;
+            ModelProvider = obj["modelProvider"]?.GetValue<string>() ?? "openrouter";
             AutoApprove = obj["autoApprove"]?.GetValue<bool>() ?? false;
-            HasSavedApiKey = obj["hasApiKey"]?.GetValue<bool>() ?? false;
+            HasOpenRouterKey = obj["hasOpenRouterKey"]?.GetValue<bool>() ?? (obj["hasApiKey"]?.GetValue<bool>() ?? false);
+            HasGoogleKey = obj["hasGoogleKey"]?.GetValue<bool>() ?? false;
+            if (obj["disabledModels"] is JsonArray dis)
+            {
+                foreach (var d in dis)
+                    if (d?.GetValue<string>() is string k && !string.IsNullOrWhiteSpace(k))
+                        _disabledModels.Add(k);
+            }
         }
         catch { }
     }
@@ -268,13 +343,79 @@ public sealed class HarnessClient : IDisposable
         {
             var dir = Path.GetDirectoryName(ConfigFilePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var disArr = new JsonArray();
+            lock (_gate)
+            {
+                foreach (var k in _disabledModels) disArr.Add(k);
+            }
             var obj = new JsonObject
             {
                 ["modelId"] = ModelId,
+                ["modelProvider"] = ModelProvider,
                 ["autoApprove"] = AutoApprove,
-                ["hasApiKey"] = HasSavedApiKey
+                ["hasApiKey"] = HasSavedApiKey,
+                ["hasOpenRouterKey"] = HasOpenRouterKey,
+                ["hasGoogleKey"] = HasGoogleKey,
+                ["disabledModels"] = disArr
             };
             File.WriteAllText(ConfigFilePath, obj.ToJsonString());
+        }
+        catch { }
+    }
+
+    private void LoadModelsCache()
+    {
+        try
+        {
+            if (!File.Exists(ModelsCacheFilePath)) return;
+            if (JsonNode.Parse(File.ReadAllText(ModelsCacheFilePath)) is not JsonObject root) return;
+            lock (_gate)
+            {
+                foreach (var kv in root)
+                {
+                    if (kv.Value is not JsonArray arr) continue;
+                    var prov = kv.Key.ToLowerInvariant();
+                    var list = new List<ProviderModelInfo>();
+                    foreach (var m in arr)
+                    {
+                        var id = m?["id"]?.GetValue<string>();
+                        var name = m?["name"]?.GetValue<string>();
+                        if (string.IsNullOrWhiteSpace(id)) continue;
+                        bool disabled = _disabledModels.Contains($"{prov}:{id}");
+                        list.Add(new ProviderModelInfo
+                        {
+                            Provider = prov,
+                            Id = id,
+                            Name = string.IsNullOrWhiteSpace(name) ? id : name,
+                            Enabled = !disabled
+                        });
+                    }
+                    if (list.Count > 0)
+                        _providerModels[prov] = list;
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void SaveModelsCache()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(ModelsCacheFilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            var root = new JsonObject();
+            lock (_gate)
+            {
+                foreach (var kv in _providerModels)
+                {
+                    var arr = new JsonArray();
+                    foreach (var m in kv.Value)
+                        arr.Add(new JsonObject { ["id"] = m.Id, ["name"] = m.Name });
+                    root[kv.Key] = arr;
+                }
+            }
+            File.WriteAllText(ModelsCacheFilePath, root.ToJsonString());
         }
         catch { }
     }
@@ -463,7 +604,7 @@ public sealed class HarnessClient : IDisposable
             }
             RenamingChatId = null;
             RenameChatText = string.Empty;
-            ActiveInputField = IsConfigOpen ? "model_id" : "panel_prompt";
+            ActiveInputField = "panel_prompt";
             CaretPos = GetActiveFieldText().Length;
             SelectAll = false;
         }
@@ -478,7 +619,7 @@ public sealed class HarnessClient : IDisposable
             if (string.IsNullOrEmpty(RenamingChatId)) return;
             RenamingChatId = null;
             RenameChatText = string.Empty;
-            ActiveInputField = IsConfigOpen ? "model_id" : "panel_prompt";
+            ActiveInputField = "panel_prompt";
             CaretPos = GetActiveFieldText().Length;
             SelectAll = false;
         }
@@ -560,7 +701,7 @@ public sealed class HarnessClient : IDisposable
     {
         IsInlineEditOpen = false;
         IsPanelOpen = true;
-        ActiveInputField = IsConfigOpen ? "model_id" : "panel_prompt";
+        ActiveInputField = "panel_prompt";
         StateChanged?.Invoke();
     }
 
@@ -579,6 +720,7 @@ public sealed class HarnessClient : IDisposable
 
     public IReadOnlyCollection<HarnessTaskInfo> ActiveTasks => _tasks.Values.Where(t => t.IsRunning).ToArray();
     public event Action? StateChanged;
+    public event Action<string>? ApprovalRequested;
 
     public void EnsureStarted()
     {
@@ -607,6 +749,7 @@ public sealed class HarnessClient : IDisposable
             {
                 ["apiKey"] = string.Empty,
                 ["modelId"] = ModelId,
+                ["modelProvider"] = ModelProvider,
                 ["approvalMode"] = AutoApprove ? "auto" : "ask"
             }
         });
@@ -639,20 +782,128 @@ public sealed class HarnessClient : IDisposable
         }
     }
 
-    public void Configure(string? apiKey, string modelId, bool autoApprove)
+    public void SetApprovalMode(bool autoApprove)
     {
-        ModelId = modelId;
         AutoApprove = autoApprove;
-        if (!string.IsNullOrWhiteSpace(apiKey)) HasSavedApiKey = true;
         SaveLocalConfig();
         Send(new JsonObject
         {
             ["method"] = "configure",
             ["params"] = new JsonObject
             {
-                ["apiKey"] = apiKey ?? string.Empty,
-                ["modelId"] = modelId,
+                ["modelId"] = ModelId,
+                ["modelProvider"] = ModelProvider,
                 ["approvalMode"] = autoApprove ? "auto" : "ask"
+            }
+        });
+    }
+
+    public void ConnectProvider(string provider, string apiKey)
+    {
+        var prov = provider.ToLowerInvariant();
+        if (string.IsNullOrWhiteSpace(apiKey)) return;
+        if (prov == "google") HasGoogleKey = true;
+        else HasOpenRouterKey = true;
+        lock (_gate)
+        {
+            _providerModelsLoading[prov] = true;
+            _providerModelsError[prov] = null;
+        }
+        SaveLocalConfig();
+        Send(new JsonObject
+        {
+            ["method"] = "configure",
+            ["params"] = new JsonObject
+            {
+                ["provider"] = prov,
+                ["apiKey"] = apiKey.Trim(),
+                ["modelId"] = ModelId,
+                ["modelProvider"] = ModelProvider,
+                ["approvalMode"] = AutoApprove ? "auto" : "ask"
+            }
+        });
+    }
+
+    public void DisconnectProvider(string provider)
+    {
+        var prov = provider.ToLowerInvariant();
+        if (prov == "google") HasGoogleKey = false;
+        else HasOpenRouterKey = false;
+        lock (_gate)
+        {
+            _providerModels.Remove(prov);
+            _providerModelsLoading.Remove(prov);
+            _providerModelsError.Remove(prov);
+        }
+        if (string.Equals(ModelProvider, prov, StringComparison.OrdinalIgnoreCase))
+        {
+            var next = GetEnabledModels().FirstOrDefault();
+            ModelProvider = next?.Provider ?? "openrouter";
+            ModelId = next?.Id ?? string.Empty;
+        }
+        SaveLocalConfig();
+        SaveModelsCache();
+        Send(new JsonObject
+        {
+            ["method"] = "configure",
+            ["params"] = new JsonObject
+            {
+                ["clearProvider"] = prov,
+                ["modelId"] = ModelId,
+                ["modelProvider"] = ModelProvider,
+                ["approvalMode"] = AutoApprove ? "auto" : "ask"
+            }
+        });
+    }
+
+    public void FetchModels(string provider)
+    {
+        var prov = provider.ToLowerInvariant();
+        lock (_gate)
+        {
+            _providerModelsLoading[prov] = true;
+            _providerModelsError[prov] = null;
+        }
+        Send(new JsonObject
+        {
+            ["method"] = "fetch_models",
+            ["params"] = new JsonObject { ["provider"] = prov }
+        });
+    }
+
+    public void ToggleModelEnabled(string provider, string modelId)
+    {
+        var prov = provider.ToLowerInvariant();
+        var key = $"{prov}:{modelId}";
+        lock (_gate)
+        {
+            if (_providerModels.TryGetValue(prov, out var list))
+            {
+                var item = list.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase));
+                if (item is not null)
+                {
+                    item.Enabled = !item.Enabled;
+                    if (item.Enabled) _disabledModels.Remove(key);
+                    else _disabledModels.Add(key);
+                }
+            }
+        }
+        SaveLocalConfig();
+    }
+
+    public void SelectModel(string provider, string modelId)
+    {
+        ModelProvider = provider.ToLowerInvariant();
+        ModelId = modelId;
+        SaveLocalConfig();
+        Send(new JsonObject
+        {
+            ["method"] = "configure",
+            ["params"] = new JsonObject
+            {
+                ["modelId"] = ModelId,
+                ["modelProvider"] = ModelProvider,
+                ["approvalMode"] = AutoApprove ? "auto" : "ask"
             }
         });
     }
@@ -788,15 +1039,19 @@ public sealed class HarnessClient : IDisposable
                         break;
                     }
                     case "approval_required":
+                    {
+                        var toolName = ev["tool"]?.GetValue<string>() ?? "tool";
                         lock (_gate)
                         {
                             if (FindSessionLocked(chatId) is { } session)
                             {
                                 session.PendingApprovalId = ev["approvalId"]?.GetValue<string>();
-                                session.PendingApprovalTool = ev["tool"]?.GetValue<string>();
+                                session.PendingApprovalTool = toolName;
                             }
                         }
+                        ApprovalRequested?.Invoke(toolName);
                         break;
+                    }
                     case "chat_title":
                     {
                         var title = ev["title"]?.GetValue<string>();
@@ -816,13 +1071,15 @@ public sealed class HarnessClient : IDisposable
                     }
                     case "configured":
                     {
-                        HasSavedApiKey = ev["hasApiKey"]?.GetValue<bool>() ?? HasSavedApiKey;
+                        HasOpenRouterKey = ev["hasOpenRouterKey"]?.GetValue<bool>() ?? (ev["hasApiKey"]?.GetValue<bool>() ?? HasOpenRouterKey);
+                        HasGoogleKey = ev["hasGoogleKey"]?.GetValue<bool>() ?? HasGoogleKey;
                         SaveLocalConfig();
                         break;
                     }
                     case "status":
                     {
-                        HasSavedApiKey = ev["hasApiKey"]?.GetValue<bool>() ?? HasSavedApiKey;
+                        HasOpenRouterKey = ev["hasOpenRouterKey"]?.GetValue<bool>() ?? (ev["hasApiKey"]?.GetValue<bool>() ?? HasOpenRouterKey);
+                        HasGoogleKey = ev["hasGoogleKey"]?.GetValue<bool>() ?? HasGoogleKey;
                         SaveLocalConfig();
                         var list = new List<string>();
                         if (ev["mcpServers"] is JsonArray arr)
@@ -830,6 +1087,48 @@ public sealed class HarnessClient : IDisposable
                                 if (s?.GetValue<string>() is string name) list.Add(name);
                         ConnectedMcpServers = list;
                         McpToolCount = ev["mcpToolCount"]?.GetValue<int>() ?? 0;
+                        if (HasOpenRouterKey && GetProviderModels("openrouter").Count == 0 && !IsProviderLoading("openrouter"))
+                            FetchModels("openrouter");
+                        if (HasGoogleKey && GetProviderModels("google").Count == 0 && !IsProviderLoading("google"))
+                            FetchModels("google");
+                        break;
+                    }
+                    case "provider_models":
+                    {
+                        var prov = (ev["provider"]?.GetValue<string>() ?? "openrouter").ToLowerInvariant();
+                        var err = ev["error"]?.GetValue<string>();
+                        var models = new List<ProviderModelInfo>();
+                        if (ev["models"] is JsonArray mArr)
+                        {
+                            foreach (var m in mArr)
+                            {
+                                var id = m?["id"]?.GetValue<string>();
+                                var name = m?["name"]?.GetValue<string>();
+                                if (string.IsNullOrWhiteSpace(id)) continue;
+                                lock (_gate)
+                                {
+                                    bool disabled = _disabledModels.Contains($"{prov}:{id}");
+                                    models.Add(new ProviderModelInfo
+                                    {
+                                        Provider = prov,
+                                        Id = id,
+                                        Name = string.IsNullOrWhiteSpace(name) ? id : name,
+                                        Enabled = !disabled
+                                    });
+                                }
+                            }
+                        }
+                        lock (_gate)
+                        {
+                            if (string.IsNullOrWhiteSpace(err) || models.Count > 0)
+                                _providerModels[prov] = models;
+                            _providerModelsLoading[prov] = false;
+                            _providerModelsError[prov] = err;
+                        }
+                        if (string.IsNullOrWhiteSpace(err) || models.Count > 0)
+                            SaveModelsCache();
+                        if (string.IsNullOrWhiteSpace(ModelId) && models.FirstOrDefault(m => m.Enabled) is { } firstEnabled)
+                            SelectModel(firstEnabled.Provider, firstEnabled.Id);
                         break;
                     }
                     case "task_done":

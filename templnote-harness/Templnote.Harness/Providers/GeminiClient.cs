@@ -44,12 +44,13 @@ public sealed class GeminiClient
         }
 
         var body = new JsonObject { ["contents"] = contents };
-        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:streamGenerateContent?alt=sse&key={Uri.EscapeDataString(apiKey)}";
+        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:streamGenerateContent?alt=sse";
 
         using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")
         };
+        req.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
 
         using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
         if (!resp.IsSuccessStatusCode)
@@ -93,5 +94,41 @@ public sealed class GeminiClient
             if (p?["text"]?.GetValue<string>() is string text && text.Length > 0)
                 yield return new OpenRouterStreamEvent(TextDelta: text);
         }
+    }
+
+    public async Task<(List<(string Id, string Name)> Models, string? Error)> FetchModelsAsync(CancellationToken ct = default)
+    {
+        var apiKey = _vault.GetSecret(ApiKeySecretName);
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return (new List<(string, string)>(), "Gemini API key is not configured.");
+
+        const string url = "https://generativelanguage.googleapis.com/v1beta/models";
+        using var req = new HttpRequestMessage(HttpMethod.Get, url);
+        req.Headers.TryAddWithoutValidation("x-goog-api-key", apiKey);
+        using var resp = await _http.SendAsync(req, ct);
+        if (!resp.IsSuccessStatusCode)
+            return (new List<(string, string)>(), $"Gemini HTTP {(int)resp.StatusCode}");
+
+        var json = await resp.Content.ReadAsStringAsync(ct);
+        var root = JsonNode.Parse(json);
+        var arr = root?["models"] as JsonArray;
+        var list = new List<(string Id, string Name)>();
+        if (arr is not null)
+        {
+            foreach (var item in arr)
+            {
+                var methods = item?["supportedGenerationMethods"] as JsonArray;
+                bool supportsGenerate = methods is not null && methods.Any(m => m?.GetValue<string>() == "generateContent");
+                if (!supportsGenerate) continue;
+
+                var fullName = item?["name"]?.GetValue<string>();
+                if (string.IsNullOrWhiteSpace(fullName)) continue;
+                var id = fullName.StartsWith("models/", StringComparison.Ordinal) ? fullName["models/".Length..] : fullName;
+                var display = item?["displayName"]?.GetValue<string>();
+                list.Add((id, string.IsNullOrWhiteSpace(display) ? id : display));
+            }
+        }
+        list.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+        return (list, null);
     }
 }
