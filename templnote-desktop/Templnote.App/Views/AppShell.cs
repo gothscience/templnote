@@ -28,7 +28,27 @@ public sealed class AppShell : IDisposable
             ? AppPageKind.Editor
             : AppPageKind.Home;
         _splitRenderer.SearchRequested += OpenGlobalSearch;
+        Templnote.App.Editor.GpuEditorSurface.ImagePreviewRequested += path => _previewImagePath = path;
+        Templnote.App.Editor.GpuEditorSurface.SubpageOpenRequested += path =>
+        {
+            if (File.Exists(path))
+            {
+                Program.ViewModel.LoadDocument(path);
+                _activePage = AppPageKind.Editor;
+                _pageAppearanceOpen = false;
+            }
+        };
+        Templnote.App.Editor.GpuEditorSurface.BreadcrumbNavigateRequested += folderRel =>
+        {
+            _homeFolderPath = string.IsNullOrEmpty(folderRel)
+                ? null
+                : Path.Combine(Templnote.Engine.AppPaths.DocumentsDirectory(), folderRel);
+            _activePage = AppPageKind.Home;
+            _pageAppearanceOpen = false;
+        };
     }
+
+    private bool _pageAppearanceOpen;
 
     private void OpenGlobalSearch()
     {
@@ -137,7 +157,7 @@ public sealed class AppShell : IDisposable
         {
             var expRect = new GpuRect(navW, captionH, explorerW, height - captionH);
             GpuDraw.PushClip(gpu, expRect);
-            RenderExplorer(gpu, cache, icons, vm, new GpuRect(navW + explorerW - 200f, captionH, 200f, height - captionH), theme);
+            RenderExplorer(gpu, cache, icons, wallpaper, vm, new GpuRect(navW + explorerW - 200f, captionH, 200f, height - captionH), theme);
             GpuDraw.PopClip(gpu);
         }
 
@@ -194,6 +214,10 @@ public sealed class AppShell : IDisposable
         if (_previewImagePath is not null)
             RenderImageLightbox(gpu, cache, wallpaper, width, height, theme);
 
+        float flyoutVis = Program.Motion.Damp("app.pageAppearanceVis", _pageAppearanceOpen && _activePage == AppPageKind.Editor ? 1f : 0f, 18f);
+        if (flyoutVis > 0.02f && vm.ActiveDocument is not null)
+            RenderPageAppearanceFlyout(gpu, cache, icons, vm, width, theme, flyoutVis);
+
         if (!string.IsNullOrEmpty(vm.StatusNotification))
             RenderToastNotification(gpu, cache, vm, width, height, theme);
     }
@@ -216,7 +240,7 @@ public sealed class AppShell : IDisposable
                 _splitRenderer.Render(gpu, cache, icons, wallpaper, vm.Workspace, contentRect, theme);
                 break;
             case AppPageKind.Home:
-                RenderHome(gpu, cache, icons, vm, contentRect, theme);
+                RenderHome(gpu, cache, icons, wallpaper, vm, contentRect, theme);
                 break;
             case AppPageKind.Graph:
                 if (recordTargets && _lastRenderedPage != AppPageKind.Graph)
@@ -406,12 +430,24 @@ public sealed class AppShell : IDisposable
         {
             var suffix = vm.HasUnsavedChanges ? " •" : string.Empty;
             GpuDraw.DrawText(gpu, cache, vm.CurrentRelativePath + suffix,
-                new GpuRect(86, 8, Math.Max(100f, width - 380f), 20), theme.TextSecondary, 12f);
+                new GpuRect(86, 8, Math.Max(100f, width - 440f), 20), theme.TextSecondary, 12f);
+            if (vm.ActiveDocument?.IsPageLocked == true)
+            {
+                var lockPill = new GpuRect(width - 340f, 6f, 62f, 22f);
+                GpuDraw.FillRoundedRect(gpu, lockPill, 6f, theme.HoverBackground);
+                GpuDraw.DrawText(gpu, cache, "🔒 Locked", new GpuRect(lockPill.X + 6f, lockPill.Y + 3f, 54f, 16f), theme.Accent, 10.5f, bold: true);
+                _clickTargets.Add((lockPill, () => vm.ActiveDocument?.SetPageLocked(false)));
+            }
             if (!string.IsNullOrEmpty(vm.LastSavedStatus))
             {
                 GpuDraw.DrawText(gpu, cache, vm.LastSavedStatus,
-                    new GpuRect(width - 280f, 9, 130f, 18), theme.TextMuted, 11f);
+                    new GpuRect(width - 270f, 9, 120f, 18), theme.TextMuted, 11f);
             }
+            var dotsBtn = new GpuRect(width - 144f, 4f, 30f, 26f);
+            if (dotsBtn.Contains(_hoverX, _hoverY) || _pageAppearanceOpen)
+                GpuDraw.FillRoundedRect(gpu, dotsBtn, 5f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, "•••", new GpuRect(dotsBtn.X + 6f, dotsBtn.Y + 4f, 22f, 18f), theme.TextSecondary, 12f, bold: true);
+            _clickTargets.Add((dotsBtn, () => _pageAppearanceOpen = !_pageAppearanceOpen));
         }
 
         var minBtn = new GpuRect(width - 108f, 3f, 32f, 28f);
@@ -462,7 +498,7 @@ public sealed class AppShell : IDisposable
         }
     }
 
-    private void RenderExplorer(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, GpuRect rect, ThemePalette theme)
+    private void RenderExplorer(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm, GpuRect rect, ThemePalette theme)
     {
         const float minTopH = 140f;
         const float minBottomH = 140f;
@@ -501,7 +537,7 @@ public sealed class AppShell : IDisposable
                 {
                     var row = new GpuRect(topRect.X + 6, y, topRect.Width - 12, 24);
                     if (row.Y + row.Height >= listRect.Y && row.Y <= listRect.Y + listRect.Height)
-                        RenderExplorerRow(gpu, cache, icons, vm, item, row, activePath, isChild: false, theme);
+                        RenderExplorerRow(gpu, cache, icons, wallpaper, vm, item, row, activePath, isChild: false, theme);
                     y += 26f;
 
                     if (item.IsFolder && item.IsExpanded)
@@ -510,7 +546,7 @@ public sealed class AppShell : IDisposable
                         {
                             var childRow = new GpuRect(topRect.X + 22, y, topRect.Width - 28, 24);
                             if (childRow.Y + childRow.Height >= listRect.Y && childRow.Y <= listRect.Y + listRect.Height)
-                                RenderExplorerRow(gpu, cache, icons, vm, child, childRow, activePath, isChild: true, theme);
+                                RenderExplorerRow(gpu, cache, icons, wallpaper, vm, child, childRow, activePath, isChild: true, theme);
                             y += 24f;
                         }
                     }
@@ -668,7 +704,7 @@ public sealed class AppShell : IDisposable
     }
 
     private void RenderExplorerRow(
-        GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm,
+        GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm,
         ExplorerItem item, GpuRect row, string? activePath, bool isChild, ThemePalette theme)
     {
         var isSelected = !item.IsFolder && !string.IsNullOrEmpty(activePath) &&
@@ -688,10 +724,25 @@ public sealed class AppShell : IDisposable
         else if (isKeyboardSelected)
             GpuDraw.DrawRoundedRect(gpu, drawRow, 5f, theme.Accent, 1f);
 
-        var iconName = item.IsFolder
-            ? (item.IsExpanded ? "ic_fluent_folder_open_16_regular.svg" : "ic_fluent_folder_16_regular.svg")
-            : "ic_fluent_document_16_regular.svg";
-        icons.DrawIcon(iconName, drawRow.X + 6, drawRow.Y + 4, 14, theme.TextSecondary);
+        if (item.IsFolder)
+        {
+            var iconName = item.IsExpanded ? "ic_fluent_folder_open_16_regular.svg" : "ic_fluent_folder_16_regular.svg";
+            icons.DrawIcon(iconName, drawRow.X + 6, drawRow.Y + 4, 14, theme.TextSecondary);
+        }
+        else
+        {
+            var pageIcon = _homePreviews.GetPreview(item.Path).PageIcon;
+            if (!string.IsNullOrEmpty(pageIcon))
+            {
+                var emojiRect = new GpuRect(drawRow.X + 5f, drawRow.Y + 4f, 16f, 16f);
+                if (!wallpaper.Emojis.DrawEmoji(pageIcon, emojiRect))
+                    GpuDraw.DrawText(gpu, cache, pageIcon, emojiRect, theme.TextPrimary, 12f);
+            }
+            else
+            {
+                icons.DrawIcon("ic_fluent_document_16_regular.svg", drawRow.X + 6, drawRow.Y + 4, 14, theme.TextSecondary);
+            }
+        }
         var textX = drawRow.X + (isChild ? 24 : 26);
         var textW = (!item.IsFolder && isHovered) ? drawRow.Width - 70 : drawRow.Width - (isChild ? 28 : 30);
         GpuDraw.DrawTextFadeRight(gpu, cache, item.Name, new GpuRect(textX, drawRow.Y + 3, Math.Max(20f, textW), 20),
@@ -729,7 +780,7 @@ public sealed class AppShell : IDisposable
         _clickTargets.Add((delRect, () => vm.DeleteExplorerItem(item)));
     }
 
-    private void RenderHome(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, GpuRect rect, ThemePalette theme)
+    private void RenderHome(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm, GpuRect rect, ThemePalette theme)
     {
         GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.GetPageSurfaceBackground(vm.Preferences.PageSurfaceOpacity));
 
@@ -832,6 +883,12 @@ public sealed class AppShell : IDisposable
         float y = viewRect.Y + 8f - _homeScrollY;
         float startY = y;
 
+        float vTopFadeH = Math.Clamp(_homeScrollY / 24f, 0f, 1f) * 34f;
+        float vBotFadeH = Math.Clamp((_homeMaxScrollY - _homeScrollY) / 24f, 0f, 1f) * 34f;
+        bool vFadePushed = GpuDraw.PushVerticalEdgeFadeLayer(gpu, viewRect, vTopFadeH, vBotFadeH);
+        try
+        {
+
         // 1. Recent strip (only at root)
         const float docCardW = 180f;
         const float docCardH = 254f; // ~A4 portrait ratio (1 : 1.414)
@@ -856,7 +913,7 @@ public sealed class AppShell : IDisposable
             foreach (var (doc, _) in recentDocs)
             {
                 var cardRect = new GpuRect(rxCard, y, docCardW, docCardH);
-                RenderDocumentCard(gpu, cache, vm, doc.Path, doc.Title, cardRect, recentRowClip, theme);
+                RenderDocumentCard(gpu, cache, icons, wallpaper, vm, doc.Path, doc.Title, cardRect, recentRowClip, theme);
                 rxCard += docCardW + cardGap;
             }
             GpuDraw.PopClip(gpu);
@@ -898,21 +955,31 @@ public sealed class AppShell : IDisposable
                     var rowClip = new GpuRect(rowX - 8f, y - 8f, contentW + 16f, folderCardH + 16f);
                     _homeFoldersRowRect = rowClip;
                     GpuDraw.PushClip(gpu, rowClip);
-                    for (int i = 0; i < folders.Count; i++)
+                    float leftFadeW = Math.Clamp(_homeFoldersScrollX / 24f, 0f, 1f) * 56f;
+                    float rightFadeW = Math.Clamp((_homeFoldersMaxScrollX - _homeFoldersScrollX) / 24f, 0f, 1f) * 56f;
+                    bool hFadePushed = GpuDraw.PushHorizontalEdgeFadeLayer(gpu, rowClip, leftFadeW, rightFadeW);
+                    try
                     {
-                        float cx = rowX + i * (folderCardW + cardGap) - _homeFoldersScrollX;
-                        if (cx + folderCardW < rowClip.X || cx > rowClip.X + rowClip.Width) continue;
-                        var cardRect = new GpuRect(cx, y, folderCardW, folderCardH);
-                        RenderFolderCard(gpu, cache, folders[i], cardRect, rowClip, theme);
+                        for (int i = 0; i < folders.Count; i++)
+                        {
+                            float cx = rowX + i * (folderCardW + cardGap) - _homeFoldersScrollX;
+                            if (cx + folderCardW < rowClip.X || cx > rowClip.X + rowClip.Width) continue;
+                            var cardRect = new GpuRect(cx, y, folderCardW, folderCardH);
+                            RenderFolderCard(gpu, cache, folders[i], cardRect, rowClip, theme);
+                        }
                     }
-                    RenderHorizontalEdgeFade(gpu, icons, vm, rowClip, _homeFoldersScrollX, _homeFoldersMaxScrollX,
+                    finally
+                    {
+                        if (hFadePushed) GpuDraw.PopLayer(gpu);
+                    }
+                    RenderHorizontalScrollButtons(gpu, icons, rowClip, _homeFoldersScrollX, _homeFoldersMaxScrollX,
                         step => Program.Motion.AddScrollImpulse("home.foldersX", step, 0f, _homeFoldersMaxScrollX), theme);
                     GpuDraw.PopClip(gpu);
                     y += folderCardH + 28f;
                 }
 
                 if (rootDocs.Count > 0)
-                    RenderHomeDocsCarousel(gpu, cache, icons, vm, rootDocs, rowX, ref y, contentW, docCardW, docCardH, cardGap, theme);
+                    RenderHomeDocsCarousel(gpu, cache, icons, wallpaper, vm, rootDocs, rowX, ref y, contentW, docCardW, docCardH, cardGap, theme);
             }
         }
         else
@@ -926,13 +993,18 @@ public sealed class AppShell : IDisposable
             }
             else
             {
-                RenderHomeDocsCarousel(gpu, cache, icons, vm, folderDocs, rowX, ref y, contentW, docCardW, docCardH, cardGap, theme);
+                RenderHomeDocsCarousel(gpu, cache, icons, wallpaper, vm, folderDocs, rowX, ref y, contentW, docCardW, docCardH, cardGap, theme);
             }
         }
 
         float totalContentH = (y - startY) + 24f;
         _homeMaxScrollY = Math.Max(0f, totalContentH - viewRect.Height);
         if (_homeScrollY > _homeMaxScrollY) _homeScrollY = _homeMaxScrollY;
+        }
+        finally
+        {
+            if (vFadePushed) GpuDraw.PopLayer(gpu);
+        }
 
         GpuDraw.PopClip(gpu);
     }
@@ -941,6 +1013,7 @@ public sealed class AppShell : IDisposable
         GpuDevice gpu,
         TextLayoutCache cache,
         SvgIconCache icons,
+        WallpaperCache wallpaper,
         MainViewModel vm,
         List<ExplorerItem> docs,
         float rowX,
@@ -961,14 +1034,24 @@ public sealed class AppShell : IDisposable
         var rowClip = new GpuRect(rowX - 8f, y - 8f, contentW + 16f, docCardH + 16f);
         _homeDocsRowRect = rowClip;
         GpuDraw.PushClip(gpu, rowClip);
-        for (int i = 0; i < docs.Count; i++)
+        float leftFadeW = Math.Clamp(_homeDocsScrollX / 24f, 0f, 1f) * 56f;
+        float rightFadeW = Math.Clamp((_homeDocsMaxScrollX - _homeDocsScrollX) / 24f, 0f, 1f) * 56f;
+        bool hFadePushed = GpuDraw.PushHorizontalEdgeFadeLayer(gpu, rowClip, leftFadeW, rightFadeW);
+        try
         {
-            float cx = rowX + i * (docCardW + cardGap) - _homeDocsScrollX;
-            if (cx + docCardW < rowClip.X || cx > rowClip.X + rowClip.Width) continue;
-            var cardRect = new GpuRect(cx, y, docCardW, docCardH);
-            RenderDocumentCard(gpu, cache, vm, docs[i].Path, docs[i].Name, cardRect, rowClip, theme);
+            for (int i = 0; i < docs.Count; i++)
+            {
+                float cx = rowX + i * (docCardW + cardGap) - _homeDocsScrollX;
+                if (cx + docCardW < rowClip.X || cx > rowClip.X + rowClip.Width) continue;
+                var cardRect = new GpuRect(cx, y, docCardW, docCardH);
+                RenderDocumentCard(gpu, cache, icons, wallpaper, vm, docs[i].Path, docs[i].Name, cardRect, rowClip, theme);
+            }
         }
-        RenderHorizontalEdgeFade(gpu, icons, vm, rowClip, _homeDocsScrollX, _homeDocsMaxScrollX,
+        finally
+        {
+            if (hFadePushed) GpuDraw.PopLayer(gpu);
+        }
+        RenderHorizontalScrollButtons(gpu, icons, rowClip, _homeDocsScrollX, _homeDocsMaxScrollX,
             step => Program.Motion.AddScrollImpulse("home.docsX", step, 0f, _homeDocsMaxScrollX), theme);
         GpuDraw.PopClip(gpu);
         y += docCardH + 24f;
@@ -1070,10 +1153,9 @@ public sealed class AppShell : IDisposable
         GpuDraw.DrawText(gpu, cache, title, new GpuRect(x, y + 2f, 200f, 20f), theme.TextSecondary, 12.5f, bold: true);
     }
 
-    private void RenderHorizontalEdgeFade(
+    private void RenderHorizontalScrollButtons(
         GpuDevice gpu,
         SvgIconCache icons,
-        MainViewModel vm,
         GpuRect rowClip,
         float scrollX,
         float maxScrollX,
@@ -1082,21 +1164,11 @@ public sealed class AppShell : IDisposable
     {
         if (maxScrollX <= 0f) return;
 
-        const float fadeW = 96f;
-        const float solidEdgeW = 16f;
         const float btnSize = 28f;
         const float step = 242f * 2f;
-        var bg = theme.GetPageSurfaceBackground(vm.Preferences.PageSurfaceOpacity);
-        var transparent = new GpuColor(bg.R, bg.G, bg.B, 0f);
-        var solid = bg;
 
         if (scrollX > 0.5f)
         {
-            float w = Math.Min(fadeW, rowClip.Width * 0.30f);
-            float sw = Math.Min(solidEdgeW, w * 0.25f);
-            GpuDraw.FillRect(gpu, new GpuRect(rowClip.X, rowClip.Y, sw, rowClip.Height), solid);
-            GpuDraw.FillHorizontalGradientRect(gpu, new GpuRect(rowClip.X + sw, rowClip.Y, w - sw, rowClip.Height), solid, transparent);
-
             var btnRect = new GpuRect(rowClip.X + 6f, rowClip.Y + (rowClip.Height - btnSize) * 0.5f, btnSize, btnSize);
             var hovered = btnRect.Contains(_hoverX, _hoverY);
             GpuDraw.FillRoundedRect(gpu, btnRect, btnSize * 0.5f, hovered ? theme.HoverBackground : theme.TabActiveBackground);
@@ -1107,12 +1179,6 @@ public sealed class AppShell : IDisposable
 
         if (scrollX < maxScrollX - 0.5f)
         {
-            float w = Math.Min(fadeW, rowClip.Width * 0.30f);
-            float sw = Math.Min(solidEdgeW, w * 0.25f);
-            float rightX = rowClip.X + rowClip.Width - w;
-            GpuDraw.FillHorizontalGradientRect(gpu, new GpuRect(rightX, rowClip.Y, w - sw, rowClip.Height), transparent, solid);
-            GpuDraw.FillRect(gpu, new GpuRect(rowClip.X + rowClip.Width - sw, rowClip.Y, sw, rowClip.Height), solid);
-
             var btnRect = new GpuRect(rowClip.X + rowClip.Width - btnSize - 6f, rowClip.Y + (rowClip.Height - btnSize) * 0.5f, btnSize, btnSize);
             var hovered = btnRect.Contains(_hoverX, _hoverY);
             GpuDraw.FillRoundedRect(gpu, btnRect, btnSize * 0.5f, hovered ? theme.HoverBackground : theme.TabActiveBackground);
@@ -1122,37 +1188,313 @@ public sealed class AppShell : IDisposable
         }
     }
 
-    private void RenderDocumentCard(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, string path, string title, GpuRect rect, GpuRect viewport, ThemePalette theme)
+    private void RenderDocumentCard(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        SvgIconCache icons,
+        WallpaperCache wallpaper,
+        MainViewModel vm,
+        string path,
+        string title,
+        GpuRect rect,
+        GpuRect viewport,
+        ThemePalette theme)
     {
         var hovered = rect.Contains(_hoverX, _hoverY) && viewport.Contains(_hoverX, _hoverY);
         var (ht, liftY) = AnimateHover($"doc.{path}", hovered, 6f);
         var drawRect = new GpuRect(rect.X, rect.Y + liftY, rect.Width, rect.Height);
         GpuDraw.FillNeumorphicRaised(gpu, drawRect, 10f, theme);
+
+        var info = _homePreviews.GetPreview(path);
+        bool hasCover = !string.IsNullOrEmpty(info.CoverUrl);
+        bool hasIcon = !string.IsNullOrEmpty(info.PageIcon);
+        bool hasTags = info.Tags.Count > 0;
+
+        GpuDraw.PushRoundedClip(gpu, drawRect, 10f);
+        try
+        {
+            float cy = drawRect.Y;
+            if (hasCover)
+            {
+                const float coverH = 42f;
+                var coverRect = new GpuRect(drawRect.X, drawRect.Y, drawRect.Width, coverH);
+                var coverFallback = new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.16f);
+                GpuDraw.FillRect(gpu, coverRect, coverFallback);
+                wallpaper.DrawCover(info.CoverUrl, coverRect, info.CoverOffsetY, 1f);
+                GpuDraw.FillRect(gpu, new GpuRect(drawRect.X, drawRect.Y + coverH - 1f, drawRect.Width, 1f), theme.Border);
+                cy = drawRect.Y + coverH;
+            }
+            else
+            {
+                cy = drawRect.Y + 12f;
+            }
+
+            float padX = 14f;
+            float contentW = Math.Max(40f, drawRect.Width - padX * 2f);
+            float iconSize = 30f;
+            float titleY = cy;
+
+            if (hasIcon)
+            {
+                float iconY = hasCover ? (cy - iconSize * 0.5f) : cy;
+                var iconRect = new GpuRect(drawRect.X + padX, iconY, iconSize, iconSize);
+                if (!wallpaper.Emojis.DrawEmoji(info.PageIcon!, iconRect))
+                    GpuDraw.DrawText(gpu, cache, info.PageIcon!, iconRect, theme.TextPrimary, 21f);
+
+                if (hasTags)
+                {
+                    // Tags aligned to the bottom-right of the icon, clear below cover border
+                    float tagsX = drawRect.X + padX + iconSize + 8f;
+                    float tagsY = hasCover ? Math.Max(cy + 4f, iconY + iconSize - 15f) : (iconY + iconSize - 16f);
+                    RenderCardTagsRow(gpu, cache, info.Tags, tagsX, tagsY, drawRect.X + drawRect.Width - padX - tagsX, theme);
+                    titleY = Math.Max(iconY + iconSize, tagsY + 15f) + 5f;
+                }
+                else if (hasCover)
+                {
+                    titleY = iconY + iconSize + 5f;
+                }
+                else
+                {
+                    // No cover & no tags: place Title beside icon cleanly to maximize block preview height
+                    GpuDraw.DrawTextFadeRight(gpu, cache, title, new GpuRect(drawRect.X + padX + iconSize + 8f, cy + 5f, Math.Max(20f, contentW - iconSize - 8f), 22f), theme.TextPrimary, 13.5f, bold: true);
+                    titleY = iconY + iconSize + 6f;
+                }
+            }
+            else
+            {
+                if (hasCover) cy += 7f;
+                if (hasTags)
+                {
+                    RenderCardTagsRow(gpu, cache, info.Tags, drawRect.X + padX, cy, contentW, theme);
+                    titleY = cy + 19f;
+                }
+                else
+                {
+                    titleY = cy;
+                }
+            }
+
+            if (!(!hasCover && hasIcon && !hasTags))
+            {
+                GpuDraw.DrawTextFadeRight(gpu, cache, title, new GpuRect(drawRect.X + padX, titleY, contentW, 20f), theme.TextPrimary, 13.5f, bold: true);
+                titleY += 22f;
+            }
+
+            float footerY = drawRect.Y + drawRect.Height - 22f;
+            float previewBottom = footerY - 4f;
+            if (previewBottom > titleY + 10f)
+                RenderCardPreviewBlocks(gpu, cache, icons, info.Blocks, drawRect.X + padX, titleY, contentW, previewBottom, theme);
+
+            var modifiedUtc = info.LastWriteUtc;
+            var modified = modifiedUtc > DateTime.MinValue ? HomePreviewCache.FormatRelativeTime(modifiedUtc.ToLocalTime()) : string.Empty;
+            GpuDraw.DrawText(gpu, cache, modified, new GpuRect(drawRect.X + padX, footerY, contentW, 16f), theme.TextMuted, 10.5f);
+        }
+        finally
+        {
+            GpuDraw.PopLayer(gpu);
+        }
+
         if (ht > 0.01f)
             GpuDraw.DrawRoundedRect(gpu, drawRect, 10f, theme.Border, 2f);
-
-        var textClip = new GpuRect(drawRect.X + 14f, drawRect.Y + 12f, drawRect.Width - 28f, drawRect.Height - 24f);
-        var prevXform = PushHoverScale(gpu, textClip, ht);
-        GpuDraw.DrawText(gpu, cache, title, new GpuRect(drawRect.X + 16f, drawRect.Y + 16f, drawRect.Width - 32f, 26f), theme.TextPrimary, 14.5f, bold: true);
-
-        var snippet = _homePreviews.GetSnippet(path);
-        if (!string.IsNullOrEmpty(snippet))
-        {
-            GpuDraw.DrawText(gpu, cache, snippet, new GpuRect(drawRect.X + 16f, drawRect.Y + 46f, drawRect.Width - 32f, drawRect.Height - 82f), theme.TextSecondary, 11.5f);
-        }
-        else
-        {
-            GpuDraw.DrawText(gpu, cache, "Empty note", new GpuRect(drawRect.X + 16f, drawRect.Y + 46f, drawRect.Width - 32f, 20f), theme.TextMuted, 11.5f, italic: true);
-        }
-
-        var modifiedUtc = _homePreviews.GetLastWriteUtc(path);
-        var modified = modifiedUtc > DateTime.MinValue ? HomePreviewCache.FormatRelativeTime(modifiedUtc.ToLocalTime()) : string.Empty;
-        GpuDraw.DrawText(gpu, cache, modified, new GpuRect(drawRect.X + 16f, drawRect.Y + drawRect.Height - 26f, drawRect.Width - 32f, 18f), theme.TextMuted, 11f);
-        PopHoverScale(gpu, ht, prevXform);
 
         var hit = IntersectRect(rect, viewport);
         if (hit.Width > 0f && hit.Height > 0f)
             _clickTargets.Add((hit, () => { vm.LoadDocument(path); _activePage = AppPageKind.Editor; }));
+    }
+
+    private static void RenderCardTagsRow(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        IReadOnlyList<string> tags,
+        float startX,
+        float y,
+        float maxWidth,
+        ThemePalette theme)
+    {
+        if (tags.Count == 0 || maxWidth < 24f) return;
+        float x = startX;
+        float limitX = startX + maxWidth;
+        var pillBg = new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, theme.IsDark ? 0.22f : 0.14f);
+        var pillBorder = new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, theme.IsDark ? 0.36f : 0.28f);
+
+        for (int i = 0; i < tags.Count; i++)
+        {
+            var tag = tags[i];
+            float estW = Math.Clamp(tag.Length * 5.6f + 12f, 26f, 74f);
+            if (x + estW > limitX)
+            {
+                int rem = tags.Count - i;
+                if (rem > 0 && x + 22f <= limitX)
+                {
+                    var moreRect = new GpuRect(x, y, 22f, 15f);
+                    GpuDraw.FillRoundedRect(gpu, moreRect, 7.5f, theme.HoverBackground);
+                    GpuDraw.DrawText(gpu, cache, $"+{rem}", new GpuRect(moreRect.X + 4f, moreRect.Y + 1f, 16f, 13f), theme.TextMuted, 9f);
+                }
+                break;
+            }
+            var pill = new GpuRect(x, y, estW, 15f);
+            GpuDraw.FillRoundedRect(gpu, pill, 7.5f, pillBg);
+            GpuDraw.DrawRoundedRect(gpu, pill, 7.5f, pillBorder, 0.75f);
+            GpuDraw.DrawTextFadeRight(gpu, cache, tag, new GpuRect(pill.X + 5f, pill.Y + 1f, pill.Width - 10f, 13f), theme.TextPrimary, 9.5f);
+            x += estW + 4f;
+        }
+    }
+
+    private static void RenderCardPreviewBlocks(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        SvgIconCache icons,
+        IReadOnlyList<DocumentPreviewBlock> blocks,
+        float x,
+        float y,
+        float w,
+        float maxY,
+        ThemePalette theme)
+    {
+        if (blocks.Count == 0)
+        {
+            if (y + 16f <= maxY)
+                GpuDraw.DrawText(gpu, cache, "Empty note", new GpuRect(x, y, w, 16f), theme.TextMuted, 10.5f, italic: true);
+            return;
+        }
+
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            var b = blocks[i];
+            if (b.Type == "divider")
+            {
+                if (y + 7f > maxY) break;
+                GpuDraw.FillRect(gpu, new GpuRect(x, y + 3f, w, 1f), theme.Border);
+                y += 7f;
+                continue;
+            }
+
+            float rowH = b.Type switch
+            {
+                "heading1" => 17f,
+                "heading2" or "heading3" => 15.5f,
+                "code" or "callout" => 17f,
+                _ => 15f
+            };
+            if (y + rowH > maxY) break;
+
+            switch (b.Type)
+            {
+                case "heading1":
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x, y, w, rowH), theme.TextPrimary, theme, 11.5f, bold: true);
+                    break;
+                case "heading2":
+                case "heading3":
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x, y, w, rowH), theme.TextPrimary, theme, 10.5f, bold: true);
+                    break;
+                case "bullet":
+                    GpuDraw.FillRoundedRect(gpu, new GpuRect(x + 2f, y + 5.5f, 3.5f, 3.5f), 1.75f, theme.Accent);
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x + 10f, y, Math.Max(10f, w - 10f), rowH), theme.TextSecondary, theme, 10f);
+                    break;
+                case "numbered":
+                    GpuDraw.DrawText(gpu, cache, $"{Math.Max(1, b.OrderNumber)}.", new GpuRect(x, y, 14f, rowH), theme.TextMuted, 9.5f);
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x + 14f, y, Math.Max(10f, w - 14f), rowH), theme.TextSecondary, theme, 10f);
+                    break;
+                case "todo":
+                {
+                    var box = new GpuRect(x + 1f, y + 2.5f, 9.5f, 9.5f);
+                    if (b.Checked)
+                    {
+                        GpuDraw.FillRoundedRect(gpu, box, 2.5f, theme.Accent);
+                        icons.DrawIcon("ic_fluent_checkmark_12_regular.svg", box.X + 1f, box.Y + 1f, 7.5f, new GpuColor(1f, 1f, 1f, 1f));
+                    }
+                    else
+                    {
+                        GpuDraw.DrawRoundedRect(gpu, box, 2.5f, theme.TextMuted, 1f);
+                    }
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x + 14f, y, Math.Max(10f, w - 14f), rowH),
+                        b.Checked ? theme.TextMuted : theme.TextSecondary, theme, 10f);
+                    break;
+                }
+                case "quote":
+                    GpuDraw.FillRect(gpu, new GpuRect(x + 1f, y + 2f, 2f, rowH - 4f), theme.Accent);
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x + 7f, y, Math.Max(10f, w - 7f), rowH), theme.TextMuted, theme, 10f);
+                    break;
+                case "callout":
+                    GpuDraw.FillRoundedRect(gpu, new GpuRect(x, y + 1f, w, rowH - 2f), 4f, new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.12f));
+                    GpuDraw.FillRect(gpu, new GpuRect(x + 1f, y + 3f, 2f, rowH - 6f), theme.Accent);
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x + 7f, y + 1f, Math.Max(10f, w - 10f), rowH - 2f), theme.TextPrimary, theme, 10f);
+                    break;
+                case "code":
+                    GpuDraw.FillRoundedRect(gpu, new GpuRect(x, y + 1f, w, rowH - 2f), 4f, theme.HoverBackground);
+                    GpuDraw.DrawTextFadeRight(gpu, cache, b.Text, new GpuRect(x + 5f, y + 1f, Math.Max(10f, w - 10f), rowH - 2f), theme.TextPrimary, 9.5f, fontFamily: "Consolas");
+                    break;
+                default:
+                    DrawInlinePreviewText(gpu, cache, b.Inline, new GpuRect(x, y, w, rowH), theme.TextSecondary, theme, 10f);
+                    break;
+            }
+
+            y += rowH + 1.5f;
+        }
+    }
+
+    private static unsafe void DrawInlinePreviewText(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        InlineTextModel inline,
+        GpuRect rect,
+        GpuColor color,
+        ThemePalette theme,
+        float fontSize,
+        bool bold = false)
+    {
+        var text = inline.Display;
+        if (string.IsNullOrEmpty(text) || rect.Width <= 2f || rect.Height <= 2f) return;
+
+        var runs = inline.Runs;
+        if (runs.Count == 0)
+        {
+            GpuDraw.DrawTextFadeRight(gpu, cache, text, rect, color, fontSize, bold: bold);
+            return;
+        }
+
+        var fmt = cache.GetFormat("Segoe UI", fontSize, bold, false);
+        nint layout = cache.CreateLayout(text, fmt, 4096f);
+        try
+        {
+            var accentBrush = (nint)gpu.GetEffectBrush(theme.Accent.ToD2D());
+            for (int i = 0; i < runs.Count; i++)
+            {
+                var run = runs[i];
+                if (run.IsSyntax) continue;
+                uint start = (uint)Math.Clamp(run.Start, 0, text.Length);
+                uint len = (uint)Math.Clamp(run.Length, 0, text.Length - (int)start);
+                if (len == 0) continue;
+
+                switch (run.Format)
+                {
+                    case "bold": DWriteCom.SetFontWeight(layout, 700, start, len); break;
+                    case "italic": DWriteCom.SetFontStyle(layout, 2, start, len); break;
+                    case "bolditalic":
+                        DWriteCom.SetFontWeight(layout, 700, start, len);
+                        DWriteCom.SetFontStyle(layout, 2, start, len);
+                        break;
+                    case "underline": DWriteCom.SetUnderline(layout, true, start, len); break;
+                    case "link":
+                    case "autolink":
+                    case "reflink":
+                        DWriteCom.SetUnderline(layout, true, start, len);
+                        DWriteCom.SetDrawingEffect(layout, accentBrush, start, len);
+                        break;
+                    case "strike": DWriteCom.SetStrikethrough(layout, true, start, len); break;
+                    case "code":
+                    case "kbd":
+                        DWriteCom.SetFontFamilyName(layout, "Consolas", start, len);
+                        break;
+                }
+            }
+
+            GpuDraw.DrawLayoutFadeRight(gpu, layout, rect, color);
+        }
+        finally
+        {
+            DWriteCom.Release(layout);
+        }
     }
 
     private void RenderGlobalSearchModal(
@@ -3785,6 +4127,98 @@ public sealed class AppShell : IDisposable
         finally
         {
             GpuDraw.PopClip(gpu);
+        }
+    }
+
+    private void RenderPageAppearanceFlyout(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, float width, ThemePalette theme, float visibility)
+    {
+        var doc = vm.ActiveDocument;
+        if (doc is null) return;
+
+        float flyW = 248f;
+        float flyH = 216f;
+        float x = Math.Max(12f, width - flyW - 116f);
+        float y = 38f - (1f - visibility) * 8f;
+        var rect = new GpuRect(x, y, flyW, flyH);
+
+        GpuDraw.PushOpacityLayer(gpu, rect, visibility);
+        try
+        {
+            GpuDraw.FillElevatedCard(gpu, rect, 10f, theme, visibility);
+
+            // Font selector
+            GpuDraw.DrawText(gpu, cache, "STYLE", new GpuRect(x + 14f, y + 10f, 100f, 14f), theme.TextMuted, 10f, bold: true);
+            string activeFont = doc.PageFontStyle ?? "default";
+            var fonts = new (string Key, string Label, string Sample)[]
+            {
+                ("default", "Default", "Ag"),
+                ("serif", "Serif", "Ag"),
+                ("mono", "Mono", "Ag")
+            };
+            float fw = (flyW - 36f) / 3f;
+            for (int i = 0; i < fonts.Length; i++)
+            {
+                var (key, label, sample) = fonts[i];
+                var fr = new GpuRect(x + 14f + i * (fw + 4f), y + 28f, fw, 42f);
+                bool active = string.Equals(activeFont, key, StringComparison.Ordinal);
+                GpuDraw.FillRoundedRect(gpu, fr, 6f, active ? theme.HoverBackground : theme.CodeBackground);
+                if (active) GpuDraw.DrawRoundedRect(gpu, fr, 6f, theme.Accent, 1.25f);
+                string fontFam = key switch
+                {
+                    "serif" => Preferences.Instance.ResolveFontFamily("Serif"),
+                    "mono" => Preferences.Instance.ResolveCodeFont(),
+                    _ => Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily)
+                };
+                GpuDraw.DrawText(gpu, cache, sample, new GpuRect(fr.X, fr.Y + 4f, fw, 18f), active ? theme.Accent : theme.TextPrimary, 14f, fontFam, bold: true);
+                GpuDraw.DrawText(gpu, cache, label, new GpuRect(fr.X + 8f, fr.Y + 24f, fw - 12f, 14f), theme.TextSecondary, 10f);
+                var kCopy = key;
+                _clickTargets.Add((fr, () => doc.SetPageFontStyle(kCopy)));
+            }
+
+            // Toggles
+            float ty = y + 82f;
+            void DrawToggleRow(string label, bool value, Action onToggle)
+            {
+                var rowR = new GpuRect(x + 10f, ty, flyW - 20f, 28f);
+                if (rowR.Contains(_hoverX, _hoverY)) GpuDraw.FillRoundedRect(gpu, rowR, 6f, theme.HoverBackground);
+                GpuDraw.DrawText(gpu, cache, label, new GpuRect(rowR.X + 8f, rowR.Y + 6f, 150f, 16f), theme.TextPrimary, 12f);
+
+                var pillR = new GpuRect(rowR.X + rowR.Width - 38f, rowR.Y + 6f, 30f, 16f);
+                GpuDraw.FillRoundedRect(gpu, pillR, 8f, value ? theme.Accent : theme.Border);
+                var knobR = new GpuRect(value ? pillR.X + 16f : pillR.X + 2f, pillR.Y + 2f, 12f, 12f);
+                GpuDraw.FillRoundedRect(gpu, knobR, 6f, GpuColor.FromHex(0xFFFFFF));
+
+                _clickTargets.Add((rowR, onToggle));
+                ty += 30f;
+            }
+
+            DrawToggleRow("Small text", doc.EffectiveSmallText, () => doc.SetPageSmallText(!doc.EffectiveSmallText));
+            DrawToggleRow("Full width", doc.EffectiveFullWidth, () => doc.SetPageFullWidth(!doc.EffectiveFullWidth));
+            DrawToggleRow("Lock page", doc.IsPageLocked, () => doc.SetPageLocked(!doc.IsPageLocked));
+
+            // Cover shortcut row
+            var covR = new GpuRect(x + 10f, ty + 4f, flyW - 20f, 26f);
+            if (covR.Contains(_hoverX, _hoverY)) GpuDraw.FillRoundedRect(gpu, covR, 6f, theme.HoverBackground);
+            bool hasCov = !string.IsNullOrWhiteSpace(doc.CoverUrl);
+            GpuDraw.DrawText(gpu, cache, hasCov ? "Remove cover" : "Add cover image…", new GpuRect(covR.X + 8f, covR.Y + 5f, flyW - 36f, 16f), theme.TextSecondary, 11.5f);
+            _clickTargets.Add((covR, () =>
+            {
+                if (hasCov) doc.SetCover(null);
+                else
+                {
+                    var picked = Win32.PickImageFile(Program.WindowHandle);
+                    if (!string.IsNullOrEmpty(picked))
+                    {
+                        var rel = Templnote.Core.MediaAssetHelper.CopyToAssets(picked, doc.DocumentPath);
+                        if (!string.IsNullOrEmpty(rel)) doc.SetCover(rel);
+                    }
+                }
+                _pageAppearanceOpen = false;
+            }));
+        }
+        finally
+        {
+            GpuDraw.PopLayer(gpu);
         }
     }
 }

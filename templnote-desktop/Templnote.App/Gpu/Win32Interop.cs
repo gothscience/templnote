@@ -261,6 +261,9 @@ internal static unsafe class Win32
     public static extern bool GetOpenFileNameW(ref OPENFILENAMEW lpofn);
 
     public static string? PickImageFile(nint owner)
+        => PickSingleFile(owner, "Select Image", "Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All Files\0*.*\0\0");
+
+    public static string? PickSingleFile(nint owner, string title = "Select File", string filter = "All Files\0*.*\0\0")
     {
         var buffer = new char[512];
         var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
@@ -270,10 +273,10 @@ internal static unsafe class Win32
             {
                 lStructSize = Marshal.SizeOf<OPENFILENAMEW>(),
                 hwndOwner = owner,
-                lpstrFilter = "Images\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0All Files\0*.*\0\0",
+                lpstrFilter = filter,
                 lpstrFile = handle.AddrOfPinnedObject(),
                 nMaxFile = buffer.Length,
-                lpstrTitle = "Select Wallpaper",
+                lpstrTitle = title,
                 Flags = 0x00080000 | 0x00001000 | 0x00000800 // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
             };
             if (!GetOpenFileNameW(ref ofn)) return null;
@@ -283,6 +286,44 @@ internal static unsafe class Win32
         {
             handle.Free();
         }
+    }
+
+    [DllImport("user32.dll")] public static extern bool IsClipboardFormatAvailable(uint format);
+
+    public static bool TryGetClipboardImageBmpBytes(nint hWnd, out byte[] bmpBytes)
+    {
+        bmpBytes = Array.Empty<byte>();
+        const uint CF_DIB = 8;
+        if (!IsClipboardFormatAvailable(CF_DIB)) return false;
+        if (!OpenClipboard(hWnd)) return false;
+        try
+        {
+            var handle = GetClipboardData(CF_DIB);
+            if (handle == 0) return false;
+            var ptr = GlobalLock(handle);
+            if (ptr == 0) return false;
+            try
+            {
+                int dibSize = (int)GlobalSize(handle);
+                if (dibSize < 40) return false;
+                byte[] dib = new byte[dibSize];
+                Marshal.Copy(ptr, dib, 0, dibSize);
+                int headerSize = BitConverter.ToInt32(dib, 0);
+                int bpp = BitConverter.ToInt16(dib, 14);
+                int colorsUsed = BitConverter.ToInt32(dib, 32);
+                int paletteEntries = bpp <= 8 ? (colorsUsed > 0 ? colorsUsed : (1 << bpp)) : 0;
+                int offset = 14 + headerSize + paletteEntries * 4;
+                bmpBytes = new byte[14 + dibSize];
+                bmpBytes[0] = (byte)'B';
+                bmpBytes[1] = (byte)'M';
+                BitConverter.TryWriteBytes(bmpBytes.AsSpan(2, 4), bmpBytes.Length);
+                BitConverter.TryWriteBytes(bmpBytes.AsSpan(10, 4), offset);
+                Buffer.BlockCopy(dib, 0, bmpBytes, 14, dibSize);
+                return true;
+            }
+            finally { GlobalUnlock(handle); }
+        }
+        finally { CloseClipboard(); }
     }
 
     public static string[] PickFiles(nint owner)

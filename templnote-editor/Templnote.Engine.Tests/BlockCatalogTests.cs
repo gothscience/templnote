@@ -99,4 +99,53 @@ public class BlockCatalogTests
         Assert.Equal(2, BlockCatalog.WrapIndex(6, 4));
         Assert.Equal(-1, BlockCatalog.WrapIndex(0, 0));
     }
+
+    [Fact]
+    public void DocumentAppearanceAndMetadataRoundTripsJsonAndUtf8()
+    {
+        var doc = new Document();
+        doc.AppendBlock(new Block { Id = "b1", Type = BlockType.Heading, HeadingLevel = 1, Text = "Hello" });
+        doc.SetFullWidth(true);
+        doc.SetCover("assets/banner.png", 0.35f);
+        doc.SetPageIcon("🚀");
+        doc.SetFontStyle("serif");
+        doc.SetSmallText(true);
+        doc.SetLocked(true);
+        doc.SetPropertiesExpanded(false);
+        doc.SetPageProperty("Status", "In Progress");
+        doc.SetPageProperty("Tag", "Docs");
+
+        var cloned = doc.Clone();
+        Assert.True(cloned.IsFullWidth);
+        Assert.Equal("assets/banner.png", cloned.CoverUrl);
+        Assert.Equal(0.35f, cloned.CoverOffsetY, 2);
+        Assert.Equal("🚀", cloned.PageIcon);
+        Assert.Equal("serif", cloned.FontStyle);
+        Assert.True(cloned.SmallText);
+        Assert.True(cloned.Locked);
+        Assert.False(cloned.PropertiesExpanded);
+        Assert.Equal("In Progress", cloned.PageProperties["Status"]);
+
+        var json = doc.ToJson();
+        var fromJson = new Document();
+        Assert.True(fromJson.FromJson(json, out var err1), err1);
+        Assert.Equal("assets/banner.png", fromJson.CoverUrl);
+        Assert.Equal("🚀", fromJson.PageIcon);
+        Assert.Equal("serif", fromJson.FontStyle);
+        Assert.True(fromJson.SmallText);
+        Assert.True(fromJson.Locked);
+        Assert.False(fromJson.PropertiesExpanded);
+        Assert.Equal("Docs", fromJson.PageProperties["Tag"]);
+
+        var utf8 = System.Text.Encoding.UTF8.GetBytes(json.ToJsonString());
+        var fromUtf8 = new Document();
+        Assert.True(fromUtf8.FromUtf8Json(utf8, out _, out _, out var err2), err2);
+        Assert.Equal("assets/banner.png", fromUtf8.CoverUrl);
+        Assert.Equal("🚀", fromUtf8.PageIcon);
+        Assert.Equal("serif", fromUtf8.FontStyle);
+        Assert.True(fromUtf8.SmallText);
+        Assert.True(fromUtf8.Locked);
+        Assert.False(fromUtf8.PropertiesExpanded);
+        Assert.Equal("In Progress", fromUtf8.PageProperties["Status"]);
+    }
 }

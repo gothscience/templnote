@@ -47,3 +47,6 @@ secrets.bin
 harness-config.json
 harness-models.json
 harness-sessions.json
+
+# Packaged Fluent UI Emoji 3D PNG assets (52 MB / 1,595 PNGs; keep index.json tracked)
+templnote-desktop/Templnote.App/Assets/emojis/*.png

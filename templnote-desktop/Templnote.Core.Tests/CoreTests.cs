@@ -518,4 +518,85 @@ public sealed class CoreTests : IDisposable
         Assert.Contains("- [-] Expanded toggle", exported);
         Assert.Contains("````csharp", exported);
     }
+
+    [Fact]
+    public void MediaAssetHelperCopiesAndResolvesAssets()
+    {
+        var docPath = Path.Combine(_dir, "note.tn");
+        var srcFile = Path.Combine(_dir, "sample.png");
+        File.WriteAllBytes(srcFile, new byte[] { 1, 2, 3, 4 });
+
+        var rel = MediaAssetHelper.CopyToAssets(srcFile, docPath);
+        Assert.NotNull(rel);
+        Assert.StartsWith("assets/", rel!);
+        var resolved = MediaAssetHelper.ResolveAssetPath(rel, docPath);
+        Assert.True(File.Exists(resolved));
+
+        var pasted = MediaAssetHelper.SaveBytesToAssets(new byte[] { 5, 6, 7 }, ".bmp", docPath);
+        Assert.NotNull(pasted);
+        Assert.True(File.Exists(MediaAssetHelper.ResolveAssetPath(pasted, docPath)));
+        Assert.Equal("https://example.com/a.png", MediaAssetHelper.ResolveAssetPath("https://example.com/a.png", docPath));
+        Assert.Equal("1.5 KB", MediaAssetHelper.FormatFileSize(1536));
+    }
+
+    [Fact]
+    public void SyncedBlockStorePersistsAndTracksPages()
+    {
+        var vaultDir = Path.Combine(_dir, "syncvault");
+        Directory.CreateDirectory(vaultDir);
+        var docA = Path.Combine(vaultDir, "pageA.templnote");
+        var docB = Path.Combine(vaultDir, "sub", "pageB.templnote");
+
+        var id = SyncedBlockStore.CreateSyncId();
+        var e1 = SyncedBlockStore.Upsert(vaultDir, id, "Navbar", "Home | Docs", docA);
+        Assert.Equal("Home | Docs", e1.Content);
+        Assert.Single(e1.Pages);
+
+        var e2 = SyncedBlockStore.RegisterPage(vaultDir, id, docB);
+        Assert.NotNull(e2);
+        Assert.Equal(2, e2!.Pages.Count);
+
+        var fetched = SyncedBlockStore.Get(vaultDir, id);
+        Assert.NotNull(fetched);
+        Assert.Equal("Navbar", fetched!.Title);
+        Assert.Equal("Home | Docs", fetched.Content);
+    }
+
+    [Fact]
+    public void SubpageHelperCreatesAndReadsSummary()
+    {
+        var parentPath = Path.Combine(_dir, "ProjectHub.templnote");
+        File.WriteAllText(parentPath, "{}");
+
+        var first = SubpageHelper.CreateSubpage(parentPath, "Roadmap", "🎯");
+        var second = SubpageHelper.CreateSubpage(parentPath, "Roadmap", "🎯");
+
+        Assert.True(File.Exists(first.FullPath));
+        Assert.True(File.Exists(second.FullPath));
+        Assert.NotEqual(first.FullPath, second.FullPath);
+        Assert.Contains("ProjectHub", first.FullPath);
+
+        var summary = SubpageHelper.ReadSummary(first.FullPath);
+        Assert.NotNull(summary);
+        Assert.Equal("Roadmap", summary!.Title);
+        Assert.Equal("🎯", summary.Icon);
+    }
+
+    [Fact]
+    public void TagStoreNormalizesRegistersAndDeduplicates()
+    {
+        var vaultDir = Path.Combine(_dir, "tagvault");
+        Directory.CreateDirectory(vaultDir);
+
+        var t1 = TagStore.Register(vaultDir, "  Note-taking  ");
+        var t2 = TagStore.Register(vaultDir, "note-taking");
+        var longTag = TagStore.Register(vaultDir, "ThisTagNameIsWayLongerThanTwentyFourChars");
+
+        Assert.Equal("Note-taking", t1);
+        Assert.Equal("note-taking", t2);
+        Assert.True(longTag.Length <= TagStore.MaxTagLength);
+
+        var all = TagStore.GetAll(vaultDir);
+        Assert.Equal(2, all.Count);
+    }
 }

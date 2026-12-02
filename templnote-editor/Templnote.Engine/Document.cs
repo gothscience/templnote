@@ -9,6 +9,14 @@ public sealed class Document
     private readonly Dictionary<string, int> _idIndex = new(StringComparer.Ordinal);
     private bool _fullWidth;
     private bool _hasFullWidth;
+    private string? _coverUrl;
+    private float _coverOffsetY = 0.5f;
+    private string? _pageIcon;
+    private string? _fontStyle;
+    private bool? _smallText;
+    private bool _locked;
+    private bool _propertiesExpanded = true;
+    private readonly Dictionary<string, string> _pageProperties = new(StringComparer.Ordinal);
 
     public IReadOnlyList<Block> Blocks => _blocks;
     public List<Block> Snapshot() => _blocks.Select(b => b.Clone()).ToList();
@@ -181,6 +189,14 @@ public sealed class Document
         }
         copy._fullWidth = _fullWidth;
         copy._hasFullWidth = _hasFullWidth;
+        copy._coverUrl = _coverUrl;
+        copy._coverOffsetY = _coverOffsetY;
+        copy._pageIcon = _pageIcon;
+        copy._fontStyle = _fontStyle;
+        copy._smallText = _smallText;
+        copy._locked = _locked;
+        copy._propertiesExpanded = _propertiesExpanded;
+        foreach (var kv in _pageProperties) copy._pageProperties[kv.Key] = kv.Value;
         return copy;
     }
 
@@ -249,6 +265,22 @@ public sealed class Document
             ["blocks"] = blocks
         };
         if (_hasFullWidth) obj["fullWidth"] = _fullWidth;
+        if (!string.IsNullOrWhiteSpace(_coverUrl))
+        {
+            obj["coverUrl"] = _coverUrl;
+            obj["coverOffsetY"] = Math.Clamp(_coverOffsetY, 0f, 1f);
+        }
+        if (!string.IsNullOrWhiteSpace(_pageIcon)) obj["pageIcon"] = _pageIcon;
+        if (!string.IsNullOrWhiteSpace(_fontStyle)) obj["fontStyle"] = _fontStyle;
+        if (_smallText.HasValue) obj["smallText"] = _smallText.Value;
+        if (_locked) obj["locked"] = true;
+        if (!_propertiesExpanded) obj["propertiesExpanded"] = false;
+        if (_pageProperties.Count > 0)
+        {
+            var props = new JsonObject();
+            foreach (var kv in _pageProperties) props[kv.Key] = kv.Value;
+            obj["properties"] = props;
+        }
         return obj;
     }
 
@@ -314,6 +346,22 @@ public sealed class Document
             full = Json.Bool(json["fullWidth"], false);
             hasFull = true;
         }
+        var coverUrl = Json.Str(Json.Get(json, "coverUrl"));
+        var coverOffsetY = (float)Json.Double(Json.Get(json, "coverOffsetY"), 0.5);
+        var pageIcon = Json.Str(Json.Get(json, "pageIcon"));
+        var fontStyle = Json.Str(Json.Get(json, "fontStyle"));
+        bool? smallText = json.ContainsKey("smallText") ? Json.Bool(json["smallText"], false) : null;
+        var locked = Json.Bool(Json.Get(json, "locked"), false);
+        var propsExpanded = Json.Bool(Json.Get(json, "propertiesExpanded"), true);
+        var props = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (Json.Get(json, "properties") is JsonObject propObj)
+        {
+            foreach (var kv in propObj)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is JsonValue jv && jv.TryGetValue<string>(out var val))
+                    props[kv.Key] = val;
+            }
+        }
 
         // Atomic assignment only after all validation passes.
         _blocks.Clear();
@@ -321,6 +369,15 @@ public sealed class Document
         RebuildIdIndex();
         _fullWidth = full;
         _hasFullWidth = hasFull;
+        _coverUrl = string.IsNullOrWhiteSpace(coverUrl) ? null : coverUrl;
+        _coverOffsetY = Math.Clamp(coverOffsetY, 0f, 1f);
+        _pageIcon = string.IsNullOrWhiteSpace(pageIcon) ? null : pageIcon;
+        _fontStyle = string.IsNullOrWhiteSpace(fontStyle) ? null : fontStyle;
+        _smallText = smallText;
+        _locked = locked;
+        _propertiesExpanded = propsExpanded;
+        _pageProperties.Clear();
+        foreach (var kv in props) _pageProperties[kv.Key] = kv.Value;
         return true;
     }
 
@@ -348,6 +405,14 @@ public sealed class Document
             int version = 1;
             bool hasFull = false;
             bool full = false;
+            string? coverUrl = null;
+            float coverOffsetY = 0.5f;
+            string? pageIcon = null;
+            string? fontStyle = null;
+            bool? smallText = null;
+            bool locked = false;
+            bool propsExpanded = true;
+            var props = new Dictionary<string, string>(StringComparer.Ordinal);
             bool hasBlocks = false;
             var parsed = new List<Block>();
             var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -376,6 +441,82 @@ public sealed class Document
                     {
                         full = reader.GetBoolean();
                         hasFull = true;
+                    }
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("coverUrl"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var val = reader.GetString();
+                        coverUrl = string.IsNullOrWhiteSpace(val) ? null : val;
+                    }
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("coverOffsetY"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetSingle(out var off))
+                        coverOffsetY = Math.Clamp(off, 0f, 1f);
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("pageIcon"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var val = reader.GetString();
+                        pageIcon = string.IsNullOrWhiteSpace(val) ? null : val;
+                    }
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("fontStyle"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var val = reader.GetString();
+                        fontStyle = string.IsNullOrWhiteSpace(val) ? null : val;
+                    }
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("smallText"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType is JsonTokenType.True or JsonTokenType.False)
+                        smallText = reader.GetBoolean();
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("locked"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType is JsonTokenType.True or JsonTokenType.False)
+                        locked = reader.GetBoolean();
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("propertiesExpanded"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType is JsonTokenType.True or JsonTokenType.False)
+                        propsExpanded = reader.GetBoolean();
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("properties"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.StartObject)
+                    {
+                        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                        {
+                            if (reader.TokenType != JsonTokenType.PropertyName) continue;
+                            var k = reader.GetString() ?? string.Empty;
+                            reader.Read();
+                            if (reader.TokenType == JsonTokenType.String && !string.IsNullOrWhiteSpace(k))
+                                props[k] = reader.GetString() ?? string.Empty;
+                            else
+                                reader.Skip();
+                        }
                     }
                     else reader.Skip();
                 }
@@ -455,6 +596,15 @@ public sealed class Document
             RebuildIdIndex();
             _fullWidth = full;
             _hasFullWidth = hasFull;
+            _coverUrl = coverUrl;
+            _coverOffsetY = coverOffsetY;
+            _pageIcon = pageIcon;
+            _fontStyle = fontStyle;
+            _smallText = smallText;
+            _locked = locked;
+            _propertiesExpanded = propsExpanded;
+            _pageProperties.Clear();
+            foreach (var kv in props) _pageProperties[kv.Key] = kv.Value;
             return true;
         }
         catch (JsonException ex)
@@ -556,5 +706,42 @@ public sealed class Document
     {
         _hasFullWidth = false;
         _fullWidth = false;
+    }
+
+    public string? CoverUrl => _coverUrl;
+    public float CoverOffsetY => _coverOffsetY;
+    public string? PageIcon => _pageIcon;
+    public string? FontStyle => _fontStyle;
+    public bool? SmallText => _smallText;
+    public bool Locked => _locked;
+    public bool PropertiesExpanded => _propertiesExpanded;
+    public IReadOnlyDictionary<string, string> PageProperties => _pageProperties;
+
+    public void SetCover(string? url, float offsetY = 0.5f)
+    {
+        _coverUrl = string.IsNullOrWhiteSpace(url) ? null : url.Trim();
+        _coverOffsetY = Math.Clamp(offsetY, 0f, 1f);
+    }
+
+    public void SetCoverOffsetY(float offsetY) => _coverOffsetY = Math.Clamp(offsetY, 0f, 1f);
+
+    public void SetPageIcon(string? icon)
+        => _pageIcon = string.IsNullOrWhiteSpace(icon) ? null : icon.Trim();
+
+    public void SetFontStyle(string? fontStyle)
+        => _fontStyle = fontStyle is "serif" or "mono" or "default" ? fontStyle : null;
+
+    public void SetSmallText(bool? smallText) => _smallText = smallText;
+
+    public void SetLocked(bool locked) => _locked = locked;
+
+    public void SetPropertiesExpanded(bool expanded) => _propertiesExpanded = expanded;
+
+    public void SetPageProperty(string key, string? value)
+    {
+        if (string.IsNullOrWhiteSpace(key)) return;
+        var trimmedKey = key.Trim();
+        if (value is null) _pageProperties.Remove(trimmedKey);
+        else _pageProperties[trimmedKey] = value;
     }
 }

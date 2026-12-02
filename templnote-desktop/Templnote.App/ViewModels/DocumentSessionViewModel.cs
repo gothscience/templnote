@@ -170,6 +170,11 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
 
     private bool ApplyLocal(JsonObject command, bool coalesce = false)
     {
+        if (_host.Session.Document.Locked)
+        {
+            Status = "Page is locked";
+            return false;
+        }
         var previous = _localEdit;
         _localEdit = true;
         try
@@ -1001,6 +1006,235 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         block.ImageSource = trimmed;
         IsDirty = true;
         Status = "Image updated";
+    }
+
+    public void SetImageWidthRatio(string blockId, double ratio)
+    {
+        var block = Blocks.FirstOrDefault(b => b.Id == blockId);
+        if (block?.Type != "image") return;
+        var clamped = Math.Clamp(ratio, 0.2, 1.0);
+        if (!ApplyLocal(new JsonObject
+        {
+            ["type"] = "setImageWidthRatio", ["blockId"] = blockId, ["imageWidthRatio"] = clamped
+        })) return;
+        block.ImageWidthRatio = clamped;
+        IsDirty = true;
+    }
+
+    public string? CoverUrl => _host.Session.Document.CoverUrl;
+    public float CoverOffsetY => _host.Session.Document.CoverOffsetY;
+    public string? PageIcon => _host.Session.Document.PageIcon;
+    public string? PageFontStyle => _host.Session.Document.FontStyle;
+    public bool? PageSmallText => _host.Session.Document.SmallText;
+    public bool IsPageLocked => _host.Session.Document.Locked;
+    public bool PropertiesExpanded => _host.Session.Document.PropertiesExpanded;
+    public IReadOnlyDictionary<string, string> PageProperties => _host.Session.Document.PageProperties;
+
+    public bool EffectiveFullWidth => _host.Session.Document.IsFullWidth;
+
+    public bool EffectiveSmallText => _host.Session.Document.SmallText ?? false;
+
+    public string EffectiveFontFamily => (_host.Session.Document.FontStyle ?? "default") switch
+    {
+        "serif" => Preferences.Instance.ResolveFontFamily("Serif"),
+        "mono" => Preferences.Instance.ResolveCodeFont(),
+        _ => Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily)
+    };
+
+    public void SetCover(string? url, float offsetY = 0.5f)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return; }
+        _host.Session.Document.SetCover(url, offsetY);
+        IsDirty = true;
+        Status = string.IsNullOrWhiteSpace(url) ? "Cover removed" : "Cover updated";
+    }
+
+    public void SetCoverOffsetY(float offsetY)
+    {
+        if (IsPageLocked) return;
+        _host.Session.Document.SetCoverOffsetY(offsetY);
+        IsDirty = true;
+    }
+
+    public void SetPageIcon(string? icon)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return; }
+        _host.Session.Document.SetPageIcon(icon);
+        IsDirty = true;
+        Status = string.IsNullOrWhiteSpace(icon) ? "Icon removed" : "Icon updated";
+    }
+
+    public void SetPageFontStyle(string? fontStyle)
+    {
+        _host.Session.Document.SetFontStyle(fontStyle);
+        IsDirty = true;
+        NotifyPreferencesChanged();
+    }
+
+    public void SetPageSmallText(bool? smallText)
+    {
+        _host.Session.Document.SetSmallText(smallText);
+        IsDirty = true;
+    }
+
+    public void SetPageFullWidth(bool fullWidth)
+    {
+        _host.Session.Document.SetFullWidth(fullWidth);
+        IsDirty = true;
+        OnPropertyChanged(nameof(EditorWidth));
+    }
+
+    public void SetPageLocked(bool locked)
+    {
+        _host.Session.Document.SetLocked(locked);
+        IsDirty = true;
+        Status = locked ? "Page locked" : "Page unlocked";
+    }
+
+    public void SetPropertiesExpanded(bool expanded)
+    {
+        _host.Session.Document.SetPropertiesExpanded(expanded);
+        IsDirty = true;
+    }
+
+    public void SetPageProperty(string key, string? value)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return; }
+        _host.Session.Document.SetPageProperty(key, value);
+        IsDirty = true;
+    }
+
+    public IReadOnlyList<string> GetPageTags()
+    {
+        var list = new List<string>();
+        foreach (var kv in _host.Session.Document.PageProperties)
+        {
+            if (string.Equals(kv.Key, "Tag", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
+                list.Add(kv.Value);
+            else if (kv.Key.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
+                list.Add(kv.Key[4..]);
+        }
+        return list;
+    }
+
+    public bool HasTag(string tag)
+    {
+        var norm = TagStore.Normalize(tag);
+        if (norm.Length == 0) return false;
+        return _host.Session.Document.PageProperties.ContainsKey("tag:" + norm);
+    }
+
+    public string AddTag(string rawTag)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return string.Empty; }
+        var tag = TagStore.Register(AppPaths.DocumentsDirectory(), rawTag);
+        if (tag.Length == 0) return string.Empty;
+        _host.Session.Document.SetPageProperty("tag:" + tag, tag);
+        IsDirty = true;
+        return tag;
+    }
+
+    public void RemoveTag(string tag)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return; }
+        var norm = TagStore.Normalize(tag);
+        if (norm.Length == 0) return;
+        _host.Session.Document.SetPageProperty("tag:" + norm, null);
+        if (_host.Session.Document.PageProperties.TryGetValue("Tag", out var legacy) &&
+            string.Equals(legacy, norm, StringComparison.OrdinalIgnoreCase))
+            _host.Session.Document.SetPageProperty("Tag", null);
+        IsDirty = true;
+    }
+
+    public IReadOnlyList<string> GetAvailableTags(string? filter = null)
+    {
+        var set = new HashSet<string>(TagStore.GetAll(AppPaths.DocumentsDirectory()), StringComparer.OrdinalIgnoreCase);
+        foreach (var t in GetPageTags()) set.Add(t);
+        if (string.IsNullOrWhiteSpace(filter))
+            return set.OrderBy(t => t, StringComparer.OrdinalIgnoreCase).ToArray();
+        var q = filter.Trim();
+        return set.Where(t => t.Contains(q, StringComparison.OrdinalIgnoreCase))
+                  .OrderBy(t => t, StringComparer.OrdinalIgnoreCase)
+                  .ToArray();
+    }
+
+    private long _cachedStatsVersion = -1;
+    private (int Words, int Minutes) _cachedStats;
+
+    public (int Words, int Minutes) GetWordCountAndReadingTime()
+    {
+        var ver = Interlocked.Read(ref _editVersion);
+        if (_cachedStatsVersion == ver) return _cachedStats;
+        int words = 0;
+        for (int i = 0; i < Blocks.Count; i++)
+        {
+            var text = Blocks[i].Text;
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            bool inWord = false;
+            for (int c = 0; c < text.Length; c++)
+            {
+                if (char.IsWhiteSpace(text[c])) inWord = false;
+                else if (!inWord) { inWord = true; words++; }
+            }
+        }
+        int mins = words == 0 ? 0 : Math.Max(1, (int)Math.Ceiling(words / 200.0));
+        _cachedStats = (words, mins);
+        _cachedStatsVersion = ver;
+        return _cachedStats;
+    }
+
+    public SubpageInfo? CreateAndLinkSubpage(string blockId, string? title = null, string? icon = null)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return null; }
+        EnsureDocument();
+        var info = SubpageHelper.CreateSubpage(DocumentPath, title, icon);
+        var meta = new JsonObject
+        {
+            ["pagePath"] = info.RelativePath,
+            ["title"] = info.Title,
+            ["thumbnail"] = info.Icon ?? string.Empty
+        };
+        if (!ApplyLocal(new JsonObject
+        {
+            ["type"] = "setMetadata",
+            ["blockId"] = blockId,
+            ["metadata"] = meta
+        })) return null;
+        SyncBlocks();
+        IsDirty = true;
+        Status = "Sub-page created: " + info.Title;
+        return info;
+    }
+
+    public void SyncBlockContent(string blockId, string syncId, string content, string? title = null)
+    {
+        if (IsPageLocked) { Status = "Page is locked"; return; }
+        var id = string.IsNullOrWhiteSpace(syncId) ? SyncedBlockStore.CreateSyncId() : syncId;
+        var root = AppPaths.DocumentsDirectory();
+        var entry = SyncedBlockStore.Upsert(root, id, title, content, DocumentPath);
+        var meta = new JsonObject
+        {
+            ["syncId"] = entry.SyncId,
+            ["title"] = entry.Title
+        };
+        ApplyLocal(new JsonObject
+        {
+            ["type"] = "setMetadata",
+            ["blockId"] = blockId,
+            ["metadata"] = meta
+        });
+        var block = Blocks.FirstOrDefault(b => b.Id == blockId);
+        if (block is not null && !string.Equals(block.Text, entry.Content, StringComparison.Ordinal))
+            SetBlockText(block, entry.Content);
+        IsDirty = true;
+        Status = "Synced block updated";
+    }
+
+    public void SetColumnRatios(string blockId, IReadOnlyList<float> ratios)
+    {
+        if (IsPageLocked || ratios.Count == 0) return;
+        var joined = string.Join(",", ratios.Select(r => Math.Clamp(r, 0.15f, 0.85f).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)));
+        SetBlockMetadata(blockId, "columnRatios", joined);
     }
 
     public void ApplyLink(string blockId, int start, int end, string url)

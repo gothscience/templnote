@@ -97,6 +97,57 @@ public static unsafe class GpuDraw
     }
 
     /// <summary>
+    /// Draws a frosted-glass, neumorphic elevated card (without mesh gradient overlay),
+    /// combining soft top-left highlight, bottom-right drop shadow, translucent glass fill,
+    /// and a crisp specular glass border.
+    /// </summary>
+    public static void FillElevatedCard(GpuDevice gpu, GpuRect rect, float radius, Templnote.App.Ui.ThemePalette theme, float lift = 1f)
+    {
+        float strength = Math.Clamp(lift, 0f, 1f);
+        var s = theme.NeuShadow;
+        var h = theme.NeuHighlight;
+
+        if (strength > 0.01f)
+        {
+            // Soft neumorphic top-left highlight
+            for (int i = 4; i >= 1; i--)
+            {
+                float t = (5 - i) / 4f;
+                float spread = i * 0.9f * strength;
+                float alpha = h.A * (0.04f + 0.14f * t * t) * strength;
+                FillRoundedRect(gpu,
+                    new GpuRect(rect.X - 2f - spread, rect.Y - 2f - spread, rect.Width + spread * 2f, rect.Height + spread * 2f),
+                    radius + spread,
+                    new GpuColor(h.R, h.G, h.B, alpha));
+            }
+            // Soft neumorphic bottom-right shadow
+            for (int i = 7; i >= 1; i--)
+            {
+                float t = (8 - i) / 7f;
+                float spread = i * 1.15f * strength;
+                float offsetY = 2.5f * strength;
+                float alpha = s.A * (0.025f + 0.13f * t * t) * strength;
+                FillRoundedRect(gpu,
+                    new GpuRect(rect.X + offsetY - spread * 0.4f, rect.Y + offsetY - spread * 0.4f, rect.Width + spread * 1.4f, rect.Height + spread * 1.4f),
+                    radius + spread * 0.7f,
+                    new GpuColor(s.R, s.G, s.B, alpha));
+            }
+        }
+
+        // Frosted-glass body (high enough opacity so underlying text doesn't ghost through)
+        var glassFill = theme.IsDark
+            ? new GpuColor(0.16f, 0.16f, 0.21f, 0.88f * strength + 0.08f)
+            : new GpuColor(1f, 1f, 1f, 0.90f * strength + 0.08f);
+        FillRoundedRect(gpu, rect, radius, glassFill);
+
+        // Crisp glass rim border
+        var rimColor = theme.IsDark
+            ? new GpuColor(1f, 1f, 1f, 0.18f * strength)
+            : new GpuColor(1f, 1f, 1f, 0.70f * strength);
+        DrawRoundedRect(gpu, rect, radius, rimColor, 1f);
+    }
+
+    /// <summary>
     /// Overlays the active background mesh gradient onto a UI element at a subtle opacity, clipped to rounded corners.
     /// Uses a cached bitmap brush + FillRoundedRectangle to avoid per-frame geometry and layer allocations.
     /// </summary>
@@ -168,88 +219,105 @@ public static unsafe class GpuDraw
     public static void FillVerticalGradientRect(GpuDevice gpu, GpuRect rect, GpuColor topColor, GpuColor bottomColor)
         => FillLinearGradientRect(gpu, rect, topColor, bottomColor, horizontal: false);
 
-    private static Silk.NET.Core.Native.ComPtr<ID2D1LinearGradientBrush> _edgeFadeBrush;
-    private static nint _edgeFadeContextPtr;
-    private static float _edgeFadeTopQ = -1f;
-    private static float _edgeFadeBotQ = -1f;
-    private static float _edgeFadeHeight = -1f;
+    private sealed class EdgeFadeCache
+    {
+        public Silk.NET.Core.Native.ComPtr<ID2D1LinearGradientBrush> Brush;
+        public nint ContextPtr;
+        public float StartQ = -1f;
+        public float EndQ = -1f;
+        public float SpanQ = -1f;
+    }
+
+    private static readonly EdgeFadeCache _vEdgeFade = new();
+    private static readonly EdgeFadeCache _hEdgeFade = new();
 
     public static bool PushVerticalEdgeFadeLayer(GpuDevice gpu, GpuRect rect, float topFadeH, float bottomFadeH)
+        => PushEdgeFadeLayerCore(gpu, rect, topFadeH, bottomFadeH, horizontal: false, _vEdgeFade);
+
+    public static bool PushHorizontalEdgeFadeLayer(GpuDevice gpu, GpuRect rect, float leftFadeW, float rightFadeW)
+        => PushEdgeFadeLayerCore(gpu, rect, leftFadeW, rightFadeW, horizontal: true, _hEdgeFade);
+
+    private static bool PushEdgeFadeLayerCore(
+        GpuDevice gpu,
+        GpuRect rect,
+        float startFade,
+        float endFade,
+        bool horizontal,
+        EdgeFadeCache cache)
     {
-        if (rect.Height <= 4f || (topFadeH <= 0.5f && bottomFadeH <= 0.5f))
+        float span = horizontal ? rect.Width : rect.Height;
+        if (span <= 4f || (startFade <= 0.5f && endFade <= 0.5f))
             return false;
 
         var ctxPtr = (nint)gpu.Context;
-        float topQ = MathF.Round(topFadeH * 2f) * 0.5f;
-        float botQ = MathF.Round(bottomFadeH * 2f) * 0.5f;
-        float hQ = MathF.Round(rect.Height);
+        float startQ = MathF.Round(startFade * 2f) * 0.5f;
+        float endQ = MathF.Round(endFade * 2f) * 0.5f;
+        float spanQ = MathF.Round(span);
 
-        if (_edgeFadeContextPtr != ctxPtr || _edgeFadeBrush.Handle is null ||
-            MathF.Abs(_edgeFadeTopQ - topQ) > 0.1f ||
-            MathF.Abs(_edgeFadeBotQ - botQ) > 0.1f ||
-            MathF.Abs(_edgeFadeHeight - hQ) > 0.5f)
+        if (cache.ContextPtr != ctxPtr || cache.Brush.Handle is null ||
+            MathF.Abs(cache.StartQ - startQ) > 0.1f ||
+            MathF.Abs(cache.EndQ - endQ) > 0.1f ||
+            MathF.Abs(cache.SpanQ - spanQ) > 0.5f)
         {
-            _edgeFadeBrush.Dispose();
-            _edgeFadeBrush = default;
-            _edgeFadeContextPtr = ctxPtr;
-            _edgeFadeTopQ = topQ;
-            _edgeFadeBotQ = botQ;
-            _edgeFadeHeight = hQ;
+            cache.Brush.Dispose();
+            cache.Brush = default;
+            cache.ContextPtr = ctxPtr;
+            cache.StartQ = startQ;
+            cache.EndQ = endQ;
+            cache.SpanQ = spanQ;
 
-            float tTop = Math.Clamp(topQ / rect.Height, 0f, 0.45f);
-            float tBot = Math.Clamp(botQ / rect.Height, 0f, 0.45f);
-            var stopList = new List<GradientStop>(12);
+            float tStart = Math.Clamp(startQ / span, 0f, 0.45f);
+            float tEnd = Math.Clamp(endQ / span, 0f, 0.45f);
+            var stops = stackalloc GradientStop[14];
+            int stopCount = 0;
 
-            if (tTop > 0.001f)
+            if (tStart > 0.001f)
             {
                 const int n = 5;
                 for (int i = 0; i <= n; i++)
                 {
                     float u = i / (float)n;
                     float a = u * u * (3f - 2f * u);
-                    stopList.Add(new GradientStop(u * tTop, new GpuColor(1f, 1f, 1f, a).ToD2D()));
+                    stops[stopCount++] = new GradientStop(u * tStart, new GpuColor(1f, 1f, 1f, a).ToD2D());
                 }
             }
             else
             {
-                stopList.Add(new GradientStop(0f, new GpuColor(1f, 1f, 1f, 1f).ToD2D()));
+                stops[stopCount++] = new GradientStop(0f, new GpuColor(1f, 1f, 1f, 1f).ToD2D());
             }
 
-            if (tBot > 0.001f)
+            if (tEnd > 0.001f)
             {
-                float startBot = 1f - tBot;
+                float endBegin = 1f - tEnd;
                 const int n = 5;
                 for (int i = 0; i <= n; i++)
                 {
                     float u = i / (float)n;
                     float a = 1f - (u * u * (3f - 2f * u));
-                    stopList.Add(new GradientStop(startBot + u * tBot, new GpuColor(1f, 1f, 1f, a).ToD2D()));
+                    stops[stopCount++] = new GradientStop(endBegin + u * tEnd, new GpuColor(1f, 1f, 1f, a).ToD2D());
                 }
             }
             else
             {
-                stopList.Add(new GradientStop(1f, new GpuColor(1f, 1f, 1f, 1f).ToD2D()));
+                stops[stopCount++] = new GradientStop(1f, new GpuColor(1f, 1f, 1f, 1f).ToD2D());
             }
 
-            var stops = stackalloc GradientStop[stopList.Count];
-            for (int i = 0; i < stopList.Count; i++) stops[i] = stopList[i];
-
             Silk.NET.Core.Native.ComPtr<ID2D1GradientStopCollection> stopColl = default;
-            if (gpu.Context->CreateGradientStopCollection(stops, (uint)stopList.Count, Gamma.Gamma22, ExtendMode.Clamp, ref stopColl) < 0)
+            if (gpu.Context->CreateGradientStopCollection(stops, (uint)stopCount, Gamma.Gamma22, ExtendMode.Clamp, ref stopColl) < 0)
                 return false;
 
             var lgProps = new LinearGradientBrushProperties(
                 new Vector2D<float>(0f, 0f),
-                new Vector2D<float>(0f, rect.Height));
-            gpu.Context->CreateLinearGradientBrush(&lgProps, null, stopColl, ref _edgeFadeBrush);
+                horizontal ? new Vector2D<float>(rect.Width, 0f) : new Vector2D<float>(0f, rect.Height));
+            gpu.Context->CreateLinearGradientBrush(&lgProps, null, stopColl, ref cache.Brush);
             stopColl.Dispose();
         }
 
-        if (_edgeFadeBrush.Handle is null)
+        if (cache.Brush.Handle is null)
             return false;
 
         var brushXform = new Matrix3X2<float>(1f, 0f, 0f, 1f, rect.X, rect.Y);
-        _edgeFadeBrush.Handle->SetTransform(&brushXform);
+        cache.Brush.Handle->SetTransform(&brushXform);
 
         var lp = new LayerParameters(
             new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height),
@@ -257,10 +325,40 @@ public static unsafe class GpuDraw
             AntialiasMode.PerPrimitive,
             Matrix3X2<float>.Identity,
             1f,
-            (ID2D1Brush*)_edgeFadeBrush.Handle,
+            (ID2D1Brush*)cache.Brush.Handle,
             LayerOptions.None);
         gpu.Context->PushLayer(&lp, (ID2D1Layer*)null);
         return true;
+    }
+
+    public static void PushOpacityLayer(GpuDevice gpu, GpuRect rect, float opacity)
+    {
+        var lp = new LayerParameters(
+            new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height),
+            null,
+            AntialiasMode.PerPrimitive,
+            Matrix3X2<float>.Identity,
+            Math.Clamp(opacity, 0f, 1f),
+            null,
+            LayerOptions.None);
+        gpu.Context->PushLayer(&lp, (ID2D1Layer*)null);
+    }
+
+    public static void PushRoundedClip(GpuDevice gpu, GpuRect rect, float radius)
+    {
+        var rr = new RoundedRect(new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height), radius, radius);
+        ID2D1RoundedRectangleGeometry* geo = null;
+        gpu.Factory->CreateRoundedRectangleGeometry(&rr, &geo);
+        var lp = new LayerParameters(
+            new Box2D<float>(rect.X, rect.Y, rect.X + rect.Width, rect.Y + rect.Height),
+            (ID2D1Geometry*)geo,
+            AntialiasMode.PerPrimitive,
+            Matrix3X2<float>.Identity,
+            1f,
+            null,
+            LayerOptions.None);
+        gpu.Context->PushLayer(&lp, (ID2D1Layer*)null);
+        if (geo is not null) geo->Release();
     }
 
     public static void PopLayer(GpuDevice gpu) => gpu.Context->PopLayer();
@@ -544,6 +642,12 @@ public static unsafe class GpuDraw
     {
         if (string.IsNullOrEmpty(text) || rect.Width <= 1f || rect.Height <= 1f) return;
         var layout = cache.GetOrCreateLayout(text, fontFamily, fontSize, 2000f, bold, false, false);
+        DrawLayoutFadeRight(gpu, layout, rect, color, fadeWidth);
+    }
+
+    public static void DrawLayoutFadeRight(GpuDevice gpu, nint layout, GpuRect rect, GpuColor color, float fadeWidth = 18f)
+    {
+        if (layout == 0 || rect.Width <= 1f || rect.Height <= 1f) return;
         float textW = DWriteCom.GetMetrics(layout, out var m) >= 0 ? m.Width : rect.Width;
         if (textW <= rect.Width)
         {

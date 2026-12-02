@@ -20,12 +20,21 @@ public enum BlockType : sbyte
     Diagram = 15,
     Chart = 16,
     Footnote = 17,
-    Frontmatter = 18
+    Frontmatter = 18,
+    Bookmark = 19,
+    File = 20,
+    Audio = 21,
+    Video = 22,
+    Embed = 23,
+    TableOfContents = 24,
+    Breadcrumb = 25,
+    PageLink = 26,
+    SyncedBlock = 27
 }
 
 public static class BlockTypes
 {
-    public static bool IsValid(int value) => value >= 0 && value <= 18;
+    public static bool IsValid(int value) => value >= 0 && value <= 27;
 
     /// <summary>Types whose formatting and metadata carry over when split.</summary>
     public static bool InheritsOnSplit(BlockType type) => type is BlockType.Bullet
@@ -53,6 +62,15 @@ public static class BlockTypes
         BlockType.Chart => "chart",
         BlockType.Footnote => "footnote",
         BlockType.Frontmatter => "frontmatter",
+        BlockType.Bookmark => "bookmark",
+        BlockType.File => "file",
+        BlockType.Audio => "audio",
+        BlockType.Video => "video",
+        BlockType.Embed => "embed",
+        BlockType.TableOfContents => "tableOfContents",
+        BlockType.Breadcrumb => "breadcrumb",
+        BlockType.PageLink => "pageLink",
+        BlockType.SyncedBlock => "syncedBlock",
         _ => "paragraph"
     };
 

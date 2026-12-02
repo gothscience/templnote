@@ -284,6 +284,15 @@ public sealed class BlockViewModel : BaseViewModel
         internal set => SetProperty(ref _imageWidthRatio, value);
     }
 
+    public string MediaUrl { get; private set; } = string.Empty;
+    public string MediaTitle { get; private set; } = string.Empty;
+    public string MediaDescription { get; private set; } = string.Empty;
+    public string MediaThumbnail { get; private set; } = string.Empty;
+    public long MediaFileSize { get; private set; }
+    public string SyncId { get; private set; } = string.Empty;
+    public string PageLinkPath { get; private set; } = string.Empty;
+    public string ColumnRatios { get; private set; } = string.Empty;
+
     public string DisplayMarker => Type == "numberedList" ? _numberMarker : Marker;
 
     public void SetNumber(int number)
@@ -318,6 +327,14 @@ public sealed class BlockViewModel : BaseViewModel
         CalloutType = MetaStr(meta, "calloutType");
         ImageSource = MetaStr(meta, "imageSource");
         ImageWidthRatio = MetaDouble(meta, "imageWidthRatio", 1.0);
+        MediaUrl = MetaStr(meta, "url");
+        MediaTitle = MetaStr(meta, "title");
+        MediaDescription = MetaStr(meta, "description");
+        MediaThumbnail = MetaStr(meta, "thumbnail");
+        MediaFileSize = MetaInt(meta, "fileSize");
+        SyncId = MetaStr(meta, "syncId");
+        PageLinkPath = MetaStr(meta, "pagePath");
+        ColumnRatios = MetaStr(meta, "columnRatios");
         ColumnCount = MetaInt(meta, "columns");
         IsCollapsed = MetaBool(meta, "collapsed");
         Align = MetaStr(meta, "align") switch
