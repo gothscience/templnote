@@ -60,6 +60,7 @@ public sealed class Block
         BlockType.Table => new Dictionary<string, object?> { ["table"] = NewTableMetadata() },
         BlockType.Columns => new Dictionary<string, object?> { ["columns"] = 2 },
         BlockType.Toggle => new Dictionary<string, object?> { ["collapsed"] = false },
+        BlockType.GridView => new Dictionary<string, object?> { ["gridId"] = string.Empty, ["viewId"] = string.Empty },
         _ => new Dictionary<string, object?>(StringComparer.Ordinal)
     };
 
@@ -96,7 +97,7 @@ public sealed class Block
             ["parentId"] = ParentId,
             ["type"] = BlockTypes.Name(Type),
             // CR is a WinUI keyboard artifact, never part of a block's text.
-            ["text"] = Text.Replace("\r", string.Empty, StringComparison.Ordinal),
+            ["text"] = Text.Contains('\r') ? Text.Replace("\r", string.Empty, StringComparison.Ordinal) : Text,
             ["headingLevel"] = HeadingLevel
         };
         if (Metadata.Count > 0) obj["metadata"] = Json.FromVariant(Metadata)?.DeepClone();

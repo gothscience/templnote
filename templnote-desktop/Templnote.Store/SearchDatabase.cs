@@ -33,7 +33,7 @@ public sealed record TrigramBlockHit(
 /// <summary>
 /// Derived SQLite (WAL + FTS5 trigram + BM25) search database for Templnote.
 /// </summary>
-public sealed class SearchDatabase : IDisposable
+public sealed partial class SearchDatabase : IDisposable
 {
     private readonly object _gate = new();
     private readonly SqliteConnection _conn;
@@ -97,10 +97,75 @@ public sealed class SearchDatabase : IDisposable
                 tokenize = 'trigram'
             );
 
-            DROP TABLE IF EXISTS search_bm25;
-            DROP TABLE IF EXISTS links;
+            CREATE TABLE IF NOT EXISTS databases (
+                id TEXT PRIMARY KEY,
+                folder_path TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                title TEXT NOT NULL,
+                schema_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS db_properties (
+                database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                prop_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                type TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                PRIMARY KEY (database_id, prop_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS db_rows (
+                doc_path TEXT PRIMARY KEY COLLATE NOCASE,
+                database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                props_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_db_rows_db ON db_rows(database_id, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_db_rows_title ON db_rows(database_id, title COLLATE NOCASE);
+
+            CREATE TABLE IF NOT EXISTS db_relations (
+                source_doc TEXT NOT NULL COLLATE NOCASE,
+                prop_id TEXT NOT NULL,
+                target_doc TEXT NOT NULL COLLATE NOCASE,
+                PRIMARY KEY (source_doc, prop_id, target_doc)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_db_relations_target ON db_relations(target_doc, prop_id);
             """;
         cmd.ExecuteNonQuery();
+
+        // Additive migration: older vault indexes predate stable row ids.
+        EnsureColumn("db_rows", "row_id", "TEXT");
+        using (var indexCmd = _conn.CreateCommand())
+        {
+            indexCmd.CommandText = """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_db_rows_row_id
+                ON db_rows(row_id) WHERE row_id IS NOT NULL;
+                """;
+            indexCmd.ExecuteNonQuery();
+        }
+    }
+
+    private void EnsureColumn(string table, string column, string type)
+    {
+        using (var info = _conn.CreateCommand())
+        {
+            info.CommandText = $"PRAGMA table_info({table});";
+            using var reader = info.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+        }
+
+        using var alter = _conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {type};";
+        alter.ExecuteNonQuery();
     }
 
     public int GetBlockCount()
@@ -110,6 +175,22 @@ public sealed class SearchDatabase : IDisposable
             if (_disposed) return 0;
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = "SELECT COUNT(*) FROM blocks;";
+            return Convert.ToInt32(cmd.ExecuteScalar());
+        }
+    }
+
+    public int GetBlockCountForPath(string path)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return 0;
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT COUNT(*) FROM blocks b
+                JOIN items i ON i.id = b.item_id
+                WHERE i.path = $path COLLATE NOCASE;
+                """;
+            cmd.Parameters.AddWithValue("$path", path);
             return Convert.ToInt32(cmd.ExecuteScalar());
         }
     }

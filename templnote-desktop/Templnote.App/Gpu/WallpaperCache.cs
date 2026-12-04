@@ -13,7 +13,8 @@ public sealed unsafe class WallpaperCache : IDisposable
     private readonly GpuDevice _gpu;
     private readonly WicBitmapLoader _wicLoader = new();
     private FluentEmojiCache? _emojis;
-    private readonly Dictionary<string, (nint BitmapPtr, float Width, float Height)> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (nint BitmapPtr, float Width, float Height, LinkedListNode<string> LruNode)> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly LinkedList<string> _lruOrder = new();
     private readonly HashSet<string> _pendingDownloads = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _failedDownloads = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _remoteToLocal = new(StringComparer.OrdinalIgnoreCase);
@@ -21,7 +22,11 @@ public sealed unsafe class WallpaperCache : IDisposable
 
     private static HttpClient CreateRemoteHttp()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var client = new HttpClient(Templnote.Plugins.NetworkPolicy.CreateSafeHttpHandler())
+        {
+            Timeout = TimeSpan.FromSeconds(10),
+            MaxResponseContentBufferSize = 25 * 1024 * 1024
+        };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 Templnote/1.0");
         return client;
     }
@@ -54,7 +59,10 @@ public sealed unsafe class WallpaperCache : IDisposable
         if (path.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
             path.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
         {
-            if (_remoteToLocal.TryGetValue(path, out var cachedLocal) && File.Exists(cachedLocal))
+            string? cachedLocal;
+            lock (_pendingDownloads)
+                _remoteToLocal.TryGetValue(path, out cachedLocal);
+            if (cachedLocal is not null && File.Exists(cachedLocal))
             {
                 path = cachedLocal;
             }
@@ -68,16 +76,24 @@ public sealed unsafe class WallpaperCache : IDisposable
         if (!File.Exists(path)) return false;
         if (_cache.TryGetValue(path, out var entry))
         {
+            _lruOrder.Remove(entry.LruNode);
+            _lruOrder.AddLast(entry.LruNode);
             bitmap = (ID2D1Bitmap*)entry.BitmapPtr;
             bmpW = entry.Width;
             bmpH = entry.Height;
             return bitmap is not null && bmpW > 0 && bmpH > 0;
         }
-        if (_cache.Count >= MaxEntries) Clear();
+        while (_cache.Count >= MaxEntries && _lruOrder.First is { } oldest)
+        {
+            _lruOrder.RemoveFirst();
+            if (_cache.Remove(oldest.Value, out var evicted) && evicted.BitmapPtr != 0)
+                ((ID2D1Bitmap*)evicted.BitmapPtr)->Release();
+        }
         var loaded = _wicLoader.LoadBitmap(_gpu, path);
         if (loaded is null) return false;
         var size = loaded->GetSize();
-        _cache[path] = ((nint)loaded, size.X, size.Y);
+        var node = _lruOrder.AddLast(path);
+        _cache[path] = ((nint)loaded, size.X, size.Y, node);
         bitmap = loaded;
         bmpW = size.X;
         bmpH = size.Y;
@@ -169,6 +185,7 @@ public sealed unsafe class WallpaperCache : IDisposable
         foreach (var entry in _cache.Values)
             if (entry.BitmapPtr != 0) ((ID2D1Bitmap*)entry.BitmapPtr)->Release();
         _cache.Clear();
+        _lruOrder.Clear();
     }
 
     public void Dispose()
@@ -191,6 +208,8 @@ internal static class MediaAsyncHelpers
     {
         try
         {
+            if (!Templnote.Plugins.NetworkPolicy.IsAllowedFetch(url))
+                throw new InvalidOperationException("Blocked remote image URL.");
             var cacheDir = Path.Combine(Templnote.Engine.AppPaths.ConfigDirectory(), "image-cache");
             Directory.CreateDirectory(cacheDir);
             var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url)))[..16];
@@ -198,13 +217,22 @@ internal static class MediaAsyncHelpers
             if (!File.Exists(localPath))
             {
                 var bytes = await http.GetByteArrayAsync(url);
-                if (bytes.Length > 0)
+                if (bytes.Length > 0 && bytes.Length <= 25 * 1024 * 1024)
+                {
                     await File.WriteAllBytesAsync(localPath, bytes);
+                    TrimDiskCache(cacheDir, 128L * 1024 * 1024);
+                }
             }
             if (File.Exists(localPath))
             {
                 lock (pendingDownloads)
+                {
+                    if (remoteToLocal.Count >= 512)
+                        remoteToLocal.Remove(remoteToLocal.Keys.First());
                     remoteToLocal[url] = localPath;
+                    pendingDownloads.Remove(url);
+                    failedDownloads.Remove(url);
+                }
                 Program.Motion.RequestFrame();
                 return;
             }
@@ -213,9 +241,27 @@ internal static class MediaAsyncHelpers
         lock (pendingDownloads)
         {
             pendingDownloads.Remove(url);
+            if (failedDownloads.Count >= 512)
+                failedDownloads.Remove(failedDownloads.First());
             failedDownloads.Add(url);
         }
         Program.Motion.RequestFrame();
+    }
+
+    private static void TrimDiskCache(string directory, long maxBytes)
+    {
+        try
+        {
+            var files = new DirectoryInfo(directory).EnumerateFiles("*.img")
+                .OrderBy(f => f.LastAccessTimeUtc).ToList();
+            var total = files.Sum(f => f.Length);
+            foreach (var file in files)
+            {
+                if (total <= maxBytes) break;
+                try { total -= file.Length; file.Delete(); } catch { }
+            }
+        }
+        catch { }
     }
 
     public static async Task FetchAndApplyBookmarkAsync(

@@ -292,6 +292,8 @@ public sealed class BlockViewModel : BaseViewModel
     public string SyncId { get; private set; } = string.Empty;
     public string PageLinkPath { get; private set; } = string.Empty;
     public string ColumnRatios { get; private set; } = string.Empty;
+    public string GridId { get; private set; } = string.Empty;
+    public string GridViewId { get; private set; } = string.Empty;
 
     public string DisplayMarker => Type == "numberedList" ? _numberMarker : Marker;
 
@@ -335,6 +337,9 @@ public sealed class BlockViewModel : BaseViewModel
         SyncId = MetaStr(meta, "syncId");
         PageLinkPath = MetaStr(meta, "pagePath");
         ColumnRatios = MetaStr(meta, "columnRatios");
+        var gid = MetaStr(meta, "gridId");
+        GridId = gid.Length > 0 ? gid : MetaStr(meta, "databaseId");
+        GridViewId = MetaStr(meta, "viewId");
         ColumnCount = MetaInt(meta, "columns");
         IsCollapsed = MetaBool(meta, "collapsed");
         Align = MetaStr(meta, "align") switch

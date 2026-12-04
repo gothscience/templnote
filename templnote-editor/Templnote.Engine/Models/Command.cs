@@ -33,7 +33,6 @@ public sealed class Command
     public Dictionary<string, object?> Metadata { get; set; } = new(StringComparer.Ordinal);
     public Actor Actor { get; set; } = new();
     public ulong Lamport { get; set; }
-    public string ResultingBlockId { get; set; } = string.Empty;
 
     public static string TypeName(CommandType type) => type switch
     {
@@ -62,16 +61,33 @@ public sealed class Command
 
     public static CommandType TypeFromName(string name, out bool known)
     {
-        foreach (CommandType type in Enum.GetValues<CommandType>())
+        known = true;
+        switch (name)
         {
-            if (string.Equals(TypeName(type), name, StringComparison.Ordinal))
-            {
-                known = true;
-                return type;
-            }
+            case "insertText": return CommandType.InsertText;
+            case "deleteRange": return CommandType.DeleteRange;
+            case "replaceRange": return CommandType.ReplaceRange;
+            case "toggleFormat": return CommandType.ToggleFormat;
+            case "setBlockType": return CommandType.SetBlockType;
+            case "setAlignment": return CommandType.SetAlignment;
+            case "setMetadata": return CommandType.SetMetadata;
+            case "splitBlock": return CommandType.SplitBlock;
+            case "mergeWithPrevious": return CommandType.MergeWithPrevious;
+            case "insertBlock": return CommandType.InsertBlock;
+            case "removeBlock": return CommandType.RemoveBlock;
+            case "moveBlock": return CommandType.MoveBlock;
+            case "setText": return CommandType.SetText;
+            case "setChecked": return CommandType.SetChecked;
+            case "setCalloutType": return CommandType.SetCalloutType;
+            case "setCodeLanguage": return CommandType.SetCodeLanguage;
+            case "setImageSource": return CommandType.SetImageSource;
+            case "setImageWidthRatio": return CommandType.SetImageWidthRatio;
+            case "applyJson": return CommandType.ApplyJson;
+            case "moveBlockToParent": return CommandType.MoveBlockToParent;
+            default:
+                known = false;
+                return CommandType.ReplaceRange;
         }
-        known = false;
-        return CommandType.ReplaceRange;
     }
 
     public static Command InsertText(string blockId, int position, string text)
@@ -111,7 +127,6 @@ public sealed class Command
         if (Metadata.Count > 0) obj["metadata"] = Json.FromVariant(Metadata)?.DeepClone();
         if (Actor.Id.Length > 0) obj["actor"] = Actor.ToJson();
         if (Lamport > 0) obj["lamport"] = (long)Lamport;
-        if (ResultingBlockId.Length > 0) obj["resultingBlockId"] = ResultingBlockId;
         return obj;
     }
 
@@ -141,7 +156,6 @@ public sealed class Command
         command.Metadata = Json.ToVariantMap(Json.Get(json, "metadata"));
         if (Json.Has(json, "actor")) command.Actor = Actor.FromJson(Json.Get(json, "actor") as JsonObject);
         command.Lamport = Json.ULong(Json.Get(json, "lamport"));
-        command.ResultingBlockId = Json.Str(Json.Get(json, "resultingBlockId"));
         return command;
     }
 
@@ -149,8 +163,23 @@ public sealed class Command
     {
         var copy = (Command)MemberwiseClone();
         copy.Actor = Actor.Clone();
-        copy.Metadata = new Dictionary<string, object?>(Metadata, StringComparer.Ordinal);
+        // Metadata values can be nested dictionaries/lists (tables, relations).
+        // A shallow copy shared them between the caller, the history entry and
+        // later redo replays, so mutating one corrupted the others.
+        copy.Metadata = new Dictionary<string, object?>(Metadata.Count, StringComparer.Ordinal);
+        foreach (var pair in Metadata)
+            copy.Metadata[pair.Key] = CloneVariant(pair.Value);
         return copy;
     }
+
+    private static object? CloneVariant(object? value) => value switch
+    {
+        null => null,
+        Dictionary<string, object?> map => map.ToDictionary(
+            kv => kv.Key, kv => CloneVariant(kv.Value), StringComparer.Ordinal),
+        List<object?> list => list.Select(CloneVariant).ToList(),
+        JsonNode node => node.DeepClone(),
+        _ => value
+    };
 }
 

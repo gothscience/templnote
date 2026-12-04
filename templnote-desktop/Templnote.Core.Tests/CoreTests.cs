@@ -465,6 +465,35 @@ public sealed class CoreTests : IDisposable
     }
 
     [Fact]
+    public void SearchIndexIncludesGridPageProperties()
+    {
+        var gridDir = Path.Combine(_dir, "GridRows");
+        Directory.CreateDirectory(gridDir);
+        var rowPath = Path.Combine(gridDir, "Row.templnote");
+        File.WriteAllText(rowPath, new JsonObject
+        {
+            ["id"] = "r1",
+            ["gridId"] = "g1",
+            ["rowId"] = "row1",
+            ["blocks"] = new JsonArray
+            {
+                new JsonObject { ["id"] = "b1", ["type"] = "heading", ["text"] = "Row" }
+            },
+            ["properties"] = new JsonObject
+            {
+                ["status"] = "in_progress",
+                ["notes"] = "Zebra migration notes"
+            }
+        }.ToJsonString());
+
+        using var index = new SearchIndex(_dir, Path.Combine(_dir, "grid_index.db"));
+        index.SyncIncremental();
+
+        var hit = index.Search("zebra");
+        Assert.Contains(hit.Results, r => r.DocumentPath == rowPath && r.BlockId == "prop:notes");
+    }
+
+    [Fact]
     public async Task SearchIndexWatcherDetectsNewFiles()
     {
         var dbPath = Path.Combine(_dir, "watcher_index.db");

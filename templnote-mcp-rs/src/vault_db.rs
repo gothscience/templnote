@@ -1,6 +1,8 @@
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
+use rusqlite::types::Value as SqlValue;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,11 +108,27 @@ impl VaultDb {
         folder: Option<&str>,
         limit: usize,
     ) -> Result<Vec<SearchHit>, rusqlite::Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, kind, path, rel_path, name
-             FROM items",
-        )?;
-        let rows = stmt.query_map([], |row| {
+        let mut sql = String::from(
+            "SELECT id, kind, path, rel_path, name FROM items
+             WHERE (?1 = '' OR parent_folder = ?1)
+               AND (?2 = '' OR kind = ?2)",
+        );
+        let mut values = vec![
+            SqlValue::Text(folder.unwrap_or("").to_string()),
+            SqlValue::Text(kind.unwrap_or("").to_string()),
+        ];
+        for term in terms {
+            let escaped = term
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            sql.push_str(" AND (lower(name) LIKE ? ESCAPE '\\' OR lower(rel_path) LIKE ? ESCAPE '\\')");
+            let pattern = format!("%{escaped}%");
+            values.push(SqlValue::Text(pattern.clone()));
+            values.push(SqlValue::Text(pattern));
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -123,13 +141,6 @@ impl VaultDb {
         let mut hits = Vec::new();
         for row in rows {
             let (item_id, item_kind, path, rel_path, name) = row?;
-            if kind.is_some_and(|k| k != item_kind) {
-                continue;
-            }
-            if folder.is_some_and(|f| !path.contains(f)) {
-                continue;
-            }
-
             let name_lower = name.to_lowercase();
             let rel_lower = rel_path.to_lowercase();
             if !terms
@@ -155,9 +166,6 @@ impl VaultDb {
                 snippet: rel_path,
                 score,
             });
-            if hits.len() >= limit {
-                break;
-            }
         }
         hits.sort_by(|a, b| {
             b.score
@@ -165,6 +173,7 @@ impl VaultDb {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.title.cmp(&b.title))
         });
+        hits.truncate(limit);
         Ok(hits)
     }
 
@@ -199,11 +208,17 @@ impl VaultDb {
             sql.push_str(" AND kind = ?2");
         }
         if folder.is_some() {
-            sql.push_str(" AND path LIKE ?3");
+            sql.push_str(" AND path LIKE ?3 ESCAPE '\\'");
         }
         sql.push_str(" ORDER BY bm25(search_trigram) ASC LIMIT ?4");
 
-        let folder_pattern = folder.map(|f| format!("%{}%", f));
+        let folder_pattern = folder.map(|f| {
+            let escaped = f
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        });
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
             params![
@@ -249,6 +264,16 @@ impl VaultDb {
         Ok(hits)
     }
 
+    fn map_vault_block(row: &rusqlite::Row<'_>) -> Result<VaultBlock, rusqlite::Error> {
+        Ok(VaultBlock {
+            item_id: row.get(0)?,
+            path: row.get(1)?,
+            title: row.get(2)?,
+            block_id: row.get(3)?,
+            body: row.get(4)?,
+        })
+    }
+
     pub fn get_outline(&self, path: &str) -> Result<Vec<VaultBlock>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT i.id, i.path, i.name, b.block_id, b.body
@@ -257,15 +282,7 @@ impl VaultDb {
              WHERE i.path = ?1 OR i.rel_path = ?1
              ORDER BY b.id ASC",
         )?;
-        let rows = stmt.query_map(params![path], |row| {
-            Ok(VaultBlock {
-                item_id: row.get(0)?,
-                path: row.get(1)?,
-                title: row.get(2)?,
-                block_id: row.get(3)?,
-                body: row.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![path], Self::map_vault_block)?;
         let mut out = Vec::new();
         for b in rows {
             let block = b?;
@@ -297,25 +314,17 @@ impl VaultDb {
              ORDER BY b.id ASC",
         )?;
         let all: Vec<VaultBlock> = stmt
-            .query_map(params![path], |row| {
-                Ok(VaultBlock {
-                    item_id: row.get(0)?,
-                    path: row.get(1)?,
-                    title: row.get(2)?,
-                    block_id: row.get(3)?,
-                    body: row.get(4)?,
-                })
-            })?
+            .query_map(params![path], Self::map_vault_block)?
             .collect::<Result<_, _>>()?;
 
         if let Some(target) = block_id
             && let Some(idx) = all.iter().position(|b| b.block_id == target)
         {
             let start = idx.saturating_sub(before);
-            let end = (idx + after + 1).min(all.len());
+            let end = idx.saturating_add(after).saturating_add(1).min(all.len());
             return Ok(all[start..end].to_vec());
         }
-        let end = (before + after + 1).min(all.len());
+        let end = before.saturating_add(after).saturating_add(1).min(all.len());
         Ok(all[..end].to_vec())
     }
 
@@ -389,6 +398,7 @@ impl VaultDb {
         }) else {
             return Ok(Vec::new());
         };
+        let index = ItemIndex::build(&items);
 
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -402,7 +412,7 @@ impl VaultDb {
             .collect::<Result<Vec<_>, _>>()?;
         for body in bodies {
             for (raw_target, link_type) in extract_link_targets(&body) {
-                let resolved = resolve_link(&items, &raw_target);
+                let resolved = index.resolve(&raw_target);
                 let (path_or_target, resolved_id) = match resolved {
                     Some(item) => (item.rel_path.clone(), Some(item.id)),
                     None => (raw_target, None),
@@ -420,19 +430,20 @@ impl VaultDb {
             }
         }
 
-        // Incoming links: scan every indexed block and resolve its targets.
+        // Incoming links: scan only blocks from other items that contain link syntax.
         let mut stmt = self.conn.prepare(
             "SELECT i.rel_path, b.body
              FROM blocks b
-             JOIN items i ON i.id = b.item_id",
+             JOIN items i ON i.id = b.item_id
+             WHERE b.item_id != ?1 AND (b.body LIKE '%[[%' OR b.body LIKE '%](%')",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![target.id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         for row in rows {
             let (source_path, body) = row?;
             for (raw_target, link_type) in extract_link_targets(&body) {
-                if resolve_link(&items, &raw_target).is_some_and(|item| item.id == target.id)
+                if index.resolve(&raw_target).is_some_and(|item| item.id == target.id)
                     && seen.insert(format!("incoming:{source_path}:{link_type}"))
                 {
                     out.push(RelatedLink {
@@ -454,16 +465,58 @@ impl VaultDb {
              JOIN items i ON i.id = b.item_id
              ORDER BY i.id ASC, b.id ASC",
         )?;
+        let rows = stmt.query_map([], Self::map_vault_block)?;
+        rows.collect()
+    }
+
+    pub fn list_databases(&self) -> Result<Vec<(String, String, String, String)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, folder_path, title, schema_json FROM databases ORDER BY title COLLATE NOCASE",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok(VaultBlock {
-                item_id: row.get(0)?,
-                path: row.get(1)?,
-                title: row.get(2)?,
-                block_id: row.get(3)?,
-                body: row.get(4)?,
-            })
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
         rows.collect()
+    }
+
+    pub fn query_database_rows(
+        &self,
+        database_id_or_folder: &str,
+        search: Option<&str>,
+    ) -> Result<Option<(String, Vec<(String, String, String)>)>, rusqlite::Error> {
+        let mut db_stmt = self.conn.prepare(
+            "SELECT id, schema_json FROM databases WHERE id = ?1 OR folder_path = ?1 OR title = ?1 COLLATE NOCASE LIMIT 1",
+        )?;
+        let mut db_rows = db_stmt.query([database_id_or_folder])?;
+        let Some(db_row) = db_rows.next()? else {
+            return Ok(None);
+        };
+        let db_id: String = db_row.get(0)?;
+        let schema_json: String = db_row.get(1)?;
+
+        let mut row_stmt = self.conn.prepare(
+            "SELECT doc_path, title, props_json FROM db_rows WHERE database_id = ?1 ORDER BY updated_at DESC",
+        )?;
+        let mapped = row_stmt.query_map([&db_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let needle = search.unwrap_or("").trim().to_lowercase();
+        let mut out = Vec::new();
+        for item in mapped {
+            let (doc_path, title, props_json) = item?;
+            if !needle.is_empty()
+                && !title.to_lowercase().contains(&needle)
+                && !props_json.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            out.push((doc_path, title, props_json));
+        }
+        Ok(Some((schema_json, out)))
     }
 }
 
@@ -475,89 +528,85 @@ struct ItemRef {
     file_name: String,
 }
 
-/// Resolve a link target the same way `GraphView` does: full path, document
-/// title, or file name.
-fn resolve_link<'a>(items: &'a [ItemRef], target: &str) -> Option<&'a ItemRef> {
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    if let Some(item) = items.iter().find(|item| {
-        item.path.eq_ignore_ascii_case(target) || item.rel_path.eq_ignore_ascii_case(target)
-    }) {
-        return Some(item);
+struct ItemIndex<'a> {
+    by_path: HashMap<String, &'a ItemRef>,
+    by_name: HashMap<String, &'a ItemRef>,
+    by_file_name: HashMap<String, &'a ItemRef>,
+}
+
+impl<'a> ItemIndex<'a> {
+    fn build(items: &'a [ItemRef]) -> Self {
+        let mut by_path = HashMap::with_capacity(items.len() * 2);
+        let mut by_name = HashMap::with_capacity(items.len());
+        let mut by_file_name = HashMap::with_capacity(items.len());
+        for item in items {
+            by_path.entry(item.path.to_ascii_lowercase()).or_insert(item);
+            by_path.entry(item.rel_path.to_ascii_lowercase()).or_insert(item);
+            by_name.entry(item.name.to_ascii_lowercase()).or_insert(item);
+            by_file_name.entry(item.file_name.to_ascii_lowercase()).or_insert(item);
+        }
+        Self { by_path, by_name, by_file_name }
     }
 
-    let base = Path::new(target)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(target);
-    items.iter().find(|item| {
-        item.name.eq_ignore_ascii_case(target) || item.file_name.eq_ignore_ascii_case(base)
-    })
+    /// Resolve a link target the same way `GraphView` does: full path, document
+    /// title, or file name.
+    fn resolve(&self, target: &str) -> Option<&'a ItemRef> {
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let lower = target.to_ascii_lowercase();
+        if let Some(&item) = self.by_path.get(&lower) {
+            return Some(item);
+        }
+        if let Some(&item) = self.by_name.get(&lower) {
+            return Some(item);
+        }
+        let base = Path::new(target)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(target)
+            .to_ascii_lowercase();
+        self.by_file_name.get(&base).copied()
+    }
 }
 
 /// Extract `[[wiki]]` and markdown `.md` link targets from block text.
 fn extract_link_targets(text: &str) -> Vec<(String, &'static str)> {
-    let chars: Vec<char> = text.chars().collect();
     let mut links = Vec::new();
-    let mut i = 0;
+    let mut rest = text;
 
-    while i < chars.len() {
-        if chars[i] == '['
-            && i + 1 < chars.len()
-            && chars[i + 1] == '['
-            && let Some(close) = find_pair(&chars, i + 2, ']', ']')
+    while let Some(pos) = rest.find(['[', ']']) {
+        let tail = &rest[pos..];
+        if let Some(after_open) = tail.strip_prefix("[[")
+            && let Some(close) = after_open.find("]]")
         {
-            let inner: String = chars[i + 2..close].iter().collect();
-            let target = inner
-                .split(['|', '#'])
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let inner = &after_open[..close];
+            let target = inner.split(['|', '#']).next().unwrap_or_default().trim();
             if !target.is_empty() {
-                links.push((target, "wiki"));
+                links.push((target.to_string(), "wiki"));
             }
-            i = close + 2;
+            rest = &after_open[close + 2..];
             continue;
         }
 
-        if chars[i] == ']'
-            && i + 1 < chars.len()
-            && chars[i + 1] == '('
-            && let Some(offset) = chars[i + 2..].iter().position(|&c| c == ')')
+        if let Some(after_open) = tail.strip_prefix("](")
+            && let Some(close) = after_open.find(')')
         {
-            let close = i + 2 + offset;
-            let inner: String = chars[i + 2..close].iter().collect();
-            let target = inner
-                .split('#')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if !target.is_empty() && target.to_lowercase().ends_with(".md") {
-                links.push((target, "markdown"));
+            let inner = &after_open[..close];
+            let target = inner.split('#').next().unwrap_or_default().trim();
+            if !target.is_empty() && target.to_ascii_lowercase().ends_with(".md") {
+                links.push((target.to_string(), "markdown"));
             }
-            i = close + 1;
+            rest = &after_open[close + 1..];
             continue;
         }
 
-        i += 1;
+        let advance = tail.chars().next().map_or(1, char::len_utf8);
+        rest = &tail[advance..];
     }
 
     links
-}
-
-fn find_pair(chars: &[char], start: usize, first: char, second: char) -> Option<usize> {
-    let mut i = start;
-    while i + 1 < chars.len() {
-        if chars[i] == first && chars[i + 1] == second {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Truncate a UTF-8 string to at most `max_bytes` bytes without splitting a
@@ -638,23 +687,46 @@ fn windows_documents_dir() -> Option<PathBuf> {
     }
 }
 
-pub fn default_cache_dir() -> PathBuf {
-    let local_app_data = std::env::var_os("LOCALAPPDATA")
+pub fn local_app_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    local_app_data.join("Templnote").join("cache")
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub fn default_db_path(documents_root: &Path) -> PathBuf {
+pub fn default_config_dir() -> PathBuf {
+    if let Ok(env) = std::env::var("TEMPLNOTE_CONFIG_DIR") {
+        let trimmed = env.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("Templnote").join("Templnote");
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local").join("share").join("Templnote").join("Templnote")
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    local_app_data_dir().join("Templnote").join("cache")
+}
+
+pub fn vault_hash_hex(documents_root: &Path) -> String {
     let norm = documents_root.to_string_lossy().to_lowercase();
     let mut hasher = Sha256::new();
     hasher.update(norm.as_bytes());
-    let digest = hasher.finalize();
-    let hex: String = digest
+    hasher
+        .finalize()
         .iter()
         .take(8)
         .map(|b| format!("{:02x}", b))
-        .collect();
+        .collect()
+}
+
+pub fn default_db_path(documents_root: &Path) -> PathBuf {
+    let hex = vault_hash_hex(documents_root);
     default_cache_dir().join("index").join(format!("{hex}.db"))
 }
 

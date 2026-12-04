@@ -13,6 +13,7 @@ namespace Templnote.App.Editor;
 public sealed class SplitTreeRenderer : IDisposable
 {
     private readonly Dictionary<Guid, GpuEditorSurface> _surfaces = new();
+    private readonly Dictionary<Guid, GpuRect> _surfaceBounds = new();
     private readonly HashSet<Guid> _renderedPanes = new();
     private readonly HashSet<int> _seenSplits = new();
     private readonly HashSet<int> _renderedSplits = new();
@@ -51,6 +52,7 @@ public sealed class SplitTreeRenderer : IDisposable
         _splitterTargets.Clear();
         _renderedPanes.Clear();
         _renderedSplits.Clear();
+        _surfaceBounds.Clear();
         RenderNode(gpu, cache, icons, images, workspace, workspace.Root, bounds, theme);
         _seenSplits.IntersectWith(_renderedSplits);
         if (_surfaces.Count > _renderedPanes.Count)
@@ -279,6 +281,7 @@ public sealed class SplitTreeRenderer : IDisposable
 
         // Editor surface
         _renderedPanes.Add(pane.Id);
+        _surfaceBounds[pane.Id] = surfaceRect;
         if (!_surfaces.TryGetValue(pane.Id, out var surface))
         {
             surface = new GpuEditorSurface();
@@ -349,10 +352,30 @@ public sealed class SplitTreeRenderer : IDisposable
                 _draggingSplit.Ratio = (y - _draggingContainer.Y) / _draggingContainer.Height;
             return true;
         }
-        bool anySurfaceMoved = false;
+        foreach (var (id, bounds) in _surfaceBounds)
+            if (bounds.Contains(x, y) && _surfaces.TryGetValue(id, out var surface))
+                return surface.OnPointerMove(x, y);
+        return false;
+    }
+
+    public bool OnWheel(EditorWorkspaceViewModel workspace, float x, float y, int delta)
+    {
+        foreach (var (id, bounds) in _surfaceBounds)
+            if (bounds.Contains(x, y) && _surfaces.TryGetValue(id, out var surface))
+            {
+                surface.OnWheel(delta);
+                return true;
+            }
+        var active = ActiveSurface(workspace);
+        if (active is null) return false;
+        active.OnWheel(delta);
+        return true;
+    }
+
+    public void OnPointerLeave()
+    {
         foreach (var surface in _surfaces.Values)
-            if (surface.OnPointerMove(x, y)) anySurfaceMoved = true;
-        return anySurfaceMoved;
+            surface.ClearPointerHover();
     }
 
     public void OnPointerUp(EditorWorkspaceViewModel workspace)

@@ -34,7 +34,6 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     {
         _uiDispatch = uiDispatch;
         _host = new EditorHost();
-        _host.Session.LightweightHistory = true;
         _host.AutoCommit = false;
 
         _autosaveTimer = new System.Timers.Timer(900) { AutoReset = false };
@@ -55,9 +54,24 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     public BatchObservableCollection<BlockViewModel> Blocks { get; } = new();
     public string? DocumentPath => _host.DocumentPath;
 
-    public string CurrentTitle => _host.DocumentPath is null
-        ? "Untitled"
-        : Path.GetFileNameWithoutExtension(_host.DocumentPath);
+    public bool IsGridFullPage => GridService.IsGridFullPagePath(_host.DocumentPath);
+
+    public string CurrentTitle
+    {
+        get
+        {
+            if (_host.DocumentPath is null) return "Untitled";
+            if (IsGridFullPage)
+            {
+                var h1 = Blocks.FirstOrDefault(b => b.Type == "heading" && !string.IsNullOrWhiteSpace(b.Text));
+                if (h1 is not null) return h1.Text.Trim();
+                var grid = Program.ViewModel.Grids.GetGrid(Path.GetDirectoryName(_host.DocumentPath)!);
+                if (grid is not null && !string.IsNullOrWhiteSpace(grid.Schema.Title))
+                    return grid.Schema.Title;
+            }
+            return Path.GetFileNameWithoutExtension(_host.DocumentPath);
+        }
+    }
 
     public string CurrentRelativePath
     {
@@ -95,14 +109,19 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         get => _isDirty;
         set
         {
-            if (!SetProperty(ref _isDirty, value)) return;
-            OnPropertyChanged(nameof(HasUnsavedChanges));
+            var changed = SetProperty(ref _isDirty, value);
+            if (changed) OnPropertyChanged(nameof(HasUnsavedChanges));
             if (value)
             {
+                // Always re-arm the autosave timer even when already dirty so edits
+                // made while an async save is in flight are never stranded.
                 _autosaveTimer?.Stop();
                 _autosaveTimer?.Start();
             }
-            else _autosaveTimer?.Stop();
+            else if (changed)
+            {
+                _autosaveTimer?.Stop();
+            }
         }
     }
 
@@ -484,6 +503,8 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         {
             block.Text = text;
             BlockTextEdited?.Invoke(block.Id, text);
+            if (block.Type == "heading" && IsGridFullPage)
+                OnPropertyChanged(nameof(CurrentTitle));
             IsDirty = true;
             if (Status != "Edited") Status = "Edited";
         }
@@ -1028,6 +1049,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     public bool? PageSmallText => _host.Session.Document.SmallText;
     public bool IsPageLocked => _host.Session.Document.Locked;
     public bool PropertiesExpanded => _host.Session.Document.PropertiesExpanded;
+    public string? GridId => _host.Session.Document.GridId;
     public IReadOnlyDictionary<string, string> PageProperties => _host.Session.Document.PageProperties;
 
     public bool EffectiveFullWidth => _host.Session.Document.IsFullWidth;

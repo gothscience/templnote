@@ -33,7 +33,7 @@ public class EngineBenchmarks
     [Benchmark]
     public int JsonEngineApply500EditsLightweight()
     {
-        var session = new EditorSession { LightweightHistory = true };
+        var session = new EditorSession();
         session.LoadJson(Doc(), out _);
         var count = 0;
         for (var i = 0; i < 500; ++i)

@@ -166,6 +166,10 @@ public static class PluginManifestParser
         try
         {
             var canonicalBase = Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
+            var baseDirInfo = new DirectoryInfo(canonicalBase);
+            if (baseDirInfo.Exists && (baseDirInfo.Attributes.HasFlag(FileAttributes.ReparsePoint) || baseDirInfo.LinkTarget is not null))
+                return string.Empty;
+
             // Walk intermediate directories from basePath to resolved to block symlink/junction traversal.
             var cursor = Path.GetDirectoryName(resolved);
             while (!string.IsNullOrEmpty(cursor) &&
@@ -194,7 +198,10 @@ public static class PluginManifestParser
                     return string.Empty;
             }
         }
-        catch { /* missing files pass the lexical check, as in the C++ code */ }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return string.Empty;
+        }
         return resolved;
     }
 

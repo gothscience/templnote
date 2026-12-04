@@ -11,9 +11,15 @@ public sealed class CommandMenuItemViewModel : BaseViewModel
     public string Header { get; init; } = string.Empty;
     public BlockOption? Option { get; init; }
     public string ActionId { get; init; } = string.Empty;
+    public string CustomLabel { get; init; } = string.Empty;
+    public string CustomMarker { get; init; } = string.Empty;
 
-    public string Label => IsHeader ? Header : Option?.Label ?? "Import Markdown…";
-    public string Marker => IsHeader ? string.Empty : Option?.Marker ?? "↧";
+    public string Label => IsHeader
+        ? Header
+        : Option?.Label ?? (CustomLabel.Length > 0 ? CustomLabel : "Import Markdown…");
+    public string Marker => IsHeader
+        ? string.Empty
+        : Option?.Marker ?? (CustomMarker.Length > 0 ? CustomMarker : "↧");
     public string Shortcut => IsHeader ? string.Empty : Option?.Shortcut ?? string.Empty;
 
     private bool _isSelected;
@@ -62,13 +68,38 @@ public sealed class CommandMenuViewModel : BaseViewModel
         foreach (var category in BlockCatalog.Categories)
         {
             var options = BlockCatalog.All
-                .Where(o => o.Category == category && o.IsUserSelectable && Matches(o, query))
+                .Where(o => o.Category == category && o.IsUserSelectable && o.Key != "gridView" && Matches(o, query))
                 .ToList();
             if (options.Count == 0) continue;
             _items.Add(new CommandMenuItemViewModel { IsHeader = true, Header = category });
             foreach (var option in options)
             {
                 var item = new CommandMenuItemViewModel { Option = option };
+                _items.Add(item);
+                _selectable.Add(item);
+            }
+        }
+
+        var gridActions = new (string Id, string Label, string Terms)[]
+        {
+            ("grid:inline", "Grid - Inline", "grid inline table"),
+            ("grid:fullpage", "Grid - Full page", "grid full page"),
+            ("grid:table", "Table view", "grid table view"),
+            ("grid:board", "Board view", "grid board kanban view"),
+            ("grid:gallery", "Gallery view", "grid gallery view"),
+            ("grid:list", "List view", "grid list view"),
+            ("grid:calendar", "Calendar view", "grid calendar view")
+        };
+        var matchedGrid = gridActions.Where(a =>
+            query.Length == 0 ||
+            a.Label.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            a.Terms.Contains(query, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (matchedGrid.Count > 0)
+        {
+            _items.Add(new CommandMenuItemViewModel { IsHeader = true, Header = "Grid" });
+            foreach (var a in matchedGrid)
+            {
+                var item = new CommandMenuItemViewModel { ActionId = a.Id, CustomLabel = a.Label, CustomMarker = "GR" };
                 _items.Add(item);
                 _selectable.Add(item);
             }

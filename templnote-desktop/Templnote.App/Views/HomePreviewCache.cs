@@ -30,6 +30,8 @@ internal sealed class HomePreviewCache
 {
     private readonly Dictionary<string, (DateTime CheckedUtc, DocumentPreviewInfo Info)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _gate = new();
 
     public DocumentPreviewInfo GetPreview(string path)
     {
@@ -37,27 +39,44 @@ internal sealed class HomePreviewCache
             return DocumentPreviewInfo.Empty;
 
         var now = DateTime.UtcNow;
-        if (_cache.TryGetValue(path, out var entry) && (now - entry.CheckedUtc).TotalMilliseconds < 1000)
-            return entry.Info;
+        (DateTime CheckedUtc, DocumentPreviewInfo Info) entry;
+        lock (_gate)
+            if (_cache.TryGetValue(path, out entry) && (now - entry.CheckedUtc).TotalMilliseconds < 1000)
+                return entry.Info;
 
         if (!File.Exists(path))
         {
-            _cache.Remove(path);
+            lock (_gate) _cache.Remove(path);
             return DocumentPreviewInfo.Empty;
         }
 
-        var lastWrite = File.GetLastWriteTimeUtc(path);
-        if (entry.Info is not null && entry.Info.LastWriteUtc == lastWrite && entry.CheckedUtc != default)
+        DateTime lastWrite;
+        try { lastWrite = File.GetLastWriteTimeUtc(path); }
+        catch { return DocumentPreviewInfo.Empty; }
+        lock (_gate)
         {
-            _cache[path] = (now, entry.Info);
-            return entry.Info;
+            if (_cache.TryGetValue(path, out entry) && entry.Info.LastWriteUtc == lastWrite && entry.CheckedUtc != default)
+            {
+                _cache[path] = (now, entry.Info);
+                return entry.Info;
+            }
+            if (!_pending.Add(path))
+                return entry.Info is not null ? entry.Info : DocumentPreviewInfo.Empty;
         }
 
-        var info = ExtractPreview(path, lastWrite);
-        if (_cache.Count >= 256)
-            EvictOldest(64);
-        _cache[path] = (now, info);
-        return info;
+        _ = Task.Run(() =>
+        {
+            var info = ExtractPreview(path, lastWrite);
+            lock (_gate)
+            {
+                _pending.Remove(path);
+                if (_cache.Count >= 256) EvictOldest(64);
+                _cache[path] = (DateTime.UtcNow, info);
+            }
+            Program.Motion.RequestFrame();
+        });
+        lock (_gate)
+            return _cache.TryGetValue(path, out entry) ? entry.Info : DocumentPreviewInfo.Empty;
     }
 
     private void EvictOldest(int count)
@@ -84,6 +103,10 @@ internal sealed class HomePreviewCache
     {
         try
         {
+            if (new FileInfo(path).Length > 16 * 1024 * 1024)
+                return new DocumentPreviewInfo(
+                    lastWriteUtc, null, null, 0.5f,
+                    Array.Empty<string>(), Array.Empty<DocumentPreviewBlock>(), string.Empty);
             using var stream = File.OpenRead(path);
             using var doc = JsonDocument.Parse(stream);
             var root = doc.RootElement;
@@ -148,7 +171,7 @@ internal sealed class HomePreviewCache
                         ? (textEl.GetString()?.Trim() ?? string.Empty)
                         : string.Empty;
 
-                    if (type == "numbered") numberedOrder++;
+                    if (type == "numberedList") numberedOrder++;
                     else numberedOrder = 0;
 
                     if (string.IsNullOrEmpty(text) && type != "divider")

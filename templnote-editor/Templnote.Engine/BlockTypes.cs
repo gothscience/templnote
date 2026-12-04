@@ -29,12 +29,13 @@ public enum BlockType : sbyte
     TableOfContents = 24,
     Breadcrumb = 25,
     PageLink = 26,
-    SyncedBlock = 27
+    SyncedBlock = 27,
+    GridView = 28
 }
 
 public static class BlockTypes
 {
-    public static bool IsValid(int value) => value >= 0 && value <= 27;
+    public static bool IsValid(int value) => value >= 0 && value <= 28;
 
     /// <summary>Types whose formatting and metadata carry over when split.</summary>
     public static bool InheritsOnSplit(BlockType type) => type is BlockType.Bullet
@@ -71,13 +72,41 @@ public static class BlockTypes
         BlockType.Breadcrumb => "breadcrumb",
         BlockType.PageLink => "pageLink",
         BlockType.SyncedBlock => "syncedBlock",
+        BlockType.GridView => "gridView",
         _ => "paragraph"
     };
 
-    public static BlockType FromName(string name)
+    public static BlockType FromName(string name) => name switch
     {
-        foreach (BlockType type in Enum.GetValues<BlockType>())
-            if (string.Equals(Name(type), name, StringComparison.Ordinal)) return type;
-        return BlockType.Paragraph;
-    }
+        "paragraph" => BlockType.Paragraph,
+        "heading" => BlockType.Heading,
+        "bullet" => BlockType.Bullet,
+        "numberedList" => BlockType.NumberedList,
+        "todo" => BlockType.Todo,
+        "quote" => BlockType.Quote,
+        "code" => BlockType.Code,
+        "divider" => BlockType.Divider,
+        "image" => BlockType.Image,
+        "toggle" => BlockType.Toggle,
+        "callout" => BlockType.Callout,
+        "table" => BlockType.Table,
+        "columns" => BlockType.Columns,
+        "column" => BlockType.Column,
+        "math" => BlockType.Math,
+        "diagram" => BlockType.Diagram,
+        "chart" => BlockType.Chart,
+        "footnote" => BlockType.Footnote,
+        "frontmatter" => BlockType.Frontmatter,
+        "bookmark" => BlockType.Bookmark,
+        "file" => BlockType.File,
+        "audio" => BlockType.Audio,
+        "video" => BlockType.Video,
+        "embed" => BlockType.Embed,
+        "tableOfContents" => BlockType.TableOfContents,
+        "breadcrumb" => BlockType.Breadcrumb,
+        "pageLink" => BlockType.PageLink,
+        "syncedBlock" => BlockType.SyncedBlock,
+        "gridView" or "databaseView" => BlockType.GridView,
+        _ => BlockType.Paragraph
+    };
 }

@@ -86,8 +86,13 @@ public sealed class HarnessAgent
 
     private IAsyncEnumerable<OpenRouterStreamEvent> StreamActiveAsync(JsonArray messages, JsonArray? tools, CancellationToken ct)
         => string.Equals(ModelProvider, "google", StringComparison.OrdinalIgnoreCase)
-            ? _gemini.StreamChatAsync(ModelId, messages, ct)
+            ? _gemini.StreamChatAsync(ModelId, messages, tools, ct)
             : _client.StreamChatAsync(ModelId, messages, tools, ct);
+
+    public Task<(string Text, string? Error)> CompleteTextAsync(string prompt, CancellationToken ct = default)
+        => string.Equals(ModelProvider, "google", StringComparison.OrdinalIgnoreCase)
+            ? _gemini.CompleteAsync(ModelId, prompt, ct)
+            : _client.CompleteAsync(ModelId, prompt, ct);
 
     public void ResolveApproval(string approvalId, bool approved)
     {
@@ -153,7 +158,7 @@ public sealed class HarnessAgent
         var fullPrompt = string.IsNullOrWhiteSpace(selectionContext)
             ? userPrompt
             : $"Selected text:\n```\n{selectionContext}\n```\n\nInstruction: {userPrompt}";
-        var (turnUserContent, historySummary) = BuildUserMessageWithAttachments(fullPrompt, attachments);
+        var (turnUserContent, historySummary) = await BuildUserMessageWithAttachmentsAsync(fullPrompt, attachments, ct);
 
         bool shouldGenerateTitle;
         lock (session.Gate)
@@ -255,7 +260,15 @@ public sealed class HarnessAgent
                         });
 
                         using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-                        var approved = await tcs.Task;
+                        bool approved;
+                        try
+                        {
+                            approved = await tcs.Task;
+                        }
+                        finally
+                        {
+                            _pendingApprovals.TryRemove(approvalId, out _);
+                        }
                         if (!approved)
                         {
                             messages.Add(new JsonObject
@@ -354,7 +367,8 @@ public sealed class HarnessAgent
     private static string TruncateToolOutput(string s, int maxChars)
         => s.Length <= maxChars ? s : s[..maxChars] + $"... [truncated {s.Length - maxChars} chars]";
 
-    private static (JsonNode Content, string HistorySummary) BuildUserMessageWithAttachments(string prompt, JsonArray? attachments)
+    private static async Task<(JsonNode Content, string HistorySummary)> BuildUserMessageWithAttachmentsAsync(
+        string prompt, JsonArray? attachments, CancellationToken ct)
     {
         if (attachments is null || attachments.Count == 0)
             return (JsonValue.Create(prompt)!, prompt);
@@ -391,7 +405,7 @@ public sealed class HarnessAgent
                             ".bmp" => "image/bmp",
                             _ => "image/jpeg"
                         };
-                        var b64 = Convert.ToBase64String(File.ReadAllBytes(path));
+                        var b64 = Convert.ToBase64String(await File.ReadAllBytesAsync(path, ct));
                         imageParts.Add(new JsonObject
                         {
                             ["type"] = "image_url",
@@ -423,7 +437,7 @@ public sealed class HarnessAgent
                     var fi = new FileInfo(path);
                     if (fi.Length <= 64 * 1024)
                     {
-                        var content = File.ReadAllText(path);
+                        var content = await File.ReadAllTextAsync(path, ct);
                         textSb.AppendLine($"\n[Attached file: {name} | path: {path}]\n```\n{TruncateToolOutput(content, 12000)}\n```");
                     }
                     else
@@ -494,15 +508,25 @@ public sealed class HarnessAgent
         if (name is "write_markdown" or "edit_blocks" or "create_document" or "create_folder"
             or "move_item" or "rename_item" or "delete_item" or "restore_version") return true;
         if (!name.StartsWith("mcp__", StringComparison.Ordinal)) return false;
-        var lower = name.ToLowerInvariant();
-        return lower.Contains("write") || lower.Contains("create") || lower.Contains("send")
-            || lower.Contains("post") || lower.Contains("update") || lower.Contains("delete")
-            || lower.Contains("remove") || lower.Contains("add") || lower.Contains("edit")
-            || lower.Contains("exec") || lower.Contains("run") || lower.Contains("shell")
-            || lower.Contains("eval") || lower.Contains("deploy") || lower.Contains("merge")
-            || lower.Contains("patch") || lower.Contains("set") || lower.Contains("restore")
-            || lower.Contains("upload") || lower.Contains("move") || lower.Contains("rename")
-            || lower.Contains("publish") || lower.Contains("sync") || lower.Contains("import");
+
+        var rest = name["mcp__".Length..];
+        var sep = rest.IndexOf("__", StringComparison.Ordinal);
+        var tool = (sep >= 0 ? rest[(sep + 2)..] : rest).ToLowerInvariant();
+        if (tool.Length == 0) return true;
+
+        // Default-deny for MCP tools: only treat explicitly read-only prefixes/names as non-mutating.
+        string[] readOnlyPrefixes =
+        [
+            "read", "list", "get", "search", "find", "lookup", "view", "show",
+            "describe", "check", "count", "outline", "context", "related",
+            "versions", "load_skill", "query_grid", "subscribe"
+        ];
+        foreach (var prefix in readOnlyPrefixes)
+        {
+            if (tool == prefix || tool.StartsWith(prefix + "_", StringComparison.Ordinal))
+                return false;
+        }
+        return true;
     }
 
     private static JsonObject TryParseJsonObject(string raw)

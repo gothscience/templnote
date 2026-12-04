@@ -71,7 +71,8 @@ public static class BlockCatalog
         BlockType.Divider or BlockType.Image or BlockType.Table or BlockType.Columns
         or BlockType.Column or BlockType.Math or BlockType.Diagram or BlockType.Chart
         or BlockType.Bookmark or BlockType.File or BlockType.Audio or BlockType.Video or BlockType.Embed
-        or BlockType.TableOfContents or BlockType.Breadcrumb or BlockType.PageLink or BlockType.SyncedBlock);
+        or BlockType.TableOfContents or BlockType.Breadcrumb or BlockType.PageLink or BlockType.SyncedBlock
+        or BlockType.GridView);
 
     /// <summary>Structural blocks have no editable text layer.</summary>
     public static bool IsStructural(BlockType type) => !IsTextEditable(type);
@@ -130,6 +131,8 @@ public static class BlockCatalog
                 Aliases: ["iframe", "figma", "codepen", "tweet"]),
             new("table", BlockType.Table, "Table", "▦", "", MediaCategory,
                 Aliases: ["grid", "spreadsheet"]),
+            new("gridView", BlockType.GridView, "Grid", "⊞", "", MediaCategory,
+                Aliases: ["grid", "kanban", "board", "collection", "tracker"]),
             new("columns", BlockType.Columns, "Columns", "◫", "", NavigationCategory,
                 Aliases: ["layout", "split"]),
             new("column", BlockType.Column, "Column", "▯", "", NavigationCategory,

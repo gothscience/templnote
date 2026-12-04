@@ -66,7 +66,7 @@ public class StartupLoadBenchmarks
     [Benchmark]
     public int StoreLoadIntoSession10k()
     {
-        var session = new EditorSession { LightweightHistory = true };
+        var session = new EditorSession();
         _store.LoadIntoSession(_doc10kPath, session);
         return session.Document.Count;
     }
@@ -74,7 +74,7 @@ public class StartupLoadBenchmarks
     [Benchmark]
     public int EngineLoadJson10k()
     {
-        var session = new EditorSession { LightweightHistory = true };
+        var session = new EditorSession();
         session.LoadJson(_loaded10kJson, out _);
         return session.Document.Count;
     }
@@ -82,7 +82,7 @@ public class StartupLoadBenchmarks
     [Benchmark]
     public int EngineToJson10k()
     {
-        var session = new EditorSession { LightweightHistory = true };
+        var session = new EditorSession();
         session.LoadJson(_loaded10kJson, out _);
         return ((JsonArray)session.ToJson()["blocks"]!).Count;
     }

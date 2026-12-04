@@ -26,6 +26,22 @@ public sealed class MotionEngine
     private readonly Dictionary<string, SpringState> _springs = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ColorTweenState> _colors = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ScrollState> _scrolls = new(StringComparer.Ordinal);
+    private const int MaxChannelCount = 4096;
+
+    private void TrimChannels()
+    {
+        static void Trim<TKey, TValue>(Dictionary<TKey, TValue> values, int max) where TKey : notnull
+        {
+            if (values.Count <= max) return;
+            foreach (var key in values.Keys.Take(values.Count - max).ToArray())
+                values.Remove(key);
+        }
+        Trim(_tweens, MaxChannelCount);
+        Trim(_damped, MaxChannelCount);
+        Trim(_springs, MaxChannelCount);
+        Trim(_colors, MaxChannelCount);
+        Trim(_scrolls, MaxChannelCount);
+    }
 
     public float DeltaTime { get; private set; }
     public bool HasActiveAnimations { get; private set; }
@@ -90,6 +106,7 @@ public sealed class MotionEngine
     /// </summary>
     public float Tween(string key, float target, float durationSec = 0.22f, Easing easing = Easing.CubicOut)
     {
+        if (_tweens.Count > MaxChannelCount) TrimChannels();
         if (IsReducedMotion || durationSec <= 0f)
         {
             _tweens[key] = new TweenState { Start = target, Target = target, Elapsed = 1f, Duration = 1f, Easing = easing };
@@ -129,6 +146,7 @@ public sealed class MotionEngine
     /// </summary>
     public float Damp(string key, float target, float speed = 18f)
     {
+        if (_damped.Count > MaxChannelCount) TrimChannels();
         if (IsReducedMotion)
         {
             _damped[key] = target;
@@ -160,6 +178,7 @@ public sealed class MotionEngine
     /// </summary>
     public float Spring(string key, float target, float stiffness = 260f, float damping = 24f)
     {
+        if (_springs.Count > MaxChannelCount) TrimChannels();
         if (IsReducedMotion)
         {
             _springs[key] = new SpringState { Value = target, Velocity = 0f };
@@ -194,6 +213,7 @@ public sealed class MotionEngine
     /// </summary>
     public GpuColor TweenColor(string key, GpuColor target, float durationSec = 0.30f, Easing easing = Easing.CubicOut)
     {
+        if (_colors.Count > MaxChannelCount) TrimChannels();
         if (IsReducedMotion || durationSec <= 0f)
         {
             _colors[key] = new ColorTweenState { Start = target, Current = target, Target = target, Elapsed = 1f, Duration = 1f, Easing = easing };
@@ -237,6 +257,7 @@ public sealed class MotionEngine
     /// </summary>
     public void AddScrollImpulse(string key, float delta, float min = 0f, float max = float.MaxValue)
     {
+        if (_scrolls.Count > MaxChannelCount) TrimChannels();
         _scrolls.TryGetValue(key, out var state);
         if (IsReducedMotion)
         {
@@ -258,6 +279,7 @@ public sealed class MotionEngine
     /// </summary>
     public void SetScroll(string key, float position)
     {
+        if (_scrolls.Count > MaxChannelCount) TrimChannels();
         _scrolls[key] = new ScrollState { Position = position, Velocity = 0f };
     }
 
@@ -347,6 +369,13 @@ public sealed class MotionEngine
         _tweens[key] = new TweenState { Start = value, Target = value, Elapsed = 1f, Duration = 1f };
         _damped[key] = value;
         _springs[key] = new SpringState { Value = value, Velocity = 0f };
+        if (_scrolls.ContainsKey(key)) _scrolls[key] = new ScrollState { Position = value, Velocity = 0f };
+        if (_colors.TryGetValue(key, out var color))
+        {
+            color.Start = color.Current = color.Target;
+            color.Elapsed = color.Duration;
+            _colors[key] = color;
+        }
     }
 
     private static float EvaluateTween(in TweenState state)

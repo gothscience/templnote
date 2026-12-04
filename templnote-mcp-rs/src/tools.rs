@@ -306,6 +306,75 @@ pub fn list_tools_json() -> Value {
             "name": "templnote_subscribe",
             "description": "Wait for the next patch event from Templnote.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "templnote_list_grids",
+            "description": "List all relational grids in the Templnote vault with their schemas and views.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "templnote_query_grid",
+            "description": "Query rows and typed properties from a Templnote relational grid.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grid_id": { "type": "string", "description": "Grid ID, folder path, or title." },
+                    "view_id": { "type": "string" },
+                    "search": { "type": "string" }
+                },
+                "required": ["grid_id"]
+            }
+        },
+        {
+            "name": "templnote_create_grid_row",
+            "description": "Create a new page row inside a Templnote relational grid with initial typed properties.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grid_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "properties": { "type": "object" }
+                },
+                "required": ["grid_id", "title"]
+            }
+        },
+        {
+            "name": "templnote_update_grid_properties",
+            "description": "Update typed properties on an existing grid row document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "properties": { "type": "object" }
+                },
+                "required": ["path", "properties"]
+            }
+        },
+        {
+            "name": "templnote_update_grid_formula",
+            "description": "Set the formula expression for a formula property in a grid.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grid_id": { "type": "string" },
+                    "property_id": { "type": "string" },
+                    "formula": { "type": "string" }
+                },
+                "required": ["grid_id", "property_id", "formula"]
+            }
+        },
+        {
+            "name": "templnote_update_grid_ai_prompt",
+            "description": "Set the manual AI autofill prompt for a grid property.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "grid_id": { "type": "string" },
+                    "property_id": { "type": "string" },
+                    "prompt": { "type": "string" }
+                },
+                "required": ["grid_id", "property_id", "prompt"]
+            }
         }
     ])
 }
@@ -335,9 +404,17 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
                     .embedder
                     .lock()
                     .map_err(|_| "Embedder lock was poisoned.".to_string())?;
-                emb_guard
-                    .as_mut()
-                    .and_then(|emb| emb.embed_fp16(&[query]).ok())
+                match emb_guard.as_mut() {
+                    Some(emb) => match emb.embed_fp16(&[query]) {
+                        Ok(vecs) => Some(vecs),
+                        Err(err) if mode == "semantic" => return Err(err),
+                        Err(_) => None,
+                    },
+                    None if mode == "semantic" => {
+                        return Err("Semantic search unavailable: embedder not loaded.".to_string());
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -356,7 +433,7 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
                 _ => Vec::new(),
             };
 
-            let merged = rrf_merge(lexical_hits, Vec::new(), vec_hits, limit);
+            let merged = rrf_merge(lexical_hits, vec_hits, limit);
             Ok(json!({ "results": merged }))
         }
         "templnote_outline" => {
@@ -424,6 +501,12 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
             let dst_rel = args["destination"].as_str().ok_or("Missing destination")?;
             let src = resolve_vault_path(&state.documents_root, src_rel)?;
             let dst = resolve_vault_path(&state.documents_root, dst_rel)?;
+            if src == state.documents_root {
+                return Err("Cannot move the vault root".to_string());
+            }
+            if dst.starts_with(&src) {
+                return Err("Cannot move a folder into itself or its descendants".to_string());
+            }
             if !src.exists() {
                 return Err(format!("Source does not exist: {}", src.display()));
             }
@@ -441,8 +524,14 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
         }
         "templnote_rename_item" => {
             let rel = args["path"].as_str().ok_or("Missing path")?;
-            let new_name = args["new_name"].as_str().ok_or("Missing new_name")?;
-            if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+            let new_name = args["new_name"].as_str().ok_or("Missing new_name")?.trim();
+            if new_name.is_empty()
+                || new_name == "."
+                || new_name == ".."
+                || new_name.contains('/')
+                || new_name.contains('\\')
+                || new_name.contains(':')
+            {
                 return Err("Invalid new_name".to_string());
             }
             let src = resolve_vault_path(&state.documents_root, rel)?;
@@ -496,13 +585,54 @@ pub async fn dispatch_tool(state: &AppState, name: &str, args: Value) -> Result<
         "templnote_versions" => call_control("versions", args, false).await,
         "templnote_restore_version" => call_control("restore_version", args, false).await,
         "templnote_subscribe" => call_control("subscribe", args, true).await,
+        "templnote_list_grids" => match call_control("grid_list", args, false).await {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let grids = state.with_db(|db| db.list_databases())?;
+                let items: Vec<Value> = grids
+                    .into_iter()
+                    .map(|(id, folder, title, schema_json)| {
+                        let schema: Value = serde_json::from_str(&schema_json).unwrap_or(json!({}));
+                        json!({ "id": id, "folder": folder, "title": title, "schema": schema })
+                    })
+                    .collect();
+                Ok(json!({ "grids": items }))
+            }
+        },
+        "templnote_query_grid" => match call_control("grid_query", args.clone(), false).await {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let grid_id = args["grid_id"]
+                    .as_str()
+                    .ok_or("Missing grid_id")?;
+                let search = args["search"].as_str();
+                let res = state.with_db(|db| db.query_database_rows(grid_id, search))?;
+                match res {
+                    None => Err("Grid not found".to_string()),
+                    Some((schema_json, rows)) => {
+                        let schema: Value = serde_json::from_str(&schema_json).unwrap_or(json!({}));
+                let row_vals: Vec<Value> = rows
+                            .into_iter()
+                            .map(|(path, title, props_json)| {
+                                let props: Value = serde_json::from_str(&props_json).unwrap_or(json!({}));
+                                json!({ "path": path, "title": title, "properties": props })
+                            })
+                            .collect();
+                        Ok(json!({ "schema": schema, "rows": row_vals }))
+                    }
+                }
+            }
+        },
+        "templnote_create_grid_row" => call_control("grid_create_row", args, false).await,
+        "templnote_update_grid_properties" => call_control("grid_update_properties", args, false).await,
+        "templnote_update_grid_formula" => call_control("grid_update_formula", args, false).await,
+        "templnote_update_grid_ai_prompt" => call_control("grid_update_ai_prompt", args, false).await,
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
 
 fn rrf_merge(
     lexical: Vec<SearchHit>,
-    trigram: Vec<SearchHit>,
     vec_hits: Vec<SearchHit>,
     limit: usize,
 ) -> Vec<SearchHit> {
@@ -512,7 +642,7 @@ fn rrf_merge(
     // Reciprocal-rank fusion requires each list to have its own 1-based rank.
     // Chaining the iterators (as the old code did) made every later match start
     // after the whole first list, so its hits were always under-scored.
-    for list in [lexical, trigram, vec_hits] {
+    for list in [lexical, vec_hits] {
         for (rank, hit) in list.into_iter().enumerate() {
             let key = format!("{}:{}", hit.path, hit.block_id);
             let rrf = 1.0 / (K + rank as f64 + 1.0);
@@ -583,19 +713,7 @@ fn outline_from_disk(documents_root: &std::path::Path, raw_path: &str) -> Vec<Va
 }
 
 fn skills_dir() -> PathBuf {
-    if let Ok(env) = std::env::var("TEMPLNOTE_CONFIG_DIR") {
-        let trimmed = env.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("skills");
-        }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Templnote").join("Templnote").join("skills");
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".local").join("share").join("Templnote").join("Templnote").join("skills")
+    crate::vault_db::default_config_dir().join("skills")
 }
 
 const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
@@ -650,7 +768,7 @@ fn parse_skill_md(fallback_name: &str, raw: &str) -> (String, String, String) {
     (name, desc, body)
 }
 
-fn list_skills_value() -> Value {
+fn collect_skills() -> std::collections::BTreeMap<String, (String, String)> {
     let mut map: std::collections::BTreeMap<String, (String, String)> = std::collections::BTreeMap::new();
     for (n, d, b) in BUILTIN_SKILLS {
         map.insert((*n).to_string(), ((*d).to_string(), (*b).to_string()));
@@ -669,7 +787,11 @@ fn list_skills_value() -> Value {
             }
         }
     }
-    let list: Vec<Value> = map
+    map
+}
+
+fn list_skills_value() -> Value {
+    let list: Vec<Value> = collect_skills()
         .into_iter()
         .map(|(n, (d, _))| json!({ "name": n, "description": d }))
         .collect();
@@ -678,23 +800,7 @@ fn list_skills_value() -> Value {
 
 fn load_skill_value(name: &str) -> Result<Value, String> {
     let target = name.trim();
-    let dir = skills_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                let skill_file = path.join("SKILL.md");
-                if let Ok(raw) = std::fs::read_to_string(&skill_file) {
-                    let fallback = path.file_name().and_then(|s| s.to_str()).unwrap_or("skill");
-                    let (n, d, b) = parse_skill_md(fallback, &raw);
-                    if n.eq_ignore_ascii_case(target) {
-                        return Ok(json!({ "name": n, "description": d, "instructions": b }));
-                    }
-                }
-            }
-        }
-    }
-    for (n, d, b) in BUILTIN_SKILLS {
+    for (n, (d, b)) in collect_skills() {
         if n.eq_ignore_ascii_case(target) {
             return Ok(json!({ "name": n, "description": d, "instructions": b }));
         }
@@ -717,16 +823,39 @@ fn normalize_lexical(path: &std::path::Path) -> PathBuf {
     out
 }
 
+fn canonicalize_with_ancestor(path: &std::path::Path) -> PathBuf {
+    let norm = normalize_lexical(path);
+    let mut missing = Vec::new();
+    let mut cur = norm.as_path();
+    loop {
+        if cur.exists() {
+            let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+            for seg in missing.into_iter().rev() {
+                base.push(seg);
+            }
+            return base;
+        }
+        let Some(name) = cur.file_name() else {
+            return norm;
+        };
+        missing.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return norm;
+        };
+        cur = parent;
+    }
+}
+
 fn resolve_vault_path(root: &std::path::Path, input: &str) -> Result<PathBuf, String> {
     if input.trim().is_empty() {
         return Err("Path cannot be empty".to_string());
     }
-    let norm_root = normalize_lexical(root);
+    let norm_root = canonicalize_with_ancestor(root);
     let candidate = std::path::Path::new(input);
     let joined = if candidate.is_absolute() {
-        normalize_lexical(candidate)
+        canonicalize_with_ancestor(candidate)
     } else {
-        normalize_lexical(&norm_root.join(candidate))
+        canonicalize_with_ancestor(&norm_root.join(candidate))
     };
     if !joined.starts_with(&norm_root) {
         return Err(format!("Path escapes vault root: {input}"));
@@ -737,17 +866,37 @@ fn resolve_vault_path(root: &std::path::Path, input: &str) -> Result<PathBuf, St
 fn offline_create_document(root: &std::path::Path, args: &Value) -> Result<Value, String> {
     let title = args["title"].as_str().unwrap_or("Untitled").trim();
     let safe_title = if title.is_empty() { "Untitled" } else { title };
+    if safe_title == "."
+        || safe_title == ".."
+        || safe_title.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+        || safe_title.ends_with(['.', ' '])
+        || safe_title.chars().any(char::is_control)
+        || matches!(
+            safe_title.split('.').next().unwrap_or("").to_ascii_uppercase().as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" |
+            "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" |
+            "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        )
+    {
+        return Err("Invalid document title".to_string());
+    }
     let dir = match args["folder"].as_str().filter(|s| !s.trim().is_empty()) {
         Some(f) => resolve_vault_path(root, f)?,
-        None => normalize_lexical(root),
+        None => canonicalize_with_ancestor(root),
     };
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create folder {}: {e}", dir.display()))?;
 
-    let mut candidate = dir.join(format!("{safe_title}.templnote"));
+    let mut candidate = resolve_vault_path(
+        root,
+        &dir.join(format!("{safe_title}.templnote")).to_string_lossy(),
+    )?;
     let mut n = 2usize;
     while candidate.exists() {
-        candidate = dir.join(format!("{safe_title} {n}.templnote"));
+        candidate = resolve_vault_path(
+            root,
+            &dir.join(format!("{safe_title} {n}.templnote")).to_string_lossy(),
+        )?;
         n += 1;
     }
 
@@ -775,6 +924,13 @@ fn offline_write_markdown(root: &std::path::Path, args: &Value) -> Result<Value,
         .filter(|s| !s.trim().is_empty())
         .ok_or("Templnote is not running; provide 'path' to write a document offline.")?;
     let target = resolve_vault_path(root, rel)?;
+    if target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_none_or(|e| !e.eq_ignore_ascii_case("templnote"))
+    {
+        return Err("Refusing to write non-.templnote file offline.".to_string());
+    }
     let markdown = args["markdown"].as_str().unwrap_or("");
     let mode = args["mode"].as_str().unwrap_or("replace");
 
@@ -842,9 +998,9 @@ mod tests {
 
     #[test]
     fn each_list_uses_its_own_rank() {
-        // A top lexical hit and a top trigram hit must score the same. The old
-        // chained iterator gave the trigram hit rank 1 instead of rank 0.
-        let merged = rrf_merge(vec![hit("a", "1")], vec![hit("b", "1")], Vec::new(), 10);
+        // A top lexical hit and a top vector hit must score the same. The old
+        // chained iterator gave the second list hit rank 1 instead of rank 0.
+        let merged = rrf_merge(vec![hit("a", "1")], vec![hit("b", "1")], 10);
         assert_eq!(merged.len(), 2);
         let a = merged.iter().find(|h| h.path == "a").unwrap();
         let b = merged.iter().find(|h| h.path == "b").unwrap();
@@ -858,7 +1014,7 @@ mod tests {
 
     #[test]
     fn duplicate_hits_accumulate_score() {
-        let merged = rrf_merge(vec![hit("a", "1")], vec![hit("a", "1")], Vec::new(), 10);
+        let merged = rrf_merge(vec![hit("a", "1")], vec![hit("a", "1")], 10);
         assert_eq!(merged.len(), 1);
         assert!((merged[0].score - 2.0 / 61.0).abs() < 1e-12);
     }
@@ -866,7 +1022,22 @@ mod tests {
     #[test]
     fn respects_limit() {
         let bm25 = (0..10).map(|i| hit("a", &i.to_string())).collect();
-        let merged = rrf_merge(bm25, Vec::new(), Vec::new(), 3);
+        let merged = rrf_merge(bm25, Vec::new(), 3);
         assert_eq!(merged.len(), 3);
+    }
+
+    #[test]
+    fn grid_tools_are_registered() {
+        let tools = super::list_tools_json();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"templnote_list_grids"));
+        assert!(names.contains(&"templnote_query_grid"));
+        assert!(names.contains(&"templnote_create_grid_row"));
+        assert!(names.contains(&"templnote_update_grid_properties"));
     }
 }

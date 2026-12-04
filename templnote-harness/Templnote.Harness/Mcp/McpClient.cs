@@ -96,6 +96,8 @@ public sealed class StdioMcpTransport : IMcpTransport
             psi.Environment[k] = ResolveSecretRef(v, vault);
 
         _process = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start MCP server '{config.Name}'");
+        _process.ErrorDataReceived += (_, _) => { };
+        _process.BeginErrorReadLine();
         _stdin = _process.StandardInput;
         _stdout = _process.StandardOutput;
     }
@@ -121,9 +123,11 @@ public sealed class StdioMcpTransport : IMcpTransport
                 var line = await _stdout.ReadLineAsync(ct);
                 if (line is null) throw new IOException("MCP server closed stdout.");
                 if (string.IsNullOrWhiteSpace(line)) continue;
-                var msg = JsonNode.Parse(line) as JsonObject;
+                JsonObject? msg;
+                try { msg = JsonNode.Parse(line) as JsonObject; }
+                catch (System.Text.Json.JsonException) { continue; }
                 if (msg is null) continue;
-                if (msg["id"]?.GetValue<int>() == id)
+                if (msg["id"] is JsonValue idVal && idVal.TryGetValue<int>(out var msgId) && msgId == id)
                 {
                     if (msg["error"] is JsonObject err)
                         throw new InvalidOperationException(err["message"]?.GetValue<string>() ?? "MCP error");
@@ -170,7 +174,7 @@ public sealed class StdioMcpTransport : IMcpTransport
 
     public ValueTask DisposeAsync()
     {
-        try { if (!_process.HasExited) _process.Kill(); } catch { }
+        try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); } catch { }
         _process.Dispose();
         _gate.Dispose();
         return ValueTask.CompletedTask;
@@ -201,7 +205,13 @@ public sealed class HttpMcpTransport : IMcpTransport
             ["method"] = method,
             ["params"] = parameters?.DeepClone() ?? new JsonObject()
         };
-        using var req = new HttpRequestMessage(HttpMethod.Post, _config.Url)
+        if (!Uri.TryCreate(_config.Url, UriKind.Absolute, out var endpointUri) ||
+            (endpointUri.Scheme != Uri.UriSchemeHttps &&
+             !(endpointUri.Scheme == Uri.UriSchemeHttp && endpointUri.IsLoopback)))
+        {
+            throw new InvalidOperationException("Refusing to send MCP credentials over non-HTTPS non-loopback URL.");
+        }
+        using var req = new HttpRequestMessage(HttpMethod.Post, endpointUri)
         {
             Content = new StringContent(reqObj.ToJsonString(), Encoding.UTF8, "application/json")
         };
@@ -219,8 +229,32 @@ public sealed class HttpMcpTransport : IMcpTransport
         return parsed?["result"] as JsonObject ?? new JsonObject();
     }
 
-    public Task NotifyAsync(string method, JsonObject? parameters, CancellationToken ct)
-        => RequestAsync(method, parameters, ct);
+    public async Task NotifyAsync(string method, JsonObject? parameters, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(_config.Url, UriKind.Absolute, out var endpointUri) ||
+            (endpointUri.Scheme != Uri.UriSchemeHttps &&
+             !(endpointUri.Scheme == Uri.UriSchemeHttp && endpointUri.IsLoopback)))
+        {
+            throw new InvalidOperationException("Refusing to send MCP credentials over non-HTTPS non-loopback URL.");
+        }
+        var noteObj = new JsonObject
+        {
+            ["jsonrpc"] = "2.0",
+            ["method"] = method,
+            ["params"] = parameters?.DeepClone() ?? new JsonObject()
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post, endpointUri)
+        {
+            Content = new StringContent(noteObj.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        if (!string.IsNullOrWhiteSpace(_config.SecretKey) && _vault.GetSecret(_config.SecretKey) is string token)
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        foreach (var (k, v) in _config.Headers)
+            req.Headers.TryAddWithoutValidation(k, v);
+
+        using var resp = await _http.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+    }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
@@ -242,9 +276,10 @@ public sealed class McpClientManager : IAsyncDisposable
         var configs = McpServerConfig.LoadFromFile(configPath);
         foreach (var cfg in configs)
         {
+            IMcpTransport? transport = null;
             try
             {
-                IMcpTransport transport = !string.IsNullOrWhiteSpace(cfg.Command)
+                transport = !string.IsNullOrWhiteSpace(cfg.Command)
                     ? new StdioMcpTransport(cfg, _vault)
                     : !string.IsNullOrWhiteSpace(cfg.Url)
                         ? new HttpMcpTransport(cfg, _vault)
@@ -278,6 +313,10 @@ public sealed class McpClientManager : IAsyncDisposable
             }
             catch
             {
+                if (transport is not null)
+                {
+                    try { await transport.DisposeAsync(); } catch { }
+                }
                 // Individual server failure should not block other servers.
             }
         }

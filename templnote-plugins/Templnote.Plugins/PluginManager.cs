@@ -168,10 +168,15 @@ public sealed class PluginManager
             var manifest = PluginManifestParser.FromFile(manifestPath, out _);
             if (manifest is null || !manifest.IsValid) continue;
             manifest.Bundled = IsBundledDir(dir, manifest.Id);
-            if (!_pluginDirs.TryGetValue(manifest.Id, out var dirs))
-                _pluginDirs[manifest.Id] = dirs = new List<string>();
-            dirs.Add(dir);
-            if (!_manifests.ContainsKey(manifest.Id) || manifest.Bundled) _manifests[manifest.Id] = manifest;
+            if (_manifests.ContainsKey(manifest.Id))
+            {
+                if (!manifest.Bundled) continue;
+                _pluginDirs[manifest.Id] = new List<string> { dir };
+                _manifests[manifest.Id] = manifest;
+                continue;
+            }
+            _pluginDirs[manifest.Id] = new List<string> { dir };
+            _manifests[manifest.Id] = manifest;
         }
         Plugins.Clear();
         foreach (var manifest in _manifests.Values.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase))

@@ -20,12 +20,21 @@ public static unsafe class Program
     private static Win32.WndProc? _wndProcDelegate;
     private const int InitialWindowWidth = 1500;
     private const int InitialWindowHeight = 1000;
-    private const int MinWindowWidth = 1500;
-    private const int MinWindowHeight = 1000;
+    private const int MinLogicalWidth = 800;
+    private const int MinLogicalHeight = 600;
 
     public static MainViewModel ViewModel { get; private set; } = null!;
     public static nint WindowHandle => _hwnd;
     public static MotionEngine Motion { get; } = new();
+    public static void PostToUi(Action action)
+    {
+        UiQueue.Enqueue(action);
+        if (_hwnd != 0)
+        {
+            Win32.PostMessageW(_hwnd, 0x8000, 0, 0);
+            Win32.InvalidateRect(_hwnd, null, false);
+        }
+    }
 
     [STAThread]
     public static void Main(string[] args)
@@ -263,6 +272,10 @@ public static unsafe class Program
     {
         switch (msg)
         {
+            case Win32.WM_MOUSELEAVE:
+                _shell?.OnPointerLeave(ViewModel);
+                Win32.InvalidateRect(hWnd, null, false);
+                return 0;
             case Win32.WM_NCCALCSIZE:
                 if (wParam != 0)
                 {
@@ -307,7 +320,8 @@ public static unsafe class Program
                     if (ly < 34f)
                     {
                         var capRight = _gpu.LogicalWidth - CurrentAiPanelWidth;
-                        if (lx > 80f && lx < capRight - 114f) return Win32.HTCAPTION;
+                        if (lx > 80f && lx < capRight - 114f && !(_shell?.IsCaptionInteractive(lx, ly) ?? false))
+                            return Win32.HTCAPTION;
                     }
                 }
                 return Win32.HTCLIENT;
@@ -317,8 +331,14 @@ public static unsafe class Program
             {
                 var res = Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
                 var mmi = (Win32.MINMAXINFO*)lParam;
-                mmi->ptMinTrackSize.x = MinWindowWidth;
-                mmi->ptMinTrackSize.y = MinWindowHeight;
+                var dpi = Win32.GetDpiForWindow(hWnd);
+                var scale = dpi > 0 ? dpi / 96f : 1f;
+                var minW = (int)MathF.Round(MinLogicalWidth * scale);
+                var minH = (int)MathF.Round(MinLogicalHeight * scale);
+                if (mmi->ptMaxTrackSize.x > 0) minW = Math.Min(minW, mmi->ptMaxTrackSize.x);
+                if (mmi->ptMaxTrackSize.y > 0) minH = Math.Min(minH, mmi->ptMaxTrackSize.y);
+                mmi->ptMinTrackSize.x = minW;
+                mmi->ptMinTrackSize.y = minH;
                 return res;
             }
             case Win32.WM_SIZE:
@@ -355,7 +375,7 @@ public static unsafe class Program
                     }
                 }
                 Win32.EndPaint(hWnd, &ps);
-                if (Motion.HasActiveAnimations || (!string.IsNullOrEmpty(ViewModel?.StatusNotification) && _shell is { IsToastHovered: false }))
+                if (Motion.HasActiveAnimations)
                     Win32.InvalidateRect(hWnd, null, false);
                 return 0;
             case Win32.WM_LBUTTONDOWN:
@@ -369,6 +389,13 @@ public static unsafe class Program
             case Win32.WM_MOUSEMOVE:
                 if (_shell is not null && _gpu is not null)
                 {
+                    var track = new Win32.TRACKMOUSEEVENT
+                    {
+                        cbSize = (uint)sizeof(Win32.TRACKMOUSEEVENT),
+                        dwFlags = 0x00000002, // TME_LEAVE
+                        hwndTrack = hWnd
+                    };
+                    Win32.TrackMouseEvent(ref track);
                     var scale = 96f / _gpu.Dpi;
                     if (_shell.OnPointerMove(ViewModel, Win32.LowWord(lParam) * scale, Win32.HighWord(lParam) * scale))
                         Win32.InvalidateRect(hWnd, null, false);

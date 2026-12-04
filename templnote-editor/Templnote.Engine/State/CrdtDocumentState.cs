@@ -38,6 +38,7 @@ public sealed class CrdtDocumentState : IDocumentState
     private readonly List<Op> _opSet = new();
     private readonly HashSet<string> _opKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Versioned> _versions = new(StringComparer.Ordinal);
+    private readonly List<Op> _pendingOps = new();
     private bool _keysInitialized;
 
     public IReadOnlyList<Op> OpSet() => _opSet.Select(o => o.Clone()).ToList();
@@ -109,6 +110,12 @@ public sealed class CrdtDocumentState : IDocumentState
         if (cmp != 0) return cmp;
         cmp = ((int)a.Type).CompareTo((int)b.Type);
         if (cmp != 0) return cmp;
+        if (a.Type == OpType.InsertBlock && b.Type == OpType.InsertBlock &&
+            a.Actor.Id == "import" && b.Actor.Id == "import")
+        {
+            cmp = a.Destination.CompareTo(b.Destination);
+            if (cmp != 0) return cmp;
+        }
         cmp = string.CompareOrdinal(a.BlockId, b.BlockId);
         if (cmp != 0) return cmp;
         cmp = a.Position.CompareTo(b.Position);
@@ -148,22 +155,31 @@ public sealed class CrdtDocumentState : IDocumentState
             switch (command.Type)
             {
                 case CommandType.InsertText:
+                {
+                    var position = Document.SnapToCodePointBoundary(old, command.Position);
                     op.Type = OpType.InsertText;
-                    op.Position = command.Position;
+                    op.Position = position;
                     op.Text = command.Text;
-                    op.FullText = old.Insert(command.Position, command.Text);
+                    op.FullText = old.Insert(position, command.Text);
                     break;
+                }
                 case CommandType.DeleteRange:
+                {
+                    var start = Document.SnapToCodePointBoundary(old, command.Start);
+                    var end = Document.SnapToCodePointBoundary(old, command.End);
+                    if (end < start) end = start;
                     op.Type = OpType.DeleteRange;
-                    op.Position = command.Start;
-                    op.Length = command.End - command.Start;
-                    op.FullText = old.Remove(command.Start, command.End - command.Start);
-                    op.Payload = JsonValue.Create(old.Substring(command.Start, command.End - command.Start));
+                    op.Position = start;
+                    op.Length = end - start;
+                    op.FullText = old.Remove(start, end - start);
+                    op.Payload = JsonValue.Create(old.Substring(start, end - start));
                     break;
+                }
                 default: // ReplaceRange / SetText
                 {
-                    var start = command.Type == CommandType.SetText ? 0 : command.Start;
-                    var end = command.Type == CommandType.SetText ? old.Length : command.End;
+                    var start = command.Type == CommandType.SetText ? 0 : Document.SnapToCodePointBoundary(old, command.Start);
+                    var end = command.Type == CommandType.SetText ? old.Length : Document.SnapToCodePointBoundary(old, command.End);
+                    if (end < start) end = start;
                     op.Type = OpType.ReplaceRange;
                     op.Position = start;
                     op.Length = end - start;
@@ -209,19 +225,32 @@ public sealed class CrdtDocumentState : IDocumentState
         _keysInitialized = false;
         Rebuild();
         ++Generation;
-        ++CompactionEpoch;
         return true;
     }
 
     /// <summary>Compact the op log when it grows past MaxOpsBeforeCompact by
-    /// replacing historical ops with the current converged document state.</summary>
+    /// replacing historical ops with a single snapshot op. Rebuilding one
+    /// InsertBlock per block never reduced the op count below the threshold for
+    /// documents larger than it, so compaction used to run on every command.</summary>
     public void CompactIfNeeded()
     {
         if (_opSet.Count <= MaxOpsBeforeCompact) return;
-        var savedLamport = Lamport;
         var snapshot = Document.ToJson();
-        LoadInternal(snapshot, out _, resetLamport: false);
-        Lamport = savedLamport;
+        _opSet.Clear();
+        _opSet.Add(new Op
+        {
+            Type = OpType.ApplySnapshot,
+            Lamport = Lamport,
+            Actor = Actor.System(),
+            Payload = snapshot
+        });
+        _opKeys.Clear();
+        _keysInitialized = false;
+        _versions.Clear();
+        _pendingOps.Clear();
+        Rebuild();
+        ++Generation;
+        ++CompactionEpoch;
     }
 
     public string Observe(Op op)
@@ -269,7 +298,7 @@ public sealed class CrdtDocumentState : IDocumentState
             var replacement = new Document();
             if (replacement.FromJson(snapObj, out _))
             {
-                Document.Restore(replacement.Snapshot());
+                Document.Restore(replacement);
                 _versions.Clear();
                 foreach (var b in Document.Blocks)
                     _versions[b.Id] = BuildVersionedFromBlock(b, op.Lamport, op.Actor.Id);
@@ -279,15 +308,24 @@ public sealed class CrdtDocumentState : IDocumentState
         if (op.Type == OpType.InsertBlock)
         {
             InsertBlockFromOp(Document, op, _versions, createVersion: true);
+            ReplayPendingFor(op.BlockId);
             return;
         }
 
         var index = Document.IndexOf(op.BlockId);
-        if (index < 0) return;
+        if (index < 0)
+        {
+            // A text/metadata op can arrive before the InsertBlock it belongs to.
+            // Keep it so it can be replayed once the block appears instead of
+            // silently dropping the edit.
+            _pendingOps.Add(op.Clone());
+            return;
+        }
         if (op.Type == OpType.RemoveBlock)
         {
             Document.RemoveBlock(op.BlockId);
             _versions.Remove(op.BlockId);
+            _pendingOps.RemoveAll(p => string.Equals(p.BlockId, op.BlockId, StringComparison.Ordinal));
             return;
         }
         if (!_versions.TryGetValue(op.BlockId, out var v))
@@ -299,17 +337,41 @@ public sealed class CrdtDocumentState : IDocumentState
         WriteVersioned(Document, index, v);
     }
 
+    private void ReplayPendingFor(string blockId)
+    {
+        if (_pendingOps.Count == 0) return;
+        var ready = _pendingOps.Where(p => string.Equals(p.BlockId, blockId, StringComparison.Ordinal)).ToList();
+        if (ready.Count == 0) return;
+        _pendingOps.RemoveAll(p => string.Equals(p.BlockId, blockId, StringComparison.Ordinal));
+        foreach (var pending in ready)
+        {
+            var index = Document.IndexOf(pending.BlockId);
+            if (index < 0) { _pendingOps.Add(pending); continue; }
+            if (!_versions.TryGetValue(pending.BlockId, out var v))
+            {
+                v = NewVersioned();
+                _versions[pending.BlockId] = v;
+            }
+            if (!ApplyVersionedField(v, pending, Document)) continue;
+            WriteVersioned(Document, index, v);
+        }
+    }
+
     private static void InsertBlockFromOp(Document target, Op op, Dictionary<string, Versioned> versions, bool createVersion)
     {
         if (target.FindBlock(op.BlockId) is not null) return;
         var type = BlockTypes.IsValid(op.BlockType) ? (BlockType)op.BlockType : BlockType.Paragraph;
+        var metadata = op.Payload is JsonObject payload && Json.Get(payload, "metadata") is JsonObject metaObj
+            ? Json.ToVariantMap(metaObj)
+            : new Dictionary<string, object?>(StringComparer.Ordinal);
         var block = new Block
         {
             Id = op.BlockId,
             ParentId = op.ParentId,
             Type = type,
             HeadingLevel = type == BlockType.Heading && op.HeadingLevel <= 0 ? 1 : op.HeadingLevel,
-            Text = op.FullText
+            Text = op.FullText,
+            Metadata = metadata
         };
         var row = target.Count;
         if (op.AfterId.Length > 0)
@@ -456,6 +518,7 @@ public sealed class CrdtDocumentState : IDocumentState
     private void Rebuild()
     {
         _versions.Clear();
+        _pendingOps.Clear();
         // Cache the identity hash once; recomputing SHA256 inside every
         // comparison made rebuilds O(N log N) hash operations.
         var ordered = _opSet.Select(o => (Op: o.Clone(), Key: OpKey(o)))
@@ -463,9 +526,12 @@ public sealed class CrdtDocumentState : IDocumentState
             .Select(x => x.Op).ToList(); // stable, like std::stable_sort
 
         var rebuilt = new Document();
-        foreach (var op in ordered.Where(o => o.Type == OpType.InsertBlock))
-            InsertBlockFromOp(rebuilt, op, _versions, createVersion: false);
-
+        var deferred = new List<Op>();
+        // Single ordered replay. The previous version pre-inserted every
+        // InsertBlock first and then skipped any later insert whose block
+        // already existed, which permanently lost blocks that were removed and
+        // then re-inserted (e.g. undoing a delete through the inverse-command
+        // path).
         foreach (var op in ordered)
         {
             if (op.Type == OpType.ApplySnapshot && op.Payload is JsonObject snapObj)
@@ -473,26 +539,27 @@ public sealed class CrdtDocumentState : IDocumentState
                 var replacement = new Document();
                 if (replacement.FromJson(snapObj, out _))
                 {
-                    rebuilt.Restore(replacement.Snapshot());
+                    rebuilt.Restore(replacement);
                     _versions.Clear();
                     foreach (var b in rebuilt.Blocks)
                         _versions[b.Id] = BuildVersionedFromBlock(b, op.Lamport, op.Actor.Id);
                 }
                 continue;
             }
+
+
+            if (op.Type == OpType.InsertBlock)
+            {
+                if (rebuilt.FindBlock(op.BlockId) is not null) continue;
+                InsertBlockFromOp(rebuilt, op, _versions, createVersion: true);
+                continue;
+            }
             var index = rebuilt.IndexOf(op.BlockId);
-            if (index < 0) continue;
+            if (index < 0) { deferred.Add(op); continue; }
             if (op.Type == OpType.RemoveBlock)
             {
                 rebuilt.RemoveBlock(op.BlockId);
                 _versions.Remove(op.BlockId);
-                continue;
-            }
-            if (op.Type == OpType.InsertBlock)
-            {
-                if (_versions.ContainsKey(op.BlockId)) continue;
-                var block = rebuilt.BlockAt(index)!;
-                _versions[op.BlockId] = BuildVersionedFromOp(block, op);
                 continue;
             }
             if (!_versions.TryGetValue(op.BlockId, out var v))
@@ -503,10 +570,30 @@ public sealed class CrdtDocumentState : IDocumentState
             ApplyVersionedField(v, op, rebuilt);
         }
 
+        // Repair out-of-order delivery where a block operation sorted before
+        // its InsertBlock. Field clocks keep the winner deterministic.
+        foreach (var op in deferred)
+        {
+            var index = rebuilt.IndexOf(op.BlockId);
+            if (index < 0) continue;
+            if (op.Type == OpType.RemoveBlock)
+            {
+                rebuilt.RemoveBlock(op.BlockId);
+                _versions.Remove(op.BlockId);
+                continue;
+            }
+            if (!_versions.TryGetValue(op.BlockId, out var version))
+                _versions[op.BlockId] = version = NewVersioned();
+            if (ApplyVersionedField(version, op, rebuilt))
+                WriteVersioned(rebuilt, rebuilt.IndexOf(op.BlockId), version);
+        }
+
+        // Page metadata uses LWW per key and is replayed after the document
+        // baseline so a later field update is not overwritten by a snapshot.
         for (var i = 0; i < rebuilt.Count; ++i)
             if (_versions.TryGetValue(rebuilt.Blocks[i].Id, out var version))
                 WriteVersioned(rebuilt, i, version);
-        Document.Restore(rebuilt.Snapshot());
+        Document.Restore(rebuilt);
     }
 
     public JsonObject Serialize() => Document.ToJson();
@@ -522,30 +609,45 @@ public sealed class CrdtDocumentState : IDocumentState
         Clear();
         if (!resetLamport) Lamport = savedLamport;
         var previousId = string.Empty;
-        foreach (var block in Document.Blocks)
+        for (var row = 0; row < Document.Blocks.Count; ++row)
         {
+            var block = Document.Blocks[row];
             var op = new Op
             {
                 Type = OpType.InsertBlock,
                 BlockId = block.Id,
+                ParentId = block.ParentId,
                 AfterId = previousId,
+                Destination = row,
                 BlockType = (int)block.Type,
                 HeadingLevel = block.HeadingLevel,
                 FullText = block.Text,
+                Payload = block.Metadata.Count > 0
+                    ? new JsonObject { ["metadata"] = Json.FromVariant(block.Metadata)?.DeepClone() }
+                    : null,
                 Lamport = 0,
                 Actor = Actor.Import()
             };
             _opSet.Add(op);
             var version = NewVersioned();
-            version.Text = FieldValue(block.Text, 0, string.Empty);
-            version.Type = FieldValue((int)block.Type, 0, string.Empty);
-            version.HeadingLevel = FieldValue(block.HeadingLevel, 0, string.Empty);
-            version.ParentId = FieldValue(block.ParentId, 0, string.Empty);
+            version.Text = FieldValue(block.Text, op.Lamport, string.Empty);
+            version.Type = FieldValue((int)block.Type, op.Lamport, string.Empty);
+            version.HeadingLevel = FieldValue(block.HeadingLevel, op.Lamport, string.Empty);
+            version.ParentId = FieldValue(block.ParentId, op.Lamport, string.Empty);
             foreach (var pair in block.Metadata)
-                version.Fields[pair.Key] = FieldValue(pair.Value, 0, string.Empty);
+                version.Fields[pair.Key] = FieldValue(pair.Value, op.Lamport, string.Empty);
             _versions[block.Id] = version;
             previousId = block.Id;
         }
+        // Preserve the complete imported document baseline, including page
+        // metadata that has no block-level insertion representation.
+        _opSet.Add(new Op
+        {
+            Type = OpType.ApplySnapshot,
+            Lamport = 0,
+            Actor = Actor.Import(),
+            Payload = Document.ToJson()
+        });
         ++Generation;
         ++CompactionEpoch;
         return true;
@@ -556,6 +658,7 @@ public sealed class CrdtDocumentState : IDocumentState
         _opSet.Clear();
         _opKeys.Clear();
         _versions.Clear();
+        _pendingOps.Clear();
         _keysInitialized = false;
         Lamport = 0;
         ++Generation;

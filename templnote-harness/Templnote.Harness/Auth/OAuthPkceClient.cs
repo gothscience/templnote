@@ -44,6 +44,13 @@ public sealed class OAuthPkceClient
         listener.Prefixes.Add($"http://127.0.0.1:{port}/");
         listener.Start();
 
+        if (!Uri.TryCreate(config.AuthorizationEndpoint, UriKind.Absolute, out var authEndpointUri) ||
+            (authEndpointUri.Scheme != Uri.UriSchemeHttps &&
+             !(authEndpointUri.Scheme == Uri.UriSchemeHttp && authEndpointUri.IsLoopback)))
+        {
+            throw new InvalidOperationException("Invalid OAuth authorization endpoint scheme.");
+        }
+
         var authUrl = $"{config.AuthorizationEndpoint}?response_type=code" +
                       $"&client_id={Uri.EscapeDataString(config.ClientId)}" +
                       $"&redirect_uri={Uri.EscapeDataString(redirectUri)}" +
@@ -54,7 +61,15 @@ public sealed class OAuthPkceClient
 
         Process.Start(new ProcessStartInfo(authUrl) { UseShellExecute = true });
 
-        var ctx = await listener.GetContextAsync().WaitAsync(ct);
+        HttpListenerContext ctx;
+        while (true)
+        {
+            ctx = await listener.GetContextAsync().WaitAsync(ct);
+            if (string.Equals(ctx.Request.Url?.AbsolutePath, "/callback", StringComparison.OrdinalIgnoreCase))
+                break;
+            ctx.Response.StatusCode = 404;
+            ctx.Response.Close();
+        }
         var query = ctx.Request.QueryString;
         var code = query["code"];
         var returnedState = query["state"];

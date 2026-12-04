@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <IsPackable>false</IsPackable>
+    <Configuration Condition="'$(Configuration)' == ''">Debug</Configuration>
+    <CargoManifest>$(MSBuildThisFileDirectory)Cargo.toml</CargoManifest>
+    <CargoBuildArgs Condition="'$(Configuration)' == 'Release'">--release</CargoBuildArgs>
+    <CargoBuildArgs Condition="'$(Configuration)' != 'Release'"></CargoBuildArgs>
+  </PropertyGroup>
+
+  <Target Name="BuildRustCrate" AfterTargets="Build">
+    <Exec Command="cargo build --manifest-path &quot;$(CargoManifest)&quot; $(CargoBuildArgs)"
+          WorkingDirectory="$(MSBuildThisFileDirectory)" />
+  </Target>
+
+  <Target Name="TestRustCrate" AfterTargets="VSTest">
+    <Exec Command="cargo test --manifest-path &quot;$(CargoManifest)&quot; $(CargoBuildArgs)"
+          WorkingDirectory="$(MSBuildThisFileDirectory)" />
+  </Target>
+</Project>

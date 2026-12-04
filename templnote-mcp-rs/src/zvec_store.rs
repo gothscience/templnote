@@ -3,7 +3,6 @@ use crate::embedder::{EMBEDDING_DIM, Embedder};
 use crate::vault_db::{SearchHit, VaultBlock, default_cache_dir, truncate_with_ellipsis};
 use half::f16;
 use rusqlite::{Connection, params};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use zvec_rust::{
@@ -18,15 +17,7 @@ pub struct ZvecStore {
 
 impl ZvecStore {
     pub fn open_default(documents_root: &Path) -> Result<Self, String> {
-        let norm = documents_root.to_string_lossy().to_lowercase();
-        let mut hasher = Sha256::new();
-        hasher.update(norm.as_bytes());
-        let hex: String = hasher
-            .finalize()
-            .iter()
-            .take(8)
-            .map(|b| format!("{:02x}", b))
-            .collect();
+        let hex = crate::vault_db::vault_hash_hex(documents_root);
         let dir = default_cache_dir().join("zvec").join(hex);
         Self::open(&dir)
     }
@@ -131,9 +122,13 @@ impl ZvecStore {
                 .delete(&del_refs)
                 .map_err(|e| format!("zvec delete error: {e}"))?;
             let tx = self.state_conn.transaction().map_err(|e| e.to_string())?;
-            for id in &deleted {
-                tx.execute("DELETE FROM chunk_hashes WHERE chunk_id = ?1", params![id])
+            {
+                let mut stmt = tx
+                    .prepare_cached("DELETE FROM chunk_hashes WHERE chunk_id = ?1")
                     .map_err(|e| e.to_string())?;
+                for id in &deleted {
+                    stmt.execute(params![id]).map_err(|e| e.to_string())?;
+                }
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
@@ -168,12 +163,16 @@ impl ZvecStore {
                 .map_err(|e| format!("zvec upsert error: {e}"))?;
 
             let tx = self.state_conn.transaction().map_err(|e| e.to_string())?;
-            for chunk in batch {
-                tx.execute(
-                    "INSERT OR REPLACE INTO chunk_hashes (chunk_id, content_hash) VALUES (?1, ?2)",
-                    params![chunk.chunk_id, chunk.content_hash],
-                )
-                .map_err(|e| e.to_string())?;
+            {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT OR REPLACE INTO chunk_hashes (chunk_id, content_hash) VALUES (?1, ?2)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for chunk in batch {
+                    stmt.execute(params![chunk.chunk_id, chunk.content_hash])
+                        .map_err(|e| e.to_string())?;
+                }
             }
             tx.commit().map_err(|e| e.to_string())?;
             upserted += batch.len();

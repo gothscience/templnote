@@ -16,6 +16,8 @@ public sealed class Document
     private bool? _smallText;
     private bool _locked;
     private bool _propertiesExpanded = true;
+    private string? _gridId;
+    private string? _rowId;
     private readonly Dictionary<string, string> _pageProperties = new(StringComparer.Ordinal);
 
     public IReadOnlyList<Block> Blocks => _blocks;
@@ -27,6 +29,25 @@ public sealed class Document
         _blocks.Clear();
         foreach (var block in blocks) _blocks.Add(block.Clone());
         RebuildIdIndex();
+    }
+
+    public void Restore(Document document)
+    {
+        Restore(document.Snapshot());
+        _fullWidth = document._fullWidth;
+        _hasFullWidth = document._hasFullWidth;
+        _coverUrl = document._coverUrl;
+        _coverOffsetY = document._coverOffsetY;
+        _pageIcon = document._pageIcon;
+        _fontStyle = document._fontStyle;
+        _smallText = document._smallText;
+        _locked = document._locked;
+        _propertiesExpanded = document._propertiesExpanded;
+        _gridId = document._gridId;
+        _rowId = document._rowId;
+        _pageProperties.Clear();
+        foreach (var pair in document._pageProperties)
+            _pageProperties[pair.Key] = pair.Value;
     }
 
     private void RebuildIdIndex()
@@ -152,7 +173,7 @@ public sealed class Document
     {
         var block = FindBlock(id);
         if (block is null) return false;
-        block.Metadata["imageWidthRatio"] = Math.Clamp(ratio, 0.2, 1.0);
+        block.Metadata["imageWidthRatio"] = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.2, 1.0) : 1.0;
         return true;
     }
 
@@ -173,7 +194,22 @@ public sealed class Document
     {
         var block = FindBlock(id);
         if (block is null) return false;
-        block.ParentId = parentId ?? string.Empty;
+        parentId ??= string.Empty;
+        if (string.Equals(id, parentId, StringComparison.Ordinal)) return false;
+        if (parentId.Length > 0)
+        {
+            if (FindBlock(parentId) is null) return false;
+            // Reject cycles: walking up from the proposed parent must not reach
+            // this block. SetMetadata used to bypass the guard in MoveBlock.
+            var visited = new HashSet<string>(StringComparer.Ordinal) { id };
+            var ancestor = parentId;
+            while (ancestor.Length > 0)
+            {
+                if (!visited.Add(ancestor)) return false;
+                ancestor = FindBlock(ancestor)?.ParentId ?? string.Empty;
+            }
+        }
+        block.ParentId = parentId;
         block.Metadata.Remove("parentId");
         return true;
     }
@@ -196,6 +232,8 @@ public sealed class Document
         copy._smallText = _smallText;
         copy._locked = _locked;
         copy._propertiesExpanded = _propertiesExpanded;
+        copy._gridId = _gridId;
+        copy._rowId = _rowId;
         foreach (var kv in _pageProperties) copy._pageProperties[kv.Key] = kv.Value;
         return copy;
     }
@@ -226,11 +264,22 @@ public sealed class Document
         return true;
     }
 
+    /// <summary>Moves a UTF-16 index off the middle of a surrogate pair so edits
+    /// and splits never create lone surrogates.</summary>
+    public static int SnapToCodePointBoundary(string text, int position)
+    {
+        if (position <= 0 || position >= text.Length) return Math.Clamp(position, 0, text.Length);
+        if (char.IsLowSurrogate(text[position]) && char.IsHighSurrogate(text[position - 1]))
+            return position - 1;
+        return position;
+    }
+
     public string SplitBlock(string id, int position)
     {
         var row = IndexOf(id);
         if (row < 0) return string.Empty;
         var block = _blocks[row];
+        position = SnapToCodePointBoundary(block.Text, position);
         if (position < 0 || position > block.Text.Length) return string.Empty;
 
         var tail = block.Text[position..];
@@ -275,6 +324,8 @@ public sealed class Document
         if (_smallText.HasValue) obj["smallText"] = _smallText.Value;
         if (_locked) obj["locked"] = true;
         if (!_propertiesExpanded) obj["propertiesExpanded"] = false;
+        if (!string.IsNullOrWhiteSpace(_gridId)) obj["gridId"] = _gridId;
+        if (!string.IsNullOrWhiteSpace(_rowId)) obj["rowId"] = _rowId;
         if (_pageProperties.Count > 0)
         {
             var props = new JsonObject();
@@ -293,23 +344,8 @@ public sealed class Document
             return false;
         }
 
-        var format = Json.Str(Json.Get(json, "format"));
-        if (format.Length > 0 && format != "templnote")
-        {
-            error = "Not a Templnote document.";
+        if (!ValidateFormatAndVersion(Json.Str(Json.Get(json, "format")), Json.Int(Json.Get(json, "version"), 1), out error))
             return false;
-        }
-        var version = Json.Int(Json.Get(json, "version"), 1);
-        if (version < 1)
-        {
-            error = "Document has an invalid format version.";
-            return false;
-        }
-        if (version > 1)
-        {
-            error = "Document was created by a newer version of Templnote.";
-            return false;
-        }
         if (Json.Get(json, "blocks") is not JsonArray incoming)
         {
             error = "Document is missing its block list.";
@@ -353,6 +389,9 @@ public sealed class Document
         bool? smallText = json.ContainsKey("smallText") ? Json.Bool(json["smallText"], false) : null;
         var locked = Json.Bool(Json.Get(json, "locked"), false);
         var propsExpanded = Json.Bool(Json.Get(json, "propertiesExpanded"), true);
+        var gridId = Json.Str(Json.Get(json, "gridId"));
+        if (gridId.Length == 0) gridId = Json.Str(Json.Get(json, "databaseId"));
+        var rowId = Json.Str(Json.Get(json, "rowId"));
         var props = new Dictionary<string, string>(StringComparer.Ordinal);
         if (Json.Get(json, "properties") is JsonObject propObj)
         {
@@ -364,20 +403,16 @@ public sealed class Document
         }
 
         // Atomic assignment only after all validation passes.
-        _blocks.Clear();
-        foreach (var block in parsed) _blocks.Add(block);
-        RebuildIdIndex();
-        _fullWidth = full;
-        _hasFullWidth = hasFull;
-        _coverUrl = string.IsNullOrWhiteSpace(coverUrl) ? null : coverUrl;
-        _coverOffsetY = Math.Clamp(coverOffsetY, 0f, 1f);
-        _pageIcon = string.IsNullOrWhiteSpace(pageIcon) ? null : pageIcon;
-        _fontStyle = string.IsNullOrWhiteSpace(fontStyle) ? null : fontStyle;
-        _smallText = smallText;
-        _locked = locked;
-        _propertiesExpanded = propsExpanded;
-        _pageProperties.Clear();
-        foreach (var kv in props) _pageProperties[kv.Key] = kv.Value;
+        ApplyLoadedState(
+            parsed, full, hasFull,
+            string.IsNullOrWhiteSpace(coverUrl) ? null : coverUrl,
+            Math.Clamp(coverOffsetY, 0f, 1f),
+            string.IsNullOrWhiteSpace(pageIcon) ? null : pageIcon,
+            string.IsNullOrWhiteSpace(fontStyle) ? null : fontStyle,
+            smallText, locked, propsExpanded,
+            string.IsNullOrWhiteSpace(gridId) ? null : gridId,
+            string.IsNullOrWhiteSpace(rowId) ? null : rowId,
+            props);
         return true;
     }
 
@@ -412,6 +447,8 @@ public sealed class Document
             bool? smallText = null;
             bool locked = false;
             bool propsExpanded = true;
+            string? gridId = null;
+            string? rowId = null;
             var props = new Dictionary<string, string>(StringComparer.Ordinal);
             bool hasBlocks = false;
             var parsed = new List<Block>();
@@ -502,6 +539,26 @@ public sealed class Document
                         propsExpanded = reader.GetBoolean();
                     else reader.Skip();
                 }
+                else if (reader.ValueTextEquals("gridId"u8) || reader.ValueTextEquals("databaseId"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var val = reader.GetString();
+                        gridId = string.IsNullOrWhiteSpace(val) ? null : val;
+                    }
+                    else reader.Skip();
+                }
+                else if (reader.ValueTextEquals("rowId"u8))
+                {
+                    reader.Read();
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        var val = reader.GetString();
+                        rowId = string.IsNullOrWhiteSpace(val) ? null : val;
+                    }
+                    else reader.Skip();
+                }
                 else if (reader.ValueTextEquals("properties"u8))
                 {
                     reader.Read();
@@ -570,41 +627,17 @@ public sealed class Document
                 }
             }
 
-            if (format.Length > 0 && format != "templnote")
-            {
-                error = "Not a Templnote document.";
+            if (!ValidateFormatAndVersion(format, version, out error))
                 return false;
-            }
-            if (version < 1)
-            {
-                error = "Document has an invalid format version.";
-                return false;
-            }
-            if (version > 1)
-            {
-                error = "Document was created by a newer version of Templnote.";
-                return false;
-            }
             if (!hasBlocks)
             {
                 error = "Document is missing its block list.";
                 return false;
             }
 
-            _blocks.Clear();
-            _blocks.AddRange(parsed);
-            RebuildIdIndex();
-            _fullWidth = full;
-            _hasFullWidth = hasFull;
-            _coverUrl = coverUrl;
-            _coverOffsetY = coverOffsetY;
-            _pageIcon = pageIcon;
-            _fontStyle = fontStyle;
-            _smallText = smallText;
-            _locked = locked;
-            _propertiesExpanded = propsExpanded;
-            _pageProperties.Clear();
-            foreach (var kv in props) _pageProperties[kv.Key] = kv.Value;
+            ApplyLoadedState(
+                parsed, full, hasFull, coverUrl, coverOffsetY, pageIcon, fontStyle,
+                smallText, locked, propsExpanded, gridId, rowId, props);
             return true;
         }
         catch (JsonException ex)
@@ -612,6 +645,60 @@ public sealed class Document
             error = "Invalid document JSON: " + ex.Message;
             return false;
         }
+    }
+
+    private static bool ValidateFormatAndVersion(string format, int version, out string error)
+    {
+        error = string.Empty;
+        if (format.Length > 0 && format != "templnote")
+        {
+            error = "Not a Templnote document.";
+            return false;
+        }
+        if (version < 1)
+        {
+            error = "Document has an invalid format version.";
+            return false;
+        }
+        if (version > 1)
+        {
+            error = "Document was created by a newer version of Templnote.";
+            return false;
+        }
+        return true;
+    }
+
+    private void ApplyLoadedState(
+        List<Block> parsed,
+        bool full,
+        bool hasFull,
+        string? coverUrl,
+        float coverOffsetY,
+        string? pageIcon,
+        string? fontStyle,
+        bool? smallText,
+        bool locked,
+        bool propsExpanded,
+        string? gridId,
+        string? rowId,
+        Dictionary<string, string> props)
+    {
+        _blocks.Clear();
+        _blocks.AddRange(parsed);
+        RebuildIdIndex();
+        _fullWidth = full;
+        _hasFullWidth = hasFull;
+        _coverUrl = coverUrl;
+        _coverOffsetY = coverOffsetY;
+        _pageIcon = pageIcon;
+        _fontStyle = fontStyle;
+        _smallText = smallText;
+        _locked = locked;
+        _propertiesExpanded = propsExpanded;
+        _gridId = gridId;
+        _rowId = rowId;
+        _pageProperties.Clear();
+        foreach (var kv in props) _pageProperties[kv.Key] = kv.Value;
     }
 
     private static Block? ReadBlock(ref Utf8JsonReader reader)
@@ -715,15 +802,23 @@ public sealed class Document
     public bool? SmallText => _smallText;
     public bool Locked => _locked;
     public bool PropertiesExpanded => _propertiesExpanded;
+    public string? GridId => _gridId;
+    public string? RowId => _rowId;
     public IReadOnlyDictionary<string, string> PageProperties => _pageProperties;
+
+    public void SetGridId(string? gridId)
+        => _gridId = string.IsNullOrWhiteSpace(gridId) ? null : gridId.Trim();
+
+    public void SetRowId(string? rowId)
+        => _rowId = string.IsNullOrWhiteSpace(rowId) ? null : rowId.Trim();
 
     public void SetCover(string? url, float offsetY = 0.5f)
     {
         _coverUrl = string.IsNullOrWhiteSpace(url) ? null : url.Trim();
-        _coverOffsetY = Math.Clamp(offsetY, 0f, 1f);
+        _coverOffsetY = float.IsFinite(offsetY) ? Math.Clamp(offsetY, 0f, 1f) : 0.5f;
     }
 
-    public void SetCoverOffsetY(float offsetY) => _coverOffsetY = Math.Clamp(offsetY, 0f, 1f);
+    public void SetCoverOffsetY(float offsetY) => _coverOffsetY = float.IsFinite(offsetY) ? Math.Clamp(offsetY, 0f, 1f) : 0.5f;
 
     public void SetPageIcon(string? icon)
         => _pageIcon = string.IsNullOrWhiteSpace(icon) ? null : icon.Trim();

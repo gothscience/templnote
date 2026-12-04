@@ -13,6 +13,8 @@ public sealed class JsonDocumentState : IDocumentState
 
     public string Apply(Command command, out List<Op> ops)
     {
+        var validationError = Commands.Validate(Document, command);
+        if (validationError.Length > 0) { ops = new List<Op>(); return validationError; }
         var result = Commands.Apply(Document, command);
         if (!result.Ok) { ops = new List<Op>(); return result.Error; }
         ops = result.Ops;

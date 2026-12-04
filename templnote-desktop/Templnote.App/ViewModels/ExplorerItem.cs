@@ -11,6 +11,7 @@ public sealed class ExplorerItem : BaseViewModel
 
     public string Path { get; set; } = string.Empty;
     public bool IsFolder { get; init; }
+    public bool IsGrid { get; init; }
     public string ParentFolderPath { get; init; } = string.Empty;
     public bool OpenAfterRename { get; set; }
     public ObservableCollection<ExplorerItem> Children { get; } = new();

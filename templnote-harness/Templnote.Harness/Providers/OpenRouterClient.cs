@@ -67,23 +67,55 @@ public sealed class OpenRouterClient
             yield break;
         }
 
-        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        while (!ct.IsCancellationRequested)
+        await foreach (var data in SseStreamHelper.ReadDataLinesAsync(resp, ct))
         {
-            var line = await reader.ReadLineAsync(ct);
-            if (line is null) break;
-            if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-            var data = line["data:".Length..].Trim();
             if (data == "[DONE]")
             {
                 yield return new OpenRouterStreamEvent(IsDone: true);
                 yield break;
             }
-            if (string.IsNullOrEmpty(data)) continue;
-
             foreach (var ev in ParseSsePayload(data))
                 yield return ev;
+        }
+        yield return new OpenRouterStreamEvent(IsDone: true);
+    }
+
+    public async Task<(string Text, string? Error)> CompleteAsync(string model, string prompt, CancellationToken ct = default)
+    {
+        var apiKey = _vault.GetSecret(ApiKeySecretName);
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return (string.Empty, "OpenRouter API key is not configured.");
+
+        var body = new JsonObject
+        {
+            ["model"] = model,
+            ["stream"] = false,
+            ["messages"] = new JsonArray
+            {
+                new JsonObject { ["role"] = "user", ["content"] = prompt }
+            }
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post, Endpoint)
+        {
+            Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+        req.Headers.TryAddWithoutValidation("HTTP-Referer", "https://templnote.app");
+        req.Headers.TryAddWithoutValidation("X-Title", "Templnote");
+
+        using var resp = await _http.SendAsync(req, ct);
+        var json = await resp.Content.ReadAsStringAsync(ct);
+        if (!resp.IsSuccessStatusCode)
+            return (string.Empty, $"OpenRouter HTTP {(int)resp.StatusCode}: {json}");
+        try
+        {
+            var root = JsonNode.Parse(json);
+            var text = root?["choices"]?[0]?["message"]?["content"]?.GetValue<string>() ?? string.Empty;
+            return (text, null);
+        }
+        catch (Exception ex)
+        {
+            return (string.Empty, "Could not parse completion response: " + ex.Message);
         }
     }
 

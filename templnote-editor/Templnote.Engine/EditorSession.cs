@@ -35,7 +35,6 @@ public sealed class EditorSession
     private Actor _actor = Actor.Human();
     private Selection _selection = new();
     private int _revision;
-    private bool _lightweightHistory;
     private CapabilityGate? _gate;
     private int _groupDepth;
     private HistoryEntry? _activeGroup;
@@ -56,7 +55,6 @@ public sealed class EditorSession
     public int Revision => _revision;
     public ulong Lamport => _state.Lamport;
     public Selection Selection => _selection.Clone();
-    public bool LightweightHistory { get => _lightweightHistory; set => _lightweightHistory = value; }
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
 
@@ -208,8 +206,12 @@ public sealed class EditorSession
         long timestampMs)
     {
         if (!IsTextEdit(command.Type) || _undo.Last is null) return false;
+        // After an undo, typing must start a fresh history entry; coalescing into
+        // the pre-undo entry would silently discard the redo stack.
+        if (_redo.Count != 0) return false;
         var top = _undo.Last.Value;
         if (!top.Coalesceable || top.RemoteInterleaved) return false;
+        if (top.RevisionAfter != _revision - 1) return false;
         if (!string.Equals(top.CoalesceBlockId, command.BlockId, StringComparison.Ordinal)) return false;
         if (timestampMs - top.TimestampMs > CoalesceWindowMs) return false;
 
@@ -268,6 +270,25 @@ public sealed class EditorSession
                 patch.After.Head = Math.Clamp(patch.After.Head, 0, len);
             }
             return;
+        }
+
+        if (command.Type == Command.CommandType.MergeWithPrevious && ops.Count > 0 && ops[0].Type == Op.OpType.ReplaceRange)
+        {
+            patch.After.BlockId = ops[0].BlockId;
+            patch.After.Anchor = patch.After.Head = ops[0].Length;
+            return;
+        }
+        if (command.Type == Command.CommandType.ToggleFormat && ops.Count > 0 && ops[0].Type == Op.OpType.ReplaceRange)
+        {
+            var oldText = ops[0].Payload is JsonValue pv && pv.TryGetValue<string>(out var s) ? s : string.Empty;
+            var formatted = Commands.ToggleFormat(oldText, command.Start, command.End, command.Format);
+            if (formatted.Ok)
+            {
+                patch.After.BlockId = command.BlockId;
+                patch.After.Anchor = formatted.Start;
+                patch.After.Head = formatted.End;
+                return;
+            }
         }
 
         foreach (var op in ops)
@@ -461,6 +482,18 @@ public sealed class EditorSession
                 forward.Add(command.Clone());
                 if (pre.BlockClone is not null)
                 {
+                    var currentBlock = Document.FindBlock(command.BlockId);
+                    if (currentBlock is not null)
+                    {
+                        var removedMeta = new Dictionary<string, object?>(StringComparer.Ordinal);
+                        foreach (var key in currentBlock.Metadata.Keys)
+                        {
+                            if (!pre.BlockClone.Metadata.ContainsKey(key))
+                                removedMeta[key] = null;
+                        }
+                        if (removedMeta.Count > 0)
+                            inverse.Add(new Command { Type = Command.CommandType.SetMetadata, BlockId = command.BlockId, Metadata = removedMeta });
+                    }
                     inverse.Add(Command.SetBlockType(command.BlockId, (int)pre.BlockClone.Type, pre.BlockClone.HeadingLevel));
                     inverseOps.Add(new Op { Type = Op.OpType.SetBlockType, BlockId = command.BlockId, BlockType = (int)pre.BlockClone.Type, HeadingLevel = pre.BlockClone.HeadingLevel });
                 }
@@ -559,10 +592,16 @@ public sealed class EditorSession
             }
         }
 
+        var rollbackSnapshot = patch.Ops.Count > 1 ? _state.Serialize() : null;
         foreach (var op in patch.Ops)
         {
             var error = _state.Observe(op);
-            if (error.Length > 0) return Result<Patch>.Failure("Remote op failed: " + error);
+            if (error.Length > 0)
+            {
+                if (rollbackSnapshot is not null)
+                    _state.LoadFromHistory(rollbackSnapshot, out _);
+                return Result<Patch>.Failure("Remote op failed: " + error);
+            }
         }
 
         _revision++;
@@ -628,7 +667,7 @@ public sealed class EditorSession
         }
         else
         {
-            var rollbackSnapshot = _state.Serialize();
+            var rollbackSnapshot = entry.InverseCommands.Count > 1 ? _state.Serialize() : null;
             emittedOps = new List<Op>();
             foreach (var rawCmd in entry.InverseCommands)
             {
@@ -636,7 +675,8 @@ public sealed class EditorSession
                 Stamp(cmd, _actor, Lamport);
                 if (_state.Apply(cmd, out var ops).Length > 0)
                 {
-                    _state.LoadFromHistory(rollbackSnapshot, out _);
+                    if (rollbackSnapshot is not null)
+                        _state.LoadFromHistory(rollbackSnapshot, out _);
                     return false;
                 }
                 _state.Lamport = Math.Max(_state.Lamport, cmd.Lamport);
@@ -670,7 +710,7 @@ public sealed class EditorSession
         }
         else
         {
-            var rollbackSnapshot = _state.Serialize();
+            var rollbackSnapshot = entry.ForwardCommands.Count > 1 ? _state.Serialize() : null;
             var prevOpCount = (_state as CrdtDocumentState)?.OpSetPeek().Count ?? 0;
             emittedOps = new List<Op>();
             foreach (var rawCmd in entry.ForwardCommands)
@@ -679,7 +719,8 @@ public sealed class EditorSession
                 Stamp(cmd, _actor, Lamport);
                 if (_state.Apply(cmd, out var ops).Length > 0)
                 {
-                    _state.LoadFromHistory(rollbackSnapshot, out _);
+                    if (rollbackSnapshot is not null)
+                        _state.LoadFromHistory(rollbackSnapshot, out _);
                     return false;
                 }
                 _state.Lamport = Math.Max(_state.Lamport, cmd.Lamport);
@@ -763,7 +804,16 @@ public sealed class EditorSession
         tnLamport = 0;
         if (_gate is not null && !_gate.Allows(new Command { Type = Command.CommandType.ApplyJson, Actor = _actor.Clone() }, out error))
             return false;
-        if (!_state.Document.FromUtf8Json(utf8Json, out tnRevision, out tnLamport, out error))
+        JsonObject? parsed;
+        try { parsed = JsonNode.Parse(utf8Json) as JsonObject; }
+        catch (System.Text.Json.JsonException ex) { error = ex.Message; return false; }
+        if (parsed is null) { error = "Invalid document JSON."; return false; }
+        tnRevision = Json.Int(Json.Get(parsed, "tnRevision"));
+        tnLamport = Json.ULong(Json.Get(parsed, "tnLamport"));
+        // Route through IDocumentState.Load so CRDT state (op set/versions) is
+        // rebuilt. Writing Document directly left a CrdtDocumentState with a
+        // stale op log, so the next merge/rebuild dropped the loaded blocks.
+        if (!_state.Load(parsed, out error))
             return false;
         _state.Lamport = tnLamport;
         _revision = 0;

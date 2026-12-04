@@ -61,6 +61,8 @@ public sealed class DpapiSecretVault : ISecretVault
         }
     }
 
+    private bool _loadFailed;
+
     private Dictionary<string, string> GetOrLoadUnlocked()
         => _cache ??= LoadUnlocked();
 
@@ -71,17 +73,20 @@ public sealed class DpapiSecretVault : ISecretVault
         {
             var encrypted = File.ReadAllBytes(_vaultPath);
             var plain = ProtectedData.Unprotect(encrypted, null, DataProtectionScope.CurrentUser);
+            _loadFailed = false;
             return JsonSerializer.Deserialize<Dictionary<string, string>>(plain)
                    ?? new(StringComparer.Ordinal);
         }
         catch
         {
+            _loadFailed = true;
             return new(StringComparer.Ordinal);
         }
     }
 
     private void SaveUnlocked(Dictionary<string, string> map)
     {
+        if (_loadFailed) return;
         var dir = Path.GetDirectoryName(Path.GetFullPath(_vaultPath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         var plain = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(map));

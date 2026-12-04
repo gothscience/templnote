@@ -14,6 +14,28 @@ public sealed class HarnessTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "tn-harness-tests-" + Guid.NewGuid().ToString("N"));
 
+    private sealed class TestSecretVault : ISecretVault
+    {
+        private readonly Dictionary<string, string> _values = new();
+        public string? GetSecret(string key) => _values.GetValueOrDefault(key);
+        public void SetSecret(string key, string value) => _values[key] = value;
+        public bool HasSecret(string key) => _values.ContainsKey(key);
+        public void DeleteSecret(string key) => _values.Remove(key);
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> response) : HttpMessageHandler
+    {
+        public string LastRequestBody { get; private set; } = string.Empty;
+        public string? Authorization { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            LastRequestBody = await request.Content!.ReadAsStringAsync(cancellationToken);
+            Authorization = request.Headers.Authorization?.ToString();
+            return response(request);
+        }
+    }
+
     public HarnessTests() => Directory.CreateDirectory(_dir);
 
     public void Dispose()
@@ -52,6 +74,26 @@ public sealed class HarnessTests : IDisposable
         Assert.NotNull(toolEvents[0].ToolCall);
         Assert.Equal("call_1", toolEvents[0].ToolCall!.Id);
         Assert.Equal("write_markdown", toolEvents[0].ToolCall!.Name);
+    }
+
+    [Fact]
+    public async Task OpenRouterCompletionUsesNonStreamingChatRequest()
+    {
+        var vault = new TestSecretVault();
+        vault.SetSecret(OpenRouterClient.ApiKeySecretName, "test-key");
+        var handler = new StubHttpHandler(_ =>
+            new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"choices":[{"message":{"content":"filled value"}}]}""")
+            });
+        var client = new OpenRouterClient(vault, new HttpClient(handler));
+
+        var (text, error) = await client.CompleteAsync("test/model", "fill this");
+
+        Assert.Null(error);
+        Assert.Equal("filled value", text);
+        Assert.Contains("\"stream\":false", handler.LastRequestBody, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Bearer test-key", handler.Authorization);
     }
 
     [Fact]

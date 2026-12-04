@@ -108,7 +108,7 @@ public sealed class GraphView
 
         var reduceMotion = vm.Preferences.ReduceMotion;
         bool settling = StepPhysics(dt, (float)now, reduceMotion);
-        if (!reduceMotion || settling || _draggedIndex >= 0)
+        if (settling || _draggedIndex >= 0)
             Program.Motion.RequestFrame();
 
         GpuDraw.FillRoundedRect(gpu, rect, 6f, theme.GetPageSurfaceBackground(Templnote.Core.Preferences.Instance.PageSurfaceOpacity));
@@ -151,7 +151,17 @@ public sealed class GraphView
         var hc = new HashCode();
         hc.Add(docs.Count);
         for (int i = 0; i < docs.Count; i++)
+        {
             hc.Add(docs[i].Path, StringComparer.OrdinalIgnoreCase);
+            hc.Add(docs[i].Title, StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var info = new FileInfo(docs[i].Path);
+                hc.Add(info.Exists ? info.LastWriteTimeUtc.Ticks : 0L);
+                hc.Add(info.Exists ? info.Length : 0L);
+            }
+            catch { hc.Add(0L); hc.Add(0L); }
+        }
         var sig = hc.ToHashCode().ToString();
         if (sig == _lastDocSignature) return;
         _lastDocSignature = sig;
@@ -210,7 +220,8 @@ public sealed class GraphView
             string content;
             try
             {
-                if (!File.Exists(docs[i].Path)) continue;
+                var fileInfo = new FileInfo(docs[i].Path);
+                if (!fileInfo.Exists || fileInfo.Length > 16 * 1024 * 1024) continue;
                 content = File.ReadAllText(docs[i].Path);
                 _nodes[i].ContentLength = content.Length;
             }
@@ -252,7 +263,7 @@ public sealed class GraphView
 
         _alpha = 1f;
         // Pre-warm layout silently so clusters separate into calm islands before first render
-        for (int s = 0; s < 140; s++)
+        for (int s = 0; s < Math.Min(24, 140); s++)
             StepPhysics(0.016f, 0f, true);
         _alpha = 0.08f;
 
@@ -280,10 +291,8 @@ public sealed class GraphView
         if (_alpha > 0.005f)
         {
             // Pairwise repulsion (softened core prevents numerical explosion)
-            for (int i = 0; i < count; i++)
+            foreach (var (i, j) in NearbyNodePairs(320f))
             {
-                for (int j = i + 1; j < count; j++)
-                {
                     float dx = _nodes[j].X - _nodes[i].X;
                     float dy = _nodes[j].Y - _nodes[i].Y;
                     float distSq = dx * dx + dy * dy + 600f;
@@ -294,7 +303,6 @@ public sealed class GraphView
 
                     if (i != _draggedIndex) { _nodes[i].Vx -= fx; _nodes[i].Vy -= fy; }
                     if (j != _draggedIndex) { _nodes[j].Vx += fx; _nodes[j].Vy += fy; }
-                }
             }
 
             // Spring attraction along edges
@@ -376,10 +384,8 @@ public sealed class GraphView
         }
 
         // Collision separation so dots never overlap in normal state
-        for (int i = 0; i < count; i++)
+        foreach (var (i, j) in NearbyNodePairs(64f))
         {
-            for (int j = i + 1; j < count; j++)
-            {
                 var a = _nodes[i];
                 var b = _nodes[j];
                 float dx = b.X - a.X;
@@ -395,10 +401,34 @@ public sealed class GraphView
                     if (i != _draggedIndex) { a.X -= nx * overlap; a.Y -= ny * overlap; }
                     if (j != _draggedIndex) { b.X += nx * overlap; b.Y += ny * overlap; }
                 }
-            }
         }
 
         return maxSpeedSq > 0.0004f || hoverAnimating;
+    }
+
+    private IEnumerable<(int A, int B)> NearbyNodePairs(float cellSize)
+    {
+        var cells = new Dictionary<(int X, int Y), List<int>>();
+        for (var i = 0; i < _nodes.Count; ++i)
+        {
+            var n = _nodes[i];
+            var key = ((int)MathF.Floor(n.X / cellSize), (int)MathF.Floor(n.Y / cellSize));
+            if (!cells.TryGetValue(key, out var list)) cells[key] = list = new List<int>();
+            list.Add(i);
+        }
+        var pairs = new HashSet<(int, int)>();
+        foreach (var (key, ids) in cells)
+        {
+            for (var ox = -1; ox <= 1; ++ox)
+            for (var oy = -1; oy <= 1; ++oy)
+            {
+                if (!cells.TryGetValue((key.Item1 + ox, key.Item2 + oy), out var other)) continue;
+                foreach (var a in ids)
+                foreach (var b in other)
+                    if (a < b) pairs.Add((a, b));
+            }
+        }
+        return pairs;
     }
 
     private (float Sx, float Sy) WorldToScreen(float wx, float wy, float cx, float cy) =>
@@ -799,7 +829,7 @@ public sealed class GraphView
 
         int prevHover = _hoveredIndex;
         _hoveredIndex = hudIdx >= 0 ? -1 : HitTestNode(x, y);
-        return _hoveredIndex >= 0 || _hoveredIndex != prevHover || hudChanged || hudIdx >= 0;
+        return _hoveredIndex != prevHover || hudChanged;
     }
 
     public bool OnPointerUp(Action<string> openDocument)
@@ -816,10 +846,17 @@ public sealed class GraphView
         return handled;
     }
 
-    public bool OnWheel(int delta)
+    public bool OnWheel(int delta, float screenX = float.NaN, float screenY = float.NaN)
     {
+        var cx = _lastRect.X + _lastRect.Width * 0.5f;
+        var cy = _lastRect.Y + _lastRect.Height * 0.5f;
+        var anchorX = float.IsFinite(screenX) ? screenX : cx;
+        var anchorY = float.IsFinite(screenY) ? screenY : cy;
+        var world = ScreenToWorld(anchorX, anchorY, cx, cy);
         float factor = delta > 0 ? 1.12f : 0.89f;
         _zoom = Math.Clamp(_zoom * factor, 0.05f, 3.0f);
+        _camX = world.Wx - (anchorX - cx) / _zoom;
+        _camY = world.Wy - (anchorY - cy) / _zoom;
         return true;
     }
 }

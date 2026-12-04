@@ -43,7 +43,7 @@ public static class NetworkPolicy
         return true;
     }
 
-    private static bool IsPrivateOrReserved(IPAddress ip)
+    public static bool IsPrivateOrReserved(IPAddress ip)
     {
         if (IPAddress.IsLoopback(ip) || IPAddress.Any.Equals(ip) || IPAddress.IPv6Any.Equals(ip))
             return true;
@@ -51,26 +51,63 @@ public static class NetworkPolicy
         var bytes = ip.GetAddressBytes();
         if (bytes.Length == 4)
         {
-            if (bytes[0] == 10) return true;
-            if (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) return true;
-            if (bytes[0] == 192 && bytes[1] == 168) return true;
-            if (bytes[0] == 169 && bytes[1] == 254) return true;
-            if (bytes[0] == 127) return true;
-            if (bytes[0] == 0) return true;
+            if (bytes[0] == 10) return true; // 10.0.0.0/8
+            if (bytes[0] == 100 && bytes[1] is >= 64 and <= 127) return true; // 100.64.0.0/10 CGNAT
+            if (bytes[0] == 172 && bytes[1] is >= 16 and <= 31) return true; // 172.16.0.0/12
+            if (bytes[0] == 192 && bytes[1] == 168) return true; // 192.168.0.0/16
+            if (bytes[0] == 169 && bytes[1] == 254) return true; // 169.254.0.0/16 link-local
+            if (bytes[0] == 198 && bytes[1] is 18 or 19) return true; // 198.18.0.0/15 benchmarking
+            if (bytes[0] == 127) return true; // 127.0.0.0/8
+            if (bytes[0] == 0) return true; // 0.0.0.0/8
+            if (bytes[0] >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + 255.255.255.255 broadcast
         }
         else if (bytes.Length == 16)
         {
             if ((bytes[0] & 0xfe) == 0xfc) return true; // fc00::/7 unique local
             if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true; // fe80::/10 link-local
+            if (bytes[0] == 0xff) return true; // ff00::/8 multicast
+            if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b) return true; // 64:ff9b::/96 NAT64
+            if (bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00) return true; // 2001::/32 Teredo
+            if (bytes[0] == 0x20 && bytes[1] == 0x02) return true; // 2002::/16 6to4
         }
         return false;
     }
+
+    public static SocketsHttpHandler CreateSafeHttpHandler() => new()
+    {
+        AllowAutoRedirect = false,
+        ConnectCallback = async (context, ct) =>
+        {
+            var host = context.DnsEndPoint.Host;
+            var addresses = await Dns.GetHostAddressesAsync(host, ct);
+            if (addresses.Length == 0)
+                throw new HttpRequestException($"DNS resolution returned no addresses for {host}.");
+            var allowed = addresses.FirstOrDefault(ip => !IsPrivateOrReserved(ip));
+            if (allowed is null)
+                throw new HttpRequestException($"Blocked connection to private/reserved address for {host}.");
+
+            var socket = new System.Net.Sockets.Socket(allowed.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp)
+            {
+                NoDelay = true
+            };
+            try
+            {
+                await socket.ConnectAsync(new IPEndPoint(allowed, context.DnsEndPoint.Port), ct);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    };
 }
 
 public sealed class PluginHost
 {
     private const int MaxResponseBytes = 4 * 1024 * 1024;
-    private static readonly HttpClient SharedHttpClient = new(new HttpClientHandler { AllowAutoRedirect = false })
+    private static readonly HttpClient SharedHttpClient = new(NetworkPolicy.CreateSafeHttpHandler())
     {
         Timeout = TimeSpan.FromSeconds(5),
         MaxResponseContentBufferSize = MaxResponseBytes

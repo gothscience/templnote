@@ -13,13 +13,21 @@ public sealed class ControlServer : IDisposable
     private const int MaxLineBytes = 1024 * 1024;
     private const int FlushIntervalMs = 60;
     private const int ImmediateFlushBytes = 4096;
+    private const int MaxClients = 32;
+    private const int MaxQueuedMessages = 256;
 
     private sealed class Client
     {
         public required TcpClient Tcp { get; init; }
         public bool Subscribed { get; set; }
         public bool SubscribeAfterReply { get; set; }
-        public Channel<JsonObject> Outbound { get; } = Channel.CreateUnbounded<JsonObject>();
+        public Channel<JsonObject> Outbound { get; } = Channel.CreateBounded<JsonObject>(
+            new BoundedChannelOptions(MaxQueuedMessages)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait
+            });
         public CancellationTokenSource Cancellation { get; } = new();
         public byte[] ReadBuffer { get; } = new byte[4096];
         public int ReadOffset { get; set; }
@@ -28,6 +36,7 @@ public sealed class ControlServer : IDisposable
 
     private readonly EditorHost _host;
     private readonly string _configDir;
+    private readonly GridService? _grids;
     private TcpListener? _listener;
     private CancellationTokenSource? _cancellation;
     private readonly List<Client> _clients = new();
@@ -51,10 +60,11 @@ public sealed class ControlServer : IDisposable
 
     private readonly Action<Templnote.Engine.Patch> _onPatchApplied;
 
-    public ControlServer(EditorHost host, string configDir)
+    public ControlServer(EditorHost host, string configDir, GridService? grids = null)
     {
         _host = host;
         _configDir = configDir;
+        _grids = grids;
         _onPatchApplied = patch => PublishPatch(patch.ToJson());
         _host.PatchApplied += _onPatchApplied;
     }
@@ -144,7 +154,15 @@ public sealed class ControlServer : IDisposable
             {
                 var client = await listener.AcceptTcpClientAsync(token);
                 var entry = new Client { Tcp = client };
-                lock (_gate) _clients.Add(entry);
+                lock (_gate)
+                {
+                    if (_clients.Count >= MaxClients)
+                    {
+                        client.Close();
+                        continue;
+                    }
+                    _clients.Add(entry);
+                }
                 _ = Task.Run(() => ReceiveLoop(entry));
             }
         }
@@ -183,7 +201,15 @@ public sealed class ControlServer : IDisposable
                     Send(client, new JsonObject { ["ok"] = false, ["error"] = "invalid JSON" });
                     continue;
                 }
-                var reply = Handle(client, request);
+                JsonObject reply;
+                try
+                {
+                    reply = Handle(client, request);
+                }
+                catch (Exception ex)
+                {
+                    reply = new JsonObject { ["id"] = request["id"]?.DeepClone(), ["ok"] = false, ["error"] = ex.Message };
+                }
                 Send(client, reply);
                 if (client.SubscribeAfterReply)
                 {
@@ -202,6 +228,18 @@ public sealed class ControlServer : IDisposable
                 try { await writerTask; } catch { }
             }
             lock (_gate) _clients.Remove(client);
+            lock (_streamGate)
+            {
+                if (_streaming && _clients.Count == 0)
+                {
+                    _flushTimer?.Dispose();
+                    _flushTimer = null;
+                    _streamBuffer.Clear();
+                    _streaming = false;
+                    _host.IsStreaming = false;
+                    _host.AutoCommit = _autoCommitBeforeStream;
+                }
+            }
             client.Cancellation.Cancel();
             client.Cancellation.Dispose();
             client.Tcp.Close();
@@ -249,7 +287,10 @@ public sealed class ControlServer : IDisposable
     }
 
     private static void Send(Client client, JsonObject message)
-        => client.Outbound.Writer.TryWrite(message);
+    {
+        if (!client.Outbound.Writer.TryWrite(message))
+            client.Cancellation.Cancel();
+    }
 
     private static void WriteSocket(Client client, JsonObject message)
     {
@@ -553,6 +594,109 @@ public sealed class ControlServer : IDisposable
                 TeardownStream();
                 if (!_host.CancelPending()) return Reply(false, new JsonObject(), "could not revert stream");
                 return Reply(true, new JsonObject { ["revision"] = _host.LoadedRevision }, string.Empty);
+            case "grid_list":
+            case "db_list":
+            {
+                if (_grids is null) return Reply(false, new JsonObject(), "grid service unavailable");
+                var arr = new JsonArray();
+                foreach (var g in _grids.ListGrids())
+                {
+                    var item = g.Schema.ToJson();
+                    item["folder"] = g.FolderPath;
+                    item["id"] = g.Schema.Id;
+                    item["title"] = g.Schema.Title;
+                    arr.Add(item);
+                }
+                return Reply(true, new JsonObject { ["grids"] = arr }, string.Empty);
+            }
+            case "grid_query":
+            case "db_query":
+            {
+                if (_grids is null) return Reply(false, new JsonObject(), "grid service unavailable");
+                var gridId = Json.Str(Json.Get(parameters, "grid_id"));
+                if (gridId.Length == 0) gridId = Json.Str(Json.Get(parameters, "database_id"));
+                var viewId = Json.Str(Json.Get(parameters, "view_id"));
+                var search = Json.Str(Json.Get(parameters, "search"));
+                var res = _grids.QueryGrid(gridId, viewId.Length > 0 ? viewId : null, search.Length > 0 ? search : null);
+                if (res is null) return Reply(false, new JsonObject(), "grid not found");
+                var rowsArr = new JsonArray();
+                foreach (var r in res.Rows)
+                {
+                    var propsObj = new JsonObject();
+                    foreach (var kv in r.Values) propsObj[kv.Key] = kv.Value;
+                    rowsArr.Add(new JsonObject
+                    {
+                        ["path"] = r.DocPath,
+                        ["relativePath"] = r.RelativePath,
+                        ["rowId"] = r.RowId,
+                        ["title"] = r.Title,
+                        ["properties"] = propsObj
+                    });
+                }
+                return Reply(true, new JsonObject
+                {
+                    ["schema"] = res.Schema.ToJson(),
+                    ["activeView"] = res.ActiveView.ToJson(),
+                    ["rows"] = rowsArr
+                }, string.Empty);
+            }
+            case "grid_create_row":
+            case "db_create_row":
+            {
+                if (_grids is null) return Reply(false, new JsonObject(), "grid service unavailable");
+                var gridId = Json.Str(Json.Get(parameters, "grid_id"));
+                if (gridId.Length == 0) gridId = Json.Str(Json.Get(parameters, "database_id"));
+                var title = Json.Str(Json.Get(parameters, "title"));
+                var props = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (Json.Get(parameters, "properties") is JsonObject pObj)
+                {
+                    foreach (var kv in pObj)
+                        if (!string.IsNullOrEmpty(kv.Key) && kv.Value is not null)
+                            props[kv.Key] = Json.Str(kv.Value);
+                }
+                var path = _grids.CreateRow(gridId, title, props);
+                BackgroundDocumentChanged?.Invoke(path, "create");
+                return Reply(true, new JsonObject { ["path"] = path, ["created"] = true }, string.Empty);
+            }
+            case "grid_update_properties":
+            case "db_update_properties":
+            {
+                if (_grids is null) return Reply(false, new JsonObject(), "grid service unavailable");
+                var relOrFull = Json.Str(Json.Get(parameters, "path"));
+                var full = ResolveVaultPath(relOrFull);
+                if (full is null) return Reply(false, new JsonObject(), "path escapes vault root");
+                var updates = new Dictionary<string, string?>(StringComparer.Ordinal);
+                if (Json.Get(parameters, "properties") is JsonObject pObj)
+                {
+                    foreach (var kv in pObj)
+                        if (!string.IsNullOrEmpty(kv.Key))
+                            updates[kv.Key] = kv.Value is null ? null : Json.Str(kv.Value);
+                }
+                if (!_grids.UpdateRowProperties(full, updates))
+                    return Reply(false, new JsonObject(), "row document not found");
+                BackgroundDocumentChanged?.Invoke(full, "update");
+                return Reply(true, new JsonObject { ["path"] = full, ["updated"] = true }, string.Empty);
+            }
+            case "grid_update_formula":
+            {
+                if (_grids is null) return Reply(false, new JsonObject(), "grid service unavailable");
+                var gridId = Json.Str(Json.Get(parameters, "grid_id"));
+                var propId = Json.Str(Json.Get(parameters, "property_id"));
+                var formula = Json.Str(Json.Get(parameters, "formula"));
+                if (!_grids.SetPropertyFormula(gridId, propId, formula))
+                    return Reply(false, new JsonObject(), "grid or property not found");
+                return Reply(true, new JsonObject { ["updated"] = true }, string.Empty);
+            }
+            case "grid_update_ai_prompt":
+            {
+                if (_grids is null) return Reply(false, new JsonObject(), "grid service unavailable");
+                var gridId = Json.Str(Json.Get(parameters, "grid_id"));
+                var propId = Json.Str(Json.Get(parameters, "property_id"));
+                var prompt = Json.Str(Json.Get(parameters, "prompt"));
+                if (!_grids.SetPropertyAiPrompt(gridId, propId, prompt))
+                    return Reply(false, new JsonObject(), "grid or property not found");
+                return Reply(true, new JsonObject { ["updated"] = true }, string.Empty);
+            }
             default:
                 return Reply(false, new JsonObject(), "unknown method: " + method);
         }

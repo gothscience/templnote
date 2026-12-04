@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -39,16 +39,7 @@ pub fn default_endpoint_path() -> PathBuf {
         return PathBuf::from(path);
     }
 
-    let config_dir = if let Some(dir) = std::env::var_os("TEMPLNOTE_CONFIG_DIR") {
-        PathBuf::from(dir)
-    } else {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        local_app_data.join("Templnote").join("Templnote")
-    };
-
-    config_dir.join("ai-control.json")
+    crate::vault_db::default_config_dir().join("ai-control.json")
 }
 
 pub fn read_endpoint() -> Result<EndpointInfo, String> {
@@ -62,6 +53,9 @@ pub fn read_endpoint() -> Result<EndpointInfo, String> {
     let v: Value =
         serde_json::from_str(&raw).map_err(|e| format!("Invalid {}: {e}", path.display()))?;
     let host = v["host"].as_str().unwrap_or("127.0.0.1").to_string();
+    if !is_loopback_host(&host) {
+        return Err(format!("Refusing non-loopback control host '{host}' in {}", path.display()));
+    }
     let port = v["port"]
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
@@ -72,6 +66,16 @@ pub fn read_endpoint() -> Result<EndpointInfo, String> {
         return Err(format!("Missing token in {}", path.display()));
     }
     Ok(EndpointInfo { host, port, token })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub async fn call_control(
@@ -95,7 +99,7 @@ async fn call_control_endpoint(
         .map_err(|_| format!("Timed out connecting to Templnote at {addr}"))?
         .map_err(|e| format!("Failed to connect to Templnote at {addr}: {e}"))?;
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut lines = BufReader::new(reader);
 
     let req = json!({
         "id": 1,
@@ -152,27 +156,62 @@ fn control_error(message: &Value) -> String {
         .unwrap_or_else(|| "Templnote control error".to_string())
 }
 
-async fn read_message<R>(lines: &mut Lines<R>, wait: Duration, label: &str) -> Result<Value, String>
+async fn read_message<R>(reader: &mut R, wait: Duration, label: &str) -> Result<Value, String>
 where
     R: AsyncBufRead + Unpin,
 {
     loop {
-        let next = timeout(wait, lines.next_line()).await.map_err(|_| {
+        let line = timeout(wait, async {
+            let mut bytes = Vec::with_capacity(1024);
+            loop {
+                let (consumed, found_newline, eof) = {
+                    let available = reader.fill_buf().await?;
+                    if available.is_empty() {
+                        (0, false, true)
+                    } else if let Some(nl) = available.iter().position(|b| *b == b'\n') {
+                        let take = nl + 1;
+                        if bytes.len() + nl > MAX_RESPONSE_BYTES {
+                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "response too large"));
+                        }
+                        bytes.extend_from_slice(&available[..nl]);
+                        (take, true, false)
+                    } else {
+                        let take = available.len();
+                        if bytes.len() + take > MAX_RESPONSE_BYTES {
+                            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "response too large"));
+                        }
+                        bytes.extend_from_slice(available);
+                        (take, false, false)
+                    }
+                };
+                reader.consume(consumed);
+                if eof {
+                    if bytes.is_empty() { return Ok(None); }
+                    break;
+                }
+                if found_newline { break; }
+            }
+            if bytes.last() == Some(&b'\r') { bytes.pop(); }
+            String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        }).await.map_err(|_| {
             format!(
                 "Timed out waiting for a Templnote {label} after {} seconds",
                 wait.as_secs()
             )
         })?;
-        let line = next
-            .map_err(|e| format!("Failed to read a Templnote {label}: {e}"))?
+        let line = line
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains("too large") {
+                    format!("A Templnote {label} exceeded the {MAX_RESPONSE_BYTES} byte limit.")
+                } else {
+                    format!("Failed to read a Templnote {label}: {e}")
+                }
+            })?
             .ok_or_else(|| format!("Templnote closed the connection while waiting for {label}."))?;
         if line.is_empty() {
             continue;
-        }
-        if line.len() > MAX_RESPONSE_BYTES {
-            return Err(format!(
-                "A Templnote {label} exceeded the {MAX_RESPONSE_BYTES} byte limit."
-            ));
         }
         return serde_json::from_str(&line)
             .map_err(|e| format!("Invalid JSON in a Templnote {label}: {e}"));
@@ -207,8 +246,9 @@ mod tests {
         let handle = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
-            let mut lines = BufReader::new(reader).lines();
-            let line = lines.next_line().await.unwrap().unwrap();
+            let mut lines = BufReader::new(reader);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
             for response in responses {
                 writer.write_all(response.as_bytes()).await.unwrap();

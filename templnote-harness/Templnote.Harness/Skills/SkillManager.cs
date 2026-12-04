@@ -66,11 +66,15 @@ public static class SkillManager
             """)
     ];
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> s_seededDirs =
+        new(StringComparer.OrdinalIgnoreCase);
+
     public static void EnsureBuiltInSkillsOnDisk()
     {
         try
         {
             var dir = SkillsDirectory();
+            if (s_seededDirs.ContainsKey(dir) && Directory.Exists(dir)) return;
             Directory.CreateDirectory(dir);
             foreach (var skill in BuiltInSkills)
             {
@@ -83,6 +87,7 @@ public static class SkillManager
                     File.WriteAllText(skillFile, content);
                 }
             }
+            s_seededDirs.TryAdd(dir, 0);
         }
         catch { }
     }

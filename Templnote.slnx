@@ -15,9 +15,8 @@
     <Project Path="templnote-editor/Templnote.Engine.Tests/Templnote.Engine.Tests.csproj" />
     <Project Path="templnote-editor/Templnote.Engine/Templnote.Engine.csproj" />
   </Folder>
-  <Folder Name="/templnote-mcp/">
-    <Project Path="templnote-mcp/Templnote.Mcp.Tests/Templnote.Mcp.Tests.csproj" />
-    <Project Path="templnote-mcp/Templnote.Mcp/Templnote.Mcp.csproj" />
+  <Folder Name="/templnote-mcp-rs/">
+    <Project Path="templnote-mcp-rs/Templnote.Mcp.Rust.csproj" />
   </Folder>
   <Folder Name="/templnote-plugins/">
     <Project Path="templnote-plugins/Templnote.Plugins.Tests/Templnote.Plugins.Tests.csproj" />

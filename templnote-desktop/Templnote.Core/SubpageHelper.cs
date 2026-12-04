@@ -65,10 +65,21 @@ public static class SubpageHelper
     public static SubpageInfo? ReadSummary(string pathOrRelative)
     {
         if (string.IsNullOrWhiteSpace(pathOrRelative)) return null;
-        var root = AppPaths.DocumentsDirectory();
-        var full = Path.IsPathRooted(pathOrRelative)
-            ? pathOrRelative
-            : Path.GetFullPath(Path.Combine(root, pathOrRelative));
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppPaths.DocumentsDirectory()));
+        string full;
+        if (Path.IsPathRooted(pathOrRelative))
+        {
+            full = Path.GetFullPath(pathOrRelative);
+            if (!full.EndsWith(".templnote", StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
+        else
+        {
+            full = Path.GetFullPath(Path.Combine(root, pathOrRelative));
+            if (!full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+                return null;
+        }
 
         if (!File.Exists(full)) return null;
         try

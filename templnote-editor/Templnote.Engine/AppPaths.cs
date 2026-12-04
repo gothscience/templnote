@@ -43,10 +43,33 @@ public static class AppPaths
         var resolved = Path.IsPathRooted(targetPath)
             ? Path.GetFullPath(targetPath)
             : Path.GetFullPath(Path.Combine(root, targetPath));
-        return resolved.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(resolved, root, StringComparison.OrdinalIgnoreCase)
-            ? resolved
-            : null;
+        var inside = resolved.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase);
+        if (!inside && !string.Equals(resolved, root, StringComparison.OrdinalIgnoreCase))
+            return null;
+        // Lexical containment is not enough: a junction/symlink inside the vault
+        // can point outside it. Refuse to traverse reparse points.
+        if (inside && HasReparsePointSegment(root, resolved[rootWithSep.Length..]))
+            return null;
+        return resolved;
+    }
+
+    private static bool HasReparsePointSegment(string root, string relative)
+    {
+        var current = root;
+        foreach (var segment in relative.Split(
+                     new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                     StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            try
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    return true;
+            }
+            catch (IOException) { /* not created yet */ }
+            catch (UnauthorizedAccessException) { return true; /* cannot inspect: fail closed */ }
+        }
+        return false;
     }
 
     public static string PluginsDirectory() => Path.Combine(ConfigDirectory(), "plugins");

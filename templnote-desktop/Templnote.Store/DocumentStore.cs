@@ -205,14 +205,18 @@ public sealed class DocumentStore : IDisposable
                 {
                     if (File.Exists(_path))
                     {
-                        var owner = File.ReadAllText(_path);
+                        var lockOwner = File.ReadAllText(_path);
                         var orphaned = true;
-                        if (int.TryParse(owner, out var pid))
+                        var fields = lockOwner.Split(':', 2);
+                        if (int.TryParse(fields[0], out var pid))
                         {
                             try
                             {
                                 using var proc = Process.GetProcessById(pid);
-                                orphaned = proc.HasExited;
+                                orphaned = proc.HasExited ||
+                                    (fields.Length > 1 &&
+                                     long.TryParse(fields[1], out var startTicks) &&
+                                     proc.StartTime.ToUniversalTime().Ticks != startTicks);
                             }
                             catch { orphaned = true; }
                         }
@@ -226,7 +230,9 @@ public sealed class DocumentStore : IDisposable
                         _stream = new FileStream(_path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
                     }
                     _stream.SetLength(0);
-                    var bytes = Encoding.UTF8.GetBytes(Environment.ProcessId.ToString());
+                    using var current = Process.GetCurrentProcess();
+                    var owner = $"{Environment.ProcessId}:{current.StartTime.ToUniversalTime().Ticks}";
+                    var bytes = Encoding.UTF8.GetBytes(owner);
                     _stream.Write(bytes);
                     _stream.Flush();
                     Locked = true;

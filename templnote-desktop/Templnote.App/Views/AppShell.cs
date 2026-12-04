@@ -28,25 +28,17 @@ public sealed class AppShell : IDisposable
             ? AppPageKind.Editor
             : AppPageKind.Home;
         _splitRenderer.SearchRequested += OpenGlobalSearch;
-        Templnote.App.Editor.GpuEditorSurface.ImagePreviewRequested += path => _previewImagePath = path;
-        Templnote.App.Editor.GpuEditorSurface.SubpageOpenRequested += path =>
-        {
-            if (File.Exists(path))
-            {
-                Program.ViewModel.LoadDocument(path);
-                _activePage = AppPageKind.Editor;
-                _pageAppearanceOpen = false;
-            }
-        };
-        Templnote.App.Editor.GpuEditorSurface.BreadcrumbNavigateRequested += folderRel =>
-        {
-            _homeFolderPath = string.IsNullOrEmpty(folderRel)
-                ? null
-                : Path.Combine(Templnote.Engine.AppPaths.DocumentsDirectory(), folderRel);
-            _activePage = AppPageKind.Home;
-            _pageAppearanceOpen = false;
-        };
+        Templnote.App.Editor.GpuEditorSurface.ImagePreviewRequested += OnImagePreviewRequested;
+        Templnote.App.Editor.GpuEditorSurface.SubpageOpenRequested += OnSubpageOpenRequested;
+        Templnote.App.Editor.GpuEditorSurface.GridRowOpenRequested += OnGridRowOpenRequested;
+        Templnote.App.Editor.GpuEditorSurface.BreadcrumbNavigateRequested += OnBreadcrumbNavigateRequested;
     }
+
+    private void OnImagePreviewRequested(string path) => _previewImagePath = path;
+    private void OnSubpageOpenRequested(string path) { if (File.Exists(path)) { Program.ViewModel.LoadDocument(path); _activePage = AppPageKind.Editor; _pageAppearanceOpen = false; } }
+    private void OnGridRowOpenRequested(string path) { if (File.Exists(path)) { Program.ViewModel.OpenGridRowInSplit(path); _activePage = AppPageKind.Editor; _pageAppearanceOpen = false; } }
+    private void OnBreadcrumbNavigateRequested(string? folderRel) { _homeFolderPath = string.IsNullOrEmpty(folderRel) ? null : Path.Combine(Templnote.Engine.AppPaths.DocumentsDirectory(), folderRel); _activePage = AppPageKind.Home; _pageAppearanceOpen = false; }
+    private void OnDocumentTypewriterRequested(Templnote.App.ViewModels.DocumentSessionViewModel doc, System.Collections.Generic.IReadOnlyList<(string Id, string Text)> before) => _splitRenderer.StartTypewriterForDocument(doc, before);
 
     private bool _pageAppearanceOpen;
 
@@ -79,6 +71,7 @@ public sealed class AppShell : IDisposable
     private int _globalSearchSelected;
     private GpuRect _globalSearchModalRect;
     private bool _globalSearchNeedsSync;
+    private bool _pageTransitionActive;
     private string _settingsSection = "General";
     private string _settingsSearch = string.Empty;
     private string _activeSettingsField = string.Empty;
@@ -102,14 +95,23 @@ public sealed class AppShell : IDisposable
     private int _lastHoveredIndex = -1;
     private MainViewModel? _wiredTypewriterVm;
 
-    public void Dispose() => _splitRenderer.Dispose();
+    public void Dispose()
+    {
+        Templnote.App.Editor.GpuEditorSurface.ImagePreviewRequested -= OnImagePreviewRequested;
+        Templnote.App.Editor.GpuEditorSurface.SubpageOpenRequested -= OnSubpageOpenRequested;
+        Templnote.App.Editor.GpuEditorSurface.GridRowOpenRequested -= OnGridRowOpenRequested;
+        Templnote.App.Editor.GpuEditorSurface.BreadcrumbNavigateRequested -= OnBreadcrumbNavigateRequested;
+        if (_wiredTypewriterVm is not null) { _wiredTypewriterVm.DocumentTypewriterRequested -= OnDocumentTypewriterRequested; _wiredTypewriterVm = null; }
+        _splitRenderer.Dispose();
+    }
 
     public void Render(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm, float width, float height)
     {
         if (!ReferenceEquals(_wiredTypewriterVm, vm))
         {
+            if (_wiredTypewriterVm is not null) _wiredTypewriterVm.DocumentTypewriterRequested -= OnDocumentTypewriterRequested;
             _wiredTypewriterVm = vm;
-            vm.DocumentTypewriterRequested += (doc, before) => _splitRenderer.StartTypewriterForDocument(doc, before);
+            vm.DocumentTypewriterRequested += OnDocumentTypewriterRequested;
         }
         var theme = ThemePalette.Current;
         _clickTargets.Clear();
@@ -179,6 +181,7 @@ public sealed class AppShell : IDisposable
         }
         else
         {
+            _pageTransitionActive = false;
             _prevPage = null;
             RenderPage(gpu, cache, icons, wallpaper, vm, _activePage, contentRect, theme);
         }
@@ -188,7 +191,7 @@ public sealed class AppShell : IDisposable
             if (_globalSearchNeedsSync)
             {
                 _globalSearchNeedsSync = false;
-                vm.SyncSearchIndex();
+                _ = Task.Run(vm.SyncSearchIndex);
                 if (_searchQuery.Length > 0) vm.Search(_searchQuery);
             }
             RenderGlobalSearchModal(gpu, cache, icons, vm, width, height, theme);
@@ -319,6 +322,7 @@ public sealed class AppShell : IDisposable
 
         float dir = PageOrder(next) >= PageOrder(prev) ? 1f : -1f;
         float fadeT = Math.Clamp(t, 0f, 1f);
+        _pageTransitionActive = fadeT < 0.999f;
 
         try
         {
@@ -540,7 +544,7 @@ public sealed class AppShell : IDisposable
                         RenderExplorerRow(gpu, cache, icons, wallpaper, vm, item, row, activePath, isChild: false, theme);
                     y += 26f;
 
-                    if (item.IsFolder && item.IsExpanded)
+                    if (item.Children.Count > 0 && item.IsExpanded)
                     {
                         foreach (var child in item.Children)
                         {
@@ -724,6 +728,7 @@ public sealed class AppShell : IDisposable
         else if (isKeyboardSelected)
             GpuDraw.DrawRoundedRect(gpu, drawRow, 5f, theme.Accent, 1f);
 
+        bool hasChildren = item.Children.Count > 0;
         if (item.IsFolder)
         {
             var iconName = item.IsExpanded ? "ic_fluent_folder_open_16_regular.svg" : "ic_fluent_folder_16_regular.svg";
@@ -731,19 +736,21 @@ public sealed class AppShell : IDisposable
         }
         else
         {
+            float itemIconX = drawRow.X + (hasChildren ? 19f : 6f);
             var pageIcon = _homePreviews.GetPreview(item.Path).PageIcon;
             if (!string.IsNullOrEmpty(pageIcon))
             {
-                var emojiRect = new GpuRect(drawRow.X + 5f, drawRow.Y + 4f, 16f, 16f);
+                var emojiRect = new GpuRect(itemIconX - 1f, drawRow.Y + 4f, 16f, 16f);
                 if (!wallpaper.Emojis.DrawEmoji(pageIcon, emojiRect))
                     GpuDraw.DrawText(gpu, cache, pageIcon, emojiRect, theme.TextPrimary, 12f);
             }
             else
             {
-                icons.DrawIcon("ic_fluent_document_16_regular.svg", drawRow.X + 6, drawRow.Y + 4, 14, theme.TextSecondary);
+                var docIcon = item.IsGrid ? "ic_fluent_grid_16_regular.svg" : "ic_fluent_document_16_regular.svg";
+                icons.DrawIcon(docIcon, itemIconX, drawRow.Y + 4, 14, theme.TextSecondary);
             }
         }
-        var textX = drawRow.X + (isChild ? 24 : 26);
+        var textX = drawRow.X + (isChild ? 24 : (hasChildren ? 38 : 26));
         var textW = (!item.IsFolder && isHovered) ? drawRow.Width - 70 : drawRow.Width - (isChild ? 28 : 30);
         GpuDraw.DrawTextFadeRight(gpu, cache, item.Name, new GpuRect(textX, drawRow.Y + 3, Math.Max(20f, textW), 20),
             isChild ? theme.TextSecondary : theme.TextPrimary, 12f);
@@ -767,6 +774,15 @@ public sealed class AppShell : IDisposable
                     _explorerFocused = false;
                 }
             }));
+            if (hasChildren && !item.IsFolder)
+            {
+                var expandRect = new GpuRect(hitRow.X + 3f, hitRow.Y + 2f, 18f, 20f);
+                icons.DrawIcon(item.IsExpanded
+                        ? "ic_fluent_chevron_down_16_regular.svg"
+                        : "ic_fluent_chevron_right_16_regular.svg",
+                    expandRect.X + 2f, expandRect.Y + 3f, 12f, theme.TextMuted);
+                _clickTargets.Add((expandRect, () => item.IsExpanded = !item.IsExpanded));
+            }
         }
     }
 
@@ -2421,6 +2437,7 @@ public sealed class AppShell : IDisposable
 
     public bool OnPointerDown(MainViewModel vm, float x, float y)
     {
+        if (_pageTransitionActive) return true;
         if (_previewImagePath is not null)
         {
             if (_previewImageModalRect.Contains(x, y))
@@ -2492,13 +2509,24 @@ public sealed class AppShell : IDisposable
         if (_activePage == AppPageKind.Graph && _graphView.OnPointerDown(x, y))
             return true;
 
-        foreach (var (rect, onClick) in _clickTargets)
+        for (int i = _clickTargets.Count - 1; i >= 0; i--)
         {
+            var (rect, onClick) = _clickTargets[i];
             if (rect.Contains(x, y))
             {
                 onClick();
                 return true;
             }
+        }
+        return false;
+    }
+
+    public bool IsCaptionInteractive(float x, float y)
+    {
+        for (int i = _clickTargets.Count - 1; i >= 0; i--)
+        {
+            var rect = _clickTargets[i].Rect;
+            if (rect.Y < 34f && rect.Contains(x, y)) return true;
         }
         return false;
     }
@@ -2570,6 +2598,15 @@ public sealed class AppShell : IDisposable
         return false;
     }
 
+    public void OnPointerLeave(MainViewModel vm)
+    {
+        _hoverX = float.NegativeInfinity;
+        _hoverY = float.NegativeInfinity;
+        _lastHoveredIndex = -1;
+        _splitRenderer.OnPointerLeave();
+        _graphView.OnPointerMove(_hoverX, _hoverY);
+    }
+
     public void OnPointerUp(MainViewModel vm)
     {
         _draggingSlider = 0;
@@ -2608,9 +2645,9 @@ public sealed class AppShell : IDisposable
             return;
         }
         if (_activePage == AppPageKind.Editor)
-            _splitRenderer.ActiveSurface(vm.Workspace)?.OnWheel(delta);
+            _splitRenderer.OnWheel(vm.Workspace, _hoverX, _hoverY, delta);
         else if (_activePage == AppPageKind.Graph)
-            _graphView.OnWheel(delta);
+            _graphView.OnWheel(delta, _hoverX, _hoverY);
         else if (_activePage == AppPageKind.Home)
         {
             if (_homeFoldersMaxScrollX > 0f && _homeFoldersRowRect.Contains(_hoverX, _hoverY))
@@ -3053,6 +3090,22 @@ public sealed class AppShell : IDisposable
             var maxIndex = Math.Max(0, visibleCount + (hasCreateRow ? 1 : 0) - 1);
 
             if (vk == Win32.VK_ESCAPE) { _globalSearchOpen = false; return true; }
+            if (ctrl && vk == 'V')
+            {
+                var clip = Win32.GetClipboardText(Program.WindowHandle);
+                if (!string.IsNullOrEmpty(clip))
+                {
+                    _searchQuery += clip.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ").Trim();
+                    _globalSearchSelected = 0;
+                    vm.Search(_searchQuery);
+                }
+                return true;
+            }
+            if (ctrl && (vk == 'A' || vk == Win32.VK_BACK))
+            {
+                if (_searchQuery.Length > 0) { _searchQuery = string.Empty; _globalSearchSelected = 0; vm.Search(_searchQuery); }
+                return true;
+            }
             if (vk == Win32.VK_BACK && _searchQuery.Length > 0)
             {
                 _searchQuery = _searchQuery[..^1];

@@ -14,13 +14,14 @@ public static partial class Commands
         public bool InlineTag;
     }
 
-    private static readonly FormatSpec BoldSpec = new() { Open = "**", Close = "**", CompiledRegex = new(@"\*\*(.+?)\*\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec ItalicSpec = new() { Open = "*", Close = "*", CompiledRegex = new(@"\*([^*\n]+?)\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec UnderlineSpec = new() { Open = "<u>", Close = "</u>", InlineTag = true, CompiledRegex = new(@"<u>(.*?)</u>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec StrikeSpec = new() { Open = "~~", Close = "~~", CompiledRegex = new(@"~~(.+?)~~", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec CodeSpec = new() { Open = "`", Close = "`", CompiledRegex = new(@"`([^`\n]+)`", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec SubscriptSpec = new() { Open = "<sub>", Close = "</sub>", InlineTag = true, CompiledRegex = new(@"<sub>(.*?)</sub>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
-    private static readonly FormatSpec SuperscriptSpec = new() { Open = "<sup>", Close = "</sup>", InlineTag = true, CompiledRegex = new(@"<sup>(.*?)</sup>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled) };
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+    private static readonly FormatSpec BoldSpec = new() { Open = "**", Close = "**", CompiledRegex = new(@"\*\*(.+?)\*\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
+    private static readonly FormatSpec ItalicSpec = new() { Open = "*", Close = "*", CompiledRegex = new(@"\*([^*\n]+?)\*", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
+    private static readonly FormatSpec UnderlineSpec = new() { Open = "<u>", Close = "</u>", InlineTag = true, CompiledRegex = new(@"<u>(.*?)</u>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
+    private static readonly FormatSpec StrikeSpec = new() { Open = "~~", Close = "~~", CompiledRegex = new(@"~~(.+?)~~", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
+    private static readonly FormatSpec CodeSpec = new() { Open = "`", Close = "`", CompiledRegex = new(@"`([^`\n]+)`", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
+    private static readonly FormatSpec SubscriptSpec = new() { Open = "<sub>", Close = "</sub>", InlineTag = true, CompiledRegex = new(@"<sub>(.*?)</sub>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
+    private static readonly FormatSpec SuperscriptSpec = new() { Open = "<sup>", Close = "</sup>", InlineTag = true, CompiledRegex = new(@"<sup>(.*?)</sup>", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled, RegexTimeout) };
 
     private static FormatSpec? SpecFor(string format) => format switch
     {
@@ -75,7 +76,8 @@ public static partial class Commands
         // Selection already wrapped.
         if (e <= raw.Length && selected.Length >= spec.Open.Length + spec.Close.Length &&
             string.Compare(raw, s, spec.Open, 0, spec.Open.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
-            string.Compare(raw, e - spec.Close.Length, spec.Close, 0, spec.Close.Length, StringComparison.OrdinalIgnoreCase) == 0)
+            string.Compare(raw, e - spec.Close.Length, spec.Close, 0, spec.Close.Length, StringComparison.OrdinalIgnoreCase) == 0 &&
+            !(format == "italic" && ((s - 1 >= 0 && raw[s - 1] == '*') || (e < raw.Length && raw[e] == '*'))))
         {
             var next = raw.Remove(e - spec.Close.Length, spec.Close.Length)
                           .Remove(s, spec.Open.Length);

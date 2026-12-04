@@ -16,10 +16,7 @@ pub struct Embedder {
 
 impl Embedder {
     pub fn default_model_dir() -> PathBuf {
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        local_app_data
+        crate::vault_db::local_app_data_dir()
             .join("Templnote")
             .join("models")
             .join("bge-small-en-v1.5")
@@ -115,11 +112,26 @@ impl Embedder {
             .map_err(|e| format!("Extract tensor error: {e}"))?;
 
         let dims = shape.as_ref();
-        let hidden = if dims.len() == 3 {
-            dims[2] as usize
-        } else {
-            EMBEDDING_DIM
+        let hidden = match dims.len() {
+            3 => dims[2].max(0) as usize,
+            2 => dims[1].max(0) as usize,
+            _ => return Err(format!("Unexpected ONNX output rank: {}", dims.len())),
         };
+        if hidden == 0 {
+            return Err("ONNX output has zero hidden dimension".to_string());
+        }
+        let expected_len = if dims.len() == 3 {
+            batch.saturating_mul(seq_len).saturating_mul(hidden)
+        } else {
+            batch.saturating_mul(hidden)
+        };
+        if data.len() < expected_len {
+            return Err(format!(
+                "ONNX output buffer too small: got {}, expected at least {}",
+                data.len(),
+                expected_len
+            ));
+        }
         let mut results = Vec::with_capacity(batch);
 
         for b in 0..batch {

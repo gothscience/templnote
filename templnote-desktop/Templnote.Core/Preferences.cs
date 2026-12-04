@@ -218,7 +218,7 @@ public sealed class Preferences : INotifyPropertyChanged
         field = value;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
         Changed?.Invoke();
-        Save();
+        ScheduleSave();
     }
 
     private static Preferences Load()
@@ -289,8 +289,32 @@ public sealed class Preferences : INotifyPropertyChanged
     };
 
     private readonly object _saveGate = new();
+    private CancellationTokenSource? _saveDebounceCts;
 
     private static readonly System.Text.Json.JsonSerializerOptions SaveJsonOptions = new() { WriteIndented = true };
+
+    private void ScheduleSave()
+    {
+        CancellationToken token;
+        lock (_saveGate)
+        {
+            _saveDebounceCts?.Cancel();
+            _saveDebounceCts?.Dispose();
+            _saveDebounceCts = new CancellationTokenSource();
+            token = _saveDebounceCts.Token;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(250, token);
+                if (!token.IsCancellationRequested)
+                    Save();
+            }
+            catch (OperationCanceledException) { }
+        }, token);
+    }
 
     private void Save()
     {

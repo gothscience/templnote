@@ -83,7 +83,6 @@ public sealed unsafe partial class SvgIconCache : IDisposable
         bool figureOpen = false;
 
         float NextFloat() => float.Parse(tokens[i++], CultureInfo.InvariantCulture);
-        bool HasNum() => i < tokens.Count && !char.IsLetter(tokens[i][0]);
 
         try
         {
@@ -164,8 +163,7 @@ public sealed unsafe partial class SvgIconCache : IDisposable
                         cx = sx; cy = sy;
                         break;
                     default:
-                        if (HasNum()) i++;
-                        break;
+                        throw new FormatException($"Unsupported SVG path command '{cmd}'.");
                 }
             }
 

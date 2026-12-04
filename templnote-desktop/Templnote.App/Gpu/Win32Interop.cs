@@ -15,6 +15,7 @@ internal static unsafe class Win32
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_CHAR = 0x0102;
     public const int WM_MOUSEMOVE = 0x0200;
+    public const int WM_MOUSELEAVE = 0x02A3;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_LBUTTONUP = 0x0202;
     public const int WM_MOUSEWHEEL = 0x020A;
@@ -40,6 +41,12 @@ internal static unsafe class Win32
     public const int VK_RETURN = 0x0D;
     public const int VK_SHIFT = 0x10;
     public const int VK_CONTROL = 0x11;
+    public const int VK_C = 0x43;
+    public const int VK_V = 0x56;
+    public const int VK_X = 0x58;
+    public const int VK_A = 0x41;
+    public const int VK_Y = 0x59;
+    public const int VK_Z = 0x5A;
     public const int VK_ESCAPE = 0x1B;
     public const int VK_LEFT = 0x25;
     public const int VK_UP = 0x26;
@@ -85,6 +92,14 @@ internal static unsafe class Win32
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int x, y; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TRACKMOUSEEVENT
+    {
+        public uint cbSize;
+        public uint dwFlags;
+        public nint hwndTrack;
+        public uint dwHoverTime;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int left, top, right, bottom; }
@@ -265,7 +280,7 @@ internal static unsafe class Win32
 
     public static string? PickSingleFile(nint owner, string title = "Select File", string filter = "All Files\0*.*\0\0")
     {
-        var buffer = new char[512];
+        var buffer = new char[4096];
         var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
         try
         {
@@ -295,7 +310,7 @@ internal static unsafe class Win32
         bmpBytes = Array.Empty<byte>();
         const uint CF_DIB = 8;
         if (!IsClipboardFormatAvailable(CF_DIB)) return false;
-        if (!OpenClipboard(hWnd)) return false;
+        if (!TryOpenClipboard(hWnd)) return false;
         try
         {
             var handle = GetClipboardData(CF_DIB);
@@ -306,23 +321,33 @@ internal static unsafe class Win32
             {
                 int dibSize = (int)GlobalSize(handle);
                 if (dibSize < 40) return false;
-                byte[] dib = new byte[dibSize];
-                Marshal.Copy(ptr, dib, 0, dibSize);
-                int headerSize = BitConverter.ToInt32(dib, 0);
-                int bpp = BitConverter.ToInt16(dib, 14);
-                int colorsUsed = BitConverter.ToInt32(dib, 32);
-                int paletteEntries = bpp <= 8 ? (colorsUsed > 0 ? colorsUsed : (1 << bpp)) : 0;
-                int offset = 14 + headerSize + paletteEntries * 4;
+                int headerSize = Marshal.ReadInt32(ptr, 0);
+                int width = Marshal.ReadInt32(ptr, 4);
+                int height = Marshal.ReadInt32(ptr, 8);
+                int bpp = Marshal.ReadInt16(ptr, 14);
+                int compression = Marshal.ReadInt32(ptr, 16);
+                int clrUsed = Marshal.ReadInt32(ptr, 32);
+                if (headerSize < 40 || headerSize > dibSize || width <= 0 || height == 0) return false;
+
+                int extraBytes = 0;
+                if (headerSize == 40 && compression == 3 /* BI_BITFIELDS */)
+                    extraBytes = 12;
+                else if (bpp <= 8)
+                    extraBytes = (clrUsed > 0 ? clrUsed : (1 << bpp)) * 4;
+                else if (clrUsed > 0)
+                    extraBytes = clrUsed * 4;
+
                 bmpBytes = new byte[14 + dibSize];
                 bmpBytes[0] = (byte)'B';
                 bmpBytes[1] = (byte)'M';
                 BitConverter.TryWriteBytes(bmpBytes.AsSpan(2, 4), bmpBytes.Length);
-                BitConverter.TryWriteBytes(bmpBytes.AsSpan(10, 4), offset);
-                Buffer.BlockCopy(dib, 0, bmpBytes, 14, dibSize);
+                BitConverter.TryWriteBytes(bmpBytes.AsSpan(10, 4), 14 + headerSize + extraBytes);
+                Marshal.Copy(ptr, bmpBytes, 14, dibSize);
                 return true;
             }
             finally { GlobalUnlock(handle); }
         }
+        catch { return false; }
         finally { CloseClipboard(); }
     }
 
@@ -393,8 +418,9 @@ internal static unsafe class Win32
         if (pidl == 0) return null;
         try
         {
-            var pathBuf = stackalloc char[512];
-            return SHGetPathFromIDListW(pidl, pathBuf) ? new string(pathBuf).TrimEnd('\0') : null;
+            var pathBuf = new char[4096];
+            fixed (char* pBuf = pathBuf)
+                return SHGetPathFromIDListW(pidl, pBuf) ? new string(pathBuf).TrimEnd('\0') : null;
         }
         finally
         {
@@ -411,11 +437,16 @@ internal static unsafe class Win32
         uint count = DragQueryFileW(hDrop, 0xFFFFFFFF, null, 0);
         if (count == 0) return Array.Empty<string>();
         var list = new List<string>((int)count);
-        var buf = stackalloc char[512];
         for (uint i = 0; i < count; i++)
         {
-            uint len = DragQueryFileW(hDrop, i, buf, 512);
-            if (len > 0) list.Add(new string(buf, 0, (int)len));
+            uint needed = DragQueryFileW(hDrop, i, null, 0);
+            if (needed == 0) continue;
+            var buf = new char[needed + 1];
+            fixed (char* pBuf = buf)
+            {
+                uint len = DragQueryFileW(hDrop, i, pBuf, (uint)buf.Length);
+                if (len > 0) list.Add(new string(buf, 0, (int)len));
+            }
         }
         return list.ToArray();
     }
@@ -434,50 +465,16 @@ internal static unsafe class Win32
 
     public static string? TrySaveClipboardImage(nint hWnd)
     {
-        if (!TryOpenClipboard(hWnd)) return null;
+        if (!TryGetClipboardImageBmpBytes(hWnd, out var bmpBytes)) return null;
         try
         {
-            var h = GetClipboardData(8); // CF_DIB
-            if (h == 0) return null;
-            var ptr = GlobalLock(h);
-            if (ptr == 0) return null;
-            try
-            {
-                var dibSize = (int)GlobalSize(h);
-                if (dibSize < 40) return null;
-                var headerSize = Marshal.ReadInt32(ptr, 0);
-                var width = Marshal.ReadInt32(ptr, 4);
-                var height = Marshal.ReadInt32(ptr, 8);
-                var bpp = Marshal.ReadInt16(ptr, 14);
-                var compression = Marshal.ReadInt32(ptr, 16);
-                var clrUsed = Marshal.ReadInt32(ptr, 32);
-                if (headerSize < 40 || headerSize > dibSize || width <= 0 || height == 0) return null;
-
-                int extraBytes = 0;
-                if (headerSize == 40 && compression == 3 /* BI_BITFIELDS */)
-                    extraBytes = 12;
-                else if (bpp <= 8)
-                    extraBytes = (clrUsed > 0 ? clrUsed : (1 << bpp)) * 4;
-                else if (clrUsed > 0)
-                    extraBytes = clrUsed * 4;
-
-                var bmpBytes = new byte[14 + dibSize];
-                bmpBytes[0] = (byte)'B';
-                bmpBytes[1] = (byte)'M';
-                BitConverter.GetBytes(bmpBytes.Length).CopyTo(bmpBytes, 2);
-                BitConverter.GetBytes(14 + headerSize + extraBytes).CopyTo(bmpBytes, 10);
-                Marshal.Copy(ptr, bmpBytes, 14, dibSize);
-
-                var dir = Path.Combine(Templnote.Engine.AppPaths.AttachmentsDirectory(), "clipboard");
-                Directory.CreateDirectory(dir);
-                var file = Path.Combine(dir, $"paste-{DateTime.Now:yyyyMMdd-HHmmss-fff}.bmp");
-                File.WriteAllBytes(file, bmpBytes);
-                return file;
-            }
-            finally { GlobalUnlock(h); }
+            var dir = Path.Combine(Templnote.Engine.AppPaths.AttachmentsDirectory(), "clipboard");
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, $"paste-{DateTime.Now:yyyyMMdd-HHmmss-fff}.bmp");
+            File.WriteAllBytes(file, bmpBytes);
+            return file;
         }
         catch { return null; }
-        finally { CloseClipboard(); }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -611,6 +608,7 @@ internal static unsafe class Win32
     [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfoW(nint hMonitor, MONITORINFO* lpmi);
     [DllImport("user32.dll")] public static extern nint LoadCursorW(nint hInstance, nint lpCursorName);
+    [DllImport("user32.dll")] public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
     [DllImport("user32.dll")] public static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern nint GetModuleHandleW(string? lpModuleName);
 

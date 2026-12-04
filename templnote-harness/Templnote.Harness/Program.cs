@@ -164,10 +164,51 @@ while ((line = await Console.In.ReadLineAsync()) is not null)
             _ = Task.Run(async () =>
             {
                 try { await agent.RunTurnAsync(chatId, taskId, prompt, selection, Emit, cts.Token, attachments); }
+                catch (Exception ex)
+                {
+                    Emit(new JsonObject
+                    {
+                        ["event"] = "task_error",
+                        ["chatId"] = chatId,
+                        ["taskId"] = taskId,
+                        ["error"] = ex.Message
+                    });
+                }
                 finally
                 {
                     if (runningTasks.TryRemove(taskId, out var entry))
                         entry.Cts.Dispose();
+                }
+            });
+            break;
+        }
+
+        case "complete_text":
+        {
+            var requestId = p["requestId"]?.GetValue<string>() ?? Guid.NewGuid().ToString("N");
+            var prompt = p["prompt"]?.GetValue<string>() ?? string.Empty;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var (text, error) = await agent.CompleteTextAsync(prompt);
+                    Emit(new JsonObject
+                    {
+                        ["event"] = "text_completion",
+                        ["requestId"] = requestId,
+                        ["text"] = text,
+                        ["error"] = error
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Emit(new JsonObject
+                    {
+                        ["event"] = "text_completion",
+                        ["requestId"] = requestId,
+                        ["text"] = string.Empty,
+                        ["error"] = ex.Message
+                    });
                 }
             });
             break;
@@ -178,11 +219,18 @@ while ((line = await Console.In.ReadLineAsync()) is not null)
             var taskId = p["taskId"]?.GetValue<string>();
             var chatId = p["chatId"]?.GetValue<string>();
             if (!string.IsNullOrWhiteSpace(taskId) && runningTasks.TryGetValue(taskId, out var entry))
-                entry.Cts.Cancel();
+            {
+                try { entry.Cts.Cancel(); } catch (ObjectDisposedException) { }
+            }
             else if (!string.IsNullOrWhiteSpace(chatId))
             {
                 foreach (var kv in runningTasks)
-                    if (kv.Value.ChatId == chatId) kv.Value.Cts.Cancel();
+                {
+                    if (kv.Value.ChatId == chatId)
+                    {
+                        try { kv.Value.Cts.Cancel(); } catch (ObjectDisposedException) { }
+                    }
+                }
             }
             break;
         }
@@ -265,7 +313,9 @@ static async Task<JsonObject> ExecuteVaultToolAsync(string toolName, JsonObject 
         {
             var src = ResolveVaultPath(args["source"]?.GetValue<string>());
             var dst = ResolveVaultPath(args["destination"]?.GetValue<string>());
-            if (src is null || dst is null) return new JsonObject { ["error"] = "Invalid or escaping path" };
+            var root = Path.GetFullPath(AppPaths.DocumentsDirectory()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (src is null || dst is null || string.Equals(src, root, StringComparison.OrdinalIgnoreCase))
+                return new JsonObject { ["error"] = "Invalid or escaping path" };
             if (!File.Exists(src) && !Directory.Exists(src)) return new JsonObject { ["error"] = "Source does not exist" };
             if (Path.GetDirectoryName(dst) is string parent) Directory.CreateDirectory(parent);
             if (Directory.Exists(src)) Directory.Move(src, dst);
@@ -275,8 +325,11 @@ static async Task<JsonObject> ExecuteVaultToolAsync(string toolName, JsonObject 
         case "rename_item":
         {
             var src = ResolveVaultPath(args["path"]?.GetValue<string>());
-            var newName = args["new_name"]?.GetValue<string>() ?? string.Empty;
-            if (src is null || string.IsNullOrWhiteSpace(newName) || newName.Contains('/') || newName.Contains('\\'))
+            var root = Path.GetFullPath(AppPaths.DocumentsDirectory()).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var newName = (args["new_name"]?.GetValue<string>() ?? string.Empty).Trim();
+            if (src is null || string.Equals(src, root, StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(newName) || newName is "." or ".."
+                || newName.Contains('/') || newName.Contains('\\') || newName.Contains(':'))
                 return new JsonObject { ["error"] = "Invalid path or new_name" };
             var parent = Path.GetDirectoryName(src);
             var dst = parent is null ? null : ResolveVaultPath(Path.Combine(parent, newName));
@@ -320,9 +373,15 @@ static async Task<JsonObject> ExecuteVaultToolAsync(string toolName, JsonObject 
                 foreach (var file in Directory.EnumerateFiles(root, "*.templnote", SearchOption.AllDirectories))
                 {
                     if (hits.Count >= limit) break;
+                    if (Path.GetFileName(file).Contains(query, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hits.Add(new JsonObject { ["path"] = file, ["name"] = Path.GetFileNameWithoutExtension(file) });
+                        continue;
+                    }
+                    var fi = new FileInfo(file);
+                    if (fi.Length > 4 * 1024 * 1024) continue;
                     var text = await File.ReadAllTextAsync(file, ct);
-                    if (Path.GetFileName(file).Contains(query, StringComparison.OrdinalIgnoreCase)
-                        || text.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    if (text.Contains(query, StringComparison.OrdinalIgnoreCase))
                     {
                         hits.Add(new JsonObject { ["path"] = file, ["name"] = Path.GetFileNameWithoutExtension(file) });
                     }
@@ -382,6 +441,9 @@ static async Task<JsonObject> CallControlAsync(string method, JsonObject paramet
     var token = desc?["token"]?.GetValue<string>() ?? string.Empty;
     if (port <= 0 || token.Length == 0)
         return new JsonObject { ["error"] = "Invalid ai-control.json" };
+    if (!string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) &&
+        !(System.Net.IPAddress.TryParse(host, out var controlIp) && System.Net.IPAddress.IsLoopback(controlIp)))
+        return new JsonObject { ["error"] = "Refusing non-loopback control endpoint" };
 
     using var tcp = new TcpClient();
     await tcp.ConnectAsync(host, port, ct);

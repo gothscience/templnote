@@ -8,12 +8,13 @@ mod zvec_store;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tools::{AppState, dispatch_tool, list_tools_json};
 
 #[tokio::main]
 async fn main() {
     let state = Arc::new(AppState::new());
+    let tool_slots = Arc::new(Semaphore::new(64));
 
     // All responses go through one writer task so a long-running tool (such as
     // `subscribe`) can finish on a background task without interleaving its
@@ -91,27 +92,33 @@ async fn main() {
             }),
             "tools/call" => {
                 let params = &req["params"];
-                let name = params["name"].as_str().unwrap_or("");
+                let name = params["name"].as_str().unwrap_or("").to_string();
                 let args = params
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
 
-                // `subscribe` waits for the next patch (up to 120s). Running it
-                // inline would block every other request behind it, so finish
-                // it on its own task and keep reading stdin.
-                if name == "templnote_subscribe" {
-                    let state = Arc::clone(&state);
-                    let out_tx = out_tx.clone();
-                    tokio::spawn(async move {
-                        let result = dispatch_tool(&state, "templnote_subscribe", args).await;
-                        let _ = out_tx.send(tool_response(id, result));
-                    });
-                    continue;
-                }
-
-                let result = dispatch_tool(&state, name, args).await;
-                tool_response(id, result)
+                // Run all tool calls concurrently on Tokio tasks so long-running
+                // calls (e.g. `templnote_subscribe`, `templnote_sync_vectors`,
+                // `templnote_search`) never block the stdin JSON-RPC loop.
+                let state = Arc::clone(&state);
+                let out_tx = out_tx.clone();
+                let permit = match Arc::clone(&tool_slots).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let _ = out_tx.send(tool_response(
+                            id,
+                            Err("Too many concurrent tool calls; retry shortly.".to_string()),
+                        ));
+                        continue;
+                    }
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let result = dispatch_tool(&state, &name, args).await;
+                    let _ = out_tx.send(tool_response(id, result));
+                });
+                continue;
             }
             _ => json!({
                 "jsonrpc": "2.0",

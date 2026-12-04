@@ -99,9 +99,10 @@ public sealed class TextLayoutCache : IDisposable
         if (_layouts.TryGetValue(key, out var cached))
             return cached;
 
+        const int maxLayouts = 1024;
         if (_layouts.Count >= 1024)
         {
-            for (int i = 0; i < 128 && _layoutOrder.Count > 0; i++)
+            while (_layouts.Count >= maxLayouts && _layoutOrder.Count > 0)
             {
                 var oldKey = _layoutOrder.Dequeue();
                 if (_layouts.Remove(oldKey, out var oldPtr))

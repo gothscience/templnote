@@ -68,6 +68,7 @@ public sealed class SearchIndex : IDisposable
 
     public string DocumentsRoot { get; }
     public string DatabasePath => _db.DbPath;
+    public SearchDatabase Database => _db;
 
     public SearchIndex(string documentsRoot, string? dbPath = null, bool enableWatcher = false)
     {
@@ -184,10 +185,13 @@ public sealed class SearchIndex : IDisposable
         }
 
         // 4. Commit to SQLite WAL
+        var oldBlockCounts = deletes.Concat(upserts.Select(x => x.Meta.Path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(path => path, path => _db.GetBlockCountForPath(path), StringComparer.OrdinalIgnoreCase);
         if (upserts.Count > 0 || deletes.Count > 0)
         {
             _db.ApplyBatch(upserts, deletes);
-            RefreshHotCacheFromDb();
+            UpdateHotCache(upserts.Select(x => x.Meta), deletes, oldBlockCounts);
         }
         }
     }
@@ -218,7 +222,25 @@ public sealed class SearchIndex : IDisposable
         {
             var meta = BuildNoteMeta(path, title);
             _db.UpsertSingleBlock(meta, blockId, text);
-            RefreshHotCacheFromDb();
+            bool existed;
+            lock (_gate)
+            {
+                existed = _itemCache.ContainsKey(meta.Path);
+                if (existed)
+                {
+                    _itemCache[meta.Path] = meta;
+                    for (int i = 0; i < _hotItems.Count; i++)
+                    {
+                        if (string.Equals(_hotItems[i].Path, meta.Path, StringComparison.OrdinalIgnoreCase))
+                        {
+                            _hotItems[i] = meta;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!existed)
+                UpdateHotCache(new[] { meta }, Array.Empty<string>());
         }
     }
 
@@ -228,8 +250,12 @@ public sealed class SearchIndex : IDisposable
         lock (_syncGate)
         {
             var meta = BuildNoteMeta(path, title);
+            var oldCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            {
+                [meta.Path] = _db.GetBlockCountForPath(meta.Path)
+            };
             _db.ApplyBatch(new[] { (meta, blocks) }, Array.Empty<string>());
-            RefreshHotCacheFromDb();
+            UpdateHotCache(new[] { meta }, Array.Empty<string>(), oldCounts);
         }
     }
 
@@ -239,8 +265,12 @@ public sealed class SearchIndex : IDisposable
         lock (_syncGate)
         {
             var full = Path.GetFullPath(path);
+            var oldCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+            {
+                [full] = _db.GetBlockCountForPath(full)
+            };
             _db.RemoveByPath(full);
-            RefreshHotCacheFromDb();
+            UpdateHotCache(Array.Empty<IndexedItemMeta>(), new[] { full }, oldCounts);
         }
     }
 
@@ -362,6 +392,40 @@ public sealed class SearchIndex : IDisposable
         }
     }
 
+    private void UpdateHotCache(IEnumerable<IndexedItemMeta> upserts, IEnumerable<string> deletes,
+        IReadOnlyDictionary<string, int>? previousBlockCounts = null)
+    {
+        var removed = new HashSet<string>(deletes, StringComparer.OrdinalIgnoreCase);
+        var updated = upserts.ToDictionary(x => x.Path, StringComparer.OrdinalIgnoreCase);
+        lock (_gate)
+        {
+            if (removed.Count > 0)
+            {
+                foreach (var path in removed)
+                {
+                    if (_itemCache.TryGetValue(path, out var old) && old.Kind == IndexedItemKind.Note &&
+                        previousBlockCounts?.TryGetValue(path, out var oldCount) == true)
+                        _blockCount = Math.Max(0, _blockCount - oldCount);
+                }
+                _hotItems.RemoveAll(x => removed.Contains(x.Path));
+                foreach (var path in removed) _itemCache.Remove(path);
+            }
+            foreach (var (path, meta) in updated)
+            {
+                var oldCount = _itemCache.TryGetValue(path, out var old) && old.Kind == IndexedItemKind.Note &&
+                               previousBlockCounts?.TryGetValue(path, out var count) == true ? count : 0;
+                if (oldCount > 0)
+                    _blockCount = Math.Max(0, _blockCount - oldCount);
+                _itemCache[path] = meta;
+                var index = _hotItems.FindIndex(x => string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase));
+                if (index >= 0) _hotItems[index] = meta;
+                else _hotItems.Add(meta);
+                if (meta.Kind == IndexedItemKind.Note)
+                    _blockCount += _db.GetBlockCountForPath(path);
+            }
+        }
+    }
+
     private void OnFsEvent(object sender, FileSystemEventArgs e) => ScheduleSync();
     private void OnFsRenamed(object sender, RenamedEventArgs e) => ScheduleSync();
 
@@ -402,6 +466,8 @@ public sealed class SearchIndex : IDisposable
     {
         if (kind == IndexedItemKind.Note)
         {
+            if (sizeBytes > 16 * 1024 * 1024)
+                return Array.Empty<(string, string)>();
             var node = Json.Parse(File.ReadAllText(path));
             if (node is not JsonObject obj || Json.Get(obj, "blocks") is not JsonArray blocks)
                 return Array.Empty<(string, string)>();
@@ -415,6 +481,22 @@ public sealed class SearchIndex : IDisposable
                 if (id.Length == 0) continue;
                 list.Add((id, text));
             }
+
+            // Grid rows keep their cell values in page properties, not blocks.
+            // Index them too so global search can find cell text.
+            if (Json.Get(obj, "properties") is JsonObject properties)
+            {
+                foreach (var kv in properties)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Key) || kv.Value is null) continue;
+                    var text = kv.Value is JsonArray arr
+                        ? string.Join(" ", arr.Select(Json.Str).Where(s => s.Length > 0))
+                        : Json.Str(kv.Value);
+                    if (text.Length == 0) continue;
+                    list.Add(("prop:" + kv.Key, text));
+                }
+            }
+
             return list;
         }
 
@@ -450,6 +532,13 @@ public sealed class SearchIndex : IDisposable
                 var name = Path.GetFileName(dir);
                 if (name.StartsWith('.') || name.Equals("node_modules", StringComparison.OrdinalIgnoreCase))
                     continue;
+                // Junctions/symlinks can point back up the tree (or outside the
+                // vault); following them makes enumeration unbounded.
+                try
+                {
+                    if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) continue;
+                }
+                catch { continue; }
                 yield return dir;
                 stack.Push(dir);
             }
@@ -547,11 +636,11 @@ public sealed class SearchIndex : IDisposable
     private static string MakeSnippet(string text, List<(int Start, int Length)> ranges,
         List<(int Start, int Length)> snippetRanges)
     {
-        if (ranges.Count == 0) { snippetRanges.Clear(); return text.Length > 160 ? text[..160] + "…" : text; }
+        if (ranges.Count == 0) { snippetRanges.Clear(); return text.Length > 160 ? TextUtil.Truncate(text, 160) + "…" : text; }
         var first = ranges.Min(r => r.Start);
         var last = ranges.Max(r => r.Start + r.Length);
-        var from = Math.Max(0, first - 60);
-        var to = Math.Min(text.Length, last + 80);
+        var from = TextUtil.SnapToCodePointBoundary(text, Math.Max(0, first - 60));
+        var to = TextUtil.SnapToCodePointBoundary(text, Math.Min(text.Length, last + 80));
         var snippet = text[from..to];
         var prefix = from > 0 ? "…" : string.Empty;
         var suffix = to < text.Length ? "…" : string.Empty;

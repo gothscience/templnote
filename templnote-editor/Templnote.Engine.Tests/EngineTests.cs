@@ -78,7 +78,8 @@ public class EngineTests
         Assert.Equal("diagram", BlockTypes.Name(BlockType.Diagram));
         Assert.Equal("chart", BlockTypes.Name(BlockType.Chart));
         Assert.True(BlockTypes.IsValid(16));
-        Assert.False(BlockTypes.IsValid(17));
+        Assert.True(BlockTypes.IsValid((int)BlockType.GridView));
+        Assert.False(BlockTypes.IsValid(29));
     }
 
     [Fact]
@@ -742,5 +743,110 @@ public class EngineTests
 
         Assert.True(crdt.OpSetPeek().Count <= 512);
         Assert.Equal("text-599", TextOf(session));
+    }
+
+    [Fact]
+    public void Utf8LoadInitializesCrdtOpSetBeforeMerge()
+    {
+        var session = new EditorSession();
+        session.SetDocumentState(new CrdtDocumentState());
+        var bytes = System.Text.Encoding.UTF8.GetBytes(Json.Serialize(CrdtDoc("loaded")));
+        Assert.True(session.LoadUtf8Json(bytes, out _, out _, out var error), error);
+        var remote = new Op
+        {
+            Type = Op.OpType.ReplaceRange,
+            BlockId = "b1",
+            FullText = "merged",
+            Lamport = 1,
+            Actor = Actor.Agent("peer")
+        };
+        Assert.True(session.ApplyRemote(new Patch { Ops = [remote], Actor = remote.Actor, Lamport = 1 }).Ok);
+        Assert.Equal("merged", TextOf(session));
+    }
+
+    [Fact]
+    public void CrdtImportPreservesNonLexicalBlockOrderOnFirstMerge()
+    {
+        var doc = new JsonObject
+        {
+            ["format"] = "templnote",
+            ["version"] = 1,
+            ["blocks"] = new JsonArray
+            {
+                new JsonObject { ["id"] = "z", ["type"] = "paragraph", ["text"] = "first" },
+                new JsonObject { ["id"] = "a", ["type"] = "paragraph", ["text"] = "second" }
+            }
+        };
+        var state = new CrdtDocumentState();
+        Assert.True(state.Load(doc, out _));
+        state.Merge([new Op
+        {
+            Type = Op.OpType.ReplaceRange,
+            BlockId = "z",
+            FullText = "changed",
+            Lamport = 1,
+            Actor = Actor.Agent("peer")
+        }]);
+        Assert.Equal("z,a", string.Join(',', state.Document.Blocks.Select(x => x.Id)));
+    }
+
+    [Fact]
+    public void CrdtRebuildKeepsAReinsertedBlockAfterRemoval()
+    {
+        var state = new CrdtDocumentState();
+        Assert.True(state.Load(CrdtDoc("before"), out _));
+        state.Merge([
+            new Op { Type = Op.OpType.RemoveBlock, BlockId = "b1", Lamport = 1, Actor = Actor.Agent("peer") },
+            new Op
+            {
+                Type = Op.OpType.InsertBlock, BlockId = "b1", FullText = "restored",
+                BlockType = 0, Lamport = 2, Actor = Actor.Agent("peer")
+            }
+        ]);
+        Assert.Equal("restored", state.Document.FindBlock("b1")?.Text);
+    }
+
+    [Fact]
+    public void CrdtRebuildPreservesImportedPageMetadata()
+    {
+        var doc = CrdtDoc("before");
+        doc["coverUrl"] = "cover.png";
+        doc["pageIcon"] = "📘";
+        doc["fullWidth"] = true;
+        doc["properties"] = new JsonObject { ["status"] = "open" };
+        var state = new CrdtDocumentState();
+        Assert.True(state.Load(doc, out _));
+        state.Merge([
+            new Op
+            {
+                Type = Op.OpType.ReplaceRange,
+                BlockId = "b1",
+                FullText = "remote",
+                Lamport = 1,
+                Actor = Actor.Agent("peer")
+            }
+        ]);
+        Assert.Equal("cover.png", state.Document.CoverUrl);
+        Assert.Equal("📘", state.Document.PageIcon);
+        Assert.True(state.Document.IsFullWidth);
+        Assert.Equal("open", state.Document.PageProperties["status"]);
+    }
+
+    [Fact]
+    public void CrdtCompactionStaysBoundedForLargeDocuments()
+    {
+        var blocks = new JsonArray();
+        for (var i = 0; i < 600; i++)
+            blocks.Add(new JsonObject { ["id"] = $"b{i}", ["type"] = "paragraph", ["text"] = i.ToString() });
+        var state = new CrdtDocumentState();
+        Assert.True(state.Load(new JsonObject { ["format"] = "templnote", ["version"] = 1, ["blocks"] = blocks }, out _));
+        for (var i = 0; i < 530; i++)
+        {
+            var command = Command.SetText("b0", $"edit-{i}");
+            command.Lamport = (ulong)(i + 1);
+            Assert.True(string.IsNullOrEmpty(state.Apply(command, out _)));
+        }
+        Assert.True(state.OpSetPeek().Count <= 512);
+        Assert.Equal("edit-529", state.Document.FindBlock("b0")!.Text);
     }
 }

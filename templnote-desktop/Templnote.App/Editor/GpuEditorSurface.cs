@@ -15,7 +15,7 @@ namespace Templnote.App.Editor;
 /// keyboard navigation, floating selection toolbar, Ctrl+K link input, '/' slash
 /// command menu, '[[wiki link]]' suggestions, and drag-to-reorder blocks.
 /// </summary>
-public sealed unsafe class GpuEditorSurface : IDisposable
+public sealed unsafe partial class GpuEditorSurface : IDisposable
 {
     private sealed record BlockHitBox(
         BlockViewModel Block,
@@ -44,7 +44,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         bool Focused,
         string Font,
         float FontSize,
-        float Height);
+        float Height,
+        int StructuralHash = 0);
 
     private readonly List<BlockHitBox> _blockHitBoxes = new();
     private readonly Dictionary<string, CachedBlockHeight> _heightCache = new(StringComparer.Ordinal);
@@ -72,6 +73,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     public static event Action<string>? ImagePreviewRequested;
     public static event Action<string>? SubpageOpenRequested;
+    public static event Action<string>? GridRowOpenRequested;
     public static event Action<string?>? BreadcrumbNavigateRequested;
 
     // Page header, cover reposition, icon picker & property prompt state
@@ -239,6 +241,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         _editingTableBlockId = string.Empty;
         _draggingBlockId = null;
         _draggingCover = false;
+        CloseGridPopovers();
         _coverHitRect = default;
         _iconPickerOpen = false;
         _tagMenuOpen = false;
@@ -401,6 +404,9 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         _dragHandles.Clear();
         _imageResizeHandles.Clear();
         _columnResizeHandles.Clear();
+        _gridResizeHandles.Clear();
+        _gridBodyRects.Clear();
+        _gridSelectionTargets.Clear();
         _scrollY = Program.Motion.Scroll($"editor.{_instanceId}.scrollY", 0f, _maxScrollY);
         AdvanceTypewriter();
         string? activeTwBlockId = IsTypewriterActive ? _twQueue[_twIndex].BlockId : null;
@@ -462,7 +468,12 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             {
                 if (block.Id == _focusedBlockId)
                     focusedBlockAbsY = y + _scrollY;
+                var sourceBlock = _document.Host.Session.Document.Blocks[docIndex];
+                var structuralHash = HashCode.Combine(block.Type, block.Text, sourceBlock.Metadata.Count,
+                    sourceBlock.Metadata.TryGetValue("rows", out var rows) ? rows?.GetHashCode() ?? 0 : 0,
+                    sourceBlock.Metadata.TryGetValue("columns", out var columns) ? columns?.GetHashCode() ?? 0 : 0);
                 if (_heightCache.TryGetValue(block.Id, out var sc) && Math.Abs(sc.Width - textW) < 0.5f &&
+                    sc.StructuralHash == structuralHash &&
                     block.Type != "tableOfContents" &&
                     (y + sc.Height < viewTop - overscan || y > viewBottom + overscan))
                 {
@@ -483,7 +494,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                     focusedBlockAbsY = cellAbsY;
                 var structRowRect = new GpuRect(paperX + 8f, y, paperWidth - 16f, structH);
                 _blockHitBoxes.Add(new BlockHitBox(block, new GpuRect(textX, y, textW, structH), structRowRect, 0, fontSize, docIndex));
-                _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, false, fontName, fontSize, structH);
+                _heightCache[block.Id] = new CachedBlockHeight(textW, block.Text, false, fontName, fontSize, structH, structuralHash);
                 y += structH + (float)block.BlockSpacing;
                 continue;
             }
@@ -875,6 +886,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         if (_linkInputOpen && focusedBlockRect is { } lRect)
             RenderLinkUrlPrompt(gpu, cache, lRect, bounds, theme);
 
+        RenderGridPopovers(gpu, cache, icons, bounds, theme);
+
         float iconPickerVis = Program.Motion.Damp($"editor.{_instanceId}.iconPickerVis", _iconPickerOpen ? 1f : 0f, 18f);
         if (iconPickerVis > 0.02f)
             RenderIconPickerPopover(gpu, cache, icons, images, bounds, theme, iconPickerVis);
@@ -898,7 +911,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
         float slashVis = Program.Motion.Damp($"editor.{_instanceId}.slashVis", slashActive ? 1f : 0f, 16f);
         if (slashVis > 0.01f)
-            RenderSlashMenu(gpu, cache, _lastSlashCaretX, _lastSlashCaretY, bounds, theme, slashVis, slashActive);
+            RenderSlashMenu(gpu, cache, icons, _lastSlashCaretX, _lastSlashCaretY, bounds, theme, slashVis, slashActive);
 
         if (_linkMenuOpen && _linkMatches.Count > 0)
             RenderLinkMenu(gpu, cache, caretScreenX, caretScreenY, bounds, theme);
@@ -984,12 +997,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var hoverZone = new GpuRect(x - 16f, y - 16f, actualTableW + 40f, totalH + 40f);
         bool isTableHovered = hoverZone.Contains(_hoverX, _hoverY) || _resizingTableBlockId == block.Id;
 
-        // Rounded outer Notion-style table container
-        GpuDraw.FillRoundedRect(gpu, tableRect, 6f, theme.TabActiveBackground);
+        // Clean Notion-style table: internal row & column dividers only (no outer border)
         if (block.TableRows.Count > 0)
         {
             var hdrRect = new GpuRect(x, y, actualTableW, rowHeights[0]);
-            GpuDraw.FillRoundedRect(gpu, hdrRect, 6f, theme.HoverBackground);
+            GpuDraw.DrawLine(gpu, x, hdrRect.Y + hdrRect.Height, x + actualTableW, hdrRect.Y + hdrRect.Height, theme.Border, 1f);
         }
 
         float curY = y;
@@ -1243,7 +1255,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     private static bool IsStructuralBlockType(string type) => type is
         "table" or "image" or "bookmark" or "file" or "audio" or "video" or "embed"
-        or "tableOfContents" or "breadcrumb" or "pageLink" or "syncedBlock" or "columns";
+        or "tableOfContents" or "breadcrumb" or "pageLink" or "syncedBlock" or "columns" or "gridView" or "databaseView";
 
     private float RenderStructuralBlock(
         GpuDevice gpu,
@@ -1265,6 +1277,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             "pageLink" => RenderPageLinkBlock(gpu, cache, icons, block, x, y, w, theme),
             "syncedBlock" => RenderSyncedBlock(gpu, cache, icons, block, x, y, w, theme),
             "columns" => RenderColumnsBlock(gpu, cache, block, x, y, w, theme),
+            "gridView" or "databaseView" => RenderGridViewBlock(gpu, cache, icons, block, x, y, w, theme),
             _ => RenderMediaCardBlock(gpu, cache, images, block, x, y, w, theme)
         };
     }
@@ -1575,6 +1588,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             }
         }
 
+        y = RenderGridRowPropertiesHeader(gpu, cache, icons, paperX, y, paperWidth, theme);
+
         return y;
     }
 
@@ -1684,10 +1699,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         float cardH = 54f;
         var cardRect = new GpuRect(x, y, w, cardH);
         bool hovered = cardRect.Contains(_hoverX, _hoverY);
-        GpuDraw.FillElevatedCard(gpu, cardRect, 8f, theme, hovered ? 0.9f : 0.45f);
 
         if (string.IsNullOrWhiteSpace(block.PageLinkPath))
         {
+            GpuDraw.FillElevatedCard(gpu, cardRect, 8f, theme, hovered ? 0.9f : 0.45f);
             icons.DrawIcon("ic_fluent_document_add_16_regular.svg", x + 14f, y + 17f, 18f, theme.Accent);
             GpuDraw.DrawText(gpu, cache, "Create a new sub-page…", new GpuRect(x + 40f, y + 17f, w - 60f, 20f), theme.TextSecondary, 13f);
             _overlayTargets.Add((cardRect, () =>
@@ -1702,6 +1717,35 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var summary = GetCachedSubpageSummary(block.PageLinkPath);
         string title = summary?.Title ?? (string.IsNullOrWhiteSpace(block.MediaTitle) ? Path.GetFileNameWithoutExtension(block.PageLinkPath) : block.MediaTitle);
         string? icon = summary?.Icon;
+
+        bool isGridLink = !string.IsNullOrEmpty(block.GridId)
+            || string.Equals(Path.GetFileName(block.PageLinkPath), GridService.GridPageFileName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(Path.GetFileName(block.PageLinkPath), GridService.LegacyPageFileName, StringComparison.OrdinalIgnoreCase);
+        if (isGridLink)
+        {
+            var gridRec = !string.IsNullOrEmpty(block.GridId)
+                ? Program.ViewModel.Grids.GetGrid(block.GridId)
+                : null;
+            var gridTitle = gridRec?.Schema.Title ?? title;
+            var resolvedFull = (gridRec is not null ? GridService.ResolveGridPagePath(gridRec.FolderPath) : null)
+                ?? (summary?.FullPath ?? Path.Combine(Templnote.Engine.AppPaths.DocumentsDirectory(), block.PageLinkPath));
+
+            float rowH = 30f;
+            var rowRect = new GpuRect(x, y, w, rowH);
+            if (rowRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, rowRect, 5f, theme.HoverBackground);
+
+            if (!string.IsNullOrWhiteSpace(icon))
+                GpuDraw.DrawText(gpu, cache, icon!, new GpuRect(x + 6f, y + 5f, 20f, 20f), theme.TextPrimary, 15f);
+            else
+                icons.DrawIcon(GridFluentIcon, x + 8f, y + 7f, 16f, theme.TextSecondary);
+
+            GpuDraw.DrawText(gpu, cache, gridTitle, new GpuRect(x + 30f, y + 6f, w - 40f, 18f), theme.TextPrimary, 13.5f, bold: true);
+            _overlayTargets.Add((rowRect, () => SubpageOpenRequested?.Invoke(resolvedFull)));
+            return rowH + 4f;
+        }
+
+        GpuDraw.FillElevatedCard(gpu, cardRect, 8f, theme, hovered ? 0.9f : 0.45f);
         string snippet = string.IsNullOrWhiteSpace(summary?.Snippet) ? block.PageLinkPath : summary!.Snippet;
 
         if (!string.IsNullOrWhiteSpace(icon))
@@ -2735,7 +2779,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             _linkUrlInput.Length == 0 ? theme.TextMuted : theme.TextPrimary, 12f);
     }
 
-    private void RenderSlashMenu(GpuDevice gpu, TextLayoutCache cache, float caretX, float caretY, GpuRect bounds, ThemePalette theme, float visibility, bool interactive)
+    private void RenderSlashMenu(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, float caretX, float caretY, GpuRect bounds, ThemePalette theme, float visibility, bool interactive)
     {
         var maxVisible = 8;
         var count = Math.Min(maxVisible, _commandMenu.Items.Count);
@@ -2770,7 +2814,11 @@ public sealed unsafe class GpuEditorSurface : IDisposable
                 var ht = Program.Motion.Damp($"slash.hover.{item.Label}", rowRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
                 GpuDraw.FillInteractiveSurface(gpu, rowRect, 4f, theme, false, ht);
             }
-            GpuDraw.DrawText(gpu, cache, item.Label, new GpuRect(rowRect.X + 8f, rowRect.Y + 5f, rowRect.Width - 16f, 18f),
+            bool isGridItem = !item.IsHeader && item.ActionId.StartsWith("grid:", StringComparison.Ordinal);
+            if (isGridItem)
+                icons.DrawIcon(GridFluentIcon, rowRect.X + 8f, rowRect.Y + 5f, 15f, theme.TextSecondary);
+            float textOffset = isGridItem ? 28f : 8f;
+            GpuDraw.DrawText(gpu, cache, item.Label, new GpuRect(rowRect.X + textOffset, rowRect.Y + 5f, rowRect.Width - textOffset - 8f, 18f),
                 item.IsHeader ? theme.TextMuted : theme.TextPrimary, 12f, bold: item.IsHeader);
             if (!item.IsHeader && interactive)
             {
@@ -2819,7 +2867,13 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         var clean = block.Text.Remove(_slashStartPos, Math.Max(0, _caretIndex - _slashStartPos));
         _document.SetBlockText(block, clean);
         if (item.Option is not null)
+        {
             _document.SetBlockType(block.Id, item.Option.Name, item.Option.HeadingLevel);
+        }
+        else if (item.ActionId.StartsWith("grid:", StringComparison.Ordinal))
+        {
+            ApplyGridSlashAction(block, item.ActionId);
+        }
         _caretIndex = _selectionAnchor = _slashStartPos;
     }
 
@@ -2839,6 +2893,10 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     public bool OnPointerDown(float x, float y)
     {
+        if (TryStartGridColumnResize(x, y))
+            return true;
+        if (TryHandleGridSelectionClick(x, y))
+            return true;
         foreach (var (rect, blockId, divIdx, totalW, ratios) in _columnResizeHandles)
         {
             if (rect.Contains(x, y))
@@ -3016,6 +3074,8 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             _document.SetImageWidthRatio(_resizingImageBlockId, nextRatio);
             return true;
         }
+        if (HandleGridColumnResizeMove(x))
+            return true;
         if (_resizingTableBlockId is not null && _resizingColIndex >= 0 &&
             _tableColRatios.TryGetValue(_resizingTableBlockId, out var ratios) &&
             _resizingColIndex + 1 < ratios.Length && _resizingTableW > 0f)
@@ -3115,6 +3175,13 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         return false;
     }
 
+    public void ClearPointerHover()
+    {
+        _hoverX = _hoverY = -1f;
+        _hoveredBlockId = null;
+        _lastOverlayHoverIdx = -1;
+    }
+
     public void OnPointerUp()
     {
         _draggingCover = false;
@@ -3126,6 +3193,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         _resizingImageBlockId = null;
         _resizingTableBlockId = null;
         _resizingColIndex = -1;
+        CommitGridColumnResize();
         if (_pendingHandleBlockId is not null)
         {
             var clickedId = _pendingHandleBlockId;
@@ -3201,6 +3269,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
 
     public void OnWheel(int delta)
     {
+        if (TryHandleGridWheel(delta)) return;
         if (_iconPickerOpen)
         {
             _emojiScrollY = Math.Clamp(_emojiScrollY - Math.Sign(delta) * 44f, 0f, _emojiMaxScrollY);
@@ -3275,6 +3344,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             _linkUrlInput += ch;
             return true;
         }
+        if (HandleGridPopoverChar(ch)) return true;
 
         if (_mediaPromptBlockId is not null)
         {
@@ -3425,6 +3495,17 @@ public sealed unsafe class GpuEditorSurface : IDisposable
     {
         if (_document is null) return false;
         if (IsTypewriterActive) CompleteTypewriterReveal();
+
+        if (_gridCellDocPath is not null && ctrl && (vk is 'Z' or 'Y'))
+        {
+            if (!CommitGridCellEdit()) return true;
+            bool handledGridHistory = vk == Win32.VK_Z
+                ? (shift ? Program.ViewModel.RedoGrid() : Program.ViewModel.UndoGrid())
+                : Program.ViewModel.RedoGrid();
+            if (handledGridHistory) InvalidateGridCache();
+            return true;
+        }
+        if (TryHandleGridUndoRedo(vk, ctrl, shift)) return true;
 
         if (_iconPickerOpen)
         {
@@ -3605,6 +3686,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
             }
             return false;
         }
+        if (HandleGridPopoverKeyDown(vk, ctrl, shift)) return true;
 
         if (_mediaPromptBlockId is not null)
         {
@@ -3822,7 +3904,7 @@ public sealed unsafe class GpuEditorSurface : IDisposable
         }
 
         if (ctrl && vk == 'K') { _linkInputOpen = true; _linkUrlInput = string.Empty; return true; }
-        if (ctrl && vk == 'Z') { _document.Undo(); return true; }
+        if (ctrl && vk == Win32.VK_Z) { _document.Undo(); return true; }
         if (ctrl && vk == 'Y') { _document.Redo(); return true; }
         if (ctrl && vk == 'A') { _selectionAnchor = 0; _caretIndex = block.Text.Length; return true; }
         if (ctrl && vk == 'B') { _document.ToggleFormat(block.Id, SelStart, SelEnd, "bold"); return true; }

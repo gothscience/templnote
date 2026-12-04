@@ -423,8 +423,11 @@ public static unsafe class GpuDraw
         _meshEnd = end;
 
         const int size = 256;
-        var pixels = stackalloc Half[size * size * 4];
+        const int componentCount = size * size * 4;
+        var pixels = System.Buffers.ArrayPool<Half>.Shared.Rent(componentCount);
 
+        try
+        {
         // Convert endpoints to Oklab once for perceptual interpolation.
         ToOklab(start, out float l0, out float a0, out float b0);
         ToOklab(end, out float l1, out float a1, out float b1);
@@ -480,7 +483,8 @@ public static unsafe class GpuDraw
         var bmpProps = new BitmapProperties(
             new Silk.NET.Direct2D.PixelFormat(Format.FormatR16G16B16A16Float, Silk.NET.Direct2D.AlphaMode.Premultiplied),
             96f, 96f);
-        gpu.Context->CreateBitmap(new Vector2D<uint>(size, size), pixels, size * 8, &bmpProps, _meshBmp.GetAddressOf());
+        fixed (Half* pixelsPtr = pixels)
+            gpu.Context->CreateBitmap(new Vector2D<uint>(size, size), pixelsPtr, size * 8, &bmpProps, _meshBmp.GetAddressOf());
         if (_meshBmp.Handle is not null)
         {
             var bbProps = new BitmapBrushProperties(ExtendMode.Clamp, ExtendMode.Clamp, BitmapInterpolationMode.Linear);
@@ -488,6 +492,11 @@ public static unsafe class GpuDraw
             gpu.Context->CreateBitmapBrush(_meshBmp.Handle, &bbProps, &brushProps, _meshBrush.GetAddressOf());
         }
         return _meshBmp.Handle;
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<Half>.Shared.Return(pixels);
+        }
     }
 
     private static void ToOklab(GpuColor c, out float L, out float a, out float b)

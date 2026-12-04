@@ -6,6 +6,8 @@ namespace Templnote.Engine;
 
 public static partial class Commands
 {
+    private const int MaxDocumentJsonChars = 16 * 1024 * 1024;
+
     public static string Validate(Document document, Command command)
     {
         var needsBlock = command.Type is not CommandType.InsertBlock and not CommandType.ApplyJson;
@@ -55,7 +57,8 @@ public static partial class Commands
                 if (command.Text.Length == 0) return "Missing document JSON.";
                 break;
             case CommandType.SetImageWidthRatio:
-                if (command.ImageWidthRatio <= 0.0) return "Width ratio must be positive.";
+                if (!double.IsFinite(command.ImageWidthRatio) || command.ImageWidthRatio <= 0.0)
+                    return "Width ratio must be positive.";
                 break;
         }
         return string.Empty;
@@ -81,11 +84,12 @@ public static partial class Commands
                 if (block is null) { result.Error = "Block not found."; return result; }
                 var old = block.Text;
                 if (command.Position < 0 || command.Position > old.Length) { result.Error = "Insert position out of range."; return result; }
-                var next = old.Insert(command.Position, command.Text);
+                var position = Document.SnapToCodePointBoundary(old, command.Position);
+                var next = old.Insert(position, command.Text);
                 document.UpdateBlockText(command.BlockId, next);
                 var op = MakeOp(OpType.InsertText);
                 op.BlockId = command.BlockId;
-                op.Position = command.Position;
+                op.Position = position;
                 op.Text = command.Text;
                 op.FullText = next;
                 result.Ops.Add(op);
@@ -97,13 +101,16 @@ public static partial class Commands
                 if (block is null) { result.Error = "Block not found."; return result; }
                 var old = block.Text;
                 if (command.Start < 0 || command.End < command.Start || command.End > old.Length) { result.Error = "Invalid range."; return result; }
-                var removed = old.Substring(command.Start, command.End - command.Start);
-                var next = old.Remove(command.Start, command.End - command.Start);
+                var start = Document.SnapToCodePointBoundary(old, command.Start);
+                var end = Document.SnapToCodePointBoundary(old, command.End);
+                if (end < start) end = start;
+                var removed = old.Substring(start, end - start);
+                var next = old.Remove(start, end - start);
                 document.UpdateBlockText(command.BlockId, next);
                 var op = MakeOp(OpType.DeleteRange);
                 op.BlockId = command.BlockId;
-                op.Position = command.Start;
-                op.Length = command.End - command.Start;
+                op.Position = start;
+                op.Length = end - start;
                 op.FullText = next;
                 op.Payload = JsonValue.Create(removed);
                 result.Ops.Add(op);
@@ -115,8 +122,9 @@ public static partial class Commands
                 var block = document.FindBlock(command.BlockId);
                 if (block is null) { result.Error = "Block not found."; return result; }
                 var old = block.Text;
-                var start = command.Type == CommandType.SetText ? 0 : command.Start;
-                var end = command.Type == CommandType.SetText ? old.Length : command.End;
+                var start = command.Type == CommandType.SetText ? 0 : Document.SnapToCodePointBoundary(old, command.Start);
+                var end = command.Type == CommandType.SetText ? old.Length : Document.SnapToCodePointBoundary(old, command.End);
+                if (end < start) end = start;
                 if (start < 0 || end < start || end > old.Length) { result.Error = "Invalid range."; return result; }
                 var removed = old.Substring(start, end - start);
                 var next = old.Remove(start, end - start).Insert(start, command.Text);
@@ -156,7 +164,11 @@ public static partial class Commands
                 if (block is null) { result.Error = "Block not found."; return result; }
                 var oldType = (int)block.Type;
                 var oldLevel = block.HeadingLevel;
-                document.UpdateBlockType(command.BlockId, (BlockType)command.BlockType, command.HeadingLevel);
+                if (!document.UpdateBlockType(command.BlockId, (BlockType)command.BlockType, command.HeadingLevel))
+                {
+                    result.Error = "Invalid block type or heading level.";
+                    return result;
+                }
                 var effectiveLevel = block.HeadingLevel;
                 var op = MakeOp(OpType.SetBlockType);
                 op.BlockId = command.BlockId;
@@ -195,7 +207,11 @@ public static partial class Commands
                 if (command.Metadata.TryGetValue("parentId", out var parent))
                 {
                     var parentId = parent as string ?? string.Empty;
-                    document.UpdateBlockParent(command.BlockId, parentId);
+                    if (!document.UpdateBlockParent(command.BlockId, parentId))
+                    {
+                        result.Error = "Invalid parent assignment.";
+                        return result;
+                    }
                     if (command.Metadata.Count == 1)
                     {
                         var parentOp = MakeOp(OpType.SetMetadata);
@@ -365,7 +381,11 @@ public static partial class Commands
                 var anchor = command.Destination > 0 && others.Count > 0
                     ? others[Math.Min(command.Destination - 1, others.Count - 1)].Id
                     : string.Empty;
-                document.MoveBlock(command.BlockId, command.Destination);
+                if (!document.MoveBlock(command.BlockId, command.Destination))
+                {
+                    result.Error = "Block move failed.";
+                    return result;
+                }
                 var op = MakeOp(OpType.MoveBlock);
                 op.BlockId = command.BlockId;
                 op.Destination = command.Destination;
@@ -439,11 +459,16 @@ public static partial class Commands
             }
             case CommandType.ApplyJson:
             {
+                if (command.Text.Length > MaxDocumentJsonChars)
+                {
+                    result.Error = "Document JSON is too large.";
+                    return result;
+                }
                 var parsed = Json.Parse(command.Text);
                 if (parsed is not JsonObject obj) { result.Error = "Invalid document JSON"; return result; }
                 var replacement = new Document();
                 if (!replacement.FromJson(obj, out var error)) { result.Error = error; return result; }
-                document.Restore(replacement.Snapshot());
+                document.Restore(replacement);
                 var op = MakeOp(OpType.ApplySnapshot);
                 op.FullText = command.Text;
                 op.Payload = obj.DeepClone();

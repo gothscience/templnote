@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.RegularExpressions;
 using Templnote.Engine;
+using Templnote.Plugins;
 
 namespace Templnote.Core;
 
@@ -12,9 +13,10 @@ public sealed record BookmarkMetadata(string Title, string Description, string I
 /// </summary>
 public static partial class MediaAssetHelper
 {
-    private static readonly HttpClient Http = new()
+    private static readonly HttpClient Http = new(NetworkPolicy.CreateSafeHttpHandler())
     {
-        Timeout = TimeSpan.FromSeconds(5)
+        Timeout = TimeSpan.FromSeconds(5),
+        MaxResponseContentBufferSize = 2 * 1024 * 1024
     };
 
     static MediaAssetHelper()
@@ -71,10 +73,23 @@ public static partial class MediaAssetHelper
         if (source.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
             source.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return source;
-        if (Path.IsPathRooted(source)) return source;
 
-        var vaultRoot = GetVaultRoot(documentPath);
-        return Path.GetFullPath(Path.Combine(vaultRoot, source.Replace('/', Path.DirectorySeparatorChar)));
+        var vaultRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(GetVaultRoot(documentPath)));
+        var docsRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppPaths.DocumentsDirectory()));
+        var attachmentsRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppPaths.AttachmentsDirectory()));
+
+        var full = Path.GetFullPath(Path.IsPathRooted(source)
+            ? source
+            : Path.Combine(vaultRoot, source.Replace('/', Path.DirectorySeparatorChar)));
+
+        static bool IsWithin(string candidate, string root) =>
+            string.Equals(candidate, root, StringComparison.OrdinalIgnoreCase) ||
+            candidate.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+        if (!IsWithin(full, vaultRoot) && !IsWithin(full, docsRoot) && !IsWithin(full, attachmentsRoot))
+            return string.Empty;
+
+        return full;
     }
 
     public static string FormatFileSize(long bytes)
@@ -88,7 +103,8 @@ public static partial class MediaAssetHelper
     public static async Task<BookmarkMetadata> FetchBookmarkMetadataAsync(string url, CancellationToken ct = default)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
+            !NetworkPolicy.IsAllowedFetch(url))
         {
             return new BookmarkMetadata(url, string.Empty, string.Empty, string.Empty);
         }

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
 namespace Templnote.App;
@@ -56,10 +57,16 @@ public sealed class HarnessChatSession
 
 public sealed class HarnessClient : IDisposable
 {
+    private sealed class CompletionWaiter
+    {
+        public TaskCompletionSource<string> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
     private Process? _process;
     private StreamWriter? _stdin;
     private readonly object _gate = new();
+    private bool _sessionsLoadFailed;
     private readonly ConcurrentDictionary<string, HarnessTaskInfo> _tasks = new();
+    private readonly ConcurrentDictionary<string, CompletionWaiter> _completions = new();
     private readonly List<HarnessChatSession> _sessions = new();
     private string _activeChatId = string.Empty;
 
@@ -192,8 +199,9 @@ public sealed class HarnessClient : IDisposable
         var cur = GetActiveFieldText();
         var pos = Math.Clamp(CaretPos, 0, cur.Length);
         if (pos == 0) return;
-        CaretPos = pos - 1;
-        SetActiveFieldText(cur[..(pos - 1)] + cur[pos..]);
+        var start = Templnote.Engine.TextUtil.PreviousBoundary(cur, pos);
+        CaretPos = start;
+        SetActiveFieldText(cur[..start] + cur[pos..]);
     }
 
     public void DeleteForward()
@@ -208,7 +216,8 @@ public sealed class HarnessClient : IDisposable
         var cur = GetActiveFieldText();
         var pos = Math.Clamp(CaretPos, 0, cur.Length);
         if (pos >= cur.Length) return;
-        SetActiveFieldText(cur[..pos] + cur[(pos + 1)..]);
+        var end = Templnote.Engine.TextUtil.NextBoundary(cur, pos);
+        SetActiveFieldText(cur[..pos] + cur[end..]);
     }
     public string LastOutput { get { lock (_gate) return GetOrCreateActiveLocked().LastOutput; } }
     public string ModelId { get; set; } = string.Empty;
@@ -425,7 +434,13 @@ public sealed class HarnessClient : IDisposable
         try
         {
             if (!File.Exists(SessionsFilePath)) return;
-            if (JsonNode.Parse(File.ReadAllText(SessionsFilePath)) is not JsonObject root) return;
+            var bytes = File.ReadAllBytes(SessionsFilePath);
+            byte[] plain;
+            if (bytes.AsSpan().StartsWith("TNSE1"u8))
+                plain = ProtectedData.Unprotect(bytes.AsSpan(5).ToArray(), null, DataProtectionScope.CurrentUser);
+            else
+                plain = bytes; // Legacy plaintext format; migrate on successful load.
+            if (JsonNode.Parse(plain) is not JsonObject root) return;
             if (root["sessions"] is not JsonArray arr) return;
             lock (_gate)
             {
@@ -471,14 +486,17 @@ public sealed class HarnessClient : IDisposable
                 else if (_sessions.Count > 0)
                     _activeChatId = _sessions[0].Id;
             }
+            if (!bytes.AsSpan().StartsWith("TNSE1"u8))
+                SaveSessions();
         }
-        catch { }
+        catch { _sessionsLoadFailed = true; }
     }
 
     private void SaveSessions()
     {
         try
         {
+            if (_sessionsLoadFailed) return;
             JsonObject root;
             lock (_gate)
             {
@@ -518,7 +536,12 @@ public sealed class HarnessClient : IDisposable
             var dir = Path.GetDirectoryName(SessionsFilePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var tmp = SessionsFilePath + ".tmp";
-            File.WriteAllText(tmp, root.ToJsonString());
+            var plain = System.Text.Encoding.UTF8.GetBytes(root.ToJsonString());
+            var encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
+            var output = new byte[5 + encrypted.Length];
+            "TNSE1"u8.CopyTo(output);
+            encrypted.CopyTo(output, 5);
+            File.WriteAllBytes(tmp, output);
             File.Move(tmp, SessionsFilePath, overwrite: true);
         }
         catch { }
@@ -598,7 +621,7 @@ public sealed class HarnessClient : IDisposable
             var next = RenameChatText.Trim();
             if (target is not null && !string.IsNullOrEmpty(next))
             {
-                target.Title = next.Length > 48 ? next[..48] : next;
+                target.Title = Templnote.Engine.TextUtil.Truncate(next, 48);
                 target.HasAutoTitle = true;
                 target.UpdatedAtUtc = DateTime.UtcNow;
             }
@@ -956,10 +979,39 @@ public sealed class HarnessClient : IDisposable
         });
     }
 
+    public async Task<string> CompleteTextAsync(string prompt, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(prompt)) return string.Empty;
+        EnsureStarted();
+        var requestId = Guid.NewGuid().ToString("N");
+        var waiter = new CompletionWaiter();
+        _completions[requestId] = waiter;
+        Send(new JsonObject
+        {
+            ["method"] = "complete_text",
+            ["params"] = new JsonObject
+            {
+                ["requestId"] = requestId,
+                ["prompt"] = prompt
+            }
+        });
+        using var registration = cancellationToken.Register(() => waiter.Completion.TrySetCanceled(cancellationToken));
+        try
+        {
+            return await waiter.Completion.Task.WaitAsync(TimeSpan.FromMinutes(2), cancellationToken);
+        }
+        finally
+        {
+            _completions.TryRemove(requestId, out _);
+        }
+    }
+
     private static string MakeProvisionalTitle(string prompt)
     {
         var firstLine = prompt.Replace("\r\n", "\n").Split('\n', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim() ?? "New AI chat";
-        return firstLine.Length > 32 ? firstLine[..32].TrimEnd() + "..." : firstLine;
+        return firstLine.Length > 32
+            ? Templnote.Engine.TextUtil.Truncate(firstLine, 32).TrimEnd() + "..."
+            : firstLine;
     }
 
     public void RespondApproval(bool approved)
@@ -991,8 +1043,13 @@ public sealed class HarnessClient : IDisposable
     {
         lock (_gate)
         {
-            _stdin?.WriteLine(payload.ToJsonString());
-            _stdin?.Flush();
+            try
+            {
+                _stdin?.WriteLine(payload.ToJsonString());
+                _stdin?.Flush();
+            }
+            catch (IOException) { }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -1129,6 +1186,19 @@ public sealed class HarnessClient : IDisposable
                             SaveModelsCache();
                         if (string.IsNullOrWhiteSpace(ModelId) && models.FirstOrDefault(m => m.Enabled) is { } firstEnabled)
                             SelectModel(firstEnabled.Provider, firstEnabled.Id);
+                        break;
+                    }
+                    case "text_completion":
+                    {
+                        var requestId = ev["requestId"]?.GetValue<string>();
+                        if (requestId is not null && _completions.TryGetValue(requestId, out var waiter))
+                        {
+                            var error = ev["error"]?.GetValue<string>();
+                            if (!string.IsNullOrWhiteSpace(error))
+                                waiter.Completion.TrySetException(new InvalidOperationException(error));
+                            else
+                                waiter.Completion.TrySetResult(ev["text"]?.GetValue<string>() ?? string.Empty);
+                        }
                         break;
                     }
                     case "task_done":
