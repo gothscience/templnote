@@ -315,6 +315,70 @@ public sealed class GridServiceTests : IDisposable
         Assert.Equal("abc", GridFormula.Evaluate("regexReplace(\"a-b-c\", \"-\", \"\")", Resolve));
     }
 
+    [Fact]
+    public void FilterConjunctionOrAndDateOperatorsWork()
+    {
+        var tasksFolder = Path.Combine(_root, "Tasks");
+        var schema = _service.CreateGrid(tasksFolder, "Tasks", "task_tracker");
+
+        _service.CreateRow(schema.Id, "Alpha", new() { ["status"] = "done", ["due"] = "2026-12-05" });
+        _service.CreateRow(schema.Id, "Beta", new() { ["status"] = "todo", ["due"] = "2026-12-10" });
+
+        // OR: status=done matches Alpha; due after 2026-12-07 matches Beta.
+        _service.SetViewFilters(schema.Id, "table", new[]
+        {
+            new GridFilterRule("status", "equals", "done"),
+            new GridFilterRule("due", "after", "2026-12-07")
+        }, "or");
+        var orResult = _service.QueryGrid(schema.Id, "table");
+        Assert.NotNull(orResult);
+        Assert.Equal(2, orResult.Rows.Count);
+
+        // AND: no row satisfies both.
+        _service.SetViewFilters(schema.Id, "table", new[]
+        {
+            new GridFilterRule("status", "equals", "done"),
+            new GridFilterRule("due", "after", "2026-12-07")
+        }, "and");
+        var andResult = _service.QueryGrid(schema.Id, "table");
+        Assert.NotNull(andResult);
+        Assert.Empty(andResult.Rows);
+
+        // Single date rule: on or before matches Alpha only.
+        _service.SetViewFilters(schema.Id, "table", new[]
+        {
+            new GridFilterRule("due", "on_or_before", "2026-12-07")
+        }, "and");
+        var dateResult = _service.QueryGrid(schema.Id, "table");
+        Assert.NotNull(dateResult);
+        var only = Assert.Single(dateResult.Rows);
+        Assert.Equal("Alpha", only.Title);
+    }
+
+    [Fact]
+    public void TemplateSaveAndCreateRowWorks()
+    {
+        var tasksFolder = Path.Combine(_root, "Tasks");
+        var schema = _service.CreateGrid(tasksFolder, "Tasks", "task_tracker");
+        var sourcePath = _service.CreateRow(schema.Id, "Source Row", new() { ["status"] = "todo" });
+
+        var template = _service.SaveTemplateFromRow(schema.Id, sourcePath, "My Template");
+        Assert.NotNull(template);
+        Assert.Equal("My Template", template!.Name);
+        Assert.Equal(2, template.Blocks.Count);
+
+        Assert.Single(_service.GetGrid(schema.Id)!.Schema.Templates);
+
+        var newPath = _service.CreateRowFromTemplate(schema.Id, template.Id, "New Row");
+        Assert.True(File.Exists(newPath));
+        var doc = LoadDoc(newPath);
+        Assert.Equal("New Row", doc.Blocks[0].Text);
+        Assert.Equal(schema.Id, doc.GridId);
+
+        Assert.True(_service.DeleteTemplate(schema.Id, template.Id));
+        Assert.Empty(_service.GetGrid(schema.Id)!.Schema.Templates);
+    }
+
     private static Document LoadDoc(string path)
     {
         var doc = new Document();

@@ -260,6 +260,55 @@ public sealed class GridService
         return true;
     }
 
+    /// <summary>Replaces a view's filter set and conjunction ("and"/"or").</summary>
+    public bool SetViewFilters(
+        string gridIdOrFolder, string viewId,
+        IReadOnlyList<GridFilterRule>? filters, string conjunction = "and")
+    {
+        var rec = GetGrid(gridIdOrFolder);
+        if (rec is null) return false;
+        var idx = rec.Schema.Views.FindIndex(v => string.Equals(v.Id, viewId, StringComparison.Ordinal));
+        if (idx < 0) return false;
+
+        var view = rec.Schema.Views[idx];
+        rec.Schema.Views[idx] = view with
+        {
+            Filters = filters?.ToList() ?? new List<GridFilterRule>(),
+            FilterConjunction = string.Equals(conjunction, "or", StringComparison.OrdinalIgnoreCase) ? "or" : "and"
+        };
+        SaveSchema(rec.FolderPath, rec.Schema);
+        return true;
+    }
+
+    public bool SetViewGroupBy(string gridIdOrFolder, string viewId, string? groupByPropertyId)
+    {
+        var rec = GetGrid(gridIdOrFolder);
+        if (rec is null) return false;
+        var idx = rec.Schema.Views.FindIndex(v => string.Equals(v.Id, viewId, StringComparison.Ordinal));
+        if (idx < 0) return false;
+
+        var view = rec.Schema.Views[idx];
+        rec.Schema.Views[idx] = view with
+        {
+            GroupByPropertyId = string.IsNullOrWhiteSpace(groupByPropertyId) ? null : groupByPropertyId
+        };
+        SaveSchema(rec.FolderPath, rec.Schema);
+        return true;
+    }
+
+    public bool SetViewSorts(string gridIdOrFolder, string viewId, IReadOnlyList<GridSortRule>? sorts)
+    {
+        var rec = GetGrid(gridIdOrFolder);
+        if (rec is null) return false;
+        var idx = rec.Schema.Views.FindIndex(v => string.Equals(v.Id, viewId, StringComparison.Ordinal));
+        if (idx < 0) return false;
+
+        var view = rec.Schema.Views[idx];
+        rec.Schema.Views[idx] = view with { Sorts = sorts?.ToList() ?? new List<GridSortRule>() };
+        SaveSchema(rec.FolderPath, rec.Schema);
+        return true;
+    }
+
     public bool DeleteRow(string docPath)
     {
         var fullPath = Path.GetFullPath(docPath);
@@ -663,6 +712,90 @@ public sealed class GridService
         return fileName;
     }
 
+    /// <summary>Captures a row document's blocks as a named reusable template.</summary>
+    public GridTemplate? SaveTemplateFromRow(string gridIdOrFolder, string docPath, string? name = null)
+    {
+        var rec = GetGrid(gridIdOrFolder);
+        if (rec is null) return null;
+        var doc = LoadDocument(Path.GetFullPath(docPath));
+        if (doc is null) return null;
+
+        var templateName = string.IsNullOrWhiteSpace(name)
+            ? ExtractTitle(doc, "Template")
+            : name.Trim();
+        var template = new GridTemplate(
+            Guid.NewGuid().ToString("D"), templateName,
+            doc.Blocks.Select(b => b.Clone()).ToList());
+        rec.Schema.Templates.Add(template);
+        SaveSchema(rec.FolderPath, rec.Schema);
+        return template;
+    }
+
+    public bool DeleteTemplate(string gridIdOrFolder, string templateId)
+    {
+        var rec = GetGrid(gridIdOrFolder);
+        if (rec is null) return false;
+        var removed = rec.Schema.Templates.RemoveAll(t => string.Equals(t.Id, templateId, StringComparison.Ordinal)) > 0;
+        if (removed) SaveSchema(rec.FolderPath, rec.Schema);
+        return removed;
+    }
+
+    /// <summary>Creates a row whose page content starts as a clone of the template's
+    /// blocks (fresh ids, parents remapped, first heading retitled to the row title).</summary>
+    public string CreateRowFromTemplate(
+        string gridIdOrFolder, string templateId, string title,
+        Dictionary<string, string>? initialProperties = null)
+    {
+        var rec = GetGrid(gridIdOrFolder)
+            ?? throw new InvalidOperationException($"Grid '{gridIdOrFolder}' was not found.");
+        var template = rec.Schema.Templates.FirstOrDefault(t => string.Equals(t.Id, templateId, StringComparison.Ordinal))
+            ?? throw new InvalidOperationException($"Template '{templateId}' was not found.");
+
+        var cleanTitle = string.IsNullOrWhiteSpace(title) ? "Untitled" : title.Trim();
+        var fileName = MakeUniqueFilePath(rec.FolderPath, Slugify(cleanTitle));
+
+        var doc = new Document();
+        doc.SetGridId(rec.Schema.Id);
+        doc.SetRowId(Guid.NewGuid().ToString("N"));
+
+        var idMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var source in template.Blocks) idMap[source.Id] = Guid.NewGuid().ToString("D");
+
+        var isFirst = true;
+        foreach (var source in template.Blocks)
+        {
+            var copy = source.Clone();
+            copy.Id = idMap[source.Id];
+            copy.ParentId = source.ParentId.Length > 0 && idMap.TryGetValue(source.ParentId, out var newParent)
+                ? newParent
+                : string.Empty;
+            if (isFirst && copy.Type == BlockType.Heading)
+                copy.Text = cleanTitle;
+            isFirst = false;
+            doc.AppendBlock(copy);
+        }
+        if (template.Blocks.Count == 0)
+        {
+            var h1 = Block.Create(BlockType.Heading, cleanTitle);
+            h1.HeadingLevel = 1;
+            doc.AppendBlock(h1);
+            doc.AppendBlock(Block.Create(BlockType.Paragraph, string.Empty));
+        }
+
+        if (initialProperties is not null)
+        {
+            foreach (var kv in initialProperties)
+            {
+                if (kv.Value is not null)
+                    doc.SetPageProperty(kv.Key, kv.Value);
+            }
+        }
+
+        WriteDocumentAtomic(fileName, doc);
+        IndexRowDocument(fileName, doc, rec.Schema);
+        return fileName;
+    }
+
     public bool UpdateRowProperties(string docPath, IReadOnlyDictionary<string, string?> updates)
     {
         var fullPath = Path.GetFullPath(docPath);
@@ -859,7 +992,7 @@ public sealed class GridService
                 if (!matches) continue;
             }
 
-            if (!MatchesFilters(values, activeView.Filters, schema) ||
+            if (!MatchesFilters(values, activeView.Filters, schema, activeView.FilterConjunction) ||
                 (extraFilters is not null && !MatchesFilters(values, extraFilters, schema)))
                 continue;
 
@@ -1178,31 +1311,55 @@ public sealed class GridService
     private static bool MatchesFilters(
         Dictionary<string, string> values,
         IReadOnlyList<GridFilterRule> filters,
-        GridSchema schema)
+        GridSchema schema,
+        string conjunction = "and")
     {
+        var or = string.Equals(conjunction, "or", StringComparison.OrdinalIgnoreCase);
         foreach (var f in filters)
         {
             values.TryGetValue(f.PropertyId, out var val);
             val ??= string.Empty;
-            var ok = f.Operator switch
+            var ok = MatchesFilterRule(val, f);
+            if (or)
             {
-                "equals" => string.Equals(val, f.Value, StringComparison.OrdinalIgnoreCase),
-                "not_equals" => !string.Equals(val, f.Value, StringComparison.OrdinalIgnoreCase),
-                "contains" => val.Contains(f.Value, StringComparison.OrdinalIgnoreCase),
-                "not_contains" => !val.Contains(f.Value, StringComparison.OrdinalIgnoreCase),
-                "is_empty" => string.IsNullOrWhiteSpace(val) || val == "[]",
-                "is_not_empty" => !string.IsNullOrWhiteSpace(val) && val != "[]",
-                "checked" => string.Equals(val, "true", StringComparison.OrdinalIgnoreCase),
-                "unchecked" => !string.Equals(val, "true", StringComparison.OrdinalIgnoreCase),
-                "gt" => double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var a1)
-                     && double.TryParse(f.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var b1) && a1 > b1,
-                "lt" => double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var a2)
-                     && double.TryParse(f.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var b2) && a2 < b2,
-                _ => true
-            };
-            if (!ok) return false;
+                if (ok) return true;
+            }
+            else if (!ok) return false;
         }
-        return true;
+        return !or || filters.Count == 0;
+    }
+
+    private static bool MatchesFilterRule(string val, GridFilterRule f)
+        => f.Operator switch
+        {
+            "equals" => string.Equals(val, f.Value, StringComparison.OrdinalIgnoreCase),
+            "not_equals" => !string.Equals(val, f.Value, StringComparison.OrdinalIgnoreCase),
+            "contains" => val.Contains(f.Value, StringComparison.OrdinalIgnoreCase),
+            "not_contains" => !val.Contains(f.Value, StringComparison.OrdinalIgnoreCase),
+            "is_empty" => string.IsNullOrWhiteSpace(val) || val == "[]",
+            "is_not_empty" => !string.IsNullOrWhiteSpace(val) && val != "[]",
+            "checked" => string.Equals(val, "true", StringComparison.OrdinalIgnoreCase),
+            "unchecked" => !string.Equals(val, "true", StringComparison.OrdinalIgnoreCase),
+            "gt" => double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var a1)
+                 && double.TryParse(f.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var b1) && a1 > b1,
+            "lt" => double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out var a2)
+                 && double.TryParse(f.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var b2) && a2 < b2,
+            "before" => TryParseFilterDate(val, out var vd1) && TryParseFilterDate(f.Value, out var rd1) && vd1 < rd1,
+            "after" => TryParseFilterDate(val, out var vd2) && TryParseFilterDate(f.Value, out var rd2) && vd2 > rd2,
+            "on_or_before" => TryParseFilterDate(val, out var vd3) && TryParseFilterDate(f.Value, out var rd3) && vd3 <= rd3,
+            "on_or_after" => TryParseFilterDate(val, out var vd4) && TryParseFilterDate(f.Value, out var rd4) && vd4 >= rd4,
+            _ => true
+        };
+
+    private static bool TryParseFilterDate(string text, out DateTime date)
+    {
+        if (DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out var parsed))
+        {
+            date = parsed.Date;
+            return true;
+        }
+        date = default;
+        return false;
     }
 
     private static int CompareRows(

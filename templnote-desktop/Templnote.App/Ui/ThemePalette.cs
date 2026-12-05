@@ -79,10 +79,20 @@ public sealed class ThemePalette
         return null;
     }
 
+    /// <summary>
+    /// The gradient always shown behind the UI: the user's preset when one is
+    /// selected, otherwise a subtle neutral theme gradient (the window surface
+    /// is opaque now that Mica is gone, so there is no backdrop to fall through to).
+    /// </summary>
+    public (GpuColor Start, GpuColor End) GetBackgroundGradient() =>
+        GetActiveGradient() ?? (IsDark
+            ? (GpuColor.FromHex(0x12233A, 0.92f), GpuColor.FromHex(0x1A1230, 0.92f))
+            : (GpuColor.FromHex(0xDCE7F3, 0.90f), GpuColor.FromHex(0xF3E9DC, 0.90f)));
+
     public static ThemePalette Dark { get; } = new()
     {
         IsDark = true,
-        WindowBackground = new GpuColor(0f, 0f, 0f, 0f),
+        WindowBackground = GpuColor.FromHex(0x09090D, 1f),
         SurfaceBackground = GpuColor.FromHex(0x1E1E24, 0.95f),
         TabActiveBackground = GpuColor.FromHex(0x26262E, 0.97f),
         HoverBackground = GpuColor.FromHex(0x2E2E38, 0.95f),
@@ -101,7 +111,7 @@ public sealed class ThemePalette
     public static ThemePalette Light { get; } = new()
     {
         IsDark = false,
-        WindowBackground = new GpuColor(0f, 0f, 0f, 0f),
+        WindowBackground = GpuColor.FromHex(0xF4F5F7, 1f),
         SurfaceBackground = GpuColor.FromHex(0xF4F5F7, 0.95f),
         TabActiveBackground = GpuColor.FromHex(0xFFFFFF, 0.98f),
         HoverBackground = GpuColor.FromHex(0xE6E8EC, 0.95f),

@@ -303,7 +303,7 @@ public static unsafe class GpuDraw
             }
 
             Silk.NET.Core.Native.ComPtr<ID2D1GradientStopCollection> stopColl = default;
-            if (gpu.Context->CreateGradientStopCollection(stops, (uint)stopCount, Gamma.Gamma22, ExtendMode.Clamp, ref stopColl) < 0)
+            if (gpu.Context->CreateGradientStopCollection(stops, (uint)stopCount, Gamma.Gamma10, ExtendMode.Clamp, ref stopColl) < 0)
                 return false;
 
             var lgProps = new LinearGradientBrushProperties(
@@ -471,11 +471,16 @@ public static unsafe class GpuDraw
 
                 FromOklab(l, a, b, out float r, out float g, out float bl);
 
-                // Premultiply alpha for D2D 16-bit float bitmap
+                // The bitmap feeds the 8-bit sRGB UI surface, so store gamma-encoded
+                // values (premultiplied by alpha) rather than linear-light values.
+                float sr = GpuColor.LinearToSrgb(Math.Clamp(r, 0f, 1f));
+                float sg = GpuColor.LinearToSrgb(Math.Clamp(g, 0f, 1f));
+                float sb = GpuColor.LinearToSrgb(Math.Clamp(bl, 0f, 1f));
+
                 int idx = (y * size + x) * 4;
-                pixels[idx + 0] = (Half)(Math.Clamp(r, 0f, 1f) * alpha);
-                pixels[idx + 1] = (Half)(Math.Clamp(g, 0f, 1f) * alpha);
-                pixels[idx + 2] = (Half)(Math.Clamp(bl, 0f, 1f) * alpha);
+                pixels[idx + 0] = (Half)(sr * alpha);
+                pixels[idx + 1] = (Half)(sg * alpha);
+                pixels[idx + 2] = (Half)(sb * alpha);
                 pixels[idx + 3] = (Half)Math.Clamp(alpha, 0f, 1f);
             }
         }
@@ -624,12 +629,14 @@ public static unsafe class GpuDraw
         GpuRect rect,
         GpuColor color,
         float fontSize = 13f,
-        string fontFamily = "Geist",
+        string? fontFamily = null,
         bool bold = false,
         bool italic = false,
         bool ellipsis = true)
     {
         if (string.IsNullOrEmpty(text)) return;
+        fontFamily ??= Templnote.Core.Preferences.Instance.ResolveFontFamily(
+            Templnote.Core.Preferences.Instance.FontFamily);
         var layout = cache.GetOrCreateLayout(text, fontFamily, fontSize, rect.Width, bold, italic, ellipsis);
         gpu.Context->DrawTextLayout(
             new Vector2D<float>(rect.X, rect.Y),
@@ -645,11 +652,13 @@ public static unsafe class GpuDraw
         GpuRect rect,
         GpuColor color,
         float fontSize = 13f,
-        string fontFamily = "Geist",
+        string? fontFamily = null,
         bool bold = false,
         float fadeWidth = 22f)
     {
         if (string.IsNullOrEmpty(text) || rect.Width <= 1f || rect.Height <= 1f) return;
+        fontFamily ??= Templnote.Core.Preferences.Instance.ResolveFontFamily(
+            Templnote.Core.Preferences.Instance.FontFamily);
         var layout = cache.GetOrCreateLayout(text, fontFamily, fontSize, 2000f, bold, false, false);
         DrawLayoutFadeRight(gpu, layout, rect, color, fadeWidth);
     }

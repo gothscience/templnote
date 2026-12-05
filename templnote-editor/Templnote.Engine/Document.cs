@@ -283,10 +283,23 @@ public sealed class Document
         if (position < 0 || position > block.Text.Length) return string.Empty;
 
         var tail = block.Text[position..];
+        var spans = block.Spans;
         block.Text = block.Text[..position];
+        if (spans.Count > 0)
+        {
+            block.SetSpans(spans
+                .Select(s => s with { End = Math.Min(s.End, position) })
+                .Where(s => s.End > s.Start));
+        }
         var type = BlockTypes.InheritsOnSplit(block.Type) ? block.Type : BlockType.Paragraph;
         var created = Block.Create(type, tail);
         created.ParentId = block.ParentId;
+        if (spans.Count > 0)
+        {
+            created.SetSpans(spans
+                .Where(s => s.End > position)
+                .Select(s => s with { Start = Math.Max(s.Start, position) - position, End = s.End - position }));
+        }
         if (!InsertBlock(row + 1, created)) return string.Empty;
         return created.Id;
     }
@@ -299,8 +312,64 @@ public sealed class Document
         var previous = _blocks[row - 1];
         if (previous.Type is BlockType.Column or BlockType.Columns) return false;
         if (!string.Equals(previous.ParentId, current.ParentId, StringComparison.Ordinal)) return false;
+        var previousSpans = previous.Spans;
+        var currentSpans = current.Spans;
+        var offset = previous.Text.Length;
         previous.Text += current.Text;
+        if (previousSpans.Count > 0 || currentSpans.Count > 0)
+        {
+            previous.SetSpans(previousSpans.Concat(
+                currentSpans.Select(s => s with { Start = s.Start + offset, End = s.End + offset })));
+        }
         return RemoveBlock(id);
+    }
+
+    /// <summary>Ids of the block and all its descendants, in document order.</summary>
+    public List<string> CollectSubtreeIds(string rootId)
+    {
+        var result = new List<string>();
+        if (IndexOf(rootId) < 0) return result;
+        var ids = new HashSet<string>(StringComparer.Ordinal) { rootId };
+        var queue = new Queue<string>();
+        queue.Enqueue(rootId);
+        while (queue.Count > 0)
+        {
+            var parent = queue.Dequeue();
+            foreach (var candidate in _blocks)
+            {
+                if (string.Equals(candidate.ParentId, parent, StringComparison.Ordinal) && ids.Add(candidate.Id))
+                    queue.Enqueue(candidate.Id);
+            }
+        }
+        foreach (var block in _blocks)
+        {
+            if (ids.Contains(block.Id)) result.Add(block.Id);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Deep-clones the subtree rooted at <paramref name="rootId"/> with fresh ids,
+    /// remapping parent references inside the clone. The root clone keeps the
+    /// original root's parent. Used by Duplicate-block and block paste.
+    /// </summary>
+    public List<Block> CloneSubtreeWithNewIds(string rootId)
+    {
+        var result = new List<Block>();
+        var subtreeIds = CollectSubtreeIds(rootId);
+        if (subtreeIds.Count == 0) return result;
+        var idMap = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var id in subtreeIds) idMap[id] = Guid.NewGuid().ToString("D");
+        foreach (var id in subtreeIds)
+        {
+            var source = FindBlock(id)!;
+            var copy = source.Clone();
+            copy.Id = idMap[id];
+            if (copy.ParentId.Length > 0 && idMap.TryGetValue(copy.ParentId, out var newParent))
+                copy.ParentId = newParent;
+            result.Add(copy);
+        }
+        return result;
     }
 
     public JsonObject ToJson()
@@ -776,6 +845,7 @@ public sealed class Document
             HeadingLevel = type == BlockType.Heading ? (headingLevel >= 1 && headingLevel <= 6 ? headingLevel : 1) : 0,
             Metadata = metadata ?? new Dictionary<string, object?>(StringComparer.Ordinal)
         };
+        block.StripPerWordColorSpans();
         if (unknownType) block.Metadata["originalType"] = typeName;
         return block;
     }

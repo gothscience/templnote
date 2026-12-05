@@ -410,6 +410,36 @@ public sealed class DocumentStore : IDisposable
         return committed;
     }
 
+    /// <summary>Checkpoints the current document state as a named snapshot.</summary>
+    public Result<SnapshotInfo> CreateNamedVersion(string path, string label)
+    {
+        var current = Load(path);
+        if (!current.Ok) return Result<SnapshotInfo>.Failure(current.Error);
+        var patch = new Patch
+        {
+            Actor = Actor.Human(),
+            TimestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            Ops = new List<Op>()
+        };
+        var committed = Commit(path, current.Value.Revision, current.Value.Document, patch, current.Value.Lamport, label);
+        if (!committed.Ok) return Result<SnapshotInfo>.Failure(committed.Error);
+        var info = Versions(path).LastOrDefault(v => v.Revision == committed.Value.Revision);
+        return info is not null
+            ? Result<SnapshotInfo>.Success(info)
+            : Result<SnapshotInfo>.Failure("Snapshot was not recorded.");
+    }
+
+    public bool SetSnapshotLabel(string path, string snapshotId, string label)
+    {
+        path = NormalizePath(path);
+        lock (_dbGate)
+        {
+            Execute("UPDATE snapshots SET label = $label WHERE path = $path AND id = $id",
+                ("$path", path), ("$id", snapshotId), ("$label", label));
+            return true;
+        }
+    }
+
     public List<PatchEntry> Patches(string path)
     {
         path = NormalizePath(path);

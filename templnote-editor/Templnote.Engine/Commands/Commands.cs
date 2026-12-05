@@ -30,6 +30,14 @@ public static partial class Commands
                 if (command.Start < 0 || command.End < command.Start || command.End > len) return "Invalid format range.";
                 if (command.Format.Length == 0) return "Missing format name.";
                 break;
+            case CommandType.ToggleSpan:
+                if (command.Start < 0 || command.End <= command.Start || command.End > len) return "Invalid span range.";
+                if (!BlockSpan.IsKnownKind(command.Format)) return "Unknown span kind.";
+                if (command.Format == BlockSpan.Color && !BlockSpan.IsKnownColor(command.Text)) return "Unknown span color.";
+                break;
+            case CommandType.SetSpans:
+                // Ranges are clamped against the block text in Apply; nothing to validate.
+                break;
             case CommandType.SplitBlock:
                 if (command.Position < 0 || command.Position > len) return "Split position out of range.";
                 break;
@@ -87,6 +95,7 @@ public static partial class Commands
                 var position = Document.SnapToCodePointBoundary(old, command.Position);
                 var next = old.Insert(position, command.Text);
                 document.UpdateBlockText(command.BlockId, next);
+                AdjustSpansAfterTextChange(document, command, result, block, old, next);
                 var op = MakeOp(OpType.InsertText);
                 op.BlockId = command.BlockId;
                 op.Position = position;
@@ -107,6 +116,7 @@ public static partial class Commands
                 var removed = old.Substring(start, end - start);
                 var next = old.Remove(start, end - start);
                 document.UpdateBlockText(command.BlockId, next);
+                AdjustSpansAfterTextChange(document, command, result, block, old, next);
                 var op = MakeOp(OpType.DeleteRange);
                 op.BlockId = command.BlockId;
                 op.Position = start;
@@ -129,6 +139,7 @@ public static partial class Commands
                 var removed = old.Substring(start, end - start);
                 var next = old.Remove(start, end - start).Insert(start, command.Text);
                 document.UpdateBlockText(command.BlockId, next);
+                AdjustSpansAfterTextChange(document, command, result, block, old, next);
                 var op = MakeOp(OpType.ReplaceRange);
                 op.BlockId = command.BlockId;
                 op.Position = start;
@@ -147,6 +158,7 @@ public static partial class Commands
                 var formatted = ToggleFormat(old, command.Start, command.End, command.Format);
                 if (!formatted.Ok) { result.Error = "Unsupported format: " + command.Format; return result; }
                 document.UpdateBlockText(command.BlockId, formatted.Text!);
+                AdjustSpansAfterTextChange(document, command, result, block, old, formatted.Text!);
                 var op = MakeOp(OpType.ReplaceRange);
                 op.BlockId = command.BlockId;
                 op.Position = 0;
@@ -156,6 +168,29 @@ public static partial class Commands
                 op.Payload = JsonValue.Create(old);
                 op.Key = command.Format;
                 result.Ops.Add(op);
+                break;
+            }
+            case CommandType.ToggleSpan:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var start = Document.SnapToCodePointBoundary(block.Text, command.Start);
+                var end = Document.SnapToCodePointBoundary(block.Text, command.End);
+                if (end <= start) { result.Error = "Empty span range."; return result; }
+                var newSpans = BlockSpanOps.Toggle(block.Spans, command.Format, command.Text ?? string.Empty, start, end, block.Text.Length);
+                block.SetSpans(newSpans);
+                result.Ops.Add(MakeSpansOp(document, command, block.Id));
+                break;
+            }
+            case CommandType.SetSpans:
+            {
+                var block = document.FindBlock(command.BlockId);
+                if (block is null) { result.Error = "Block not found."; return result; }
+                var spans = command.Metadata.TryGetValue(BlockSpan.MetadataKey, out var stored)
+                    ? BlockSpanOps.Parse(stored)
+                    : new List<BlockSpan>();
+                block.SetSpans(spans);
+                result.Ops.Add(MakeSpansOp(document, command, block.Id));
                 break;
             }
             case CommandType.SetBlockType:
@@ -311,6 +346,7 @@ public static partial class Commands
             {
                 var source = document.FindBlock(command.BlockId);
                 var originalText = source?.Text ?? string.Empty;
+                var sourceSpansBefore = source?.Spans;
                 var newId = document.SplitBlock(command.BlockId, command.Position);
                 if (newId.Length == 0) { result.Error = "Split failed."; return result; }
                 var created = document.FindBlock(newId)!;
@@ -324,6 +360,11 @@ public static partial class Commands
                 truncate.FullText = source.Text;
                 truncate.Payload = JsonValue.Create(originalText);
                 result.Ops.Add(truncate);
+                // Spans were split across source/new block inside Document.SplitBlock;
+                // the tail rides the InsertBlock payload, the source side needs its own op.
+                if (source is not null && sourceSpansBefore is not null
+                    && !source.Spans.SequenceEqual(sourceSpansBefore))
+                    result.Ops.Add(MakeSpansOp(document, command, source.Id));
 
                 var op = MakeOp(OpType.InsertBlock);
                 op.BlockId = newId;
@@ -347,6 +388,7 @@ public static partial class Commands
                 var block = row >= 0 ? document.BlockAt(row) : null;
                 var previous = row > 0 ? document.BlockAt(row - 1) : null;
                 var previousText = previous?.Text ?? string.Empty;
+                var previousSpansBefore = previous?.Spans;
                 var mergedText = previousText + (block?.Text ?? string.Empty);
                 if (block is null || previous is null || !document.MergeWithPrevious(command.BlockId))
                 {
@@ -362,6 +404,9 @@ public static partial class Commands
                 textOp.FullText = mergedText;
                 textOp.Payload = JsonValue.Create(previousText);
                 result.Ops.Add(textOp);
+                if (previous is not null && previousSpansBefore is not null
+                    && !previous.Spans.SequenceEqual(previousSpansBefore))
+                    result.Ops.Add(MakeSpansOp(document, command, previous.Id));
 
                 var op = MakeOp(OpType.RemoveBlock);
                 op.BlockId = command.BlockId;
@@ -501,6 +546,34 @@ public static partial class Commands
             Payload = Json.FromVariant(newValue)
         };
         result.Ops.Add(op);
+    }
+
+    /// <summary>Builds the SetMetadata op that carries a block's current spans to
+    /// CRDT peers (null payload removes the key when the span list is empty).</summary>
+    private static Op MakeSpansOp(Document document, Command command, string blockId)
+    {
+        var block = document.FindBlock(blockId);
+        var spans = block?.Spans ?? Array.Empty<BlockSpan>();
+        return new Op
+        {
+            Type = OpType.SetMetadata,
+            BlockId = blockId,
+            Key = BlockSpan.MetadataKey,
+            Actor = command.Actor.Clone(),
+            Lamport = command.Lamport,
+            Payload = spans.Count > 0 ? Json.FromVariant(BlockSpanOps.ToVariant(spans)) : null
+        };
+    }
+
+    /// <summary>After a text mutation, shifts the block's spans from old→new text
+    /// coordinates and emits a spans op when they moved, so remote replicas keep
+    /// color/highlight attached to the same characters.</summary>
+    private static void AdjustSpansAfterTextChange(
+        Document document, Command command, ApplyResult result, Block block, string oldText, string newText)
+    {
+        if (block.Spans.Count == 0) return;
+        if (block.AdjustSpansForTextChange(oldText, newText))
+            result.Ops.Add(MakeSpansOp(document, command, block.Id));
     }
 }
 

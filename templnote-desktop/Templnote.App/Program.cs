@@ -10,7 +10,6 @@ namespace Templnote.App;
 public static unsafe class Program
 {
     private static readonly ConcurrentQueue<Action> UiQueue = new();
-    private static readonly List<string> RegisteredFonts = new();
     private static nint _hwnd;
     private static GpuDevice? _gpu;
     private static TextLayoutCache? _textCache;
@@ -65,27 +64,7 @@ public static unsafe class Program
         }
     }
 
-    private static void RegisterAssetFonts()
-    {
-        var fontsDir = Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts");
-        if (!Directory.Exists(fontsDir)) return;
-        foreach (var file in Directory.EnumerateFiles(fontsDir))
-        {
-            var ext = Path.GetExtension(file).ToLowerInvariant();
-            if (ext is ".ttf" or ".otf")
-            {
-                if (Win32.AddFontResourceExW(file, Win32.FR_PRIVATE, 0) > 0)
-                    RegisteredFonts.Add(file);
-            }
-        }
-    }
-
-    private static void UnregisterAssetFonts()
-    {
-        foreach (var file in RegisteredFonts)
-            Win32.RemoveFontResourceExW(file, Win32.FR_PRIVATE, 0);
-        RegisteredFonts.Clear();
-    }
+    // Fonts come from the system font collection (see GpuDevice); no bundled fonts ship.
 
     private static bool _benchMode;
     private static long _startTicks;
@@ -103,7 +82,7 @@ public static unsafe class Program
         _benchMode = benchMode;
 
         Win32.SetProcessDpiAwarenessContext((nint)(-4)); // PerMonitorV2
-        RegisterAssetFonts();
+        Templnote.Core.Preferences.SystemDefaultFontFamily = Win32.GetSystemDefaultFontFace();
 
         var hInstance = Win32.GetModuleHandleW(null);
         _wndProcDelegate = WndProc;
@@ -135,7 +114,7 @@ public static unsafe class Program
         }
 
         // Create hidden first with WS_EX_NOREDIRECTIONBITMAP (0x00200000) so GDI
-        // does not paint an opaque white redirection surface over DirectComposition + Mica.
+        // does not paint an opaque white redirection surface over DirectComposition.
         _hwnd = Win32.CreateWindowExW(
             0x00200000,
             "TemplnoteGpuWindow",
@@ -156,23 +135,26 @@ public static unsafe class Program
             }
         }
 
-        // Enable DWM Mica backdrop + synced dark/light mode
+        // The window surface is fully opaque (no Mica backdrop): the app paints
+        // its own gradient background, which also enables ClearType text.
+        // Keep the immersive dark-mode attribute in sync with the theme.
         SyncDwmTheme();
         Templnote.Core.Preferences.Instance.Changed += SyncDwmTheme;
-        int mica = Win32.DWMSBT_MAINWINDOW;
-        Win32.DwmSetWindowAttribute(_hwnd, Win32.DWMWA_SYSTEMBACKDROP_TYPE, &mica, sizeof(int));
+        Templnote.Core.Preferences.Instance.Changed += ApplyUiScale;
+        int backdropNone = 1; // DWMSBT_NONE
+        Win32.DwmSetWindowAttribute(_hwnd, Win32.DWMWA_SYSTEMBACKDROP_TYPE, &backdropNone, sizeof(int));
         int noColor = unchecked((int)0xFFFFFFFE); // DWMWA_COLOR_NONE
         Win32.DwmSetWindowAttribute(_hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &noColor, sizeof(int));
         Win32.DwmSetWindowAttribute(_hwnd, 34 /*DWMWA_BORDER_COLOR*/, &noColor, sizeof(int));
-        var margins = new Win32.MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
-        Win32.DwmExtendFrameIntoClientArea(_hwnd, &margins);
         // Trigger WM_NCCALCSIZE so the standard title bar is removed immediately.
         Win32.SetWindowPos(_hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020); // SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_FRAMECHANGED
 
         Win32.RECT rc = default;
         Win32.GetClientRect(_hwnd, &rc);
         var dpi = Win32.GetDpiForWindow(_hwnd);
-        _gpu = new GpuDevice(_hwnd, (uint)Math.Max(1, rc.right - rc.left), (uint)Math.Max(1, rc.bottom - rc.top), dpi);
+        _gpu = new GpuDevice(_hwnd, (uint)Math.Max(1, rc.right - rc.left), (uint)Math.Max(1, rc.bottom - rc.top), dpi,
+            Templnote.Core.Preferences.Instance.UiScale);
+        SanitizeFontPreferences(_gpu);
         _textCache = new TextLayoutCache(_gpu);
         _iconCache = new SvgIconCache(_gpu);
         _wallpaperCache = new WallpaperCache(_gpu);
@@ -229,6 +211,7 @@ public static unsafe class Program
         }
 
         Templnote.Core.Preferences.Instance.Changed -= SyncDwmTheme;
+        Templnote.Core.Preferences.Instance.Changed -= ApplyUiScale;
         _hwnd = 0;
         ViewModel.SaveAll();
         ViewModel.Dispose();
@@ -240,7 +223,6 @@ public static unsafe class Program
         _iconCache.Dispose();
         _textCache.Dispose();
         _gpu.Dispose();
-        UnregisterAssetFonts();
     }
 
     public static float CurrentAiPanelWidth { get; set; }
@@ -258,6 +240,30 @@ public static unsafe class Program
     public static void CloseWindow()
     {
         if (_hwnd != 0) Win32.SendMessageW(_hwnd, 0x0010 /*WM_CLOSE*/, 0, 0);
+    }
+
+    /// <summary>
+    /// Clears stored font choices whose family is not installed on this
+    /// system (e.g. the formerly bundled Geist/Merriweather/Cascadia Code),
+    /// so resolution falls back to the per-slot defaults.
+    /// </summary>
+    private static void SanitizeFontPreferences(GpuDevice gpu)
+    {
+        var prefs = Templnote.Core.Preferences.Instance;
+        if (!string.IsNullOrWhiteSpace(prefs.SansFont)
+            && !gpu.FontFamilies.Contains(TextLayoutCache.NormalizeFontName(prefs.SansFont), StringComparer.OrdinalIgnoreCase))
+            prefs.SansFont = string.Empty;
+        if (!string.IsNullOrWhiteSpace(prefs.SerifFont)
+            && !gpu.FontFamilies.Contains(TextLayoutCache.NormalizeFontName(prefs.SerifFont), StringComparer.OrdinalIgnoreCase))
+            prefs.SerifFont = string.Empty;
+        if (!string.IsNullOrWhiteSpace(prefs.CodeFont)
+            && !gpu.FontFamilies.Contains(TextLayoutCache.NormalizeFontName(prefs.CodeFont), StringComparer.OrdinalIgnoreCase))
+            prefs.CodeFont = string.Empty;
+    }
+
+    private static void ApplyUiScale()
+    {
+        _gpu?.SetUiScale(Templnote.Core.Preferences.Instance.UiScale);
     }
 
     private static void SyncDwmTheme()
@@ -449,6 +455,11 @@ public static unsafe class Program
                     Win32.FocusWindow(hWnd);
                 return 0;
             }
+            case 0x003D: // WM_GETOBJECT (UI Automation provider for the active editor)
+                return _shell is not null ? _shell.GetAutomationProvider(ViewModel, wParam, lParam) : IntPtr.Zero;
+            case 0x8337: // WM_TEMPLNOTE_UIA wake-up (pending automation requests)
+                _shell?.ProcessAutomationRequests(ViewModel);
+                return 0;
             case Win32.WM_DESTROY:
                 Win32.RemoveTrayIcon(hWnd);
                 Win32.PostQuitMessage(0);

@@ -11,10 +11,16 @@ public readonly record struct GpuRect(float X, float Y, float Width, float Heigh
 
 public readonly record struct GpuColor(float R, float G, float B, float A = 1f)
 {
-    public D3Dcolorvalue ToD2D() => new(SrgbToLinear(R), SrgbToLinear(G), SrgbToLinear(B), A);
+    // Colors are authored in sRGB. The UI is rendered into an 8-bit sRGB surface
+    // (so antialiasing and blending happen in gamma space) and only linearized when
+    // it is composited onto the floating-point scRGB swap chain.
+    public D3Dcolorvalue ToD2D() => new(R, G, B, A);
 
     public static float SrgbToLinear(float c) =>
         c <= 0.04045f ? c / 12.92f : MathF.Pow((c + 0.055f) / 1.055f, 2.4f);
+
+    public static float LinearToSrgb(float c) =>
+        c <= 0.0031308f ? c * 12.92f : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
 
     public static bool Close(GpuColor a, GpuColor b, float eps = 0.0005f) =>
         MathF.Abs(a.R - b.R) < eps &&
@@ -49,23 +55,57 @@ public sealed class TextLayoutCache : IDisposable
 
     public TextLayoutCache(GpuDevice gpu) => _gpu = gpu;
 
+    /// <summary>
+    /// When enabled (during editor rendering), requested font sizes are
+    /// multiplied by <see cref="EditorScaleFactor"/> so the editor can scale
+    /// proportionally to its own setting while the UI scales via effective DPI.
+    /// </summary>
+    public float EditorScaleFactor { get; set; } = 1f;
+    public bool EditorScalingEnabled { get; set; }
+
+    private float ScaleFontSize(float fontSize)
+        => EditorScalingEnabled ? fontSize * EditorScaleFactor : fontSize;
+
     public static string NormalizeFontName(string fontFamily)
     {
-        if (string.IsNullOrWhiteSpace(fontFamily)) return "Geist";
+        if (string.IsNullOrWhiteSpace(fontFamily))
+            return Templnote.Core.Preferences.Instance.ResolveFontFamily(
+                Templnote.Core.Preferences.Instance.FontFamily);
         var hash = fontFamily.LastIndexOf('#');
-        if (hash >= 0 && hash + 1 < fontFamily.Length)
-            return fontFamily[(hash + 1)..];
-        return fontFamily;
+        var name = hash >= 0 && hash + 1 < fontFamily.Length
+            ? fontFamily[(hash + 1)..]
+            : fontFamily;
+        // Values saved while bundled fonts shipped ("ms-appx:///.../Geist-Regular.ttf#Geist")
+        // reference deleted files; map the bundled families to current defaults.
+        if (fontFamily.Contains(".ttf", StringComparison.OrdinalIgnoreCase)
+            || fontFamily.Contains(".otf", StringComparison.OrdinalIgnoreCase)
+            || fontFamily.Contains("ms-appx", StringComparison.OrdinalIgnoreCase))
+        {
+            return name switch
+            {
+                "Geist" => Templnote.Core.Preferences.Instance.ResolveFontFamily("Sans"),
+                "Merriweather" or "Merriweather 48pt" => Templnote.Core.Preferences.SerifFontDefault,
+                "Cascadia Code" => Templnote.Core.Preferences.CodeFontDefault,
+                _ => Templnote.Core.Preferences.Instance.ResolveFontFamily("Sans")
+            };
+        }
+        // Older bundled Merriweather files used the "Merriweather 48pt" family name.
+        return name == "Merriweather 48pt" ? "Merriweather" : name;
     }
 
     public nint GetFormat(string fontFamily, float fontSize, bool bold = false, bool italic = false)
     {
         var name = NormalizeFontName(fontFamily);
+        return GetFormatScaled(name, ScaleFontSize(fontSize), bold, italic);
+    }
+
+    private nint GetFormatScaled(string name, float fontSize, bool bold, bool italic)
+    {
         var key = (name, fontSize, bold, italic);
         if (_formats.TryGetValue(key, out var ptr))
             return ptr;
 
-        if (_formats.Count >= 128)
+        if (_formats.Count >= 512)
         {
             foreach (var old in _formats.Values)
                 DWriteCom.Release(old);
@@ -79,6 +119,7 @@ public sealed class TextLayoutCache : IDisposable
 
         SilkMarshal.ThrowHResult(DWriteCom.CreateTextFormat(
             _gpu.DWrite,
+            _gpu.FontCollection,
             name,
             bold ? 600 : 400,
             italic ? 2 : 0,
@@ -94,6 +135,7 @@ public sealed class TextLayoutCache : IDisposable
     public nint GetOrCreateLayout(string text, string fontFamily, float fontSize, float maxWidth, bool bold = false, bool italic = false, bool noWrap = false)
     {
         var name = NormalizeFontName(fontFamily);
+        fontSize = ScaleFontSize(fontSize);
         var widthBucket = Math.Max(1, (int)MathF.Round(maxWidth));
         var key = (text, name, fontSize, bold, italic, widthBucket, noWrap);
         if (_layouts.TryGetValue(key, out var cached))
@@ -110,7 +152,7 @@ public sealed class TextLayoutCache : IDisposable
             }
         }
 
-        var fmt = GetFormat(name, fontSize, bold, italic);
+        var fmt = GetFormatScaled(name, fontSize, bold, italic);
         SilkMarshal.ThrowHResult(DWriteCom.CreateTextLayout(
             _gpu.DWrite,
             text,

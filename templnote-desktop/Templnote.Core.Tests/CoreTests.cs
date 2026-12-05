@@ -38,9 +38,9 @@ public sealed class CoreTests : IDisposable
         Assert.Equal(Preferences.SansFontDefault, Preferences.ResolveFont("Sans"));
         Assert.Equal(Preferences.SerifFontDefault, Preferences.ResolveFont("Serif"));
         Assert.Equal(Preferences.CodeFontDefault, Preferences.ResolveFont("Mono"));
-        Assert.Contains("#Geist", Preferences.SansFontDefault);
-        Assert.Contains("#Merriweather 48pt", Preferences.SerifFontDefault);
-        Assert.Contains("#Cascadia Code", Preferences.CodeFontDefault);
+        Assert.Contains("Segoe UI", Preferences.SansFontDefault);
+        Assert.Contains("Georgia", Preferences.SerifFontDefault);
+        Assert.Contains("Consolas", Preferences.CodeFontDefault);
     }
 
     [Fact]

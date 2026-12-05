@@ -45,6 +45,31 @@ public sealed unsafe partial class GpuEditorSurface
     private readonly Dictionary<string, string> _gridSearchQueries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _gridSelectedRows = new(StringComparer.Ordinal);
 
+    // Filter builder / sort / group / template popovers
+    private bool _gridFilterOpen;
+    private bool _gridSortOpen;
+    private bool _gridGroupOpen;
+    private bool _gridTemplateOpen;
+    private string _gridActiveViewId = string.Empty;
+    private List<GridFilterRule> _gridFilterDraft = new();
+    private string _gridFilterConjunction = "and";
+    private int _gridFilterActiveRule = -1;
+    private List<GridSortRule> _gridSortDraft = new();
+    private string _gridTemplateNameInput = string.Empty;
+    private IReadOnlyList<GridRowView> _gridTemplateRows = Array.Empty<GridRowView>();
+
+    // Timeline drag state
+    private sealed record TimelineBar(string DocPath, GpuRect Rect, string StartPropId, string? EndPropId, DateTime Start, DateTime End, double DayWidth);
+    private readonly Dictionary<string, TimelineBar> _timelineBars = new(StringComparer.Ordinal);
+    private string? _timelineDragDocPath;
+    private float _timelineDragStartX;
+    private double _timelineDragDayWidth;
+    private int _timelineDragDeltaDays;
+    private string _timelineDragStartPropId = string.Empty;
+    private string? _timelineDragEndPropId;
+    private DateTime _timelineDragOrigStart;
+    private DateTime _timelineDragOrigEnd;
+
     private string ActiveGridSearch
         => _gridSearchGridId.Length > 0 && _gridSearchQueries.TryGetValue(_gridSearchGridId, out var q) ? q : string.Empty;
 
@@ -461,6 +486,14 @@ public sealed unsafe partial class GpuEditorSurface
         _gridRenameInput = string.Empty;
         _gridAddViewOpen = false;
         _gridAddViewBlockId = string.Empty;
+        _gridFilterOpen = false;
+        _gridSortOpen = false;
+        _gridGroupOpen = false;
+        _gridTemplateOpen = false;
+        _gridFilterActiveRule = -1;
+        _gridFilterDraft.Clear();
+        _gridSortDraft.Clear();
+        _gridTemplateNameInput = string.Empty;
         CancelGridCellEdit();
     }
 
@@ -472,6 +505,19 @@ public sealed unsafe partial class GpuEditorSurface
             int caret = Math.Clamp(_gridCellCaret, 0, _gridCellText.Length);
             _gridCellText = _gridCellText.Insert(caret, ch.ToString());
             _gridCellCaret = caret + 1;
+            return true;
+        }
+        if (_gridFilterOpen && _gridFilterActiveRule >= 0 && _gridFilterActiveRule < _gridFilterDraft.Count)
+        {
+            if (char.IsControl(ch)) return true;
+            var rule = _gridFilterDraft[_gridFilterActiveRule];
+            _gridFilterDraft[_gridFilterActiveRule] = rule with { Value = rule.Value + ch };
+            return true;
+        }
+        if (_gridTemplateOpen)
+        {
+            if (char.IsControl(ch)) return true;
+            _gridTemplateNameInput += ch;
             return true;
         }
         if (_gridSearchOpen && !_gridAddPropOpen && !_gridPropEditorOpen && _gridRenamingId is null && _editingRowPropId is null)
@@ -613,6 +659,34 @@ public sealed unsafe partial class GpuEditorSurface
             if (vk == Win32.VK_UP) { CommitGridCellEdit(deltaRow: -1); return true; }
             if (vk == Win32.VK_DOWN) { CommitGridCellEdit(deltaRow: 1); return true; }
             return false;
+        }
+        if (_gridFilterOpen || _gridSortOpen || _gridGroupOpen || _gridTemplateOpen)
+        {
+            if (vk == Win32.VK_ESCAPE) { CloseGridPopovers(); return true; }
+            if (_gridFilterOpen)
+            {
+                if (vk == Win32.VK_RETURN) { CommitFilterDraft(); _gridFilterActiveRule = -1; return true; }
+                if (vk == Win32.VK_BACK && _gridFilterActiveRule >= 0 && _gridFilterActiveRule < _gridFilterDraft.Count)
+                {
+                    var rule = _gridFilterDraft[_gridFilterActiveRule];
+                    if (rule.Value.Length > 0)
+                        _gridFilterDraft[_gridFilterActiveRule] = rule with { Value = rule.Value[..^1] };
+                    return true;
+                }
+                if (vk == Win32.VK_DELETE && _gridFilterActiveRule >= 0 && _gridFilterActiveRule < _gridFilterDraft.Count)
+                {
+                    _gridFilterDraft.RemoveAt(_gridFilterActiveRule);
+                    _gridFilterActiveRule = -1;
+                    CommitFilterDraft();
+                    return true;
+                }
+            }
+            if (_gridTemplateOpen && vk == Win32.VK_BACK && _gridTemplateNameInput.Length > 0)
+            {
+                _gridTemplateNameInput = _gridTemplateNameInput[..^1];
+                return true;
+            }
+            return true;
         }
         if (_gridSearchOpen && !_gridAddPropOpen && !_gridPropEditorOpen && _gridRenamingId is null && _editingRowPropId is null)
         {
@@ -837,6 +911,8 @@ public sealed unsafe partial class GpuEditorSurface
             GridViewLayout.List => Math.Max(68f, (query.Rows.Count + 1) * 34f + 12f),
             GridViewLayout.Gallery => MeasureGalleryHeight(query, cardW),
             GridViewLayout.Calendar => 300f,
+            GridViewLayout.Timeline => MeasureTimelineHeight(query),
+            GridViewLayout.Chart => 250f,
             _ => MeasureTableGridLayout(cache, query, out tableProps, out tableColWidths, out tableRowHeights)
         };
         float contentH = fullContentH;
@@ -988,50 +1064,97 @@ public sealed unsafe partial class GpuEditorSurface
             }
         }));
 
-        // Sort pill (cycles Title A-Z / Z-A / Off)
-        rightX -= 46f;
-        var sortRule = activeView.Sorts.FirstOrDefault();
-        var sortLabel = sortRule is null ? "Sort" : (sortRule.Descending ? "Z↓A" : "A↓Z");
-        var sortRect = new GpuRect(rightX, y + 8f, 42f, 24f);
-        if (sortRule is not null || sortRect.Contains(_hoverX, _hoverY))
-            GpuDraw.FillRoundedRect(gpu, sortRect, 5f, sortRule is not null ? new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.22f) : theme.HoverBackground);
-        GpuDraw.DrawText(gpu, cache, sortLabel, new GpuRect(sortRect.X + 8f, sortRect.Y + 4f, 30f, 16f),
-            sortRule is not null ? theme.Accent : theme.TextSecondary, 11f);
+        // Sort pill (opens the sort popover)
+        rightX -= 64f;
+        var sortCount = activeView.Sorts.Count;
+        var sortLabel = sortCount == 0 ? "Sort" : $"Sort ({sortCount})";
+        var sortRect = new GpuRect(rightX, y + 8f, 60f, 24f);
+        if (sortCount > 0 || sortRect.Contains(_hoverX, _hoverY))
+            GpuDraw.FillRoundedRect(gpu, sortRect, 5f, sortCount > 0 ? new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.22f) : theme.HoverBackground);
+        GpuDraw.DrawText(gpu, cache, sortLabel, new GpuRect(sortRect.X + 8f, sortRect.Y + 4f, 48f, 16f),
+            sortCount > 0 ? theme.Accent : theme.TextSecondary, 11f);
         _overlayTargets.Add((sortRect, () =>
         {
-            Program.ViewModel.Grids.ToggleViewSort(schema.Id, activeView.Id, "title");
-            InvalidateGridCache();
-            Program.ViewModel.NotifyGridChanged();
+            CloseGridPopovers();
+            _gridSortOpen = true;
+            _gridPopoverGridId = schema.Id;
+            _gridActiveViewId = activeView.Id;
+            _gridSortDraft = activeView.Sorts.Select(s => s with { }).ToList();
+            _gridPopoverAnchor = sortRect;
         }));
 
-        // Filter pill (cycles Status/Select options if available)
-        var filterProp = schema.Properties.FirstOrDefault(p => p.Type is GridPropertyType.Status or GridPropertyType.Select && p.Options is { Count: > 0 });
-        if (filterProp is not null)
+        // Filter pill (opens the filter builder popover)
         {
-            rightX -= 52f;
-            var curFilter = activeView.Filters.FirstOrDefault();
-            var filterLabel = curFilter is null ? "Filter" : curFilter.Value;
-            var filterRect = new GpuRect(rightX, y + 8f, 48f, 24f);
-            if (curFilter is not null || filterRect.Contains(_hoverX, _hoverY))
-                GpuDraw.FillRoundedRect(gpu, filterRect, 5f, curFilter is not null ? new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.22f) : theme.HoverBackground);
-            GpuDraw.DrawText(gpu, cache, filterLabel, new GpuRect(filterRect.X + 6f, filterRect.Y + 4f, 38f, 16f),
-                curFilter is not null ? theme.Accent : theme.TextSecondary, 11f);
+            rightX -= 66f;
+            var filterCount = activeView.Filters.Count;
+            var filterLabel = filterCount == 0 ? "Filter" : $"Filter ({filterCount})";
+            var filterRect = new GpuRect(rightX, y + 8f, 62f, 24f);
+            if (filterCount > 0 || filterRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, filterRect, 5f, filterCount > 0 ? new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.22f) : theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, filterLabel, new GpuRect(filterRect.X + 6f, filterRect.Y + 4f, 52f, 16f),
+                filterCount > 0 ? theme.Accent : theme.TextSecondary, 11f);
             _overlayTargets.Add((filterRect, () =>
             {
-                var opts = filterProp.Options!;
-                if (curFilter is null)
-                    Program.ViewModel.Grids.SetViewFilter(schema.Id, activeView.Id, new GridFilterRule(filterProp.Id, "equals", opts[0].Id));
-                else
-                {
-                    int idx = opts.FindIndex(o => string.Equals(o.Id, curFilter.Value, StringComparison.OrdinalIgnoreCase));
-                    if (idx + 1 < opts.Count)
-                        Program.ViewModel.Grids.SetViewFilter(schema.Id, activeView.Id, new GridFilterRule(filterProp.Id, "equals", opts[idx + 1].Id));
-                    else
-                        Program.ViewModel.Grids.SetViewFilter(schema.Id, activeView.Id, null);
-                }
-                InvalidateGridCache();
-                Program.ViewModel.NotifyGridChanged();
+                CloseGridPopovers();
+                _gridFilterOpen = true;
+                _gridPopoverGridId = schema.Id;
+                _gridActiveViewId = activeView.Id;
+                _gridFilterDraft = activeView.Filters.Select(f => f with { }).ToList();
+                _gridFilterConjunction = activeView.FilterConjunction;
+                _gridFilterActiveRule = -1;
+                _gridPopoverAnchor = filterRect;
             }));
+        }
+
+        // Group pill (opens the group-by popover)
+        {
+            rightX -= 92f;
+            var groupProp = activeView.GroupByPropertyId is not null ? schema.FindProperty(activeView.GroupByPropertyId) : null;
+            var groupLabel = groupProp is null ? "Group" : $"Group: {groupProp.Name}";
+            var groupRect = new GpuRect(rightX, y + 8f, 88f, 24f);
+            if (groupProp is not null || groupRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, groupRect, 5f, groupProp is not null ? new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.22f) : theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, groupLabel, new GpuRect(groupRect.X + 6f, groupRect.Y + 4f, 78f, 16f),
+                groupProp is not null ? theme.Accent : theme.TextSecondary, 11f);
+            _overlayTargets.Add((groupRect, () =>
+            {
+                CloseGridPopovers();
+                _gridGroupOpen = true;
+                _gridPopoverGridId = schema.Id;
+                _gridActiveViewId = activeView.Id;
+                _gridPopoverAnchor = groupRect;
+            }));
+        }
+
+        // Template button (new row from template / save a row as template)
+        {
+            rightX -= 72f;
+            var templateRect = new GpuRect(rightX, y + 8f, 68f, 24f);
+            if (templateRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, templateRect, 5f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, "Template", new GpuRect(templateRect.X + 7f, templateRect.Y + 4f, 56f, 16f),
+                theme.TextSecondary, 11f);
+            _overlayTargets.Add((templateRect, () =>
+            {
+                CloseGridPopovers();
+                _gridTemplateOpen = true;
+                _gridPopoverGridId = schema.Id;
+                _gridActiveViewId = activeView.Id;
+                _gridTemplateRows = query.Rows;
+                _gridTemplateNameInput = string.Empty;
+                _gridPopoverAnchor = templateRect;
+            }));
+        }
+
+        // CSV export button
+        {
+            rightX -= 56f;
+            var csvRect = new GpuRect(rightX, y + 8f, 52f, 24f);
+            if (csvRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, csvRect, 5f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, "CSV", new GpuRect(csvRect.X + 10f, csvRect.Y + 4f, 36f, 16f),
+                theme.TextSecondary, 11f, bold: true);
+            _overlayTargets.Add((csvRect, () => Program.ViewModel.ExportGridCsv(schema.Id)));
         }
 
         GpuDraw.DrawLine(gpu, x, bodyY, x + cardW, bodyY, theme.Border, 1f);
@@ -1066,6 +1189,12 @@ public sealed unsafe partial class GpuEditorSurface
                 break;
             case GridViewLayout.Calendar:
                 RenderCalendarGridView(gpu, cache, icons, query, x, bodyY, cardW, theme);
+                break;
+            case GridViewLayout.Timeline:
+                RenderTimelineGridView(gpu, cache, icons, query, x, bodyY, cardW, contentH, theme);
+                break;
+            case GridViewLayout.Chart:
+                RenderChartGridView(gpu, cache, query, x, bodyY, cardW, contentH, theme);
                 break;
             default:
                 RenderTableGridView(gpu, cache, icons, query, tableProps!, tableColWidths!, tableRowHeights!, x, bodyY, cardW, contentH, block.Id, theme);
@@ -1540,7 +1669,8 @@ public sealed unsafe partial class GpuEditorSurface
         GpuRect bounds,
         ThemePalette theme)
     {
-        if (!_gridAddPropOpen && !_gridPropEditorOpen && !_gridAddViewOpen) return;
+        if (!_gridAddPropOpen && !_gridPropEditorOpen && !_gridAddViewOpen
+            && !_gridFilterOpen && !_gridSortOpen && !_gridGroupOpen && !_gridTemplateOpen) return;
 
         var schema = Program.ViewModel.Grids.GetGrid(_gridPopoverGridId)?.Schema;
         if (schema is null)
@@ -1548,6 +1678,11 @@ public sealed unsafe partial class GpuEditorSurface
             CloseGridPopovers();
             return;
         }
+
+        if (_gridFilterOpen) { RenderGridFilterPopover(gpu, cache, bounds, theme, schema); return; }
+        if (_gridSortOpen) { RenderGridSortPopover(gpu, cache, bounds, theme, schema); return; }
+        if (_gridGroupOpen) { RenderGridGroupPopover(gpu, cache, bounds, theme, schema); return; }
+        if (_gridTemplateOpen) { RenderGridTemplatePopover(gpu, cache, bounds, theme, schema); return; }
 
         if (_gridAddViewOpen)
         {
@@ -1557,7 +1692,9 @@ public sealed unsafe partial class GpuEditorSurface
                 GridViewLayout.Board,
                 GridViewLayout.List,
                 GridViewLayout.Gallery,
-                GridViewLayout.Calendar
+                GridViewLayout.Calendar,
+                GridViewLayout.Timeline,
+                GridViewLayout.Chart
             };
             float popW = 148f;
             float popH = 12f + layouts.Length * 26f;
@@ -1788,6 +1925,579 @@ public sealed unsafe partial class GpuEditorSurface
             GpuDraw.DrawText(gpu, cache, "Close (Esc)", new GpuRect(closeRect.X + 8f, closeRect.Y + 3f, closeRect.Width - 14f, 16f),
                 theme.TextMuted, 10.5f);
             _overlayTargets.Add((closeRect, CloseGridPopovers));
+        }
+    }
+
+    // ---- Filter builder / sort / group / template popovers ----
+
+    private void CommitFilterDraft()
+    {
+        if (_gridPopoverGridId.Length == 0 || _gridActiveViewId.Length == 0) return;
+        Program.ViewModel.Grids.SetViewFilters(_gridPopoverGridId, _gridActiveViewId, _gridFilterDraft, _gridFilterConjunction);
+        InvalidateGridCache();
+        Program.ViewModel.NotifyGridChanged();
+    }
+
+    private void CommitSortDraft()
+    {
+        if (_gridPopoverGridId.Length == 0 || _gridActiveViewId.Length == 0) return;
+        Program.ViewModel.Grids.SetViewSorts(_gridPopoverGridId, _gridActiveViewId, _gridSortDraft);
+        InvalidateGridCache();
+        Program.ViewModel.NotifyGridChanged();
+    }
+
+    private static string[] FilterOperatorsFor(GridPropertyType type) => type switch
+    {
+        GridPropertyType.Checkbox => new[] { "checked", "unchecked" },
+        GridPropertyType.Number or GridPropertyType.Rollup => new[] { "equals", "gt", "lt", "is_empty", "is_not_empty" },
+        GridPropertyType.Date => new[] { "equals", "before", "after", "on_or_before", "on_or_after", "is_empty", "is_not_empty" },
+        GridPropertyType.MultiSelect => new[] { "contains", "not_contains", "is_empty", "is_not_empty" },
+        _ => new[] { "equals", "not_equals", "contains", "not_contains", "is_empty", "is_not_empty" }
+    };
+
+    private static string FilterOpLabel(string op) => op switch
+    {
+        "equals" => "is",
+        "not_equals" => "is not",
+        "contains" => "contains",
+        "not_contains" => "does not contain",
+        "is_empty" => "is empty",
+        "is_not_empty" => "is not empty",
+        "checked" => "is checked",
+        "unchecked" => "is unchecked",
+        "gt" => "greater than",
+        "lt" => "less than",
+        "before" => "before",
+        "after" => "after",
+        "on_or_before" => "on or before",
+        "on_or_after" => "on or after",
+        _ => op
+    };
+
+    private static bool FilterOpNeedsValue(string op)
+        => op is not ("is_empty" or "is_not_empty" or "checked" or "unchecked");
+
+    private static string DefaultFilterValue(GridPropertyDefinition prop)
+        => prop.Options is { Count: > 0 } ? prop.Options[0].Id : string.Empty;
+
+    private void RenderGridFilterPopover(GpuDevice gpu, TextLayoutCache cache, GpuRect bounds, ThemePalette theme, GridSchema schema)
+    {
+        const float popW = 384f;
+        var popH = 46f + _gridFilterDraft.Count * 32f + 36f;
+        float px = Math.Clamp(_gridPopoverAnchor.X, bounds.X + 8f, Math.Max(bounds.X + 8f, bounds.X + bounds.Width - popW - 8f));
+        float py = Math.Clamp(_gridPopoverAnchor.Y + _gridPopoverAnchor.Height + 4f, bounds.Y + 8f, Math.Max(bounds.Y + 8f, bounds.Y + bounds.Height - popH - 8f));
+        var popRect = new GpuRect(px, py, popW, popH);
+        GpuDraw.FillNeumorphicRaised(gpu, popRect, 8f, theme, meshOpacity: 0.95f);
+        GpuDraw.DrawRoundedRect(gpu, popRect, 8f, theme.Border, 1f);
+
+        GpuDraw.DrawText(gpu, cache, "Filters", new GpuRect(px + 12f, py + 10f, 80f, 18f), theme.TextPrimary, 12.5f, bold: true);
+        var conjRect = new GpuRect(px + popW - 118f, py + 8f, 106f, 22f);
+        GpuDraw.FillRoundedRect(gpu, conjRect, 5f, theme.HoverBackground);
+        GpuDraw.DrawText(gpu, cache, _gridFilterConjunction == "or" ? "Match ANY" : "Match ALL",
+            new GpuRect(conjRect.X + 8f, conjRect.Y + 4f, conjRect.Width - 12f, 16f), theme.TextSecondary, 11f);
+        _overlayTargets.Add((conjRect, () =>
+        {
+            _gridFilterConjunction = _gridFilterConjunction == "or" ? "and" : "or";
+            CommitFilterDraft();
+        }));
+
+        var allProps = new List<GridPropertyDefinition> { new("title", "Title", GridPropertyType.Title) };
+        allProps.AddRange(schema.Properties);
+        GridPropertyDefinition PropOf(GridFilterRule r)
+            => allProps.FirstOrDefault(p => p.Id == r.PropertyId) ?? allProps[0];
+
+        float ry = py + 40f;
+        for (var i = 0; i < _gridFilterDraft.Count; ++i)
+        {
+            var rule = _gridFilterDraft[i];
+            var prop = PropOf(rule);
+            var capturedIndex = i;
+
+            var propRect = new GpuRect(px + 10f, ry, 92f, 26f);
+            GpuDraw.FillRoundedRect(gpu, propRect, 5f, theme.SurfaceBackground);
+            GpuDraw.DrawText(gpu, cache, prop.Name, new GpuRect(propRect.X + 7f, propRect.Y + 5f, propRect.Width - 10f, 16f), theme.TextPrimary, 11f);
+            _overlayTargets.Add((propRect, () =>
+            {
+                var idx = allProps.FindIndex(p => p.Id == _gridFilterDraft[capturedIndex].PropertyId);
+                var next = allProps[(idx + 1) % allProps.Count];
+                _gridFilterDraft[capturedIndex] = new GridFilterRule(next.Id, FilterOperatorsFor(next.Type)[0], DefaultFilterValue(next));
+                CommitFilterDraft();
+            }));
+
+            var opRect = new GpuRect(px + 106f, ry, 104f, 26f);
+            GpuDraw.FillRoundedRect(gpu, opRect, 5f, theme.SurfaceBackground);
+            GpuDraw.DrawText(gpu, cache, FilterOpLabel(rule.Operator), new GpuRect(opRect.X + 7f, opRect.Y + 5f, opRect.Width - 10f, 16f), theme.TextSecondary, 11f);
+            _overlayTargets.Add((opRect, () =>
+            {
+                var ops = FilterOperatorsFor(PropOf(_gridFilterDraft[capturedIndex]).Type);
+                var cur = Array.IndexOf(ops, _gridFilterDraft[capturedIndex].Operator);
+                var nextOp = ops[(cur + 1) % ops.Length];
+                _gridFilterDraft[capturedIndex] = _gridFilterDraft[capturedIndex] with { Operator = nextOp };
+                CommitFilterDraft();
+            }));
+
+            var valueRect = new GpuRect(px + 214f, ry, 122f, 26f);
+            if (FilterOpNeedsValue(rule.Operator))
+            {
+                GpuDraw.FillRoundedRect(gpu, valueRect, 5f, theme.SurfaceBackground);
+                var isActive = _gridFilterActiveRule == i;
+                GpuDraw.DrawRoundedRect(gpu, valueRect, 5f, isActive ? theme.Accent : theme.Border, isActive ? 1.25f : 1f);
+                string display;
+                if (prop.Options is { Count: > 0 } && rule.Operator is "equals" or "not_equals" or "contains" or "not_contains")
+                {
+                    display = prop.Options.FirstOrDefault(o => o.Id == rule.Value)?.Name ?? "(empty)";
+                    _overlayTargets.Add((valueRect, () =>
+                    {
+                        var r = _gridFilterDraft[capturedIndex];
+                        var p2 = PropOf(r);
+                        if (p2.Options is not { Count: > 0 }) return;
+                        var opts = p2.Options;
+                        var idx = opts.ToList().FindIndex(o => o.Id == r.Value);
+                        var nextVal = idx + 1 < opts.Count ? opts[idx + 1].Id : string.Empty;
+                        _gridFilterDraft[capturedIndex] = r with { Value = nextVal };
+                        CommitFilterDraft();
+                    }));
+                }
+                else
+                {
+                    display = rule.Value.Length > 0 ? rule.Value : (prop.Type == GridPropertyType.Date ? "yyyy-MM-dd" : "Value…");
+                    _overlayTargets.Add((valueRect, () => _gridFilterActiveRule = capturedIndex));
+                }
+                GpuDraw.DrawText(gpu, cache, display, new GpuRect(valueRect.X + 7f, valueRect.Y + 5f, valueRect.Width - 12f, 16f),
+                    rule.Value.Length > 0 ? theme.TextPrimary : theme.TextMuted, 11f);
+            }
+            else
+            {
+                GpuDraw.DrawText(gpu, cache, "—", new GpuRect(valueRect.X + 7f, valueRect.Y + 5f, 20f, 16f), theme.TextMuted, 11f);
+            }
+
+            var delRect = new GpuRect(px + popW - 34f, ry, 24f, 26f);
+            GpuDraw.DrawText(gpu, cache, "×", new GpuRect(delRect.X + 4f, delRect.Y + 4f, 16f, 16f),
+                delRect.Contains(_hoverX, _hoverY) ? GpuColor.FromHex(0xEF4444) : theme.TextMuted, 13f);
+            _overlayTargets.Add((delRect, () =>
+            {
+                _gridFilterDraft.RemoveAt(capturedIndex);
+                if (_gridFilterActiveRule == capturedIndex) _gridFilterActiveRule = -1;
+                else if (_gridFilterActiveRule > capturedIndex) --_gridFilterActiveRule;
+                CommitFilterDraft();
+            }));
+
+            ry += 32f;
+        }
+
+        var addRect = new GpuRect(px + 10f, ry + 2f, 120f, 24f);
+        if (addRect.Contains(_hoverX, _hoverY))
+            GpuDraw.FillRoundedRect(gpu, addRect, 5f, theme.HoverBackground);
+        GpuDraw.DrawText(gpu, cache, "+ Add filter", new GpuRect(addRect.X + 8f, addRect.Y + 4f, 100f, 16f), theme.TextPrimary, 11.5f);
+        _overlayTargets.Add((addRect, () =>
+        {
+            var first = schema.Properties.FirstOrDefault() ?? new GridPropertyDefinition("title", "Title", GridPropertyType.Title);
+            _gridFilterDraft.Add(new GridFilterRule(first.Id, FilterOperatorsFor(first.Type)[0], DefaultFilterValue(first)));
+            CommitFilterDraft();
+        }));
+    }
+
+    private void RenderGridSortPopover(GpuDevice gpu, TextLayoutCache cache, GpuRect bounds, ThemePalette theme, GridSchema schema)
+    {
+        const float popW = 260f;
+        var unused = schema.Properties.Where(p => !_gridSortDraft.Any(s => s.PropertyId == p.Id)).ToList();
+        var shownUnused = Math.Min(unused.Count, 8);
+        var popH = 40f + _gridSortDraft.Count * 28f + 26f + shownUnused * 24f + 12f;
+        float px = Math.Clamp(_gridPopoverAnchor.X, bounds.X + 8f, Math.Max(bounds.X + 8f, bounds.X + bounds.Width - popW - 8f));
+        float py = Math.Clamp(_gridPopoverAnchor.Y + _gridPopoverAnchor.Height + 4f, bounds.Y + 8f, Math.Max(bounds.Y + 8f, bounds.Y + bounds.Height - popH - 8f));
+        var popRect = new GpuRect(px, py, popW, popH);
+        GpuDraw.FillNeumorphicRaised(gpu, popRect, 8f, theme, meshOpacity: 0.95f);
+        GpuDraw.DrawRoundedRect(gpu, popRect, 8f, theme.Border, 1f);
+
+        GpuDraw.DrawText(gpu, cache, "Sorts", new GpuRect(px + 12f, py + 10f, 80f, 18f), theme.TextPrimary, 12.5f, bold: true);
+        float ry = py + 38f;
+        for (var i = 0; i < _gridSortDraft.Count; ++i)
+        {
+            var sort = _gridSortDraft[i];
+            var prop = schema.FindProperty(sort.PropertyId);
+            var capturedIndex = i;
+            GpuDraw.DrawText(gpu, cache, prop?.Name ?? sort.PropertyId,
+                new GpuRect(px + 12f, ry + 4f, 110f, 16f), theme.TextPrimary, 11.5f);
+            var dirRect = new GpuRect(px + 126f, ry, 56f, 24f);
+            GpuDraw.FillRoundedRect(gpu, dirRect, 5f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, sort.Descending ? "Desc" : "Asc",
+                new GpuRect(dirRect.X + 8f, dirRect.Y + 4f, 44f, 16f), theme.TextSecondary, 11f, bold: true);
+            _overlayTargets.Add((dirRect, () =>
+            {
+                var s = _gridSortDraft[capturedIndex];
+                _gridSortDraft[capturedIndex] = s with { Descending = !s.Descending };
+                CommitSortDraft();
+            }));
+            var delRect = new GpuRect(px + popW - 34f, ry, 24f, 24f);
+            GpuDraw.DrawText(gpu, cache, "×", new GpuRect(delRect.X + 4f, delRect.Y + 3f, 16f, 16f),
+                delRect.Contains(_hoverX, _hoverY) ? GpuColor.FromHex(0xEF4444) : theme.TextMuted, 13f);
+            _overlayTargets.Add((delRect, () =>
+            {
+                _gridSortDraft.RemoveAt(capturedIndex);
+                CommitSortDraft();
+            }));
+            ry += 28f;
+        }
+
+        GpuDraw.DrawText(gpu, cache, "ADD SORT", new GpuRect(px + 12f, ry + 4f, 120f, 14f), theme.TextMuted, 10f, bold: true);
+        ry += 24f;
+        for (var i = 0; i < shownUnused; ++i)
+        {
+            var prop = unused[i];
+            var rowRect = new GpuRect(px + 10f, ry, popW - 20f, 22f);
+            if (rowRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, rowRect, 4f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, prop.Name, new GpuRect(rowRect.X + 8f, rowRect.Y + 3f, rowRect.Width - 16f, 16f), theme.TextPrimary, 11.5f);
+            var capturedId = prop.Id;
+            _overlayTargets.Add((rowRect, () =>
+            {
+                _gridSortDraft.Add(new GridSortRule(capturedId, Descending: false));
+                CommitSortDraft();
+            }));
+            ry += 24f;
+        }
+    }
+
+    private void RenderGridGroupPopover(GpuDevice gpu, TextLayoutCache cache, GpuRect bounds, ThemePalette theme, GridSchema schema)
+    {
+        const float popW = 220f;
+        var popH = 44f + (schema.Properties.Count + 1) * 24f;
+        float px = Math.Clamp(_gridPopoverAnchor.X, bounds.X + 8f, Math.Max(bounds.X + 8f, bounds.X + bounds.Width - popW - 8f));
+        float py = Math.Clamp(_gridPopoverAnchor.Y + _gridPopoverAnchor.Height + 4f, bounds.Y + 8f, Math.Max(bounds.Y + 8f, bounds.Y + bounds.Height - popH - 8f));
+        var popRect = new GpuRect(px, py, popW, popH);
+        GpuDraw.FillNeumorphicRaised(gpu, popRect, 8f, theme, meshOpacity: 0.95f);
+        GpuDraw.DrawRoundedRect(gpu, popRect, 8f, theme.Border, 1f);
+
+        GpuDraw.DrawText(gpu, cache, "Group by", new GpuRect(px + 12f, py + 10f, 120f, 18f), theme.TextPrimary, 12.5f, bold: true);
+        var view = schema.FindView(_gridActiveViewId);
+        var current = view?.GroupByPropertyId;
+
+        float ry = py + 38f;
+        void GroupRow(string? propId, string label)
+        {
+            var rowRect = new GpuRect(px + 8f, ry, popW - 16f, 22f);
+            if (rowRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, rowRect, 4f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, label, new GpuRect(rowRect.X + 8f, rowRect.Y + 3f, rowRect.Width - 36f, 16f), theme.TextPrimary, 11.5f);
+            if (string.Equals(current, propId, StringComparison.Ordinal))
+                GpuDraw.DrawText(gpu, cache, "✓", new GpuRect(rowRect.X + rowRect.Width - 24f, rowRect.Y + 3f, 16f, 16f), theme.Accent, 12f, bold: true);
+            _overlayTargets.Add((rowRect, () =>
+            {
+                Program.ViewModel.Grids.SetViewGroupBy(schema.Id, _gridActiveViewId, propId);
+                InvalidateGridCache();
+                Program.ViewModel.NotifyGridChanged();
+                CloseGridPopovers();
+            }));
+            ry += 24f;
+        }
+
+        GroupRow(null, "None");
+        foreach (var prop in schema.Properties)
+            GroupRow(prop.Id, prop.Name);
+    }
+
+    private void RenderGridTemplatePopover(GpuDevice gpu, TextLayoutCache cache, GpuRect bounds, ThemePalette theme, GridSchema schema)
+    {
+        const float popW = 280f;
+        var templates = schema.Templates;
+        var saveRows = _gridTemplateRows.Take(8).ToList();
+        var popH = 40f + templates.Count * 26f + 28f + 30f + saveRows.Count * 24f + 12f;
+        float px = Math.Clamp(_gridPopoverAnchor.X, bounds.X + 8f, Math.Max(bounds.X + 8f, bounds.X + bounds.Width - popW - 8f));
+        float py = Math.Clamp(_gridPopoverAnchor.Y + _gridPopoverAnchor.Height + 4f, bounds.Y + 8f, Math.Max(bounds.Y + 8f, bounds.Y + bounds.Height - popH - 8f));
+        var popRect = new GpuRect(px, py, popW, popH);
+        GpuDraw.FillNeumorphicRaised(gpu, popRect, 8f, theme, meshOpacity: 0.95f);
+        GpuDraw.DrawRoundedRect(gpu, popRect, 8f, theme.Border, 1f);
+
+        GpuDraw.DrawText(gpu, cache, "New row from template", new GpuRect(px + 12f, py + 10f, 200f, 18f), theme.TextPrimary, 12.5f, bold: true);
+        float ry = py + 36f;
+        if (templates.Count == 0)
+        {
+            GpuDraw.DrawText(gpu, cache, "No templates yet — save a row below.",
+                new GpuRect(px + 12f, ry + 2f, popW - 24f, 16f), theme.TextMuted, 11f);
+            ry += 22f;
+        }
+        foreach (var template in templates)
+        {
+            var rowRect = new GpuRect(px + 8f, ry, popW - 16f, 24f);
+            if (rowRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, rowRect, 4f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, template.Name, new GpuRect(rowRect.X + 8f, rowRect.Y + 4f, rowRect.Width - 40f, 16f), theme.TextPrimary, 11.5f);
+            var delRect = new GpuRect(rowRect.X + rowRect.Width - 26f, ry + 2f, 20f, 20f);
+            GpuDraw.DrawText(gpu, cache, "×", new GpuRect(delRect.X + 3f, delRect.Y + 2f, 14f, 14f),
+                delRect.Contains(_hoverX, _hoverY) ? GpuColor.FromHex(0xEF4444) : theme.TextMuted, 12f);
+            var capturedTemplate = template;
+            _overlayTargets.Add((delRect, () =>
+            {
+                Program.ViewModel.Grids.DeleteTemplate(schema.Id, capturedTemplate.Id);
+                InvalidateGridCache();
+                Program.ViewModel.NotifyGridChanged();
+            }));
+            _overlayTargets.Add((new GpuRect(rowRect.X, rowRect.Y, rowRect.Width - 28f, rowRect.Height), () =>
+            {
+                var newPath = Program.ViewModel.Grids.CreateRowFromTemplate(
+                    schema.Id, capturedTemplate.Id, $"Items {_gridTemplateRows.Count + 1}");
+                InvalidateGridCache();
+                Program.ViewModel.NotifyGridChanged();
+                CloseGridPopovers();
+                GridRowOpenRequested?.Invoke(newPath);
+            }));
+            ry += 26f;
+        }
+
+        GpuDraw.DrawLine(gpu, px + 10f, ry + 4f, px + popW - 10f, ry + 4f, theme.Border, 0.5f);
+        ry += 10f;
+        GpuDraw.DrawText(gpu, cache, "Save a row as template", new GpuRect(px + 12f, ry, popW - 24f, 16f), theme.TextSecondary, 11f, bold: true);
+        ry += 20f;
+        var nameRect = new GpuRect(px + 10f, ry, popW - 20f, 24f);
+        GpuDraw.FillRoundedRect(gpu, nameRect, 5f, theme.SurfaceBackground);
+        GpuDraw.DrawRoundedRect(gpu, nameRect, 5f, theme.Accent, 1.25f);
+        GpuDraw.DrawText(gpu, cache,
+            _gridTemplateNameInput.Length > 0 ? _gridTemplateNameInput : "Template name (optional)",
+            new GpuRect(nameRect.X + 8f, nameRect.Y + 4f, nameRect.Width - 14f, 16f),
+            _gridTemplateNameInput.Length > 0 ? theme.TextPrimary : theme.TextMuted, 11.5f);
+        ry += 28f;
+
+        foreach (var row in saveRows)
+        {
+            var rowRect = new GpuRect(px + 8f, ry, popW - 16f, 22f);
+            if (rowRect.Contains(_hoverX, _hoverY))
+                GpuDraw.FillRoundedRect(gpu, rowRect, 4f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, $"Save \u201C{row.Title}\u201D" as string,
+                new GpuRect(rowRect.X + 8f, rowRect.Y + 3f, rowRect.Width - 16f, 16f), theme.TextPrimary, 11.5f);
+            var docPath = row.DocPath;
+            _overlayTargets.Add((rowRect, () =>
+            {
+                var name = _gridTemplateNameInput.Trim().Length > 0 ? _gridTemplateNameInput.Trim() : null;
+                if (Program.ViewModel.Grids.SaveTemplateFromRow(schema.Id, docPath, name) is not null
+                    && _document is not null)
+                    _document.Status = "Template saved";
+                CloseGridPopovers();
+            }));
+            ry += 24f;
+        }
+    }
+
+    // ---- Timeline & chart views ----
+
+    private static float MeasureTimelineHeight(GridQueryResult query)
+        => Math.Min(420f, 58f + query.Rows.Count * 28f);
+
+    private bool TryStartTimelineDrag(float x, float y)
+    {
+        foreach (var bar in _timelineBars.Values)
+        {
+            if (!bar.Rect.Contains(x, y)) continue;
+            _timelineDragDocPath = bar.DocPath;
+            _timelineDragStartX = x;
+            _timelineDragDayWidth = bar.DayWidth;
+            _timelineDragDeltaDays = 0;
+            _timelineDragStartPropId = bar.StartPropId;
+            _timelineDragEndPropId = bar.EndPropId;
+            _timelineDragOrigStart = bar.Start;
+            _timelineDragOrigEnd = bar.End;
+            return true;
+        }
+        return false;
+    }
+
+    private bool TryMoveTimelineDrag(float x)
+    {
+        if (_timelineDragDocPath is null || _timelineDragDayWidth <= 0) return false;
+        _timelineDragDeltaDays = (int)Math.Round((x - _timelineDragStartX) / _timelineDragDayWidth);
+        return true;
+    }
+
+    private void CommitTimelineDrag()
+    {
+        if (_timelineDragDocPath is null) return;
+        var docPath = _timelineDragDocPath;
+        var delta = _timelineDragDeltaDays;
+        var startPropId = _timelineDragStartPropId;
+        var endPropId = _timelineDragEndPropId;
+        var origStart = _timelineDragOrigStart;
+        var origEnd = _timelineDragOrigEnd;
+        _timelineDragDocPath = null;
+        _timelineDragDeltaDays = 0;
+        if (delta == 0)
+        {
+            GridRowOpenRequested?.Invoke(docPath);
+            return;
+        }
+        var updates = new Dictionary<string, string?>
+        {
+            [startPropId] = origStart.AddDays(delta).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+        };
+        if (endPropId is not null)
+            updates[endPropId] = origEnd.AddDays(delta).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        Program.ViewModel.ApplyGridRowUpdate(docPath, updates);
+        InvalidateGridCache();
+        Program.ViewModel.NotifyGridChanged();
+    }
+
+    private void RenderTimelineGridView(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        SvgIconCache icons,
+        GridQueryResult query,
+        float x,
+        float y,
+        float w,
+        float h,
+        ThemePalette theme)
+    {
+        var schema = query.Schema;
+        var dateProps = schema.Properties.Where(p => p.Type == GridPropertyType.Date).ToList();
+        if (dateProps.Count == 0)
+        {
+            GpuDraw.DrawText(gpu, cache, "Add a Date property to use the Timeline view.",
+                new GpuRect(x + 12f, y + 16f, w - 24f, 18f), theme.TextMuted, 12f);
+            return;
+        }
+        var startProp = dateProps[0];
+        var endProp = dateProps.Count > 1 ? dateProps[1] : null;
+
+        static bool TryDate(GridRowView row, string propId, out DateTime dt)
+        {
+            dt = default;
+            return row.Values.TryGetValue(propId, out var v)
+                   && DateTime.TryParse(v, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out dt);
+        }
+
+        var items = new List<(GridRowView Row, DateTime Start, DateTime End)>();
+        foreach (var row in query.Rows)
+        {
+            if (!TryDate(row, startProp.Id, out var s)) continue;
+            var e = s;
+            if (endProp is not null && TryDate(row, endProp.Id, out var ev) && ev > s) e = ev;
+            items.Add((row, s.Date, e.Date));
+        }
+        if (items.Count == 0)
+        {
+            GpuDraw.DrawText(gpu, cache, "No rows with dates in this view.",
+                new GpuRect(x + 12f, y + 16f, w - 24f, 18f), theme.TextMuted, 12f);
+            return;
+        }
+
+        var min = items.Min(i => i.Start).AddDays(-2);
+        var max = items.Max(i => i.End).AddDays(2);
+        var totalDays = Math.Max(1, (max - min).TotalDays);
+        const float labelW = 150f;
+        var chartX = x + labelW;
+        var chartW = Math.Max(60f, w - labelW - 16f);
+        var dayW = chartW / totalDays;
+
+        var stepDays = totalDays > 120 ? 30 : totalDays > 42 ? 7 : totalDays > 14 ? 3 : 1;
+        for (var d = min; d <= max; d = d.AddDays(stepDays))
+        {
+            var tx = (float)(chartX + (d - min).TotalDays * dayW);
+            GpuDraw.DrawLine(gpu, tx, y + 34f, tx, y + h - 8f, theme.Border, 0.5f);
+            var label = stepDays >= 30
+                ? d.ToString("MMM yyyy", CultureInfo.InvariantCulture)
+                : d.ToString("MMM d", CultureInfo.InvariantCulture);
+            GpuDraw.DrawText(gpu, cache, label, new GpuRect(tx + 2f, y + 8f, 70f, 14f), theme.TextMuted, 10f);
+        }
+
+        _timelineBars.Clear();
+        var ry = y + 42f;
+        foreach (var (row, start, end) in items)
+        {
+            if (ry > y + h - 24f) break;
+            var group = query.Groups.FirstOrDefault(g => g.Key != "all" && g.Rows.Contains(row));
+            var color = group is not null ? OptionColor(group.Color, theme) : theme.Accent;
+            GpuDraw.DrawText(gpu, cache, row.Title,
+                new GpuRect(x + 8f, ry + 3f, labelW - 14f, 16f), theme.TextPrimary, 11.5f, bold: true);
+            var bx = chartX + (start - min).TotalDays * dayW;
+            var bw = Math.Max(dayW, (end - start).TotalDays * dayW);
+            if (_timelineDragDocPath == row.DocPath && _timelineDragDayWidth > 0)
+                bx += _timelineDragDeltaDays * _timelineDragDayWidth;
+            var barRect = new GpuRect((float)bx, ry, (float)bw, 20f);
+            GpuDraw.FillRoundedRect(gpu, barRect, 6f, color);
+            _timelineBars[row.DocPath] = new TimelineBar(row.DocPath, barRect, startProp.Id, endProp?.Id, start, end, dayW);
+            var openPath = row.DocPath;
+            _overlayTargets.Add((barRect, () => GridRowOpenRequested?.Invoke(openPath)));
+            ry += 28f;
+        }
+    }
+
+    private void RenderChartGridView(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        GridQueryResult query,
+        float x,
+        float y,
+        float w,
+        float h,
+        ThemePalette theme)
+    {
+        var groups = query.Groups;
+        if (groups.Count == 1 && groups[0].Key == "all")
+        {
+            var prop = (query.ActiveView.GroupByPropertyId is { } gid ? query.Schema.FindProperty(gid) : null)
+                       ?? query.Schema.Properties.FirstOrDefault(p =>
+                           p.Type is GridPropertyType.Status or GridPropertyType.Select or GridPropertyType.MultiSelect);
+            if (prop is not null)
+            {
+                var built = new List<GridGroupView>();
+                var byKey = new Dictionary<string, GridGroupView>(StringComparer.OrdinalIgnoreCase);
+                if (prop.Options is { Count: > 0 })
+                {
+                    foreach (var opt in prop.Options)
+                    {
+                        var g = new GridGroupView(opt.Id, opt.Name, opt.Color, new List<GridRowView>());
+                        built.Add(g);
+                        byKey[opt.Id] = g;
+                        byKey[opt.Name] = g;
+                    }
+                }
+                var none = new GridGroupView(string.Empty, "No " + prop.Name, "gray", new List<GridRowView>());
+                foreach (var row in query.Rows)
+                {
+                    row.Values.TryGetValue(prop.Id, out var v);
+                    if (!string.IsNullOrWhiteSpace(v) && byKey.TryGetValue(v, out var existing))
+                        existing.Rows.Add(row);
+                    else if (!string.IsNullOrWhiteSpace(v))
+                    {
+                        var dyn = new GridGroupView(v, v, "gray", new List<GridRowView> { row });
+                        built.Add(dyn);
+                        byKey[v] = dyn;
+                    }
+                    else none.Rows.Add(row);
+                }
+                if (none.Rows.Count > 0) built.Add(none);
+                groups = built;
+            }
+        }
+
+        if (groups.Count == 0 || query.Rows.Count == 0)
+        {
+            GpuDraw.DrawText(gpu, cache, "No data to chart.",
+                new GpuRect(x + 12f, y + 16f, w - 24f, 18f), theme.TextMuted, 12f);
+            return;
+        }
+
+        var maxCount = Math.Max(1, groups.Max(g => g.Rows.Count));
+        const float leftPad = 36f;
+        const float bottomPad = 48f;
+        const float topPad = 34f;
+        var chartX = x + leftPad;
+        var chartW = Math.Max(40f, w - leftPad - 16f);
+        var baseline = y + h - bottomPad;
+        var chartH = Math.Max(40f, h - topPad - bottomPad);
+        GpuDraw.DrawLine(gpu, chartX, baseline, chartX + chartW, baseline, theme.Border, 1f);
+
+        var slotW = chartW / groups.Count;
+        var barW = Math.Min(72f, slotW * 0.62f);
+        for (var i = 0; i < groups.Count; ++i)
+        {
+            var g = groups[i];
+            var bh = chartH * g.Rows.Count / maxCount;
+            var bx = chartX + i * slotW + (slotW - barW) / 2f;
+            var barRect = new GpuRect(bx, baseline - (float)bh, barW, (float)bh);
+            GpuDraw.FillRoundedRect(gpu, barRect, 4f, OptionColor(g.Color, theme));
+            GpuDraw.DrawText(gpu, cache, g.Rows.Count.ToString(CultureInfo.InvariantCulture),
+                new GpuRect(bx, baseline - (float)bh - 18f, barW, 14f), theme.TextPrimary, 11f, bold: true);
+            GpuDraw.DrawText(gpu, cache, g.Label,
+                new GpuRect(chartX + i * slotW + 2f, baseline + 6f, slotW - 4f, 14f), theme.TextMuted, 10.5f);
         }
     }
 

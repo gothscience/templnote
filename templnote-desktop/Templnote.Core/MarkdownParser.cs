@@ -45,6 +45,8 @@ public static partial class MarkdownParser
     private static partial Regex LinkRegex();
     [GeneratedRegex(@"<(?:u|sub|sup|code)(?:\s[^>]*)?>", RegexOptions.IgnoreCase)]
     private static partial Regex InlineTagRegex();
+    [GeneratedRegex(@"<color:([a-z]+)>|<mark(?:\s+data-c=""([a-z]+)"")?>|</color>|</mark>", RegexOptions.IgnoreCase)]
+    private static partial Regex SpanTagRegex();
 
     private static JsonObject MakeBlock(string type, string text, int headingLevel = 0,
         Dictionary<string, object?>? metadata = null, string parentId = "")
@@ -523,7 +525,77 @@ public static partial class MarkdownParser
             paragraph.Add(line);
         }
         FlushParagraph();
+        ImportSpanTags(blocks);
         return blocks;
+    }
+
+    /// <summary>Converts exporter-emitted &lt;color:name&gt;/&lt;mark&gt; tags back into
+    /// attribute spans so Markdown round-trips stay lossless.</summary>
+    private static void ImportSpanTags(JsonArray blocks)
+    {
+        foreach (var node in blocks)
+        {
+            if (node is not JsonObject block) continue;
+            var type = Json.Str(Json.Get(block, "type"));
+            if (type is "code" or "math" or "diagram" or "chart" or "frontmatter" or "table" or "image" or "columns" or "column")
+                continue;
+            var text = Json.Str(Json.Get(block, "text"));
+            if (text.Length == 0 || !text.Contains('<')) continue;
+            var matches = SpanTagRegex().Matches(text);
+            if (matches.Count == 0) continue;
+
+            var clean = new StringBuilder(text.Length);
+            var spans = new List<BlockSpan>();
+            var stack = new List<(string Kind, string Value, int Start)>();
+            var pos = 0;
+            foreach (Match match in matches)
+            {
+                clean.Append(text, pos, match.Index - pos);
+                pos = match.Index + match.Length;
+                var tag = match.Value;
+                if (tag.StartsWith("</", StringComparison.Ordinal))
+                {
+                    var kind = tag.Contains("color", StringComparison.OrdinalIgnoreCase)
+                        ? BlockSpan.Color : BlockSpan.Highlight;
+                    var idx = stack.FindLastIndex(e => e.Kind == kind);
+                    if (idx >= 0)
+                    {
+                        for (var j = stack.Count - 1; j >= idx; --j)
+                        {
+                            var entry = stack[j];
+                            if (clean.Length > entry.Start)
+                                spans.Add(new BlockSpan(entry.Kind, entry.Value, entry.Start, clean.Length));
+                        }
+                        stack.RemoveRange(idx, stack.Count - idx);
+                    }
+                }
+                else if (tag.StartsWith("<mark", StringComparison.OrdinalIgnoreCase))
+                {
+                    var hlColor = match.Groups[2].Success ? match.Groups[2].Value.ToLowerInvariant() : string.Empty;
+                    if (!string.IsNullOrEmpty(hlColor) && !BlockSpan.IsKnownColor(hlColor)) hlColor = string.Empty;
+                    stack.Add((BlockSpan.Highlight, hlColor, clean.Length));
+                }
+                else
+                {
+                    var color = match.Groups[1].Value.ToLowerInvariant();
+                    if (BlockSpan.IsKnownColor(color))
+                        stack.Add((BlockSpan.Color, color, clean.Length));
+                }
+            }
+            clean.Append(text, pos, text.Length - pos);
+            foreach (var entry in stack)
+            {
+                if (clean.Length > entry.Start)
+                    spans.Add(new BlockSpan(entry.Kind, entry.Value, entry.Start, clean.Length));
+            }
+
+            block["text"] = clean.ToString();
+            var normalized = BlockSpanOps.Normalize(spans, clean.Length);
+            if (normalized.Count == 0) continue;
+            var metadata = Json.Get(block, "metadata") as JsonObject ?? new JsonObject();
+            metadata[BlockSpan.MetadataKey] = Json.FromVariant(BlockSpanOps.ToVariant(normalized))?.DeepClone();
+            block["metadata"] = metadata;
+        }
     }
 
     public static JsonObject Parse(string markdown) => new()

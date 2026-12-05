@@ -77,6 +77,7 @@ public static class AppPaths
     public static string CacheDirectory() => Path.Combine(DataDirectory(), "cache");
     public static string AutosaveDirectory() => Path.Combine(DataDirectory(), "autosave");
     public static string AttachmentsDirectory() => Path.Combine(DataDirectory(), "attachments");
+    public static string TrashDirectory() => Path.Combine(DataDirectory(), "trash");
 
     public static string SanitizeFileName(string name)
     {

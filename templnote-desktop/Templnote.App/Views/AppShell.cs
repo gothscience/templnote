@@ -11,7 +11,7 @@ namespace Templnote.App.Views;
 public enum AppPageKind { Home, Editor, Graph, Settings }
 
 /// <summary>
-/// Root GPU-rendered application shell: custom Mica/Gradient caption bar,
+/// Root GPU-rendered application shell: custom Gradient caption bar,
 /// Fluent SVG icon nav rail, file explorer, and Home/Editor/Graph/Settings.
 /// </summary>
 public sealed class AppShell : IDisposable
@@ -115,6 +115,7 @@ public sealed class AppShell : IDisposable
         }
         var theme = ThemePalette.Current;
         _clickTargets.Clear();
+        if (_activePage != AppPageKind.Settings) CloseFontPopup();
 
         var wp = vm.Preferences.WallpaperPath;
         if (!string.Equals(wp, _curWallpaperPath, StringComparison.OrdinalIgnoreCase))
@@ -130,8 +131,9 @@ public sealed class AppShell : IDisposable
 
         if (!string.IsNullOrWhiteSpace(wp))
             wallpaper.Draw(wp, width, height, 0.85f * wpT);
-        else if (theme.GetActiveGradient() is { } grad)
+        else
         {
+            var grad = theme.GetBackgroundGradient();
             var start = Program.Motion.TweenColor("bg.gradStart", grad.Start, 0.35f, Easing.CubicOut);
             var end = Program.Motion.TweenColor("bg.gradEnd", grad.End, 0.35f, Easing.CubicOut);
             GpuDraw.FillMeshGradient(gpu, new GpuRect(0, 0, width, height), start, end, vm.Preferences.BackgroundGrain);
@@ -210,6 +212,12 @@ public sealed class AppShell : IDisposable
 
         if (_versionHistoryOpen)
             RenderVersionHistoryModal(gpu, cache, vm, width, height, theme);
+
+        if (_linksPanelOpen)
+            RenderLinksModal(gpu, cache, vm, width, height, theme);
+
+        if (_trashOpen)
+            RenderTrashModal(gpu, cache, vm, width, height, theme);
 
         if (_connectProviderModal is not null)
             RenderConnectProviderModal(gpu, cache, icons, vm, width, height, theme);
@@ -428,7 +436,11 @@ public sealed class AppShell : IDisposable
         icons.DrawIcon("ic_fluent_panel_left_16_regular.svg", navBtn.X + 6, navBtn.Y + 6, 16, theme.TextSecondary);
         icons.DrawIcon("ic_fluent_folder_open_16_regular.svg", expBtn.X + 6, expBtn.Y + 6, 16, theme.TextSecondary);
         _clickTargets.Add((navBtn, () => _navCollapsed = !_navCollapsed));
-        _clickTargets.Add((expBtn, () => _explorerCollapsed = !_explorerCollapsed));
+        _clickTargets.Add((expBtn, () =>
+        {
+            if (!_explorerCollapsed) CancelExplorerRename();
+            _explorerCollapsed = !_explorerCollapsed;
+        }));
 
         if (_activePage == AppPageKind.Editor && !string.IsNullOrEmpty(vm.CurrentRelativePath))
         {
@@ -504,6 +516,8 @@ public sealed class AppShell : IDisposable
 
     private void RenderExplorer(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm, GpuRect rect, ThemePalette theme)
     {
+        _explorerRenameRect = default;
+        _explorerRenameRowRect = default;
         const float minTopH = 140f;
         const float minBottomH = 140f;
         float topH = rect.Height >= minTopH + minBottomH
@@ -521,17 +535,27 @@ public sealed class AppShell : IDisposable
             var newFolderBtn = new GpuRect(topRect.X + topRect.Width - 56, topRect.Y + 6, 22, 22);
             if (newFolderBtn.Contains(_hoverX, _hoverY)) GpuDraw.FillRoundedRect(gpu, newFolderBtn, 5f, theme.HoverBackground);
             icons.DrawIcon("ic_fluent_folder_add_16_regular.svg", newFolderBtn.X + 3, newFolderBtn.Y + 3, 16, theme.TextSecondary);
-            _clickTargets.Add((newFolderBtn, () => vm.CreateFolder()));
+            _clickTargets.Add((newFolderBtn, () => vm.CreateFolder(targetDirectory: GetExplorerCreateDirectory(vm))));
 
             var newDocBtn = new GpuRect(topRect.X + topRect.Width - 30, topRect.Y + 6, 22, 22);
             if (newDocBtn.Contains(_hoverX, _hoverY)) GpuDraw.FillRoundedRect(gpu, newDocBtn, 5f, theme.HoverBackground);
             icons.DrawIcon("ic_fluent_document_add_16_regular.svg", newDocBtn.X + 3, newDocBtn.Y + 3, 16, theme.TextSecondary);
-            _clickTargets.Add((newDocBtn, () => { vm.NewDocument("Untitled"); _activePage = AppPageKind.Editor; }));
+            _clickTargets.Add((newDocBtn, () => { vm.NewDocument("Untitled", targetDirectory: GetExplorerCreateDirectory(vm)); _activePage = AppPageKind.Editor; }));
 
             var activePath = vm.ActiveDocument?.DocumentPath;
             var listRect = new GpuRect(topRect.X, topRect.Y + 34f, topRect.Width, Math.Max(0f, topRect.Height - 34f));
             _explorerTopRect = listRect;
             _explorerScrollY = Program.Motion.Damp("exp.scrollY", _explorerScrollTarget, 18f);
+
+            // Fallback for empty space. Registered before the rows so the reverse hit-test
+            // loop (topmost target wins) lets every row and action button take priority.
+            _clickTargets.Add((listRect, () =>
+            {
+                _explorerFocused = true;
+                _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
+                EnsureExplorerSelection(vm);
+            }));
+
             GpuDraw.PushClip(gpu, listRect);
             try
             {
@@ -546,12 +570,17 @@ public sealed class AppShell : IDisposable
 
                     if (item.Children.Count > 0 && item.IsExpanded)
                     {
+                        // Indent guide from the parent icon down to the last child.
+                        float guideX = topRect.X + 6f + (item.IsFolder ? 13f : 26f);
+                        float guideBottom = y + (item.Children.Count - 1) * 26f + 12f;
+                        var guideColor = new GpuColor(theme.Border.R, theme.Border.G, theme.Border.B, 0.55f);
+                        GpuDraw.DrawLine(gpu, guideX, row.Y + 12f, guideX, guideBottom, guideColor, 1f);
                         foreach (var child in item.Children)
                         {
                             var childRow = new GpuRect(topRect.X + 22, y, topRect.Width - 28, 24);
                             if (childRow.Y + childRow.Height >= listRect.Y && childRow.Y <= listRect.Y + listRect.Height)
                                 RenderExplorerRow(gpu, cache, icons, wallpaper, vm, child, childRow, activePath, isChild: true, theme);
-                            y += 24f;
+                            y += 26f;
                         }
                     }
                 }
@@ -559,13 +588,18 @@ public sealed class AppShell : IDisposable
                 _explorerMaxScroll = Math.Max(0f, totalContentH - listRect.Height + 6f);
                 _explorerScrollTarget = Math.Clamp(_explorerScrollTarget, 0f, _explorerMaxScroll);
 
-                // Fallback: clicking empty space inside the file explorer focuses it for keyboard navigation.
-                _clickTargets.Add((listRect, () =>
+                if (_explorerMaxScroll > 0f)
                 {
-                    _explorerFocused = true;
-                    _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
-                    EnsureExplorerSelection(vm);
-                }));
+                    float trackH = Math.Max(1f, listRect.Height - 4f);
+                    float thumbH = Math.Clamp(trackH * (listRect.Height / Math.Max(1f, totalContentH)), 24f, trackH);
+                    _explorerThumbHeight = thumbH;
+                    float thumbY = listRect.Y + 2f +
+                        (Math.Clamp(_explorerScrollY, 0f, _explorerMaxScroll) / _explorerMaxScroll) * (trackH - thumbH);
+                    _explorerScrollThumbRect = new GpuRect(listRect.X + listRect.Width - 6f, thumbY, 4f, thumbH);
+                    var thumbColor = _explorerScrollThumbRect.Contains(_hoverX, _hoverY) || _explorerScrollDragging
+                        ? theme.Accent : theme.Border;
+                    GpuDraw.FillRoundedRect(gpu, _explorerScrollThumbRect, 2f, thumbColor);
+                }
             }
             finally
             {
@@ -644,6 +678,15 @@ public sealed class AppShell : IDisposable
                         else
                         {
                             var capturedId = s.Id;
+                            // Register the row before its hover buttons so the buttons win
+                            // the reverse hit-test and are actually clickable.
+                            _clickTargets.Add((row, () =>
+                            {
+                                if (vm.Harness.RenamingChatId is not null) vm.Harness.CancelRenameChat();
+                                vm.Harness.SwitchChat(capturedId);
+                                vm.Harness.OpenSidePanel();
+                                _aiChatScrollY = 0f;
+                            }));
                             if (isHovered)
                             {
                                 var penRect = new GpuRect(drawRow.X + drawRow.Width - 62f, drawRow.Y + 2f, 20f, 20f);
@@ -666,14 +709,6 @@ public sealed class AppShell : IDisposable
                             var textW = isHovered ? drawRow.Width - 88f : (s.IsPinned ? drawRow.Width - 46f : drawRow.Width - 30f);
                             GpuDraw.DrawTextFadeRight(gpu, cache, s.Title, new GpuRect(drawRow.X + 24f, drawRow.Y + 3f, Math.Max(20f, textW), 18f),
                                 isActive ? theme.TextPrimary : theme.TextSecondary, 12f);
-
-                            _clickTargets.Add((row, () =>
-                            {
-                                if (vm.Harness.RenamingChatId is not null) vm.Harness.CancelRenameChat();
-                                vm.Harness.SwitchChat(capturedId);
-                                vm.Harness.OpenSidePanel();
-                                _aiChatScrollY = 0f;
-                            }));
                         }
                     }
                     y += 26f;
@@ -715,15 +750,24 @@ public sealed class AppShell : IDisposable
                          string.Equals(item.Path, activePath, StringComparison.OrdinalIgnoreCase);
         var isKeyboardSelected = _explorerFocused && !string.IsNullOrEmpty(_explorerSelectedPath) &&
                                  string.Equals(item.Path, _explorerSelectedPath, StringComparison.OrdinalIgnoreCase);
-        // Clamp hit/hover rect to the visible explorer viewport and exclude the split divider strip.
-        float hitTop = Math.Max(row.Y, _explorerTopRect.Y);
-        float hitBottom = Math.Min(row.Y + row.Height, _explorerSplitDividerRect.Y);
-        var hitRow = new GpuRect(row.X, hitTop, row.Width, Math.Max(0f, hitBottom - hitTop));
-        var isHovered = hitRow.Height > 0f && hitRow.Contains(_hoverX, _hoverY);
-        var (ht, liftY) = AnimateHover($"exp.{item.Path}", isHovered, isChild ? 0f : 2f);
+        var isFolderSelected = item.IsFolder && !string.IsNullOrEmpty(_explorerSelectedPath) &&
+                               string.Equals(item.Path, _explorerSelectedPath, StringComparison.OrdinalIgnoreCase);
+        // Clamp the visual row and its interaction rects to the visible explorer viewport.
+        // The hover rect includes the row's maximum lift so the top 2px never becomes a
+        // dead strip when the row animates upward.
+        float maxLift = 2f;
+        float visibleTop = Math.Max(row.Y, _explorerTopRect.Y);
+        float visibleBottom = Math.Min(row.Y + row.Height, _explorerSplitDividerRect.Y);
+        float hoverTop = Math.Max(visibleTop - maxLift, _explorerTopRect.Y);
+        var hoverRect = new GpuRect(row.X, hoverTop, row.Width, Math.Max(0f, visibleBottom - hoverTop));
+        var isHovered = hoverRect.Height > 0f && hoverRect.Contains(_hoverX, _hoverY);
+        var (ht, liftY) = AnimateHover($"exp.{item.Path}", isHovered, maxLift);
         var drawRow = new GpuRect(row.X, row.Y + liftY, row.Width, row.Height);
-        GpuDraw.FillInteractiveSurface(gpu, drawRow, 5f, theme, isSelected || isKeyboardSelected, ht);
-        if (isSelected)
+        float clickTop = Math.Max(drawRow.Y, _explorerTopRect.Y);
+        float clickBottom = Math.Min(drawRow.Y + drawRow.Height, _explorerSplitDividerRect.Y);
+        var hitRow = new GpuRect(row.X, clickTop, row.Width, Math.Max(0f, clickBottom - clickTop));
+        GpuDraw.FillInteractiveSurface(gpu, drawRow, 5f, theme, isSelected || isKeyboardSelected || isFolderSelected, ht);
+        if (isSelected || isFolderSelected)
             GpuDraw.FillRoundedRect(gpu, new GpuRect(drawRow.X, drawRow.Y + 4f, 3f, drawRow.Height - 8f), 1.5f, theme.Accent);
         else if (isKeyboardSelected)
             GpuDraw.DrawRoundedRect(gpu, drawRow, 5f, theme.Accent, 1f);
@@ -750,12 +794,27 @@ public sealed class AppShell : IDisposable
                 icons.DrawIcon(docIcon, itemIconX, drawRow.Y + 4, 14, theme.TextSecondary);
             }
         }
-        var textX = drawRow.X + (isChild ? 24 : (hasChildren ? 38 : 26));
+        // Folders have no chevron, so their text anchors right after the icon
+        // (+26) like plain docs; only docs with children reserve chevron space.
+        var textX = drawRow.X + (isChild ? 24 : (!item.IsFolder && hasChildren ? 38 : 26));
         var textW = (!item.IsFolder && isHovered) ? drawRow.Width - 70 : drawRow.Width - (isChild ? 28 : 30);
-        GpuDraw.DrawTextFadeRight(gpu, cache, item.Name, new GpuRect(textX, drawRow.Y + 3, Math.Max(20f, textW), 20),
-            isChild ? theme.TextSecondary : theme.TextPrimary, 12f);
-        if (!item.IsFolder && isHovered)
-            AddExplorerActionButtons(icons, vm, item, hitRow, theme);
+        if (item.IsRenaming)
+        {
+            var fieldRect = new GpuRect(textX, drawRow.Y + 2f,
+                Math.Max(40f, drawRow.X + drawRow.Width - textX - 8f), 20f);
+            GpuDraw.FillRoundedRect(gpu, fieldRect, 4f, theme.TabActiveBackground);
+            GpuDraw.DrawRoundedRect(gpu, fieldRect, 4f, theme.Accent, 1f);
+            DrawExplorerInlineTextField(gpu, cache,
+                new GpuRect(fieldRect.X + 4f, fieldRect.Y + 2f, fieldRect.Width - 8f, fieldRect.Height - 4f),
+                item.EditName, _explorerRenameCaret, _explorerRenameSelectAll, theme);
+            _explorerRenameRect = fieldRect;
+            _explorerRenameRowRect = hitRow;
+        }
+        else
+        {
+            GpuDraw.DrawTextFadeRight(gpu, cache, item.Name, new GpuRect(textX, drawRow.Y + 3, Math.Max(20f, textW), 20),
+                theme.TextPrimary, 12f);
+        }
         if (hitRow.Height > 0f)
         {
             _clickTargets.Add((hitRow, () =>
@@ -774,7 +833,15 @@ public sealed class AppShell : IDisposable
                     _explorerFocused = false;
                 }
             }));
-            if (hasChildren && !item.IsFolder)
+            // Only attach hover actions to fully visible rows. Clamping a partially
+            // scrolled row would otherwise detach its icons from the row itself.
+            bool rowFullyVisible = row.Y >= _explorerTopRect.Y - 0.5f &&
+                                   row.Y + row.Height <= _explorerSplitDividerRect.Y + 0.5f;
+            // Register the action buttons after the row so their targets win the
+            // reverse hit-test; otherwise the row would swallow copy/delete/rename clicks.
+            if (!item.IsRenaming && isHovered && rowFullyVisible)
+                AddExplorerActionButtons(icons, vm, item, hitRow, theme);
+            if (!item.IsRenaming && hasChildren && !item.IsFolder)
             {
                 var expandRect = new GpuRect(hitRow.X + 3f, hitRow.Y + 2f, 18f, 20f);
                 icons.DrawIcon(item.IsExpanded
@@ -788,12 +855,251 @@ public sealed class AppShell : IDisposable
 
     private void AddExplorerActionButtons(SvgIconCache icons, MainViewModel vm, ExplorerItem item, GpuRect row, ThemePalette theme)
     {
-        var copyRect = new GpuRect(row.X + row.Width - 42, row.Y + 2, 20, 20);
-        var delRect = new GpuRect(row.X + row.Width - 22, row.Y + 2, 20, 20);
-        icons.DrawIcon("ic_fluent_copy_16_regular.svg", copyRect.X + 3, copyRect.Y + 3, 13, theme.TextSecondary);
-        icons.DrawIcon("ic_fluent_delete_16_regular.svg", delRect.X + 3, delRect.Y + 3, 13, theme.TextSecondary);
-        _clickTargets.Add((copyRect, () => vm.DuplicateExplorerFile(item)));
-        _clickTargets.Add((delRect, () => vm.DeleteExplorerItem(item)));
+        var right = row.X + row.Width;
+        // Folders only have rename. Grids have rename + delete; their copy action is
+        // hidden because a page-only file copy does not duplicate the grid itself.
+        var penRect = item.IsFolder
+            ? new GpuRect(right - 22f, row.Y + 2f, 20f, 20f)
+            : item.IsGrid
+                ? new GpuRect(right - 42f, row.Y + 2f, 20f, 20f)
+                : new GpuRect(right - 62f, row.Y + 2f, 20f, 20f);
+        icons.DrawIcon("ic_fluent_pen_16_regular.svg", penRect.X + 2f, penRect.Y + 2f, 14f, theme.TextSecondary);
+        _clickTargets.Add((penRect, () => BeginExplorerRename(vm, item)));
+
+        if (item.IsFolder) return;
+
+        if (!item.IsGrid)
+        {
+            var copyRect = new GpuRect(right - 42f, row.Y + 2f, 20f, 20f);
+            icons.DrawIcon("ic_fluent_copy_16_regular.svg", copyRect.X + 3f, copyRect.Y + 3f, 13f, theme.TextSecondary);
+            _clickTargets.Add((copyRect, () => vm.DuplicateExplorerFile(item)));
+        }
+
+        var delRect = new GpuRect(right - 22f, row.Y + 2f, 20f, 20f);
+        icons.DrawIcon("ic_fluent_delete_16_regular.svg", delRect.X + 3f, delRect.Y + 3f, 13f, theme.TextSecondary);
+        _clickTargets.Add((delRect, () =>
+        {
+            var rowsBefore = BuildVisibleExplorerRows(vm);
+            var index = rowsBefore.FindIndex(r => string.Equals(r.Item.Path, item.Path, StringComparison.OrdinalIgnoreCase));
+            if (vm.DeleteExplorerItem(item))
+                SyncExplorerSelectionAfterDelete(vm, index);
+        }));
+    }
+
+    private void SyncExplorerSelectionAfterDelete(MainViewModel vm, int deletedIndex)
+    {
+        var rows = BuildVisibleExplorerRows(vm);
+        if (rows.Count == 0)
+        {
+            _explorerSelectedPath = null;
+            return;
+        }
+        if (!string.IsNullOrEmpty(_explorerSelectedPath) &&
+            rows.Any(r => string.Equals(r.Item.Path, _explorerSelectedPath, StringComparison.OrdinalIgnoreCase)))
+            return;
+        var next = Math.Clamp(deletedIndex, 0, rows.Count - 1);
+        _explorerSelectedPath = rows[next].Item.Path;
+        ScrollExplorerToRow(rows[next].Y, rows[next].Height);
+    }
+
+    private static ExplorerItem? FindExplorerItem(MainViewModel vm, string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        foreach (var item in vm.ExplorerItems)
+        {
+            var found = FindExplorerItem(item, path);
+            if (found is not null) return found;
+        }
+        return null;
+    }
+
+    private static ExplorerItem? FindExplorerItem(ExplorerItem item, string path)
+    {
+        if (string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase)) return item;
+        foreach (var child in item.Children)
+        {
+            var found = FindExplorerItem(child, path);
+            if (found is not null) return found;
+        }
+        return null;
+    }
+
+    private string? GetExplorerCreateDirectory(MainViewModel vm)
+    {
+        var selected = FindExplorerItem(vm, _explorerSelectedPath);
+        if (selected is null)
+        {
+            var activePath = vm.ActiveDocument?.DocumentPath;
+            selected = FindExplorerItem(vm, activePath);
+            if (selected is null && !string.IsNullOrEmpty(activePath))
+                return Path.GetDirectoryName(activePath);
+        }
+        if (selected is null) return null;
+        if (selected.IsFolder) return selected.Path;
+        if (!string.IsNullOrEmpty(selected.ParentFolderPath)) return selected.ParentFolderPath;
+        return Path.GetDirectoryName(selected.Path);
+    }
+
+    private void BeginExplorerRename(MainViewModel vm, ExplorerItem item)
+    {
+        var targetPath = item.Path;
+        if (_explorerRenamingItem is not null && !ReferenceEquals(_explorerRenamingItem, item) &&
+            CommitExplorerRename(vm))
+        {
+            // Committing the previous rename rebuilt the explorer collection.
+            var refreshed = FindExplorerItem(vm, targetPath);
+            if (refreshed is null) return;
+            item = refreshed;
+        }
+        _explorerRenamingItem = item;
+        item.IsRenaming = true;
+        item.EditName = item.Name;
+        _explorerRenameCaret = item.EditName.Length;
+        _explorerRenameSelectAll = true;
+        _explorerSelectedPath = item.Path;
+        _explorerFocused = true;
+        _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
+    }
+
+    private bool CommitExplorerRename(MainViewModel vm)
+    {
+        var item = _explorerRenamingItem;
+        if (item is null) return false;
+        var oldPath = item.Path;
+        var wasExpanded = item.IsExpanded;
+        var newName = (item.EditName ?? string.Empty).Trim();
+        item.IsRenaming = false;
+        item.EditName = string.Empty;
+        _explorerRenamingItem = null;
+        _explorerRenameSelectAll = false;
+        _explorerRenameCaret = 0;
+        if (string.IsNullOrWhiteSpace(newName) || string.Equals(newName, item.Name, StringComparison.Ordinal))
+            return false;
+
+        var result = vm.RenameExplorerItem(item, newName);
+        if (result is null) return false;
+        _explorerSelectedPath = result;
+        _explorerFocused = true;
+        if (wasExpanded && FindExplorerItem(vm, result) is { } renamed)
+            renamed.IsExpanded = true;
+        return !string.Equals(result, oldPath, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void CancelExplorerRename()
+    {
+        if (_explorerRenamingItem is null) return;
+        _explorerRenamingItem.IsRenaming = false;
+        _explorerRenamingItem.EditName = string.Empty;
+        _explorerRenamingItem = null;
+        _explorerRenameSelectAll = false;
+        _explorerRenameCaret = 0;
+    }
+
+    private void InsertExplorerRenameText(string text)
+    {
+        var item = _explorerRenamingItem;
+        if (item is null || string.IsNullOrEmpty(text)) return;
+        if (_explorerRenameSelectAll)
+        {
+            item.EditName = text;
+            _explorerRenameCaret = text.Length;
+            _explorerRenameSelectAll = false;
+            return;
+        }
+        var current = item.EditName;
+        var pos = Math.Clamp(_explorerRenameCaret, 0, current.Length);
+        item.EditName = current[..pos] + text + current[pos..];
+        _explorerRenameCaret = pos + text.Length;
+    }
+
+    private bool HandleExplorerRenameKeyDown(MainViewModel vm, int vk, bool ctrl, bool shift)
+    {
+        var item = _explorerRenamingItem;
+        if (item is null) return false;
+        if (vk == Win32.VK_ESCAPE) { CancelExplorerRename(); return true; }
+        if (vk == Win32.VK_RETURN) { CommitExplorerRename(vm); return true; }
+        if (ctrl && vk == 'A')
+        {
+            _explorerRenameSelectAll = true;
+            _explorerRenameCaret = item.EditName.Length;
+            return true;
+        }
+        if (ctrl && vk == 'C')
+        {
+            if (!string.IsNullOrEmpty(item.EditName))
+                Win32.SetClipboardText(Program.WindowHandle, item.EditName);
+            return true;
+        }
+        if (ctrl && vk == 'X')
+        {
+            if (!string.IsNullOrEmpty(item.EditName))
+            {
+                Win32.SetClipboardText(Program.WindowHandle, item.EditName);
+                item.EditName = string.Empty;
+                _explorerRenameCaret = 0;
+                _explorerRenameSelectAll = false;
+            }
+            return true;
+        }
+        if (ctrl && vk == 'V')
+        {
+            var clip = Win32.GetClipboardText(Program.WindowHandle);
+            if (!string.IsNullOrEmpty(clip))
+                InsertExplorerRenameText(clip.Replace("\r\n", " ").Replace("\n", " ").Replace("\r", " ").Trim());
+            return true;
+        }
+        switch (vk)
+        {
+            case Win32.VK_LEFT:
+                _explorerRenameCaret = _explorerRenameSelectAll
+                    ? 0
+                    : Templnote.Engine.TextUtil.PreviousBoundary(item.EditName, _explorerRenameCaret);
+                _explorerRenameSelectAll = false;
+                return true;
+            case Win32.VK_RIGHT:
+                _explorerRenameCaret = _explorerRenameSelectAll
+                    ? item.EditName.Length
+                    : Templnote.Engine.TextUtil.NextBoundary(item.EditName, _explorerRenameCaret);
+                _explorerRenameSelectAll = false;
+                return true;
+            case Win32.VK_HOME:
+                _explorerRenameCaret = 0;
+                _explorerRenameSelectAll = false;
+                return true;
+            case Win32.VK_END:
+                _explorerRenameCaret = item.EditName.Length;
+                _explorerRenameSelectAll = false;
+                return true;
+            case Win32.VK_BACK:
+                if (_explorerRenameSelectAll)
+                {
+                    item.EditName = string.Empty;
+                    _explorerRenameCaret = 0;
+                    _explorerRenameSelectAll = false;
+                }
+                else if (_explorerRenameCaret > 0)
+                {
+                    var start = Templnote.Engine.TextUtil.PreviousBoundary(item.EditName, _explorerRenameCaret);
+                    item.EditName = item.EditName[..start] + item.EditName[_explorerRenameCaret..];
+                    _explorerRenameCaret = start;
+                }
+                return true;
+            case Win32.VK_DELETE:
+                if (_explorerRenameSelectAll)
+                {
+                    item.EditName = string.Empty;
+                    _explorerRenameCaret = 0;
+                    _explorerRenameSelectAll = false;
+                }
+                else if (_explorerRenameCaret < item.EditName.Length)
+                {
+                    var end = Templnote.Engine.TextUtil.NextBoundary(item.EditName, _explorerRenameCaret);
+                    item.EditName = item.EditName[.._explorerRenameCaret] + item.EditName[end..];
+                }
+                return true;
+        }
+        // Swallow all other keys while the rename field owns input.
+        return true;
     }
 
     private void RenderHome(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, WallpaperCache wallpaper, MainViewModel vm, GpuRect rect, ThemePalette theme)
@@ -1500,7 +1806,7 @@ public sealed class AppShell : IDisposable
                     case "strike": DWriteCom.SetStrikethrough(layout, true, start, len); break;
                     case "code":
                     case "kbd":
-                        DWriteCom.SetFontFamilyName(layout, "Consolas", start, len);
+                        DWriteCom.SetFontFamilyName(layout, TextLayoutCache.NormalizeFontName(Preferences.Instance.ResolveCodeFont()), start, len);
                         break;
                 }
             }
@@ -1719,7 +2025,7 @@ public sealed class AppShell : IDisposable
         _clickTargets.Add((searchBox, () => _activeSettingsField = "SettingsSearch"));
 
         float sy = sideRect.Y + 92f;
-        foreach (var sec in new[] { "General", "Appearance", "Providers", "Models", "Developer" })
+        foreach (var sec in new[] { "General", "Appearance", "Providers", "Models", "Data", "Developer" })
         {
             var secRect = new GpuRect(sideRect.X + 10, sy, sideW - 20, 30);
             var secHt = Program.Motion.Damp($"settings.sec.{sec}", secRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
@@ -1733,6 +2039,7 @@ public sealed class AppShell : IDisposable
                 _activeSettingsField = string.Empty;
                 _settingsScrollTarget = 0f;
                 _providerMenuOpen = null;
+                CloseFontPopup();
             }));
             sy += 34f;
         }
@@ -1766,6 +2073,7 @@ public sealed class AppShell : IDisposable
                 "Appearance" => "Customize theme, fonts, gradient and wallpaper",
                 "Providers" => "Connect and manage model providers",
                 "Models" => "Choose which models appear in model picker",
+                "Data" => "Import, export, trash and versions",
                 _ => "Developer and diagnostic options"
             };
         GpuDraw.DrawText(gpu, cache, subtitle, new GpuRect(contentX, y, contentW, 20), theme.TextSecondary, 12.5f);
@@ -1810,7 +2118,8 @@ public sealed class AppShell : IDisposable
             bool m2 = MatchesSearch("Reduce motion", "Disable custom UI and page switching animations");
             bool m3 = MatchesSearch("Page switching animation", "Choose how pages transition");
             bool m4 = MatchesSearch("Typewriter AI edits", "Animate AI document edits character by character");
-            int genCount = (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0) + (m4 ? 1 : 0);
+            bool m5 = MatchesSearch("Spellcheck", "Underline misspelled words in the editor");
+            int genCount = (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0) + (m4 ? 1 : 0) + (m5 ? 1 : 0);
             if (genCount > 0)
             {
                 float genH = genCount * 64f + 14f;
@@ -1861,6 +2170,12 @@ public sealed class AppShell : IDisposable
                     DrawToggleRow("Typewriter AI edits", "Animate AI document edits character by character",
                         vm.Preferences.TypewriterAiEdits, () => vm.Preferences.TypewriterAiEdits = !vm.Preferences.TypewriterAiEdits);
                 }
+                if (m5)
+                {
+                    if (m1 || m2 || m3 || m4) GpuDraw.DrawLine(gpu, cardRect.X + 16f, gy - 8f, cardRect.X + cardRect.Width - 16f, gy - 8f, theme.Border, 0.5f);
+                    DrawToggleRow("Spellcheck", "Underline misspelled words in the editor",
+                        vm.Preferences.SpellCheckEnabled, () => vm.Preferences.SpellCheckEnabled = !vm.Preferences.SpellCheckEnabled);
+                }
                 y += genH + (isSearching ? 16f : 0f);
             }
         }
@@ -1899,17 +2214,32 @@ public sealed class AppShell : IDisposable
                 GpuDraw.DrawLine(gpu, contentX + 16, ry - 4f, contentX + contentW - 16, ry - 4f, theme.Border, 0.5f);
             }
 
-            void DrawFontBox(GpuRect r, string fieldKey, string rawVal, string fallback)
+            void DrawSettingsDropdownBox(GpuRect box, string fieldKey, string text, string renderFont)
             {
-                var val = string.IsNullOrWhiteSpace(rawVal) ? fallback : rawVal;
-                var box = new GpuRect(r.X + r.Width - 180, r.Y + 8, 180, 28);
-                var active = _activeSettingsField == fieldKey;
+                bool isOpen = _fontPopupField == fieldKey;
+                if (isOpen) _fontAnchorRect = box;
+                var ht = Program.Motion.Damp($"settings.fontbox.{fieldKey}", box.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
                 GpuDraw.FillRoundedRect(gpu, box, 5f, theme.SurfaceBackground);
-                GpuDraw.DrawRoundedRect(gpu, box, 5f, active ? theme.Accent : theme.Border);
-                GpuDraw.PushClip(gpu, new GpuRect(box.X + 8, box.Y + 2, box.Width - 16, box.Height - 4));
-                GpuDraw.DrawText(gpu, cache, active ? val + "|" : val, new GpuRect(box.X + 10, box.Y + 6, 160, 18), theme.TextPrimary, 12f);
-                GpuDraw.PopClip(gpu);
-                _clickTargets.Add((box, () => _activeSettingsField = fieldKey));
+                GpuDraw.FillInteractiveSurface(gpu, box, 5f, theme, isOpen, ht);
+                GpuDraw.DrawRoundedRect(gpu, box, 5f, isOpen ? theme.Accent : theme.Border);
+                GpuDraw.DrawText(gpu, cache, text, new GpuRect(box.X + 10, box.Y + 6, box.Width - 34, 18), theme.TextPrimary, 12f, fontFamily: renderFont);
+                GpuDraw.DrawText(gpu, cache, isOpen ? "⌃" : "⌄", new GpuRect(box.X + box.Width - 20, box.Y + 5, 14, 18), theme.TextSecondary, 12f);
+                _clickTargets.Add((box, () =>
+                {
+                    if (_fontPopupField == fieldKey)
+                    {
+                        CloseFontPopup();
+                    }
+                    else
+                    {
+                        _fontPopupField = fieldKey;
+                        _fontSearch = string.Empty;
+                        _fontSelectedIndex = 0;
+                        _fontScrollY = 0f;
+                        _fontScrollDragging = false;
+                        _fontRowsDirty = true;
+                    }
+                }));
             }
 
             // 1. Color scheme (System / Light / Dark)
@@ -1931,11 +2261,22 @@ public sealed class AppShell : IDisposable
 
             // 2-4. Fonts
             DrawRow("UI Font", "Font used throughout the interface", r =>
-                DrawFontBox(r, "UiFont", vm.Preferences.SansFont, "Geist"));
+            {
+                DrawSettingsDropdownBox(new GpuRect(r.X + r.Width - 286, r.Y + 8, 178, 28), "UiFont",
+                    FontFieldEffective(vm, "UiFont"), FontFieldEffective(vm, "UiFont"));
+                DrawSettingsDropdownBox(new GpuRect(r.X + r.Width - 100, r.Y + 8, 92, 28), "UiFontSize",
+                    FontSizeLabel(vm.Preferences.UiFontSize), FontFieldEffective(vm, "UiFont"));
+            });
             DrawRow("Editor Font", "Font used for notes in the editor", r =>
-                DrawFontBox(r, "EditorFont", vm.Preferences.SerifFont, "Merriweather 48pt"));
+            {
+                DrawSettingsDropdownBox(new GpuRect(r.X + r.Width - 286, r.Y + 8, 178, 28), "EditorFont",
+                    FontFieldEffective(vm, "EditorFont"), FontFieldEffective(vm, "EditorFont"));
+                DrawSettingsDropdownBox(new GpuRect(r.X + r.Width - 100, r.Y + 8, 92, 28), "EditorFontSize",
+                    FontSizeLabel(vm.Preferences.EditorFontSize), FontFieldEffective(vm, "EditorFont"));
+            });
             DrawRow("Code Font", "Font used for code blocks and inline code", r =>
-                DrawFontBox(r, "CodeFont", vm.Preferences.CodeFont, "Cascadia Code"));
+                DrawSettingsDropdownBox(new GpuRect(r.X + r.Width - 200, r.Y + 8, 200, 28), "CodeFont",
+                    FontFieldEffective(vm, "CodeFont"), FontFieldEffective(vm, "CodeFont")));
 
             // 5. Background Gradient (5 circles + 1 clear)
             DrawRow("Background Gradient", "Translucent gradient overlay", r =>
@@ -2309,6 +2650,35 @@ public sealed class AppShell : IDisposable
                 }
             }
         }
+        if (_settingsSection == "Data" || isSearching)
+        {
+            const float dataCardH = 452f;
+            var cardRect = new GpuRect(contentX, y, contentW, dataCardH);
+            GpuDraw.FillRoundedRect(gpu, cardRect, 8f, theme.TabActiveBackground);
+            GpuDraw.DrawRoundedRect(gpu, cardRect, 8f, theme.Border);
+
+            float by = cardRect.Y + 14f;
+            void DataRow(string label, string desc, string button, Func<bool> onClick)
+            {
+                GpuDraw.DrawText(gpu, cache, label, new GpuRect(cardRect.X + 16f, by + 2f, 240f, 18f), theme.TextPrimary, 12.5f, bold: true);
+                GpuDraw.DrawText(gpu, cache, desc, new GpuRect(cardRect.X + 16f, by + 22f, 360f, 16f), theme.TextMuted, 11f);
+                var btn = new GpuRect(cardRect.X + cardRect.Width - 150f, by + 4f, 134f, 28f);
+                GpuDraw.FillRoundedRect(gpu, btn, 6f, theme.HoverBackground);
+                GpuDraw.DrawText(gpu, cache, button, new GpuRect(btn.X + 10f, btn.Y + 6f, btn.Width - 16f, 16f), theme.TextPrimary, 11.5f, bold: true);
+                _clickTargets.Add((btn, () => onClick()));
+                by += 52f;
+            }
+
+            DataRow("Export page (HTML)", "Active page as a styled HTML file", "Export\u2026", () => vm.ExportActiveDocument("html"));
+            DataRow("Export page (PDF)", "Active page as a printable PDF", "Export\u2026", () => vm.ExportActiveDocument("pdf"));
+            DataRow("Export page (DOCX)", "Active page as a Word document", "Export\u2026", () => vm.ExportActiveDocument("docx"));
+            DataRow("Import Notion export", "Notion HTML export (.zip) with attachments", "Import\u2026", () => vm.ImportNotionZip());
+            DataRow("Import CSV to grid", "Spreadsheet (.csv) becomes a new grid", "Import\u2026", () => vm.ImportCsvFile());
+            DataRow("Import Obsidian vault", "Folder of Markdown files", "Import\u2026", () => vm.ImportObsidianVault());
+            DataRow("Import Evernote", "Export file (.enex) with attachments", "Import\u2026", () => vm.ImportEnex());
+            DataRow("Trash", $"{Templnote.Core.TrashStore.List().Count} deleted items", "Open trash", () => { _trashOpen = true; return true; });
+            y += dataCardH + 16f;
+        }
         if (_settingsSection == "Developer" || isSearching)
         {
             if (MatchesSearch("Block Border Highlight", "Display visual debug borders around editor blocks"))
@@ -2333,6 +2703,8 @@ public sealed class AppShell : IDisposable
         {
             GpuDraw.PopClip(gpu);
         }
+
+        RenderFontPopup(gpu, cache, vm, theme);
 
         if (_providerMenuOpen is not null)
         {
@@ -2370,6 +2742,35 @@ public sealed class AppShell : IDisposable
     private float _settingsScrollTarget;
     private float _settingsMaxScrollY;
 
+    // Settings font dropdown popup (mirrors the AI model picker pattern):
+    // filter box + wrapped, own-font rows with keyboard focus and autoscroll.
+    private const float FontPopupWidth = 300f;
+    private const float FontPopupTextWidth = 252f;
+    private const float FontPopupItemFontSize = 12.5f;
+    private const float FontPopupMaxListHeight = 264f;
+
+    private sealed record FontPopupRow(string Label, string? StoreValue, string RenderFont, bool IsHeader);
+
+    private string? _fontPopupField;
+    private GpuRect _fontPopupRect;
+    private GpuRect _fontAnchorRect;
+    private GpuRect _fontListViewportRect;
+    private GpuRect _fontPopupThumbRect;
+    private float _fontThumbHeight;
+    private bool _fontScrollDragging;
+    private float _fontScrollDragOffsetY;
+    private string _fontSearch = string.Empty;
+    private int _fontSelectedIndex;
+    private float _fontScrollY;
+    private float _fontListHeight;
+    private float _fontMaxScroll;
+    private float _fontTotalHeight;
+    private bool _fontRowsDirty;
+    private bool _fontScrollToSelectionPending;
+    private readonly List<FontPopupRow> _fontRows = new();
+    private readonly List<(float Y, float H)> _fontRowBounds = new();
+    private readonly List<int> _fontSelectableRowIndices = new();
+
     private GpuRect _opacitySliderRect;
     private GpuRect _grainSliderRect;
     private int _draggingSlider; // 0 = none, 1 = opacity, 2 = grain
@@ -2383,14 +2784,341 @@ public sealed class AppShell : IDisposable
     private float _explorerScrollY;
     private float _explorerScrollTarget;
     private float _explorerMaxScroll;
+    private bool _explorerScrollDragging;
+    private float _explorerScrollDragOffsetY;
+    private float _explorerThumbHeight;
+    private GpuRect _explorerScrollThumbRect;
     private bool _explorerFocused;
     private string? _explorerSelectedPath;
+    private ExplorerItem? _explorerRenamingItem;
+    private int _explorerRenameCaret;
+    private bool _explorerRenameSelectAll;
+    private GpuRect _explorerRenameRect;
+    private GpuRect _explorerRenameRowRect;
     private bool _aiContextMenuOpen;
     private GpuRect _aiContextMenuRect;
     private string? _previewImagePath;
     private GpuRect _previewImageModalRect;
     private GpuRect _versionHistoryModalRect;
     private bool _aiChatAutoScroll = true;
+
+    private static string FontSizeLabel(float pt) => $"{(int)Math.Round(pt)}";
+
+    private static string FontFieldDefaultName(string field) => field switch
+    {
+        "EditorFont" => Preferences.SerifFontDefault,
+        "CodeFont" => Preferences.CodeFontDefault,
+        _ => Preferences.SystemDefaultFontFamily
+    };
+
+    private static string FontFieldStored(MainViewModel vm, string field) => field switch
+    {
+        "UiFont" => vm.Preferences.SansFont,
+        "EditorFont" => vm.Preferences.SerifFont,
+        _ => vm.Preferences.CodeFont
+    };
+
+    private static string FontFieldEffective(MainViewModel vm, string field) => field switch
+    {
+        "EditorFont" => vm.Preferences.ResolveFontFamily("Serif"),
+        "CodeFont" => vm.Preferences.ResolveCodeFont(),
+        _ => vm.Preferences.ResolveFontFamily("Sans")
+    };
+
+    private void CloseFontPopup()
+    {
+        _fontPopupField = null;
+        _fontScrollDragging = false;
+    }
+
+    private bool IsCurrentFontRow(MainViewModel vm, string field, FontPopupRow row)
+    {
+        if (field is "UiFontSize" or "EditorFontSize")
+        {
+            int currentPt = (int)Math.Round(field == "UiFontSize" ? vm.Preferences.UiFontSize : vm.Preferences.EditorFontSize);
+            return row.StoreValue is not null
+                   && int.TryParse(row.StoreValue, out var pt)
+                   && pt == currentPt;
+        }
+        var stored = FontFieldStored(vm, field);
+        if (row.StoreValue is null)
+            return string.IsNullOrWhiteSpace(stored);
+        return !string.IsNullOrWhiteSpace(stored)
+            && string.Equals(row.StoreValue, FontFieldEffective(vm, field), StringComparison.OrdinalIgnoreCase);
+    }
+
+    private int FindCurrentFontSelectableIndex(MainViewModel vm)
+    {
+        var field = _fontPopupField ?? "UiFont";
+        for (int i = 0; i < _fontSelectableRowIndices.Count; i++)
+        {
+            if (IsCurrentFontRow(vm, field, _fontRows[_fontSelectableRowIndices[i]]))
+                return i;
+        }
+        return 0;
+    }
+
+    private void BuildFontPopupRows(MainViewModel vm, GpuDevice gpu, TextLayoutCache cache)
+    {
+        _fontRows.Clear();
+        _fontSelectableRowIndices.Clear();
+        _fontRowBounds.Clear();
+        var field = _fontPopupField ?? "UiFont";
+        var q = _fontSearch.Trim();
+        bool filtering = q.Length > 0;
+        var defaultName = FontFieldDefaultName(field);
+
+        bool Matches(string name) => !filtering || name.Contains(q, StringComparison.OrdinalIgnoreCase);
+
+        void AddRow(string label, string? storeValue, string renderFont, bool isHeader)
+        {
+            if (!isHeader) _fontSelectableRowIndices.Add(_fontRows.Count);
+            _fontRows.Add(new FontPopupRow(label, storeValue, renderFont, isHeader));
+        }
+
+        if (field is "UiFontSize" or "EditorFontSize")
+        {
+            var sizeRenderFont = FontFieldEffective(vm, field == "UiFontSize" ? "UiFont" : "EditorFont");
+            var sizes = new List<int> { 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28 };
+            int currentPt = (int)Math.Round(field == "UiFontSize" ? vm.Preferences.UiFontSize : vm.Preferences.EditorFontSize);
+            if (!sizes.Contains(currentPt))
+            {
+                int insertAt = sizes.FindIndex(s => s > currentPt);
+                if (insertAt < 0) sizes.Add(currentPt); else sizes.Insert(insertAt, currentPt);
+            }
+            foreach (var pt in sizes)
+            {
+                var label = pt.ToString();
+                if (!filtering || label.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    AddRow(label, pt.ToString(), sizeRenderFont, false);
+            }
+        }
+        else
+        {
+        if (Matches(defaultName))
+            AddRow(defaultName + " (default)", null, defaultName, false);
+
+        if (!filtering && vm.Preferences.RecentFonts.Count > 0)
+        {
+            AddRow("Recent", null, defaultName, true);
+            foreach (var recent in vm.Preferences.RecentFonts)
+                AddRow(recent, recent, recent, false);
+        }
+
+        if (!filtering)
+            AddRow("All fonts", null, defaultName, true);
+        foreach (var family in gpu.FontFamilies)
+        {
+            if (Matches(family))
+                AddRow(family, family, family, false);
+        }
+        }
+
+        // Measure wrapped row heights once per build (uncached layouts; the
+        // cached layouts are only created for rows actually drawn).
+        float y = 0f;
+        foreach (var row in _fontRows)
+        {
+            float h;
+            if (row.IsHeader)
+            {
+                h = 20f;
+            }
+            else
+            {
+                var fmt = cache.GetFormat(row.RenderFont, FontPopupItemFontSize);
+                var layout = cache.CreateLayout(row.Label, fmt, FontPopupTextWidth);
+                h = DWriteCom.GetMetrics(layout, out var m) >= 0
+                    ? Math.Clamp(m.Height + 10f, 26f, 72f)
+                    : 26f;
+                DWriteCom.Release(layout);
+            }
+            _fontRowBounds.Add((y, h));
+            y += h;
+        }
+        _fontTotalHeight = y;
+    }
+
+    private void EnsureFontSelectionVisible()
+    {
+        if (_fontSelectableRowIndices.Count == 0
+            || _fontSelectedIndex < 0
+            || _fontSelectedIndex >= _fontSelectableRowIndices.Count)
+            return;
+        var rowIdx = _fontSelectableRowIndices[_fontSelectedIndex];
+        if (rowIdx >= _fontRowBounds.Count) return;
+        var (ry, rh) = _fontRowBounds[rowIdx];
+        if (ry < _fontScrollY)
+            _fontScrollY = ry;
+        else if (ry + rh > _fontScrollY + _fontListHeight)
+            _fontScrollY = Math.Max(0f, ry + rh - _fontListHeight);
+        _fontScrollY = Math.Clamp(_fontScrollY, 0f, _fontMaxScroll);
+    }
+
+    private int FontSelectableIndexAt(float x, float y)
+    {
+        if (!_fontListViewportRect.Contains(x, y)) return -1;
+        float contentY = y - _fontListViewportRect.Y + _fontScrollY;
+        for (int i = 0; i < _fontSelectableRowIndices.Count; i++)
+        {
+            var (ry, rh) = _fontRowBounds[_fontSelectableRowIndices[i]];
+            if (contentY >= ry && contentY < ry + rh) return i;
+        }
+        return -1;
+    }
+
+    private void SelectFontPopupRow(MainViewModel vm, FontPopupRow row)
+    {
+        if (row.IsHeader || _fontPopupField is null) return;
+        if (_fontPopupField is "UiFontSize" or "EditorFontSize")
+        {
+            if (row.StoreValue is not null && int.TryParse(row.StoreValue, out var pt))
+            {
+                if (_fontPopupField == "UiFontSize") vm.Preferences.UiFontSize = pt;
+                else vm.Preferences.EditorFontSize = pt;
+            }
+            CloseFontPopup();
+            return;
+        }
+        var value = row.StoreValue;
+        switch (_fontPopupField)
+        {
+            case "UiFont": vm.Preferences.SansFont = value ?? string.Empty; break;
+            case "EditorFont": vm.Preferences.SerifFont = value ?? string.Empty; break;
+            default: vm.Preferences.CodeFont = value ?? string.Empty; break;
+        }
+        if (value is not null)
+            vm.Preferences.AddRecentFont(value);
+        CloseFontPopup();
+    }
+
+    private void RenderFontPopup(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, ThemePalette theme)
+    {
+        var field = _fontPopupField;
+        if (field is null) return;
+
+        if (_fontRowsDirty)
+        {
+            BuildFontPopupRows(vm, gpu, cache);
+            _fontSelectedIndex = FindCurrentFontSelectableIndex(vm);
+            _fontScrollToSelectionPending = true;
+            _fontRowsDirty = false;
+        }
+
+        float listH = _fontRows.Count == 0 ? 36f : Math.Min(FontPopupMaxListHeight, Math.Max(48f, _fontTotalHeight));
+        _fontListHeight = listH;
+        _fontMaxScroll = Math.Max(0f, _fontTotalHeight - listH);
+        _fontScrollY = Math.Clamp(_fontScrollY, 0f, _fontMaxScroll);
+        if (_fontScrollToSelectionPending)
+        {
+            EnsureFontSelectionVisible();
+            _fontScrollToSelectionPending = false;
+        }
+
+        float windowW = gpu.LogicalWidth;
+        float windowH = gpu.LogicalHeight;
+        float popupW = Math.Min(FontPopupWidth, Math.Max(180f, windowW - 16f));
+        float popupH = 44f + listH + 12f;
+        float px = Math.Clamp(_fontAnchorRect.X + _fontAnchorRect.Width - popupW, 8f, Math.Max(8f, windowW - popupW - 8f));
+        float py = _fontAnchorRect.Y + _fontAnchorRect.Height + 6f;
+        if (py + popupH > windowH - 8f) py = _fontAnchorRect.Y - popupH - 6f;
+        py = Math.Clamp(py, 40f, Math.Max(40f, windowH - popupH - 8f));
+        var popupRect = new GpuRect(px, py, popupW, popupH);
+        _fontPopupRect = popupRect;
+
+        GpuDraw.FillRoundedRect(gpu, popupRect, 10f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.FillNeumorphicRaised(gpu, popupRect, 10f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+        GpuDraw.DrawRoundedRect(gpu, popupRect, 10f, theme.Border, 1.25f);
+
+        var searchRect = new GpuRect(popupRect.X + 8f, popupRect.Y + 8f, popupRect.Width - 16f, 28f);
+        GpuDraw.FillRoundedRect(gpu, searchRect, 6f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.DrawRoundedRect(gpu, searchRect, 6f, theme.Accent, 1f);
+        GpuDraw.DrawText(gpu, cache, "⌕", new GpuRect(searchRect.X + 8f, searchRect.Y + 5f, 14f, 18f), theme.TextMuted, 12.5f);
+        GpuDraw.DrawTextFadeRight(gpu, cache,
+            _fontSearch.Length == 0 ? "Search fonts (↑↓ Enter)" : _fontSearch + "|",
+            new GpuRect(searchRect.X + 24f, searchRect.Y + 6f, searchRect.Width - 32f, 16f),
+            _fontSearch.Length == 0 ? theme.TextMuted : theme.TextPrimary, 11.5f);
+
+        var listViewport = new GpuRect(popupRect.X + 4f, popupRect.Y + 44f, popupRect.Width - 8f, listH);
+        _fontListViewportRect = listViewport;
+
+        if (_fontRows.Count == 0)
+        {
+            GpuDraw.DrawText(gpu, cache, "No matching fonts", new GpuRect(listViewport.X + 10f, listViewport.Y + 12f, listViewport.Width - 20f, 18f), theme.TextMuted, 11.5f);
+            return;
+        }
+
+        _fontSelectedIndex = _fontSelectableRowIndices.Count > 0
+            ? Math.Clamp(_fontSelectedIndex, 0, _fontSelectableRowIndices.Count - 1)
+            : 0;
+
+        GpuDraw.PushClip(gpu, listViewport);
+        try
+        {
+            float scrollW = _fontMaxScroll > 0f ? 10f : 0f;
+            int selectableIdx = -1;
+            for (int i = 0; i < _fontRows.Count; i++)
+            {
+                var row = _fontRows[i];
+                var (relY, rowH) = _fontRowBounds[i];
+                float drawY = listViewport.Y + relY - _fontScrollY;
+                if (drawY + rowH < listViewport.Y || drawY > listViewport.Y + listViewport.Height)
+                {
+                    if (!row.IsHeader) selectableIdx++;
+                    continue;
+                }
+
+                if (row.IsHeader)
+                {
+                    GpuDraw.DrawText(gpu, cache, row.Label.ToUpperInvariant(),
+                        new GpuRect(listViewport.X + 10f, drawY + 4f, listViewport.Width - 20f, 14f), theme.TextMuted, 10f, bold: true);
+                    continue;
+                }
+
+                selectableIdx++;
+                var itemRect = new GpuRect(listViewport.X + 2f, drawY, listViewport.Width - 4f - scrollW, rowH);
+                bool isCurrent = IsCurrentFontRow(vm, field, row);
+                bool isFocus = selectableIdx == _fontSelectedIndex;
+                var ht = Program.Motion.Damp($"settings.font.{field}.row.{selectableIdx}", itemRect.Contains(_hoverX, _hoverY) ? 1f : 0f, 14f);
+                GpuDraw.FillInteractiveSurface(gpu, itemRect, 6f, theme, isFocus || isCurrent, ht);
+                if (isFocus)
+                    GpuDraw.DrawRoundedRect(gpu, itemRect, 6f, theme.Accent, 1f);
+                if (isCurrent)
+                    GpuDraw.DrawText(gpu, cache, "✓", new GpuRect(itemRect.X + itemRect.Width - 22f, itemRect.Y + 5f, 16f, 16f), theme.Accent, 12f, bold: true);
+
+                var layout = cache.GetOrCreateLayout(row.Label, row.RenderFont, FontPopupItemFontSize, FontPopupTextWidth, noWrap: false);
+                GpuDraw.DrawLayoutFadeRight(gpu, layout,
+                    new GpuRect(itemRect.X + 10f, itemRect.Y + 5f, FontPopupTextWidth, Math.Max(10f, rowH - 9f)),
+                    isCurrent ? theme.Accent : theme.TextPrimary, 0f);
+
+                var capRow = row;
+                var hitRect = new GpuRect(
+                    itemRect.X,
+                    Math.Max(itemRect.Y, listViewport.Y),
+                    itemRect.Width,
+                    Math.Min(itemRect.Y + itemRect.Height, listViewport.Y + listViewport.Height) - Math.Max(itemRect.Y, listViewport.Y));
+                if (hitRect.Height > 0f)
+                {
+                    _clickTargets.Add((hitRect, () => SelectFontPopupRow(vm, capRow)));
+                }
+            }
+        }
+        finally
+        {
+            GpuDraw.PopClip(gpu);
+        }
+
+        if (_fontMaxScroll > 0f)
+        {
+            float trackH = listViewport.Height - 4f;
+            float thumbH = Math.Clamp(trackH * (listH / Math.Max(1f, _fontTotalHeight)), 20f, trackH);
+            _fontThumbHeight = thumbH;
+            float thumbY = listViewport.Y + 2f + (_fontScrollY / _fontMaxScroll) * (trackH - thumbH);
+            _fontPopupThumbRect = new GpuRect(listViewport.X + listViewport.Width - 6f, thumbY, 4f, thumbH);
+            var thumbColor = _fontPopupThumbRect.Contains(_hoverX, _hoverY) || _fontScrollDragging ? theme.Accent : theme.Border;
+            GpuDraw.FillRoundedRect(gpu, _fontPopupThumbRect, 2f, thumbColor);
+        }
+    }
 
     public void OnFilesDropped(MainViewModel vm, string[] files)
     {
@@ -2454,6 +3182,38 @@ public sealed class AppShell : IDisposable
                 _versionHistoryOpen = false;
             return true;
         }
+        if (_linksPanelOpen)
+        {
+            if (_linksPanelRect.Contains(x, y))
+                TryDispatchOverlayClick(_linksPanelRect, x, y);
+            else
+                _linksPanelOpen = false;
+            return true;
+        }
+        if (_trashOpen)
+        {
+            if (_trashRect.Contains(x, y))
+                TryDispatchOverlayClick(_trashRect, x, y);
+            else
+                _trashOpen = false;
+            return true;
+        }
+        if (_fontPopupField is not null)
+        {
+            if (_fontPopupRect.Contains(x, y))
+            {
+                if (_fontMaxScroll > 0f && _fontPopupThumbRect.Contains(x, y))
+                {
+                    _fontScrollDragging = true;
+                    _fontScrollDragOffsetY = y - _fontPopupThumbRect.Y;
+                    return true;
+                }
+                TryDispatchOverlayClick(_fontPopupRect, x, y);
+                return true;
+            }
+            CloseFontPopup();
+            return true;
+        }
         if (_connectProviderModal is not null)
         {
             if (_connectProviderModalRect.Contains(x, y))
@@ -2487,6 +3247,21 @@ public sealed class AppShell : IDisposable
                 TryDispatchOverlayClick(_aiContextMenuRect, x, y);
             else
                 _aiContextMenuOpen = false;
+            return true;
+        }
+        if (_explorerRenamingItem is not null)
+        {
+            if (_explorerRenameRect.Contains(x, y) || _explorerRenameRowRect.Contains(x, y))
+                return true;
+            // If the edit changed the filesystem, the explorer collection is rebuilt;
+            // consume this click rather than dispatching to targets captured before refresh.
+            if (CommitExplorerRename(vm))
+                return true;
+        }
+        if (_explorerMaxScroll > 0f && _explorerScrollThumbRect.Contains(x, y))
+        {
+            _explorerScrollDragging = true;
+            _explorerScrollDragOffsetY = y - _explorerScrollThumbRect.Y;
             return true;
         }
         if (!_explorerCollapsed && _explorerSplitDividerRect.Contains(x, y))
@@ -2552,6 +3327,32 @@ public sealed class AppShell : IDisposable
             }
             return true;
         }
+        if (_explorerScrollDragging)
+        {
+            float trackStart = _explorerTopRect.Y + 2f;
+            float trackH = Math.Max(1f, _explorerTopRect.Height - 4f);
+            float range = Math.Max(1f, trackH - _explorerThumbHeight);
+            float frac = Math.Clamp((y - _explorerScrollDragOffsetY - trackStart) / range, 0f, 1f);
+            _explorerScrollTarget = frac * _explorerMaxScroll;
+            _explorerScrollY = _explorerScrollTarget;
+            return true;
+        }
+        if (_fontScrollDragging)
+        {
+            float trackStart = _fontListViewportRect.Y + 2f;
+            float trackH = Math.Max(1f, _fontListViewportRect.Height - 4f);
+            float range = Math.Max(1f, trackH - _fontThumbHeight);
+            float frac = Math.Clamp((y - _fontScrollDragOffsetY - trackStart) / range, 0f, 1f);
+            _fontScrollY = frac * _fontMaxScroll;
+            return true;
+        }
+        if (_fontPopupField is not null && _fontPopupRect.Contains(x, y))
+        {
+            var idx = FontSelectableIndexAt(x, y);
+            if (idx >= 0) _fontSelectedIndex = idx;
+            _lastHoveredIndex = FindOverlayHoveredIndex(_fontPopupRect, x, y);
+            return true;
+        }
         if (_connectProviderModal is not null)
         {
             _lastHoveredIndex = _connectProviderModalRect.Contains(x, y) ? FindOverlayHoveredIndex(_connectProviderModalRect, x, y) : -1;
@@ -2560,6 +3361,16 @@ public sealed class AppShell : IDisposable
         if (_versionHistoryOpen)
         {
             _lastHoveredIndex = _versionHistoryModalRect.Contains(x, y) ? FindOverlayHoveredIndex(_versionHistoryModalRect, x, y) : -1;
+            return true;
+        }
+        if (_linksPanelOpen)
+        {
+            _lastHoveredIndex = _linksPanelRect.Contains(x, y) ? FindOverlayHoveredIndex(_linksPanelRect, x, y) : -1;
+            return true;
+        }
+        if (_trashOpen)
+        {
+            _lastHoveredIndex = _trashRect.Contains(x, y) ? FindOverlayHoveredIndex(_trashRect, x, y) : -1;
             return true;
         }
         if (_providerMenuOpen is not null && _providerMenuRect.Contains(x, y))
@@ -2582,7 +3393,9 @@ public sealed class AppShell : IDisposable
         if (_activePage == AppPageKind.Graph && _graphView.OnPointerMove(x, y))
             return true;
         var hoveredIndex = -1;
-        for (var i = 0; i < _clickTargets.Count; i++)
+        // Match OnPointerDown's reverse order so the hovered target is the same one a
+        // click would dispatch (topmost registered target wins).
+        for (var i = _clickTargets.Count - 1; i >= 0; i--)
         {
             if (_clickTargets[i].Rect.Contains(x, y))
             {
@@ -2609,6 +3422,8 @@ public sealed class AppShell : IDisposable
 
     public void OnPointerUp(MainViewModel vm)
     {
+        _fontScrollDragging = false;
+        _explorerScrollDragging = false;
         _draggingSlider = 0;
         _draggingExplorerSplit = false;
         if (_activePage == AppPageKind.Editor)
@@ -2619,6 +3434,11 @@ public sealed class AppShell : IDisposable
 
     public void OnWheel(MainViewModel vm, int delta)
     {
+        if (_fontPopupField is not null && _fontPopupRect.Contains(_hoverX, _hoverY))
+        {
+            _fontScrollY = Math.Clamp(_fontScrollY - delta * 0.4f, 0f, _fontMaxScroll);
+            return;
+        }
         if (_connectProviderModal is not null)
             return;
         if (_aiModelPickerOpen && _aiModelPickerRect.Contains(_hoverX, _hoverY))
@@ -2630,6 +3450,8 @@ public sealed class AppShell : IDisposable
             return;
         if (!_explorerCollapsed && _explorerTopRect.Contains(_hoverX, _hoverY))
         {
+            if (_explorerRenamingItem is not null)
+                CommitExplorerRename(vm);
             _explorerScrollTarget = Math.Clamp(_explorerScrollTarget - delta * 0.45f, 0f, _explorerMaxScroll);
             return;
         }
@@ -2671,12 +3493,14 @@ public sealed class AppShell : IDisposable
         {
             list.Add((item, null, y, 24f));
             y += 26f;
-            if (item.IsFolder && item.IsExpanded)
+            // Documents can hold linked-grid children too, so mirror the renderer's
+            // expansion rule instead of only walking folder children.
+            if (item.IsExpanded && item.Children.Count > 0)
             {
                 foreach (var child in item.Children)
                 {
                     list.Add((child, item, y, 24f));
-                    y += 24f;
+                    y += 26f;
                 }
             }
         }
@@ -2734,21 +3558,21 @@ public sealed class AppShell : IDisposable
                 idx = rows.Count - 1;
                 break;
             case Win32.VK_RIGHT:
-                if (current.Item.IsFolder)
+                if (current.Item.Children.Count > 0)
                 {
                     if (!current.Item.IsExpanded)
                     {
                         current.Item.IsExpanded = true;
                         rows = BuildVisibleExplorerRows(vm);
                     }
-                    else if (current.Item.Children.Count > 0 && idx + 1 < rows.Count)
+                    else if (idx + 1 < rows.Count)
                     {
                         idx++;
                     }
                 }
                 break;
             case Win32.VK_LEFT:
-                if (current.Item.IsFolder && current.Item.IsExpanded)
+                if (current.Item.Children.Count > 0 && current.Item.IsExpanded)
                 {
                     current.Item.IsExpanded = false;
                     rows = BuildVisibleExplorerRows(vm);
@@ -2806,11 +3630,30 @@ public sealed class AppShell : IDisposable
     {
         if (_activePage == AppPageKind.Editor && _splitRenderer.OnRenameChar(ch))
             return true;
+        if (_versionNamingActive && !char.IsControl(ch))
+        {
+            _versionNameInput += ch;
+            return true;
+        }
+        if (_explorerRenamingItem is not null)
+        {
+            if (!char.IsControl(ch))
+                InsertExplorerRenameText(ch.ToString());
+            return true;
+        }
         if (_globalSearchOpen && !char.IsControl(ch))
         {
             _searchQuery += ch;
             _globalSearchSelected = 0;
             vm.Search(_searchQuery);
+            return true;
+        }
+        if (_fontPopupField is not null && !char.IsControl(ch))
+        {
+            _fontSearch += ch;
+            _fontSelectedIndex = 0;
+            _fontScrollY = 0f;
+            _fontRowsDirty = true;
             return true;
         }
         if (_activePage == AppPageKind.Settings && !char.IsControl(ch) && !string.IsNullOrEmpty(_activeSettingsField))
@@ -2819,9 +3662,6 @@ public sealed class AppShell : IDisposable
             {
                 case "SettingsSearch": _settingsSearch += ch; return true;
                 case "ModelsSearch": _modelsSearch += ch; return true;
-                case "UiFont": vm.Preferences.SansFont += ch; return true;
-                case "EditorFont": vm.Preferences.SerifFont += ch; return true;
-                case "CodeFont": vm.Preferences.CodeFont += ch; return true;
             }
         }
         if (_aiModelPickerOpen && !char.IsControl(ch))
@@ -2848,14 +3688,57 @@ public sealed class AppShell : IDisposable
         }
         if (_activePage == AppPageKind.Editor && _splitRenderer.OnRenameKeyDown(vm, vk, ctrl))
             return true;
-        if (ctrl && !shift && vk == 'H')
+        if (_explorerRenamingItem is not null && HandleExplorerRenameKeyDown(vm, vk, ctrl, shift))
+            return true;
+        if (ctrl && shift && vk == 'H')
+        {
+            _versionHistoryOpen = !_versionHistoryOpen;
+            return true;
+        }
+        if (ctrl && !shift && vk == 'H' && _activePage != AppPageKind.Editor)
         {
             _versionHistoryOpen = !_versionHistoryOpen;
             return true;
         }
         if (_versionHistoryOpen && vk == Win32.VK_ESCAPE)
         {
+            if (_versionNamingActive) { _versionNamingActive = false; _versionNameInput = string.Empty; return true; }
             _versionHistoryOpen = false;
+            return true;
+        }
+        if (ctrl && shift && vk == 'B')
+        {
+            if (_linksPanelOpen && _linksPanelTab == "backlinks") _linksPanelOpen = false;
+            else OpenLinksPanel(vm, "backlinks");
+            return true;
+        }
+        if (ctrl && shift && vk == 'O')
+        {
+            if (_linksPanelOpen && _linksPanelTab == "outline") _linksPanelOpen = false;
+            else OpenLinksPanel(vm, "outline");
+            return true;
+        }
+        if (_linksPanelOpen && vk == Win32.VK_ESCAPE)
+        {
+            _linksPanelOpen = false;
+            return true;
+        }
+        if (_trashOpen && vk == Win32.VK_ESCAPE)
+        {
+            _trashOpen = false;
+            return true;
+        }
+        if (_versionNamingActive)
+        {
+            if (vk == Win32.VK_ESCAPE) { _versionNamingActive = false; _versionNameInput = string.Empty; return true; }
+            if (vk == Win32.VK_BACK && _versionNameInput.Length > 0) { _versionNameInput = _versionNameInput[..^1]; return true; }
+            if (vk == Win32.VK_RETURN)
+            {
+                vm.CreateNamedVersion(_versionNameInput);
+                _versionNamingActive = false;
+                _versionNameInput = string.Empty;
+                return true;
+            }
             return true;
         }
         if (ctrl && shift && vk == 'E')
@@ -2878,6 +3761,86 @@ public sealed class AppShell : IDisposable
         {
             vm.Harness.ToggleInlineAi();
             if (vm.Harness.IsInlineEditOpen) _splitRenderer.ActiveSurface(vm.Workspace)?.ClearFocus();
+            return true;
+        }
+        if (_fontPopupField is not null)
+        {
+            int count = _fontSelectableRowIndices.Count;
+            if (vk == Win32.VK_ESCAPE)
+            {
+                CloseFontPopup();
+                return true;
+            }
+            if (vk == Win32.VK_RETURN)
+            {
+                if (count > 0)
+                {
+                    var idx = Math.Clamp(_fontSelectedIndex, 0, count - 1);
+                    SelectFontPopupRow(vm, _fontRows[_fontSelectableRowIndices[idx]]);
+                }
+                return true;
+            }
+            if (vk == Win32.VK_BACK)
+            {
+                if (_fontSearch.Length > 0)
+                {
+                    _fontSearch = _fontSearch[..^1];
+                    _fontSelectedIndex = 0;
+                    _fontScrollY = 0f;
+                    _fontRowsDirty = true;
+                }
+                return true;
+            }
+            if (ctrl && vk == Win32.VK_V)
+            {
+                var clip = Win32.GetClipboardText(Program.WindowHandle);
+                if (!string.IsNullOrEmpty(clip))
+                {
+                    _fontSearch += clip.Replace("\r\n", "").Replace("\n", "").Replace("\r", "").Trim();
+                    _fontSelectedIndex = 0;
+                    _fontScrollY = 0f;
+                    _fontRowsDirty = true;
+                }
+                return true;
+            }
+            if (count == 0) return true;
+            int page = Math.Max(1, (int)(_fontListHeight / 28f));
+            if (vk == Win32.VK_DOWN)
+            {
+                _fontSelectedIndex = (_fontSelectedIndex + 1) % count;
+                EnsureFontSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_UP)
+            {
+                _fontSelectedIndex = (_fontSelectedIndex - 1 + count) % count;
+                EnsureFontSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_PRIOR)
+            {
+                _fontSelectedIndex = Math.Max(0, _fontSelectedIndex - page);
+                EnsureFontSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_NEXT)
+            {
+                _fontSelectedIndex = Math.Min(count - 1, _fontSelectedIndex + page);
+                EnsureFontSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_HOME)
+            {
+                _fontSelectedIndex = 0;
+                EnsureFontSelectionVisible();
+                return true;
+            }
+            if (vk == Win32.VK_END)
+            {
+                _fontSelectedIndex = count - 1;
+                EnsureFontSelectionVisible();
+                return true;
+            }
             return true;
         }
         if (_aiModelPickerOpen)
@@ -3146,9 +4109,6 @@ public sealed class AppShell : IDisposable
                     {
                         case "SettingsSearch": _settingsSearch += clean; return true;
                         case "ModelsSearch": _modelsSearch += clean; return true;
-                        case "UiFont": vm.Preferences.SansFont += clean; return true;
-                        case "EditorFont": vm.Preferences.SerifFont += clean; return true;
-                        case "CodeFont": vm.Preferences.CodeFont += clean; return true;
                     }
                 }
                 return true;
@@ -3169,9 +4129,6 @@ public sealed class AppShell : IDisposable
                 {
                     case "SettingsSearch" when _settingsSearch.Length > 0: _settingsSearch = _settingsSearch[..^1]; return true;
                     case "ModelsSearch" when _modelsSearch.Length > 0: _modelsSearch = _modelsSearch[..^1]; return true;
-                    case "UiFont" when vm.Preferences.SansFont.Length > 0: vm.Preferences.SansFont = vm.Preferences.SansFont[..^1]; return true;
-                    case "EditorFont" when vm.Preferences.SerifFont.Length > 0: vm.Preferences.SerifFont = vm.Preferences.SerifFont[..^1]; return true;
-                    case "CodeFont" when vm.Preferences.CodeFont.Length > 0: vm.Preferences.CodeFont = vm.Preferences.CodeFont[..^1]; return true;
                 }
             }
         }
@@ -3196,10 +4153,78 @@ public sealed class AppShell : IDisposable
         return _splitRenderer.ActiveSurface(vm.Workspace)?.OnKeyDown(vk, ctrl, shift) ?? false;
     }
 
+    /// <summary>WM_GETOBJECT entry: returns the active editor's UIA provider pointer, or 0.</summary>
+    public nint GetAutomationProvider(MainViewModel vm, nint wParam, nint lParam)
+        => _splitRenderer.ActiveSurface(vm.Workspace)?.HandleGetObject(wParam, lParam) ?? IntPtr.Zero;
+
+    /// <summary>Drains automation requests posted from UIA client threads.</summary>
+    public void ProcessAutomationRequests(MainViewModel vm)
+        => _splitRenderer.ActiveSurface(vm.Workspace)?.ProcessPendingAutomationRequests();
+
     private bool _versionHistoryOpen;
+    private bool _linksPanelOpen;
+    private string _linksPanelTab = "backlinks";
+    private GpuRect _linksPanelRect;
+    private List<MainViewModel.BacklinkInfo> _linksBacklinks = new();
+    private bool _trashOpen;
+    private GpuRect _trashRect;
+    private bool _versionNamingActive;
+    private string _versionNameInput = string.Empty;
+    private List<Templnote.Core.DiffLine>? _versionDiffLines;
+    private string _versionDiffTitle = string.Empty;
     private float _aiChatScrollY;
     private float _aiChatMaxScroll;
     private GpuRect _aiPanelRect;
+
+    private static void DrawExplorerInlineTextField(
+        GpuDevice gpu,
+        TextLayoutCache cache,
+        GpuRect textRect,
+        string text,
+        int caretPos,
+        bool selectAll,
+        ThemePalette theme)
+    {
+        const float fontSize = 12f;
+        GpuDraw.PushClip(gpu, textRect);
+        try
+        {
+            var layout = cache.GetOrCreateLayout(text, Preferences.Instance.SansFont, fontSize, 10000f, noWrap: true);
+            float hitX = 0f, hitY = 0f, scrollX = 0f;
+            var pos = (uint)Math.Clamp(caretPos, 0, text.Length);
+            if (text.Length > 0 &&
+                DWriteCom.HitTestTextPosition(layout, pos, false, out hitX, out hitY, out _) >= 0 &&
+                hitX > textRect.Width - 6f)
+                scrollX = hitX - (textRect.Width - 6f);
+
+            if (selectAll && text.Length > 0 &&
+                DWriteCom.HitTestTextPosition(layout, (uint)text.Length, false, out var selW, out _, out _) >= 0)
+            {
+                var selRect = new GpuRect(textRect.X, textRect.Y,
+                    Math.Min(selW - scrollX, textRect.Width), fontSize + 3f);
+                if (selRect.Width > 0f)
+                    GpuDraw.FillRoundedRect(gpu, selRect, 3f,
+                        new GpuColor(theme.Accent.R, theme.Accent.G, theme.Accent.B, 0.25f));
+            }
+
+            var drawRect = scrollX > 0f
+                ? new GpuRect(textRect.X - scrollX, textRect.Y, textRect.Width + scrollX, textRect.Height)
+                : textRect;
+            GpuDraw.DrawText(gpu, cache, text, drawRect,
+                text.Length > 0 ? theme.TextPrimary : theme.TextMuted, fontSize, ellipsis: false);
+
+            if ((Environment.TickCount64 / 500) % 2 == 0)
+            {
+                float cx = Math.Clamp(textRect.X + hitX - scrollX, textRect.X, textRect.X + textRect.Width - 2f);
+                float cy = textRect.Y + hitY + 1f;
+                GpuDraw.FillRect(gpu, new GpuRect(cx, cy, 1.5f, fontSize + 2f), theme.Accent);
+            }
+        }
+        finally
+        {
+            GpuDraw.PopClip(gpu);
+        }
+    }
 
     private static void DrawAiTextField(
         GpuDevice gpu,
@@ -3981,24 +5006,94 @@ public sealed class AppShell : IDisposable
             GpuDraw.DrawText(gpu, cache, "Unable to load image preview.", new GpuRect(imgRect.X + 12f, imgRect.Y + 12f, imgRect.Width - 24f, 22f), theme.TextMuted, 12.5f);
     }
 
+    private void RenderTrashModal(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, float width, float height, ThemePalette theme)
+    {
+        GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.65f));
+        const float modalW = 560f;
+        const float modalH = 420f;
+        var rect = new GpuRect((width - modalW) * 0.5f, (height - modalH) * 0.5f, modalW, modalH);
+        _trashRect = rect;
+        GpuDraw.FillRoundedRect(gpu, rect, 12f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.FillNeumorphicRaised(gpu, rect, 12f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+        GpuDraw.DrawRoundedRect(gpu, rect, 12f, theme.Border, 1.25f);
+
+        var entries = Templnote.Core.TrashStore.List();
+        GpuDraw.DrawText(gpu, cache, $"Trash ({entries.Count})", new GpuRect(rect.X + 16f, rect.Y + 14f, 260f, 22f), theme.TextPrimary, 14f, bold: true);
+        var closeRect = new GpuRect(rect.X + modalW - 36f, rect.Y + 12f, 24f, 24f);
+        GpuDraw.DrawText(gpu, cache, "×", new GpuRect(closeRect.X + 6f, closeRect.Y + 2f, 14f, 18f), theme.TextSecondary, 14f);
+        _clickTargets.Add((closeRect, () => _trashOpen = false));
+
+        float y = rect.Y + 48f;
+        if (entries.Count == 0)
+        {
+            GpuDraw.DrawText(gpu, cache, "Trash is empty. Deleted pages and folders land here first.",
+                new GpuRect(rect.X + 16f, y, modalW - 32f, 20f), theme.TextMuted, 12.5f);
+            return;
+        }
+
+        foreach (var entry in entries.Take(9))
+        {
+            var row = new GpuRect(rect.X + 14f, y, modalW - 28f, 40f);
+            GpuDraw.FillInteractiveSurface(gpu, row, 6f, theme, false);
+            GpuDraw.DrawText(gpu, cache, entry.Name, new GpuRect(row.X + 10f, row.Y + 5f, row.Width - 170f, 16f), theme.TextPrimary, 12f, bold: true);
+            GpuDraw.DrawText(gpu, cache, entry.OriginalPath, new GpuRect(row.X + 10f, row.Y + 23f, row.Width - 170f, 14f), theme.TextMuted, 10.5f);
+            var restoreBtn = new GpuRect(row.X + row.Width - 150f, row.Y + 8f, 66f, 24f);
+            GpuDraw.FillRoundedRect(gpu, restoreBtn, 5f, theme.Accent);
+            GpuDraw.DrawText(gpu, cache, "Restore", new GpuRect(restoreBtn.X + 8f, restoreBtn.Y + 4f, 52f, 16f), GpuColor.FromHex(0xFFFFFF), 11f, bold: true);
+            var delBtn = new GpuRect(row.X + row.Width - 78f, row.Y + 8f, 70f, 24f);
+            GpuDraw.FillRoundedRect(gpu, delBtn, 5f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, "Delete", new GpuRect(delBtn.X + 10f, delBtn.Y + 4f, 52f, 16f), GpuColor.FromHex(0xEF4444), 11f, bold: true);
+            var capturedId = entry.Id;
+            _clickTargets.Add((restoreBtn, () => vm.RestoreTrashEntry(capturedId)));
+            _clickTargets.Add((delBtn, () => vm.DeleteTrashPermanently(capturedId)));
+            y += 44f;
+        }
+        if (entries.Count > 9)
+            GpuDraw.DrawText(gpu, cache, $"+{entries.Count - 9} more in trash",
+                new GpuRect(rect.X + 16f, y + 2f, 300f, 16f), theme.TextMuted, 11f);
+    }
+
     private void RenderVersionHistoryModal(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, float width, float height, ThemePalette theme)
     {
         GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.65f));
         const float modalW = 460f;
-        const float modalH = 380f;
+        var modalH = _versionDiffLines is not null ? 560f : 380f;
         var rect = new GpuRect((width - modalW) * 0.5f, (height - modalH) * 0.5f, modalW, modalH);
         _versionHistoryModalRect = rect;
         GpuDraw.FillRoundedRect(gpu, rect, 12f, theme.SurfaceBackground with { A = 1f });
         GpuDraw.FillNeumorphicRaised(gpu, rect, 12f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
         GpuDraw.DrawRoundedRect(gpu, rect, 12f, theme.Border, 1.25f);
 
-        GpuDraw.DrawText(gpu, cache, "Version History (Ctrl+H)", new GpuRect(rect.X + 16f, rect.Y + 14f, 260f, 22f), theme.TextPrimary, 14f, bold: true);
+        GpuDraw.DrawText(gpu, cache, "Version History (Ctrl+Shift+H)", new GpuRect(rect.X + 16f, rect.Y + 14f, 260f, 22f), theme.TextPrimary, 14f, bold: true);
+        var nameBtn = new GpuRect(rect.X + modalW - 170f, rect.Y + 12f, 96f, 24f);
+        GpuDraw.FillRoundedRect(gpu, nameBtn, 5f, theme.HoverBackground);
+        GpuDraw.DrawText(gpu, cache, "Name version", new GpuRect(nameBtn.X + 8f, nameBtn.Y + 4f, 84f, 16f), theme.TextPrimary, 11f, bold: true);
+        _clickTargets.Add((nameBtn, () => { _versionNamingActive = true; _versionNameInput = string.Empty; }));
         var closeRect = new GpuRect(rect.X + modalW - 36f, rect.Y + 12f, 24f, 24f);
         GpuDraw.DrawText(gpu, cache, "×", new GpuRect(closeRect.X + 6f, closeRect.Y + 2f, 14f, 18f), theme.TextSecondary, 14f);
         _clickTargets.Add((closeRect, () => _versionHistoryOpen = false));
 
+        if (_versionNamingActive)
+        {
+            var inputRect = new GpuRect(rect.X + 14f, rect.Y + 46f, modalW - 110f, 28f);
+            GpuDraw.FillRoundedRect(gpu, inputRect, 6f, theme.SurfaceBackground);
+            GpuDraw.DrawRoundedRect(gpu, inputRect, 6f, theme.Accent, 1.25f);
+            GpuDraw.DrawText(gpu, cache, _versionNameInput.Length > 0 ? _versionNameInput : "Version name…",
+                new GpuRect(inputRect.X + 10f, inputRect.Y + 6f, inputRect.Width - 16f, 16f),
+                _versionNameInput.Length > 0 ? theme.TextPrimary : theme.TextMuted, 12f);
+            var saveBtn = new GpuRect(inputRect.X + inputRect.Width + 8f, inputRect.Y, 84f, 28f);
+            GpuDraw.FillRoundedRect(gpu, saveBtn, 6f, theme.Accent);
+            GpuDraw.DrawText(gpu, cache, "Save", new GpuRect(saveBtn.X + 22f, saveBtn.Y + 6f, 44f, 16f), GpuColor.FromHex(0xFFFFFF), 11.5f, bold: true);
+            _clickTargets.Add((saveBtn, () =>
+            {
+                vm.CreateNamedVersion(_versionNameInput);
+                _versionNamingActive = false;
+                _versionNameInput = string.Empty;
+            }));
+        }
+
         var versions = vm.ActiveDocumentVersions();
-        float y = rect.Y + 48f;
+        float y = rect.Y + (_versionNamingActive ? 84f : 48f);
         if (versions.Count == 0)
         {
             GpuDraw.DrawText(gpu, cache, "No saved snapshots for this document.", new GpuRect(rect.X + 16f, y, modalW - 32f, 20f), theme.TextMuted, 12.5f);
@@ -4017,6 +5112,14 @@ public sealed class AppShell : IDisposable
             GpuDraw.FillRoundedRect(gpu, restoreBtn, 5f, theme.Accent);
             GpuDraw.DrawText(gpu, cache, "Restore", new GpuRect(restoreBtn.X + 10f, restoreBtn.Y + 4f, 50f, 16f), GpuColor.FromHex(0xFFFFFF), 11f, bold: true);
             var snapId = v.Id;
+            var diffBtn = new GpuRect(row.X + row.Width - 150f, row.Y + 6f, 62f, 24f);
+            GpuDraw.FillRoundedRect(gpu, diffBtn, 5f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, "Diff", new GpuRect(diffBtn.X + 16f, diffBtn.Y + 4f, 36f, 16f), theme.TextSecondary, 11f, bold: true);
+            _clickTargets.Add((diffBtn, () =>
+            {
+                _versionDiffLines = vm.GetVersionDiff(snapId);
+                _versionDiffTitle = $"r{v.Revision}";
+            }));
             _clickTargets.Add((restoreBtn, () =>
             {
                 vm.RestoreDocumentVersion(snapId);
@@ -4024,6 +5127,151 @@ public sealed class AppShell : IDisposable
             }));
             y += 40f;
         }
+
+        if (_versionDiffLines is not null)
+        {
+            y += 4f;
+            GpuDraw.DrawLine(gpu, rect.X + 14f, y, rect.X + modalW - 14f, y, theme.Border, 0.5f);
+            y += 10f;
+            GpuDraw.DrawText(gpu, cache, $"Changes since {_versionDiffTitle}",
+                new GpuRect(rect.X + 16f, y, modalW - 32f, 16f), theme.TextPrimary, 12f, bold: true);
+            y += 20f;
+            var shown = 0;
+            foreach (var line in _versionDiffLines)
+            {
+                if (shown++ > 60 || y > rect.Y + modalH - 34f) break;
+                switch (line.Kind)
+                {
+                    case Templnote.Core.DiffKind.Context:
+                        GpuDraw.DrawText(gpu, cache, "  " + line.Text,
+                            new GpuRect(rect.X + 16f, y, modalW - 32f, 15f), theme.TextMuted, 11f);
+                        y += 17f;
+                        break;
+                    case Templnote.Core.DiffKind.Added:
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + 14f, y, modalW - 28f, 16f), 3f, GpuColor.FromHex(0x22C55E, 0.14f));
+                        GpuDraw.DrawText(gpu, cache, "+ " + line.Text,
+                            new GpuRect(rect.X + 16f, y + 1f, modalW - 32f, 15f), theme.TextPrimary, 11f);
+                        y += 17f;
+                        break;
+                    case Templnote.Core.DiffKind.Removed:
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + 14f, y, modalW - 28f, 16f), 3f, GpuColor.FromHex(0xEF4444, 0.12f));
+                        GpuDraw.DrawText(gpu, cache, "- " + line.Text,
+                            new GpuRect(rect.X + 16f, y + 1f, modalW - 32f, 15f), theme.TextPrimary, 11f);
+                        y += 17f;
+                        break;
+                    case Templnote.Core.DiffKind.Modified:
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + 14f, y, modalW - 28f, 16f), 3f, GpuColor.FromHex(0xEF4444, 0.12f));
+                        GpuDraw.DrawText(gpu, cache, "- " + (line.OldText ?? string.Empty),
+                            new GpuRect(rect.X + 16f, y + 1f, modalW - 32f, 15f), theme.TextPrimary, 11f);
+                        y += 17f;
+                        if (y > rect.Y + modalH - 34f) break;
+                        GpuDraw.FillRoundedRect(gpu, new GpuRect(rect.X + 14f, y, modalW - 28f, 16f), 3f, GpuColor.FromHex(0x22C55E, 0.14f));
+                        GpuDraw.DrawText(gpu, cache, "+ " + line.Text,
+                            new GpuRect(rect.X + 16f, y + 1f, modalW - 32f, 15f), theme.TextPrimary, 11f);
+                        y += 17f;
+                        break;
+                }
+            }
+            if (_versionDiffLines.Count > 60)
+                GpuDraw.DrawText(gpu, cache, $"+{_versionDiffLines.Count - 60} more changes",
+                    new GpuRect(rect.X + 16f, y, modalW - 32f, 15f), theme.TextMuted, 11f);
+        }
+    }
+
+    private void OpenLinksPanel(MainViewModel vm, string tab)
+    {
+        _linksPanelOpen = true;
+        _linksPanelTab = tab;
+        _linksBacklinks = vm.GetBacklinksForActive();
+    }
+
+    private void RenderLinksModal(GpuDevice gpu, TextLayoutCache cache, MainViewModel vm, float width, float height, ThemePalette theme)
+    {
+        GpuDraw.FillRect(gpu, new GpuRect(0, 0, width, height), new GpuColor(0f, 0f, 0f, 0.65f));
+        const float modalW = 520f;
+        const float modalH = 460f;
+        var rect = new GpuRect((width - modalW) * 0.5f, (height - modalH) * 0.5f, modalW, modalH);
+        _linksPanelRect = rect;
+        GpuDraw.FillRoundedRect(gpu, rect, 12f, theme.SurfaceBackground with { A = 1f });
+        GpuDraw.FillNeumorphicRaised(gpu, rect, 12f, theme, theme.TabActiveBackground with { A = 1f }, meshOpacity: 0.45f);
+        GpuDraw.DrawRoundedRect(gpu, rect, 12f, theme.Border, 1.25f);
+
+        var backTab = new GpuRect(rect.X + 16f, rect.Y + 12f, 104f, 26f);
+        var outlineTab = new GpuRect(backTab.X + backTab.Width + 8f, backTab.Y, 84f, 26f);
+        foreach (var (tabRect, tabId, label) in new[] { (backTab, "backlinks", "Backlinks"), (outlineTab, "outline", "Outline") })
+        {
+            var active = _linksPanelTab == tabId;
+            if (active) GpuDraw.FillRoundedRect(gpu, tabRect, 6f, theme.HoverBackground);
+            GpuDraw.DrawText(gpu, cache, label, new GpuRect(tabRect.X + 10f, tabRect.Y + 5f, tabRect.Width - 16f, 16f),
+                active ? theme.TextPrimary : theme.TextSecondary, 12f, bold: active);
+            var capturedTab = tabId;
+            _clickTargets.Add((tabRect, () => _linksPanelTab = capturedTab));
+        }
+        var closeRect = new GpuRect(rect.X + modalW - 36f, rect.Y + 12f, 24f, 24f);
+        GpuDraw.DrawText(gpu, cache, "×", new GpuRect(closeRect.X + 6f, closeRect.Y + 2f, 14f, 18f), theme.TextSecondary, 14f);
+        _clickTargets.Add((closeRect, () => _linksPanelOpen = false));
+
+        float y = rect.Y + 52f;
+        if (_linksPanelTab == "backlinks")
+        {
+            if (_linksBacklinks.Count == 0)
+            {
+                GpuDraw.DrawText(gpu, cache, "No pages link here yet. Link with [[Page]] or a sub-page block.",
+                    new GpuRect(rect.X + 16f, y, modalW - 32f, 20f), theme.TextMuted, 12.5f);
+            }
+            else
+            {
+                foreach (var link in _linksBacklinks.Take(9))
+                {
+                    var row = new GpuRect(rect.X + 14f, y, modalW - 28f, 42f);
+                    GpuDraw.FillInteractiveSurface(gpu, row, 6f, theme, false);
+                    GpuDraw.DrawText(gpu, cache, link.SourceTitle, new GpuRect(row.X + 10f, row.Y + 5f, row.Width - 20f, 16f), theme.TextPrimary, 12f, bold: true);
+                    GpuDraw.DrawText(gpu, cache, link.Snippet, new GpuRect(row.X + 10f, row.Y + 23f, row.Width - 20f, 16f), theme.TextMuted, 11f);
+                    var captured = link;
+                    _clickTargets.Add((row, () =>
+                    {
+                        vm.LoadDocument(captured.SourcePath);
+                        vm.ActiveDocument?.RequestFocus(captured.BlockId);
+                        _linksPanelOpen = false;
+                    }));
+                    y += 46f;
+                }
+                if (_linksBacklinks.Count > 9)
+                    GpuDraw.DrawText(gpu, cache, $"+{_linksBacklinks.Count - 9} more",
+                        new GpuRect(rect.X + 16f, y + 2f, 200f, 16f), theme.TextMuted, 11f);
+            }
+        }
+        else
+        {
+            var outline = vm.GetActiveOutline();
+            if (outline.Count == 0)
+            {
+                GpuDraw.DrawText(gpu, cache, "No headings in this page.",
+                    new GpuRect(rect.X + 16f, y, modalW - 32f, 20f), theme.TextMuted, 12.5f);
+            }
+            else
+            {
+                foreach (var (blockId, text, level) in outline.Take(14))
+                {
+                    var row = new GpuRect(rect.X + 14f, y, modalW - 28f, 30f);
+                    GpuDraw.FillInteractiveSurface(gpu, row, 6f, theme, false);
+                    var indent = (level - 1) * 14f;
+                    GpuDraw.DrawText(gpu, cache, text,
+                        new GpuRect(row.X + 10f + indent, row.Y + 6f, row.Width - 30f - indent, 16f),
+                        theme.TextPrimary, 12f, bold: level == 1);
+                    var capturedId = blockId;
+                    _clickTargets.Add((row, () =>
+                    {
+                        vm.ActiveDocument?.RequestFocus(capturedId, 0);
+                        _linksPanelOpen = false;
+                    }));
+                    y += 32f;
+                }
+            }
+        }
+
+        GpuDraw.DrawText(gpu, cache, "Ctrl+Shift+B backlinks · Ctrl+Shift+O outline · Esc closes",
+            new GpuRect(rect.X + 16f, rect.Y + modalH - 26f, modalW - 32f, 16f), theme.TextMuted, 10.5f);
     }
 
     private void RenderConnectProviderModal(GpuDevice gpu, TextLayoutCache cache, SvgIconCache icons, MainViewModel vm, float width, float height, ThemePalette theme)
@@ -4220,7 +5468,7 @@ public sealed class AppShell : IDisposable
                 {
                     "serif" => Preferences.Instance.ResolveFontFamily("Serif"),
                     "mono" => Preferences.Instance.ResolveCodeFont(),
-                    _ => Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily)
+                    _ => Preferences.Instance.ResolveEditorFontFamily()
                 };
                 GpuDraw.DrawText(gpu, cache, sample, new GpuRect(fr.X, fr.Y + 4f, fw, 18f), active ? theme.Accent : theme.TextPrimary, 14f, fontFam, bold: true);
                 GpuDraw.DrawText(gpu, cache, label, new GpuRect(fr.X + 8f, fr.Y + 24f, fw - 12f, 14f), theme.TextSecondary, 10f);

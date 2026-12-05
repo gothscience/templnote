@@ -20,6 +20,8 @@ public sealed class BlockViewModel : BaseViewModel
     private int _columnCount;
     private bool _collapsed;
     private string _align = "left";
+    private string _textColor = string.Empty;
+    private string _highlightColor = string.Empty;
     private string _numberMarker = "1.";
 
     public string Id { get; init; } = string.Empty;
@@ -124,6 +126,20 @@ public sealed class BlockViewModel : BaseViewModel
         private set => SetProperty(ref _align, value);
     }
 
+    /// <summary>Block-level text color name (empty = default).</summary>
+    public string TextColor
+    {
+        get => _textColor;
+        private set => SetProperty(ref _textColor, value);
+    }
+
+    /// <summary>Block-level highlight/background color name (empty = none).</summary>
+    public string HighlightColor
+    {
+        get => _highlightColor;
+        private set => SetProperty(ref _highlightColor, value);
+    }
+
     /// <summary>Lists get a one-level offset at the top level, plus one level
     /// per actual nesting level — the same indentation model Notion uses.</summary>
     public bool IsListLike => Type is "bullet" or "numberedList" or "todo";
@@ -164,7 +180,7 @@ public sealed class BlockViewModel : BaseViewModel
         ? Preferences.Instance.ResolveCodeFont()
         : IsMath
             ? Preferences.Instance.ResolveFontFamily("Serif")
-            : Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily);
+            : Preferences.Instance.ResolveEditorFontFamily();
 
     public void NotifyFontChanged() => OnPropertyChanged(nameof(FontFamily));
 
@@ -185,6 +201,10 @@ public sealed class BlockViewModel : BaseViewModel
     private InlineTextModel? _inline;
     private bool _inlineDirty = true;
     private bool _revealedDirty;
+    private IReadOnlyList<BlockSpan> _engineSpans = Array.Empty<BlockSpan>();
+
+    /// <summary>Engine attribute spans (color/highlight/link/…) in raw coordinates.</summary>
+    public IReadOnlyList<BlockSpan> EngineSpans => _engineSpans;
 
     public InlineTextModel Inline
     {
@@ -220,7 +240,7 @@ public sealed class BlockViewModel : BaseViewModel
     {
         if (_inlineDirty || _inline is null)
         {
-            _inline = InlineTextModel.Parse(_text, _revealedSpans);
+            _inline = InlineTextModel.Parse(_text, _revealedSpans, _engineSpans);
             _inlineDirty = false;
             _revealedDirty = false;
         }
@@ -322,6 +342,12 @@ public sealed class BlockViewModel : BaseViewModel
         Type = BlockTypes.Name(block.Type);
         HeadingLevel = block.HeadingLevel;
         Text = block.Text;
+        var spans = block.Spans;
+        if (!spans.SequenceEqual(_engineSpans))
+        {
+            _engineSpans = spans;
+            _inlineDirty = true;
+        }
 
         var meta = block.Metadata;
         Checked = MetaBool(meta, "checked");
@@ -348,6 +374,8 @@ public sealed class BlockViewModel : BaseViewModel
             "right" => "right",
             _ => "left"
         };
+        TextColor = MetaStr(meta, Block.TextColorMetadataKey);
+        HighlightColor = MetaStr(meta, Block.HighlightColorMetadataKey);
 
         var tableObj = meta.TryGetValue("table", out var tableVal) && tableVal is not null
             ? Json.FromVariant(tableVal) as JsonObject

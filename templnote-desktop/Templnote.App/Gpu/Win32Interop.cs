@@ -54,6 +54,10 @@ internal static unsafe class Win32
     public const int VK_DOWN = 0x28;
     public const int VK_HOME = 0x24;
     public const int VK_END = 0x23;
+    public const int VK_PRIOR = 0x21; // Page Up
+    public const int VK_NEXT = 0x22;  // Page Down
+    public const int VK_MENU = 0x12;  // Alt
+    public const int VK_F3 = 0x72;
     public const int VK_DELETE = 0x2E;
 
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
@@ -178,8 +182,26 @@ internal static unsafe class Win32
     [DllImport("user32.dll")] public static extern bool EndPaint(nint hWnd, PAINTSTRUCT* lpPaint);
     [DllImport("user32.dll")] public static extern nint SendMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern nint LoadImageW(nint hInst, string name, uint type, int cx, int cy, uint fuLoad);
-    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern int AddFontResourceExW(string name, uint fl, nint res);
-    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern bool RemoveFontResourceExW(string name, uint fl, nint res);
+    public const int DEFAULT_GUI_FONT = 17;
+
+    [DllImport("gdi32.dll")] public static extern nint GetStockObject(int fnObject);
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode)] public static extern int GetTextFaceW(nint hgdiobj, int cch, char* lpszFace);
+
+    /// <summary>Returns the Windows default UI (message) font family name, e.g. "Segoe UI".</summary>
+    public static string GetSystemDefaultFontFace()
+    {
+        var font = GetStockObject(DEFAULT_GUI_FONT);
+        if (font != 0)
+        {
+            Span<char> buffer = stackalloc char[64];
+            fixed (char* p = buffer)
+            {
+                var len = GetTextFaceW(font, buffer.Length, p);
+                if (len > 0) return new string(buffer[..len]);
+            }
+        }
+        return "Segoe UI";
+    }
     [DllImport("user32.dll")] public static extern bool OpenClipboard(nint hWndNewOwner);
     [DllImport("user32.dll")] public static extern bool CloseClipboard();
     [DllImport("user32.dll")] public static extern bool EmptyClipboard();
@@ -234,6 +256,65 @@ internal static unsafe class Win32
             GlobalUnlock(hMem);
             if (SetClipboardData(13, hMem) == 0)
                 GlobalFree(hMem);
+        }
+        finally { CloseClipboard(); }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint RegisterClipboardFormat(string lpszFormat);
+
+    private static uint _htmlClipboardFormat;
+    private static uint _templnoteBlocksClipboardFormat;
+
+    /// <summary>CF_HTML format id ("HTML Format"), registered lazily.</summary>
+    public static uint HtmlClipboardFormat
+        => _htmlClipboardFormat != 0 ? _htmlClipboardFormat : _htmlClipboardFormat = RegisterClipboardFormat("HTML Format");
+
+    /// <summary>Private format carrying Templnote block JSON for rich paste.</summary>
+    public static uint TemplnoteBlocksClipboardFormat
+        => _templnoteBlocksClipboardFormat != 0 ? _templnoteBlocksClipboardFormat : _templnoteBlocksClipboardFormat = RegisterClipboardFormat("Templnote Blocks");
+
+    /// <summary>Replaces the clipboard contents with several formats at once
+    /// (CF_UNICODETEXT=13, CF_HTML, "Templnote Blocks", …).</summary>
+    public static void SetClipboardFormats(nint hWnd, IReadOnlyList<(uint Format, byte[] Data)> formats)
+    {
+        if (!TryOpenClipboard(hWnd)) return;
+        try
+        {
+            EmptyClipboard();
+            foreach (var (format, data) in formats)
+            {
+                var hMem = GlobalAlloc(0x0042, (nuint)Math.Max(1, data.Length)); // GMEM_MOVEABLE | GMEM_ZEROINIT
+                if (hMem == 0) continue;
+                var ptr = GlobalLock(hMem);
+                if (ptr == 0) { GlobalFree(hMem); continue; }
+                Marshal.Copy(data, 0, ptr, data.Length);
+                GlobalUnlock(hMem);
+                if (SetClipboardData(format, hMem) == 0)
+                    GlobalFree(hMem);
+            }
+        }
+        finally { CloseClipboard(); }
+    }
+
+    public static byte[]? GetClipboardBytes(nint hWnd, uint format)
+    {
+        if (!TryOpenClipboard(hWnd)) return null;
+        try
+        {
+            var h = GetClipboardData(format);
+            if (h == 0) return null;
+            var size = GlobalSize(h);
+            if (size == 0) return null;
+            var ptr = GlobalLock(h);
+            if (ptr == 0) return null;
+            try
+            {
+                var bytes = new byte[(int)size];
+                Marshal.Copy(ptr, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally { GlobalUnlock(h); }
         }
         finally { CloseClipboard(); }
     }
@@ -295,6 +376,35 @@ internal static unsafe class Win32
                 Flags = 0x00080000 | 0x00001000 | 0x00000800 // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
             };
             if (!GetOpenFileNameW(ref ofn)) return null;
+            return new string(buffer).TrimEnd('\0');
+        }
+        finally
+        {
+            handle.Free();
+        }
+    }
+
+    [DllImport("comdlg32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool GetSaveFileNameW(ref OPENFILENAMEW lpofn);
+
+    public static string? PickSaveFile(nint owner, string defaultFileName, string filter, string defExt)
+    {
+        var buffer = new char[4096];
+        defaultFileName.CopyTo(0, buffer, 0, Math.Min(defaultFileName.Length, buffer.Length - 1));
+        var handle = GCHandle.Alloc(buffer, GCHandleType.Pinned);
+        try
+        {
+            var ofn = new OPENFILENAMEW
+            {
+                lStructSize = Marshal.SizeOf<OPENFILENAMEW>(),
+                hwndOwner = owner,
+                lpstrFilter = filter,
+                lpstrFile = handle.AddrOfPinnedObject(),
+                nMaxFile = buffer.Length,
+                lpstrDefExt = defExt,
+                Flags = 0x00080000 | 0x00000002 | 0x00000800 | 0x00001000 // EXPLORER | OVERWRITEPROMPT | PATHMUSTEXIST | FILEMUSTEXIST-ish
+            };
+            if (!GetSaveFileNameW(ref ofn)) return null;
             return new string(buffer).TrimEnd('\0');
         }
         finally

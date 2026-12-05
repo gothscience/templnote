@@ -11,6 +11,62 @@ public sealed class Block
     public int HeadingLevel { get; set; }
     public Dictionary<string, object?> Metadata { get; set; } = new(StringComparer.Ordinal);
 
+    /// <summary>Block-level text color metadata key (value is a color name; absent = default).</summary>
+    public const string TextColorMetadataKey = "textColor";
+
+    /// <summary>Block-level highlight/background color metadata key (value is a color name; absent = none).</summary>
+    public const string HighlightColorMetadataKey = "highlightColor";
+
+    /// <summary>Inline attribute spans (color/highlight/link/…) over <see cref="Text"/>,
+    /// backed by the <c>spans</c> metadata key so persistence, CRDT field sync and
+    /// JSON round-trips carry them without a schema change.</summary>
+    public IReadOnlyList<BlockSpan> Spans
+        => Metadata.TryGetValue(BlockSpan.MetadataKey, out var stored)
+            ? BlockSpanOps.Parse(stored)
+            : Array.Empty<BlockSpan>();
+
+    public void SetSpans(IEnumerable<BlockSpan> spans)
+    {
+        var normalized = BlockSpanOps.Normalize(spans, Text.Length);
+        if (normalized.Count == 0) Metadata.Remove(BlockSpan.MetadataKey);
+        else Metadata[BlockSpan.MetadataKey] = BlockSpanOps.ToVariant(normalized);
+    }
+
+    /// <summary>Removes legacy per-word color/highlight spans (colors are block-level now).</summary>
+    public void StripPerWordColorSpans()
+    {
+        if (!Metadata.ContainsKey(BlockSpan.MetadataKey)) return;
+        var before = Spans;
+        var kept = before.Where(s => s.Kind is not (BlockSpan.Color or BlockSpan.Highlight)).ToList();
+        if (kept.Count == before.Count) return;
+        SetSpans(kept);
+    }
+
+    /// <summary>
+    /// Remaps spans after the block text changed from <paramref name="oldText"/> to
+    /// <paramref name="newText"/> using common prefix/suffix anchoring: positions in
+    /// the untouched prefix/suffix shift by the length delta, positions inside the
+    /// changed region collapse to its start. Returns true when spans changed.
+    /// </summary>
+    public bool AdjustSpansForTextChange(string oldText, string newText)
+    {
+        var before = Spans;
+        if (before.Count == 0 || oldText == newText) return false;
+        var normalized = BlockSpanOps.Remap(before, oldText, newText);
+        if (normalized.SequenceEqual(before)) return false;
+        SetSpansKeepingTextLength(normalized, newText.Length);
+        return true;
+    }
+
+    private void SetSpansKeepingTextLength(List<BlockSpan> normalized, int textLength)
+    {
+        // SetSpans clamps against this.Text; during a text change the caller may
+        // not have assigned the new text yet, so write the variant directly.
+        if (normalized.Count == 0) Metadata.Remove(BlockSpan.MetadataKey);
+        else Metadata[BlockSpan.MetadataKey] = BlockSpanOps.ToVariant(
+            BlockSpanOps.Normalize(normalized, textLength));
+    }
+
     public Block Clone()
     {
         var copy = new Block
@@ -127,6 +183,7 @@ public sealed class Block
 
         var metadata = Json.Get(json, "metadata") as JsonObject;
         if (metadata is not null) block.Metadata = Json.ToVariantMap(metadata);
+        block.StripPerWordColorSpans();
         if (unknownType) block.Metadata["originalType"] = typeName;
         return block;
     }

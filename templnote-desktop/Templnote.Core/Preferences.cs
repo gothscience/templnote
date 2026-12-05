@@ -29,6 +29,7 @@ public sealed class Preferences : INotifyPropertyChanged
     private string _lastDocumentPath = string.Empty;
     private bool _expandExplorerOnLaunch = true;
     private bool _typewriterAiEdits = true;
+    private bool _spellCheckEnabled = true;
     private string _settingsActiveSection = string.Empty;
     private bool _showBlockDebugBorders;
     private string _theme = string.Empty;
@@ -42,6 +43,8 @@ public sealed class Preferences : INotifyPropertyChanged
     private float _pageSurfaceOpacity = 0.75f;
     private float _backgroundGrain = 0.30f;
     private float _explorerSplitRatio = 0.65f;
+    private float _uiFontSize = 15f;
+    private float _editorFontSize = 17f;
 
     public string FontFamily
     {
@@ -67,19 +70,70 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _codeFont, value?.Trim() ?? string.Empty);
     }
 
-    public const string SansFontDefault = "ms-appx:///Assets/Fonts/Geist-Regular.ttf#Geist";
-    public const string SerifFontDefault = "ms-appx:///Assets/Fonts/Merriweather-Regular.ttf#Merriweather 48pt";
-    public const string CodeFontDefault = "ms-appx:///Assets/Fonts/CascadiaCode-Regular.otf#Cascadia Code";
+    public const string SansFontDefault = "Segoe UI";
+    public const string SerifFontDefault = "Georgia";
+    public const string CodeFontDefault = "Consolas";
+
+    /// <summary>
+    /// The detected Windows default UI font family. The app sets this at
+    /// startup from the system message font; it is the effective UI font
+    /// whenever no explicit sans font is stored.
+    /// </summary>
+    public static string SystemDefaultFontFamily { get; set; } = SansFontDefault;
 
     public string ResolveFontFamily(string choice) => choice switch
     {
         "Mono" => ResolveCodeFont(),
-        "Serif" => !string.IsNullOrWhiteSpace(_serifFont) ? _serifFont : ResolveFont("Serif"),
-        _ => !string.IsNullOrWhiteSpace(_sansFont) ? _sansFont : ResolveFont("Sans")
+        "Serif" => NormalizeStoredFont(_serifFont, SerifFontDefault),
+        _ => NormalizeStoredFont(_sansFont, SystemDefaultFontFamily)
     };
 
-    public string ResolveCodeFont() =>
-        !string.IsNullOrWhiteSpace(_codeFont) ? _codeFont : ResolveFont("Mono");
+    public string ResolveCodeFont() => NormalizeStoredFont(_codeFont, CodeFontDefault);
+
+    /// <summary>
+    /// The font used for editor text without an explicit per-page style:
+    /// the Editor Font setting when one is stored, otherwise the Sans/UI font.
+    /// </summary>
+    public string ResolveEditorFontFamily() =>
+        !string.IsNullOrWhiteSpace(NormalizeStoredFont(_serifFont, string.Empty))
+            ? ResolveFontFamily("Serif")
+            : ResolveFontFamily(FontFamily);
+
+    /// <summary>
+    /// Returns a stored font choice ready for DirectWrite. Empty means the
+    /// slot default; values saved while bundled fonts shipped (ms-appx paths
+    /// or .ttf/.otf references) point at deleted files, so they also fall
+    /// back to the slot default.
+    /// </summary>
+    private static string NormalizeStoredFont(string? value, string fallback)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return fallback;
+        var v = value.Trim();
+        if (v.Contains("ms-appx", StringComparison.OrdinalIgnoreCase)
+            || v.Contains(".ttf", StringComparison.OrdinalIgnoreCase)
+            || v.Contains(".otf", StringComparison.OrdinalIgnoreCase))
+            return fallback;
+        var hash = v.LastIndexOf('#');
+        return hash >= 0 ? v[(hash + 1)..].Trim() : v;
+    }
+
+    private readonly List<string> _recentFonts = new();
+
+    /// <summary>Most recently chosen font families, newest first (max 5).</summary>
+    public IReadOnlyList<string> RecentFonts => _recentFonts;
+
+    public void AddRecentFont(string? name)
+    {
+        var normalized = NormalizeStoredFont(name, string.Empty);
+        if (string.IsNullOrWhiteSpace(normalized)) return;
+        _recentFonts.RemoveAll(f => string.Equals(f, normalized, StringComparison.OrdinalIgnoreCase));
+        _recentFonts.Insert(0, normalized);
+        if (_recentFonts.Count > 5)
+            _recentFonts.RemoveRange(5, _recentFonts.Count - 5);
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(RecentFonts)));
+        Changed?.Invoke();
+        ScheduleSave();
+    }
 
     public string LineWidth
     {
@@ -116,6 +170,13 @@ public sealed class Preferences : INotifyPropertyChanged
     {
         get => _typewriterAiEdits;
         set => Set(ref _typewriterAiEdits, value);
+    }
+
+    /// <summary>Underline misspelled words in the editor (Windows spellchecker).</summary>
+    public bool SpellCheckEnabled
+    {
+        get => _spellCheckEnabled;
+        set => Set(ref _spellCheckEnabled, value);
     }
 
     public string SettingsActiveSection
@@ -205,11 +266,34 @@ public sealed class Preferences : INotifyPropertyChanged
         set => Set(ref _explorerSplitRatio, Math.Clamp(value, 0.15f, 0.85f));
     }
 
+    /// <summary>
+    /// Base UI font size in points (the 13pt default text size). Applied as
+    /// effective DPI scaling, so fonts and spacing grow together.
+    /// </summary>
+    public float UiFontSize
+    {
+        get => _uiFontSize;
+        set => Set(ref _uiFontSize, Math.Clamp(value, 8f, 36f));
+    }
+
+    /// <summary>Base editor font size in points; all editor text scales proportionally to it.</summary>
+    public float EditorFontSize
+    {
+        get => _editorFontSize;
+        set => Set(ref _editorFontSize, Math.Clamp(value, 8f, 36f));
+    }
+
+    /// <summary>UI scale factor derived from <see cref="UiFontSize"/> (13 = 100%).</summary>
+    public float UiScale => UiFontSize / 13f;
+
+    /// <summary>Editor scale factor derived from <see cref="EditorFontSize"/> (15 = 100%).</summary>
+    public float EditorScale => EditorFontSize / 15f;
+
     public static string ResolveFont(string preference) => preference switch
     {
         "Mono" => CodeFontDefault,
         "Serif" => SerifFontDefault,
-        _ => SansFontDefault
+        _ => SystemDefaultFontFamily
     };
 
     private void Set<T>(ref T field, T value, [CallerMemberName] string? name = null)
@@ -244,6 +328,7 @@ public sealed class Preferences : INotifyPropertyChanged
             result._lastDocumentPath = Json.Str(Json.Get(node, "lastDocumentPath"));
             result._expandExplorerOnLaunch = Json.Bool(Json.Get(node, "expandExplorerOnLaunch")) || !node.ContainsKey("expandExplorerOnLaunch");
             result._typewriterAiEdits = Json.Bool(Json.Get(node, "typewriterAiEdits")) || !node.ContainsKey("typewriterAiEdits");
+            result._spellCheckEnabled = Json.Bool(Json.Get(node, "spellCheckEnabled")) || !node.ContainsKey("spellCheckEnabled");
             result._settingsActiveSection = Json.Str(Json.Get(node, "settingsActiveSection"));
             result._showBlockDebugBorders = Json.Bool(Json.Get(node, "showBlockDebugBorders"));
             result._theme = Json.Str(Json.Get(node, "theme"));
@@ -263,6 +348,25 @@ public sealed class Preferences : INotifyPropertyChanged
                 result._backgroundGrain = Math.Clamp((float)bgVal, 0f, 1f);
             if (Json.Get(node, "explorerSplitRatio") is JsonValue esv && esv.TryGetValue<double>(out var esVal))
                 result._explorerSplitRatio = Math.Clamp((float)esVal, 0.15f, 0.85f);
+            if (Json.Get(node, "recentFonts") is JsonArray recent)
+            {
+                foreach (var item in recent)
+                {
+                    var name = Json.Str(item);
+                    if (!string.IsNullOrWhiteSpace(name))
+                        result._recentFonts.Add(name.Trim());
+                }
+                if (result._recentFonts.Count > 5)
+                    result._recentFonts.RemoveRange(5, result._recentFonts.Count - 5);
+            }
+            if (Json.Get(node, "uiFontScale") is JsonValue uiv && uiv.TryGetValue<double>(out var uiScale))
+                result._uiFontSize = Math.Clamp((float)uiScale * 13f, 8f, 36f);
+            if (Json.Get(node, "editorFontScale") is JsonValue edv && edv.TryGetValue<double>(out var edScale))
+                result._editorFontSize = Math.Clamp((float)edScale * 15f, 8f, 36f);
+            if (Json.Get(node, "uiFontSize") is JsonValue uif && uif.TryGetValue<double>(out var uiSize))
+                result._uiFontSize = Math.Clamp((float)uiSize, 8f, 36f);
+            if (Json.Get(node, "editorFontSize") is JsonValue edf && edf.TryGetValue<double>(out var edSize))
+                result._editorFontSize = Math.Clamp((float)edSize, 8f, 36f);
         }
         catch { /* corrupt preferences are ignored and rewritten on next change */ }
         return result;
@@ -334,6 +438,7 @@ public sealed class Preferences : INotifyPropertyChanged
                     ["lastDocumentPath"] = _lastDocumentPath,
                     ["expandExplorerOnLaunch"] = _expandExplorerOnLaunch,
                     ["typewriterAiEdits"] = _typewriterAiEdits,
+                    ["spellCheckEnabled"] = _spellCheckEnabled,
                     ["settingsActiveSection"] = _settingsActiveSection,
                     ["showBlockDebugBorders"] = _showBlockDebugBorders,
                     ["theme"] = _theme,
@@ -346,7 +451,10 @@ public sealed class Preferences : INotifyPropertyChanged
                     ["graphCenterGravity"] = _graphCenterGravity,
                     ["pageSurfaceOpacity"] = _pageSurfaceOpacity,
                     ["backgroundGrain"] = _backgroundGrain,
-                    ["explorerSplitRatio"] = _explorerSplitRatio
+                    ["explorerSplitRatio"] = _explorerSplitRatio,
+                    ["uiFontSize"] = _uiFontSize,
+                    ["editorFontSize"] = _editorFontSize,
+                    ["recentFonts"] = new JsonArray(_recentFonts.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray())
                 };
                 var json = node.ToJsonString(SaveJsonOptions);
                 var dir = Path.GetDirectoryName(PathValue);

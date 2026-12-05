@@ -53,7 +53,9 @@ public enum GridViewLayout
     Board,
     List,
     Gallery,
-    Calendar
+    Calendar,
+    Timeline,
+    Chart
 }
 
 public sealed record GridSelectOption(string Id, string Name, string Color)
@@ -231,7 +233,8 @@ public sealed record GridViewDefinition(
     List<GridSortRule> Sorts,
     string? GroupByPropertyId,
     List<string> VisiblePropertyIds,
-    Dictionary<string, float>? ColumnWidths = null)
+    Dictionary<string, float>? ColumnWidths = null,
+    string FilterConjunction = "and")
 {
     public JsonObject ToJson()
     {
@@ -254,6 +257,7 @@ public sealed record GridViewDefinition(
             obj["sorts"] = arr;
         }
         if (!string.IsNullOrEmpty(GroupByPropertyId)) obj["groupByPropertyId"] = GroupByPropertyId;
+        if (string.Equals(FilterConjunction, "or", StringComparison.OrdinalIgnoreCase)) obj["filterConjunction"] = "or";
         if (VisiblePropertyIds.Count > 0)
         {
             var arr = new JsonArray();
@@ -311,6 +315,8 @@ public sealed record GridViewDefinition(
         }
 
         var groupBy = Json.Str(Json.Get(obj, "groupByPropertyId"));
+        var conjunction = string.Equals(Json.Str(Json.Get(obj, "filterConjunction")), "or", StringComparison.OrdinalIgnoreCase)
+            ? "or" : "and";
         return new GridViewDefinition(
             id,
             name,
@@ -319,7 +325,42 @@ public sealed record GridViewDefinition(
             sorts,
             groupBy.Length > 0 ? groupBy : null,
             visible,
-            widths);
+            widths,
+            conjunction);
+    }
+}
+
+/// <summary>A named row-page template: block contents cloned into new rows on apply.</summary>
+public sealed record GridTemplate(string Id, string Name, List<Block> Blocks)
+{
+    public JsonObject ToJson()
+    {
+        var arr = new JsonArray();
+        foreach (var block in Blocks) arr.Add(block.ToJson());
+        return new JsonObject
+        {
+            ["id"] = Id,
+            ["name"] = Name,
+            ["blocks"] = arr
+        };
+    }
+
+    public static GridTemplate? FromJson(JsonObject? obj)
+    {
+        if (obj is null) return null;
+        var id = Json.Str(Json.Get(obj, "id"));
+        var name = Json.Str(Json.Get(obj, "name"));
+        if (id.Length == 0) return null;
+        var blocks = new List<Block>();
+        if (Json.Get(obj, "blocks") is JsonArray arr)
+        {
+            foreach (var item in arr)
+            {
+                if (Block.FromJson(item as JsonObject) is { } block)
+                    blocks.Add(block);
+            }
+        }
+        return new GridTemplate(id, name.Length > 0 ? name : "Template", blocks);
     }
 }
 
@@ -330,6 +371,7 @@ public sealed class GridSchema
     public string? Icon { get; set; }
     public List<GridPropertyDefinition> Properties { get; } = new();
     public List<GridViewDefinition> Views { get; } = new();
+    public List<GridTemplate> Templates { get; } = new();
 
     public GridPropertyDefinition? FindProperty(string idOrName)
         => Properties.FirstOrDefault(p =>
@@ -358,6 +400,12 @@ public sealed class GridSchema
             ["views"] = views
         };
         if (!string.IsNullOrEmpty(Icon)) obj["icon"] = Icon;
+        if (Templates.Count > 0)
+        {
+            var templates = new JsonArray();
+            foreach (var t in Templates) templates.Add(t.ToJson());
+            obj["templates"] = templates;
+        }
         return obj;
     }
 
@@ -384,6 +432,11 @@ public sealed class GridSchema
             foreach (var item in vArr)
                 if (GridViewDefinition.FromJson(item as JsonObject) is { } v)
                     schema.Views.Add(v);
+
+        if (Json.Get(json, "templates") is JsonArray tArr)
+            foreach (var item in tArr)
+                if (GridTemplate.FromJson(item as JsonObject) is { } t)
+                    schema.Templates.Add(t);
 
         return schema;
     }

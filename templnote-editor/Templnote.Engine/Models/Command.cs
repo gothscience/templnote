@@ -10,7 +10,7 @@ public sealed class Command
         SetAlignment, SetMetadata, SplitBlock, MergeWithPrevious, InsertBlock,
         RemoveBlock, MoveBlock, SetText, SetChecked, SetCalloutType,
         SetCodeLanguage, SetImageSource, SetImageWidthRatio, ApplyJson,
-        MoveBlockToParent
+        MoveBlockToParent, ToggleSpan, SetSpans
     }
 
     public CommandType Type { get; set; } = CommandType.ReplaceRange;
@@ -56,6 +56,8 @@ public sealed class Command
         CommandType.SetImageWidthRatio => "setImageWidthRatio",
         CommandType.ApplyJson => "applyJson",
         CommandType.MoveBlockToParent => "moveBlockToParent",
+        CommandType.ToggleSpan => "toggleSpan",
+        CommandType.SetSpans => "setSpans",
         _ => "replaceRange"
     };
 
@@ -84,6 +86,8 @@ public sealed class Command
             case "setImageWidthRatio": return CommandType.SetImageWidthRatio;
             case "applyJson": return CommandType.ApplyJson;
             case "moveBlockToParent": return CommandType.MoveBlockToParent;
+            case "toggleSpan": return CommandType.ToggleSpan;
+            case "setSpans": return CommandType.SetSpans;
             default:
                 known = false;
                 return CommandType.ReplaceRange;
@@ -104,6 +108,21 @@ public sealed class Command
         => new() { Type = CommandType.InsertBlock, AfterId = afterId, BlockType = type, Text = text };
     public static Command ToggleFormat(string blockId, int start, int end, string format)
         => new() { Type = CommandType.ToggleFormat, BlockId = blockId, Start = start, End = end, Format = format };
+
+    /// <summary>Toggle an attribute span. <paramref name="kind"/> is a
+    /// <see cref="BlockSpan"/> kind; <paramref name="value"/> carries the color
+    /// name for color spans or the href for link spans.</summary>
+    public static Command ToggleSpan(string blockId, int start, int end, string kind, string value = "")
+        => new() { Type = CommandType.ToggleSpan, BlockId = blockId, Start = start, End = end, Format = kind, Text = value };
+
+    /// <summary>Replace a block's spans wholesale (used as the undo inverse of ToggleSpan).</summary>
+    public static Command SetSpans(string blockId, IReadOnlyList<BlockSpan> spans)
+    {
+        var command = new Command { Type = CommandType.SetSpans, BlockId = blockId };
+        var variant = BlockSpanOps.ToVariant(spans);
+        if (variant is not null) command.Metadata[BlockSpan.MetadataKey] = variant;
+        return command;
+    }
 
     public JsonObject ToJson()
     {

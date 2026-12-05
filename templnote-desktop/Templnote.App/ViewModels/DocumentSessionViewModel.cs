@@ -256,6 +256,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     public void NotifyPreferencesChanged()
     {
         OnPropertyChanged(nameof(EditorWidth));
+        OnPropertyChanged(nameof(EffectiveFontFamily));
         foreach (var block in Blocks)
         {
             block.NotifyFontChanged();
@@ -639,6 +640,232 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
         IsDirty = true;
     }
 
+    /// <summary>Toggles an attribute span (color/highlight/link/…) over a raw range.</summary>
+    public void ToggleSpan(string blockId, int start, int end, string kind, string value = "")
+    {
+        if (!ApplyLocal(new JsonObject
+        {
+            ["type"] = "toggleSpan", ["blockId"] = blockId,
+            ["start"] = start, ["end"] = end, ["format"] = kind, ["text"] = value
+        }))
+        {
+            Status = "Could not apply span format.";
+            return;
+        }
+        SyncBlocks();
+        IsDirty = true;
+    }
+
+    public void SetBlockSpans(string blockId, IReadOnlyList<BlockSpan> spans)
+    {
+        var metadata = new JsonObject
+        {
+            [BlockSpan.MetadataKey] = Json.FromVariant(BlockSpanOps.ToVariant(spans))?.DeepClone()
+        };
+        if (!ApplyLocal(new JsonObject
+        {
+            ["type"] = "setSpans", ["blockId"] = blockId, ["metadata"] = metadata
+        }))
+        {
+            Status = "Could not update spans.";
+            return;
+        }
+        SyncBlocks();
+        IsDirty = true;
+    }
+
+    /// <summary>Deep-duplicates a block subtree (fresh ids) right after the original.
+    /// Returns the new subtree root id, or empty on failure.</summary>
+    public string DuplicateBlock(string id)
+    {
+        if (!EnsureDocument()) return string.Empty;
+        List<Block> clones;
+        int insertRow;
+        lock (_host.SyncRoot)
+        {
+            var doc = _host.Session.Document;
+            clones = doc.CloneSubtreeWithNewIds(id);
+            if (clones.Count == 0) return string.Empty;
+            var subtreeIds = doc.CollectSubtreeIds(id);
+            insertRow = subtreeIds.Count == 0 ? doc.Count : subtreeIds.Max(sid => doc.IndexOf(sid)) + 1;
+        }
+        InsertClonesAt(clones, insertRow);
+        return clones[0].Id;
+    }
+
+    /// <summary>Inserts pre-cloned blocks (block clipboard paste) after a block.</summary>
+    public string InsertBlockClones(IReadOnlyList<Block> clones, string afterId)
+    {
+        if (clones.Count == 0 || !EnsureDocument()) return string.Empty;
+        var anchor = afterId.Length > 0 ? IndexOfBlockId(afterId) : Blocks.Count - 1;
+        InsertClonesAt(clones, Math.Clamp(anchor + 1, 0, Blocks.Count));
+        return clones[0].Id;
+    }
+
+    private void InsertClonesAt(IReadOnlyList<Block> clones, int insertRow)
+    {
+        BeginUndoGroup();
+        try
+        {
+            for (var i = 0; i < clones.Count; ++i)
+            {
+                var clone = clones[i];
+                var command = new JsonObject
+                {
+                    ["type"] = "insertBlock",
+                    ["blockId"] = clone.Id,
+                    ["blockType"] = (int)clone.Type,
+                    ["text"] = clone.Text,
+                    ["headingLevel"] = clone.HeadingLevel,
+                    ["position"] = insertRow + i
+                };
+                var metadata = new JsonObject();
+                foreach (var pair in clone.Metadata)
+                    metadata[pair.Key] = Json.FromVariant(pair.Value)?.DeepClone();
+                if (clone.ParentId.Length > 0) metadata["parentId"] = clone.ParentId;
+                if (metadata.Count > 0) command["metadata"] = metadata;
+                ApplyLocal(command);
+            }
+        }
+        finally { EndUndoGroup(); }
+        SyncBlocks();
+        LastInsertedBlockId = clones[0].Id;
+        IsDirty = true;
+    }
+
+    /// <summary>Moves a block one sibling step up/down (Alt+Arrow). Returns success.</summary>
+    public bool MoveBlockSibling(string id, int delta)
+    {
+        var block = Blocks.FirstOrDefault(b => b.Id == id);
+        if (block is null) return false;
+        var siblings = Blocks.Where(b => string.Equals(b.ParentId, block.ParentId, StringComparison.Ordinal)).ToList();
+        var index = siblings.FindIndex(b => string.Equals(b.Id, id, StringComparison.Ordinal));
+        var destination = index + delta;
+        if (index < 0 || destination < 0 || destination >= siblings.Count) return false;
+        MoveBlockToParent(id, block.ParentId, destination);
+        return true;
+    }
+
+    public List<FindMatch> FindMatches(string query, bool caseSensitive = false)
+    {
+        lock (_host.SyncRoot)
+        {
+            return FindReplace.Find(_host.Session.Document, query, caseSensitive);
+        }
+    }
+
+    public bool ReplaceMatch(FindMatch match, string replacement)
+    {
+        var block = Blocks.FirstOrDefault(b => b.Id == match.BlockId);
+        if (block is null) return false;
+        var s = Math.Clamp(match.Start, 0, block.Text.Length);
+        var e = Math.Clamp(match.End, s, block.Text.Length);
+        SetBlockText(block, block.Text[..s] + replacement + block.Text[e..]);
+        return true;
+    }
+
+    public int ReplaceAllMatches(string query, string replacement, bool caseSensitive)
+    {
+        if (FindMatches(query, caseSensitive).Count == 0) return 0;
+        var total = 0;
+        BeginUndoGroup();
+        try
+        {
+            foreach (var block in Blocks.ToList())
+            {
+                var newText = FindReplace.ReplaceAllInText(block.Text, query, replacement, out var count, caseSensitive);
+                if (count == 0) continue;
+                total += count;
+                SetBlockText(block, newText);
+            }
+        }
+        finally { EndUndoGroup(); }
+        SyncBlocks();
+        IsDirty = true;
+        Status = total == 1 ? "Replaced 1 match" : $"Replaced {total} matches";
+        return total;
+    }
+
+    /// <summary>
+    /// Pastes (possibly multi-line) text at a selection: the first line splices into
+    /// the current block, middle/last lines become new typed blocks (markdown
+    /// prefixes honored), and the suffix after the selection joins the last line.
+    /// Returns where the caret should land.
+    /// </summary>
+    public (string FocusBlockId, int Caret) PasteMultilineText(string blockId, int selStart, int selEnd, string text)
+    {
+        var block = Blocks.FirstOrDefault(b => b.Id == blockId);
+        if (block is null) return (blockId, 0);
+        var normalized = text.Replace("\r\n", "\n", StringComparison.Ordinal)
+                             .Replace("\r", "\n", StringComparison.Ordinal);
+        var lines = normalized.Split('\n');
+        if (lines.Length > 1 && lines[^1].Length == 0 && normalized.EndsWith('\n'))
+            lines = lines[..^1];
+        var s = Math.Clamp(Math.Min(selStart, selEnd), 0, block.Text.Length);
+        var e = Math.Clamp(Math.Max(selStart, selEnd), s, block.Text.Length);
+
+        if (lines.Length <= 1)
+        {
+            var insert = lines.Length == 1 ? lines[0] : string.Empty;
+            SetBlockText(block, block.Text[..s] + insert + block.Text[e..]);
+            return (blockId, s + insert.Length);
+        }
+
+        var prefix = block.Text[..s];
+        var suffix = block.Text[e..];
+        string? focusId = null;
+        var focusCaret = 0;
+        BeginUndoGroup();
+        try
+        {
+            SetBlockText(block, prefix + lines[0]);
+            var afterId = block.Id;
+            for (var i = 1; i < lines.Length; ++i)
+            {
+                var isLast = i == lines.Length - 1;
+                var lineText = lines[i];
+                string type = "paragraph";
+                var remaining = lineText;
+                var level = 0;
+                bool? isChecked = null;
+                var meta = new JsonObject();
+                if (!TryParseMarkdownPrefix(lineText, out type, out remaining, out level, out isChecked, meta))
+                {
+                    type = "paragraph";
+                    remaining = lineText;
+                }
+                var useText = isLast ? remaining + suffix : remaining;
+                if (isLast && remaining.Length == 0 && suffix.Length > 0 && type == "divider")
+                {
+                    type = "paragraph";
+                    useText = suffix;
+                }
+                AddBlock(type, afterId);
+                var created = Blocks.FirstOrDefault(b => b.Id == LastInsertedBlockId);
+                if (created is null) break;
+                if (level > 0 && created.Type == "heading" && created.HeadingLevel != level)
+                    SetBlockType(created.Id, "heading", level);
+                if (useText.Length > 0 && created.Text != useText)
+                    SetBlockText(created, useText);
+                if (isChecked is true) SetChecked(created, true);
+                foreach (var kv in meta)
+                {
+                    if (kv.Key is "calloutType" or "codeLanguage" && kv.Value is JsonValue jv
+                        && jv.TryGetValue<string>(out var metaValue))
+                        SetBlockMetadata(created.Id, kv.Key, metaValue);
+                }
+                afterId = created.Id;
+                if (isLast)
+                {
+                    focusId = created.Id;
+                    focusCaret = remaining.Length;
+                }
+            }
+        }
+        finally { EndUndoGroup(); }
+        return (focusId ?? block.Id, focusId is null ? s + lines[0].Length : focusCaret);
+    }
+
     public void SetBlockMetadata(string id, string key, object? value)
     {
         var metadata = new JsonObject { [key] = Json.FromVariant(value)?.DeepClone() };
@@ -698,6 +925,16 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
             e = Math.Clamp(result.End, s, text.Length);
         }
         if (text != block.Text) SetBlockText(block, text);
+
+        // Also clear attribute spans over the (final-coordinate) range.
+        SyncBlocks();
+        var synced = Blocks.FirstOrDefault(b => b.Id == id);
+        if (synced is not null && synced.EngineSpans.Count > 0)
+        {
+            var kept = BlockSpanOps.Subtract(synced.EngineSpans, s, e, synced.Text.Length);
+            if (!kept.SequenceEqual(synced.EngineSpans))
+                SetBlockSpans(id, kept);
+        }
     }
 
     public string LastInsertedBlockId { get; private set; } = string.Empty;
@@ -1060,7 +1297,7 @@ public sealed class DocumentSessionViewModel : BaseViewModel, IDisposable
     {
         "serif" => Preferences.Instance.ResolveFontFamily("Serif"),
         "mono" => Preferences.Instance.ResolveCodeFont(),
-        _ => Preferences.Instance.ResolveFontFamily(Preferences.Instance.FontFamily)
+        _ => Preferences.Instance.ResolveEditorFontFamily()
     };
 
     public void SetCover(string? url, float offsetY = 0.5f)

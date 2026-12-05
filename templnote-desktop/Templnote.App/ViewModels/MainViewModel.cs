@@ -26,6 +26,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         GridChanged?.Invoke();
     }
     private readonly SyncManager _sync;
+    private string? _pendingExpandedPath;
     private FileSystemWatcher? _vaultWatcher;
     private System.Timers.Timer? _watcherDebounceTimer;
     private readonly object _indexDebounceGate = new();
@@ -73,6 +74,320 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         StatusNotification = $"Restored revision {res.Value.Revision}";
         return true;
     }
+    // ---- Named versions & diff ----
+
+    public bool CreateNamedVersion(string label)
+    {
+        var path = _activeDocument?.DocumentPath;
+        if (string.IsNullOrEmpty(path)) { StatusNotification = "No active document"; return false; }
+        using var store = new Templnote.Store.DocumentStore();
+        var result = store.CreateNamedVersion(path, string.IsNullOrWhiteSpace(label) ? "Untitled version" : label.Trim());
+        StatusNotification = result.Ok ? $"Saved version '{result.Value.Label}'" : "Could not save version: " + result.Error;
+        return result.Ok;
+    }
+
+    public bool RenameSnapshotVersion(string snapshotId, string label)
+    {
+        var path = _activeDocument?.DocumentPath;
+        if (string.IsNullOrEmpty(path)) return false;
+        using var store = new Templnote.Store.DocumentStore();
+        return store.SetSnapshotLabel(path, snapshotId, label);
+    }
+
+    public List<Templnote.Core.DiffLine> GetVersionDiff(string snapshotId)
+    {
+        var path = _activeDocument?.DocumentPath;
+        if (string.IsNullOrEmpty(path) || _activeDocument is null) return new List<Templnote.Core.DiffLine>();
+        using var store = new Templnote.Store.DocumentStore();
+        var snapshot = store.SnapshotDocument(path, snapshotId);
+        if (!snapshot.Ok) return new List<Templnote.Core.DiffLine>();
+        var currentJson = _activeDocument.Host.Session.ToJson();
+        return Templnote.Core.DocumentDiff.Diff(
+            Json.Get(snapshot.Value, "blocks") as JsonArray,
+            Json.Get(currentJson, "blocks") as JsonArray);
+    }
+
+    // ---- Trash ----
+
+    public bool RestoreTrashEntry(string trashId)
+    {
+        if (!Templnote.Core.TrashStore.Restore(trashId))
+        {
+            StatusNotification = "Could not restore item";
+            return false;
+        }
+        RefreshDocuments();
+        SyncSearchIndex();
+        _grids.SyncVaultGrids();
+        NotifyGridChanged();
+        StatusNotification = "Restored";
+        return true;
+    }
+
+    public bool DeleteTrashPermanently(string trashId)
+    {
+        var ok = Templnote.Core.TrashStore.DeletePermanently(trashId);
+        if (ok) RefreshDocuments();
+        return ok;
+    }
+
+    // ---- Export ----
+
+    private HtmlExporter.GridTableResolver GridTableForExport => gridId =>
+    {
+        var query = _grids.QueryGrid(gridId);
+        if (query is null) return null;
+        var props = query.Schema.Properties.ToList();
+        var headers = props.Select(p => p.Name).ToList();
+        var rows = query.Rows.Select(r => (IReadOnlyList<string>)props
+            .Select(p => FlattenExportValue(r.Values.TryGetValue(p.Id, out var v) ? v : string.Empty))
+            .ToList()).ToList();
+        return (headers, rows.Select(r => r.ToList()).ToList());
+    };
+
+    private static string FlattenExportValue(string value)
+    {
+        if (value.StartsWith("[", StringComparison.Ordinal))
+        {
+            try
+            {
+                if (JsonNode.Parse(value) is JsonArray arr)
+                    return string.Join(", ", arr.Select(n => Json.Str(n)));
+            }
+            catch { /* keep raw */ }
+        }
+        return value;
+    }
+
+    public bool ExportActiveDocument(string format)
+    {
+        var doc = _activeDocument;
+        if (doc?.DocumentPath is null) { StatusNotification = "No active document to export"; return false; }
+        if (format == "csv")
+        {
+            var gid = doc.Host.Session.Document.GridId;
+            if (string.IsNullOrEmpty(gid)) { StatusNotification = "CSV export is available for grids"; return false; }
+            return ExportGridCsv(gid);
+        }
+
+        var docJson = doc.Host.Session.ToJson();
+        var title = doc.CurrentTitle;
+        var docDir = Path.GetDirectoryName(doc.DocumentPath);
+        var (ext, filter) = format switch
+        {
+            "pdf" => ("pdf", "PDF files (*.pdf)\0*.pdf\0All files (*.*)\0*.*\0\0"),
+            "docx" => ("docx", "Word documents (*.docx)\0*.docx\0All files (*.*)\0*.*\0\0"),
+            _ => ("html", "HTML files (*.html)\0*.html\0All files (*.*)\0*.*\0\0")
+        };
+        var dest = Gpu.Win32.PickSaveFile(IntPtr.Zero,
+            AppPaths.SanitizeFileName(title) + "." + ext, filter, ext);
+        if (string.IsNullOrEmpty(dest)) return false;
+        try
+        {
+            byte[] bytes = format switch
+            {
+                "pdf" => PdfExporter.ToPdf(docJson, title, GridTableForExport),
+                "docx" => DocxExporter.ToDocx(docJson, title, docDir, GridTableForExport),
+                _ => System.Text.Encoding.UTF8.GetBytes(HtmlExporter.ToHtml(docJson, title, docDir, GridTableForExport))
+            };
+            File.WriteAllBytes(dest, bytes);
+            StatusNotification = $"Exported {Path.GetFileName(dest)}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            StatusNotification = "Export failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    public bool ExportGridCsv(string gridIdOrFolder)
+    {
+        var query = _grids.QueryGrid(gridIdOrFolder);
+        if (query is null) { StatusNotification = "Grid not found"; return false; }
+        var props = query.Schema.Properties.Where(p => p.Type != GridPropertyType.Title).ToList();
+        var headers = new List<string> { "Name" };
+        headers.AddRange(props.Select(p => p.Name));
+        var rows = query.Rows.Select(r =>
+        {
+            var row = new List<string> { r.Title };
+            row.AddRange(props.Select(p => FlattenExportValue(
+                r.Values.TryGetValue(p.Id, out var v) ? v : string.Empty)));
+            return (IReadOnlyList<string>)row;
+        }).ToList();
+        var dest = Gpu.Win32.PickSaveFile(IntPtr.Zero,
+            AppPaths.SanitizeFileName(query.Schema.Title) + ".csv",
+            "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0\0", "csv");
+        if (string.IsNullOrEmpty(dest)) return false;
+        try
+        {
+            File.WriteAllText(dest, CsvIO.ToCsv(headers, rows), new System.Text.UTF8Encoding(true));
+            StatusNotification = $"Exported {Path.GetFileName(dest)}";
+            return true;
+        }
+        catch (Exception ex)
+        {
+            StatusNotification = "CSV export failed: " + ex.Message;
+            return false;
+        }
+    }
+
+    // ---- Import ----
+
+    public bool ImportNotionZip()
+    {
+        var path = Gpu.Win32.PickSingleFile(IntPtr.Zero, "Notion export (.zip)",
+            "Zip files (*.zip)\0*.zip\0All files (*.*)\0*.*\0\0");
+        if (string.IsNullOrEmpty(path)) return false;
+        try
+        {
+            using var fs = File.OpenRead(path);
+            return ImportVaultResult(NotionImporter.ImportZip(fs), "Notion Import");
+        }
+        catch (Exception ex) { StatusNotification = "Notion import failed: " + ex.Message; return false; }
+    }
+
+    public bool ImportEnex()
+    {
+        var path = Gpu.Win32.PickSingleFile(IntPtr.Zero, "Evernote export (.enex)",
+            "Evernote files (*.enex)\0*.enex\0All files (*.*)\0*.*\0\0");
+        if (string.IsNullOrEmpty(path)) return false;
+        try
+        {
+            using var fs = File.OpenRead(path);
+            return ImportVaultResult(EvernoteImporter.ImportEnex(fs), "Evernote Import");
+        }
+        catch (Exception ex) { StatusNotification = "Evernote import failed: " + ex.Message; return false; }
+    }
+
+    public bool ImportObsidianVault()
+    {
+        var folder = Gpu.Win32.PickFolder(IntPtr.Zero);
+        if (string.IsNullOrEmpty(folder)) return false;
+        try
+        {
+            var name = Path.GetFileName(folder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            return ImportVaultResult(ObsidianImporter.ImportFolder(folder),
+                string.IsNullOrEmpty(name) ? "Obsidian Import" : name);
+        }
+        catch (Exception ex) { StatusNotification = "Obsidian import failed: " + ex.Message; return false; }
+    }
+
+    public bool ImportCsvFile()
+    {
+        var path = Gpu.Win32.PickSingleFile(IntPtr.Zero, "CSV spreadsheet",
+            "CSV files (*.csv)\0*.csv\0All files (*.*)\0*.*\0\0");
+        if (string.IsNullOrEmpty(path)) return false;
+        try
+        {
+            return ImportCsvGrid(Path.GetFileNameWithoutExtension(path), File.ReadAllText(path));
+        }
+        catch (Exception ex) { StatusNotification = "CSV import failed: " + ex.Message; return false; }
+    }
+
+    private bool ImportVaultResult(VaultImportResult result, string baseFolderName)
+    {
+        var root = AppPaths.DocumentsDirectory();
+        var baseDir = Path.Combine(root, AppPaths.SanitizeFileName(baseFolderName));
+        Directory.CreateDirectory(baseDir);
+        var count = 0;
+        foreach (var page in result.Pages)
+        {
+            var docJson = MarkdownParser.Parse(page.Markdown);
+            var relDir = Path.GetDirectoryName(page.RelativePath.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty;
+            var dir = relDir.Length > 0 ? Path.Combine(baseDir, relDir) : baseDir;
+            Directory.CreateDirectory(dir);
+            var filePath = AppPaths.UniqueDocumentPath(dir, Path.GetFileName(page.RelativePath));
+            File.WriteAllText(filePath, docJson.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+            foreach (var (assetRel, bytes) in page.Assets)
+            {
+                var assetPath = Path.Combine(baseDir, assetRel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(assetPath) ?? baseDir);
+                if (!File.Exists(assetPath)) File.WriteAllBytes(assetPath, bytes);
+            }
+            ++count;
+        }
+        foreach (var csv in result.CsvGrids)
+            ImportCsvGrid(csv.Name, csv.CsvText, baseDir);
+
+        RefreshDocuments();
+        RefreshExplorer();
+        SyncSearchIndex();
+        NotifyGridChanged();
+        StatusNotification = $"Imported {count} page{(count == 1 ? string.Empty : "s")}";
+        return count > 0;
+    }
+
+    public bool ImportCsvGrid(string name, string csvText, string? parentDir = null)
+    {
+        var (headers, rows) = CsvIO.Parse(csvText);
+        if (headers.Count == 0) { StatusNotification = "CSV has no header row"; return false; }
+        var titleIndex = CsvIO.InferTitleIndex(headers);
+        var schema = GridSchema.CreateEmpty(string.IsNullOrWhiteSpace(name) ? "Imported" : name.Trim());
+        var propByColumn = new Dictionary<int, (string Id, GridPropertyType Type)>();
+        for (var c = 0; c < headers.Count; ++c)
+        {
+            if (c == titleIndex) continue;
+            var values = rows.Select(r => c < r.Count ? r[c] : string.Empty).ToList();
+            var typeName = CsvIO.InferTypeName(values);
+            var propType = typeName switch
+            {
+                "Number" => GridPropertyType.Number,
+                "Date" => GridPropertyType.Date,
+                "Checkbox" => GridPropertyType.Checkbox,
+                _ => GridPropertyType.Text
+            };
+            var baseId = SlugifyPropId(headers[c]);
+            var propId = baseId;
+            var suffix = 2;
+            while (schema.Properties.Any(p => p.Id == propId)) propId = baseId + "_" + suffix++;
+            var propName = string.IsNullOrWhiteSpace(headers[c]) ? $"Column {c + 1}" : headers[c].Trim();
+            schema.Properties.Add(new GridPropertyDefinition(propId, propName, propType));
+            propByColumn[c] = (propId, propType);
+        }
+        schema.Views[0] = schema.Views[0] with
+        {
+            VisiblePropertyIds = schema.Properties.Select(p => p.Id).ToList()
+        };
+
+        var folder = AppPaths.UniqueDirectoryPath(parentDir ?? AppPaths.DocumentsDirectory(), name);
+        Directory.CreateDirectory(folder);
+        _grids.SaveSchema(folder, schema);
+        for (var r = 0; r < rows.Count; ++r)
+        {
+            var row = rows[r];
+            var title = titleIndex < row.Count && row[titleIndex].Trim().Length > 0
+                ? row[titleIndex].Trim()
+                : $"Row {r + 1}";
+            var props = new Dictionary<string, string>();
+            foreach (var (col, (propId, propType)) in propByColumn)
+            {
+                var value = col < row.Count ? row[col] : string.Empty;
+                if (propType == GridPropertyType.Checkbox)
+                    value = string.Equals(value, "true", StringComparison.OrdinalIgnoreCase) ? "true" : "false";
+                if (value.Length > 0) props[propId] = value;
+            }
+            _grids.CreateRow(schema.Id, title, props);
+        }
+        RefreshDocuments();
+        RefreshExplorer();
+        NotifyGridChanged();
+        StatusNotification = $"Imported grid '{schema.Title}' ({rows.Count} rows)";
+        return true;
+    }
+
+    private static string SlugifyPropId(string header)
+    {
+        var sb = new System.Text.StringBuilder();
+        foreach (var ch in header.Trim().ToLowerInvariant())
+        {
+            if (char.IsLetterOrDigit(ch)) sb.Append(ch);
+            else if (sb.Length > 0 && sb[^1] != '_') sb.Append('_');
+        }
+        var id = sb.ToString().Trim('_');
+        return id.Length > 0 ? id : "column";
+    }
+
     private readonly Action<Action>? _uiDispatch;
     private readonly Dictionary<string, DocumentSessionViewModel> _openDocuments = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lifecycleGate = new();
@@ -351,6 +666,11 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             .Where(i => i.Children.Count > 0)
             .Select(i => i.Path)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrEmpty(_pendingExpandedPath))
+        {
+            expanded.Add(_pendingExpandedPath);
+            _pendingExpandedPath = null;
+        }
 
         ExplorerItems.Clear();
         var root = AppPaths.DocumentsDirectory();
@@ -536,6 +856,65 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         try { return document.FromUtf8Json(File.ReadAllBytes(path), out _, out _, out _); }
         catch { return false; }
     }
+
+    public sealed record BacklinkInfo(string SourcePath, string SourceTitle, string BlockId, string Snippet);
+
+    /// <summary>Finds blocks in other documents that link to the target: [[wiki-links]]
+    /// by title and sub-page blocks whose pagePath resolves to the target file.</summary>
+    public List<BacklinkInfo> GetBacklinks(string targetPath)
+    {
+        var results = new List<BacklinkInfo>();
+        if (string.IsNullOrWhiteSpace(targetPath)) return results;
+        string root;
+        string targetFull;
+        try
+        {
+            root = AppPaths.DocumentsDirectory();
+            targetFull = Path.GetFullPath(targetPath);
+        }
+        catch { return results; }
+        var targetTitle = Path.GetFileNameWithoutExtension(targetFull);
+
+        foreach (var path in EnumerateDocumentPaths())
+        {
+            try
+            {
+                if (string.Equals(Path.GetFullPath(path), targetFull, StringComparison.OrdinalIgnoreCase)) continue;
+            }
+            catch { continue; }
+            if (!TryReadDocument(path, out var document)) continue;
+            foreach (var block in document.Blocks)
+            {
+                var linked = targetTitle.Length > 0
+                             && block.Text.Contains("[[" + targetTitle + "]]", StringComparison.OrdinalIgnoreCase);
+                if (!linked && block.Type == BlockType.PageLink)
+                {
+                    var pagePath = MetadataString(block, "pagePath");
+                    var resolved = ResolveMentionedPath(path, pagePath, root);
+                    if (resolved is not null
+                        && string.Equals(Path.GetFullPath(resolved), targetFull, StringComparison.OrdinalIgnoreCase))
+                        linked = true;
+                }
+                if (!linked) continue;
+                var snippet = block.Text.Replace("\r", " ", StringComparison.Ordinal)
+                                        .Replace("\n", " ", StringComparison.Ordinal).Trim();
+                if (snippet.Length > 90) snippet = snippet[..90] + "…";
+                results.Add(new BacklinkInfo(path, Path.GetFileNameWithoutExtension(path), block.Id, snippet));
+                if (results.Count >= 100) return results;
+            }
+        }
+        return results;
+    }
+
+    public List<BacklinkInfo> GetBacklinksForActive()
+        => _activeDocument?.DocumentPath is { } path ? GetBacklinks(path) : new List<BacklinkInfo>();
+
+    /// <summary>(blockId, trimmed text, level) for every heading in the active document.</summary>
+    public IReadOnlyList<(string BlockId, string Text, int Level)> GetActiveOutline()
+        => _activeDocument?.Blocks
+            .Where(b => b.Type == "heading" && !string.IsNullOrWhiteSpace(b.Text))
+            .Select(b => (b.Id, b.Text.Trim(), Math.Max(1, b.HeadingLevel)))
+            .ToList() ?? new List<(string, string, int)>();
 
     public void RefreshPlugins()
     {
@@ -842,10 +1221,11 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
         return true;
     }
 
-    public string? CreateFolder(string? name = null)
+    public string? CreateFolder(string? name = null, string? targetDirectory = null)
     {
         var root = AppPaths.DocumentsDirectory();
-        var path = AppPaths.UniqueDirectoryPath(root, string.IsNullOrWhiteSpace(name) ? "Untitled" : name);
+        var parent = ResolveTargetDirectory(targetDirectory) ?? root;
+        var path = AppPaths.UniqueDirectoryPath(parent, string.IsNullOrWhiteSpace(name) ? "Untitled" : name);
         try
         {
             Directory.CreateDirectory(path);
@@ -959,6 +1339,7 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
                     Preferences.Instance.LastDocumentPath = Path.GetFullPath(targetPath);
             }
 
+            _pendingExpandedPath = item.IsExpanded ? targetPath : null;
             RefreshDocuments();
             SyncSearchIndex();
             Status = "Renamed to " + (item.IsFolder ? Path.GetFileName(targetPath) : Path.GetFileNameWithoutExtension(targetPath));
@@ -998,32 +1379,47 @@ public sealed class MainViewModel : BaseViewModel, IDisposable
             if (item.IsGrid)
             {
                 var gridFolder = File.Exists(item.Path) ? (Path.GetDirectoryName(item.Path) ?? item.Path) : item.Path;
-                if (Directory.Exists(gridFolder) && !Gpu.Win32.MoveToRecycleBin(gridFolder))
+                if (!Directory.Exists(gridFolder))
                 {
-                    Status = "Delete cancelled or failed";
+                    Status = "Item no longer exists: " + item.Name;
+                    return false;
+                }
+                if (TrashStore.Stage(gridFolder) is null)
+                {
+                    Status = "Delete failed";
                     return false;
                 }
                 _grids.DeleteGridByFolder(gridFolder);
                 NotifyGridChanged();
-                Status = "Moved grid to Recycle Bin: " + item.Name;
+                Status = "Moved grid to trash: " + item.Name;
             }
             else if (item.IsFolder)
             {
-                if (Directory.Exists(item.Path) && !Gpu.Win32.MoveToRecycleBin(item.Path))
+                if (!Directory.Exists(item.Path))
                 {
-                    Status = "Delete cancelled or failed";
+                    Status = "Item no longer exists: " + item.Name;
                     return false;
                 }
-                Status = "Moved folder to Recycle Bin: " + item.Name;
+                if (TrashStore.Stage(item.Path) is null)
+                {
+                    Status = "Delete failed";
+                    return false;
+                }
+                Status = "Moved folder to trash: " + item.Name;
             }
             else
             {
-                if (File.Exists(item.Path) && !Gpu.Win32.MoveToRecycleBin(item.Path))
+                if (!File.Exists(item.Path))
                 {
-                    Status = "Delete cancelled or failed";
+                    Status = "Item no longer exists: " + item.Name;
                     return false;
                 }
-                Status = "Moved to Recycle Bin: " + item.Name;
+                if (TrashStore.Stage(item.Path) is null)
+                {
+                    Status = "Delete failed";
+                    return false;
+                }
+                Status = "Moved to trash: " + item.Name;
             }
 
             RefreshDocuments();

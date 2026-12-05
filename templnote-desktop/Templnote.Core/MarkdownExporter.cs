@@ -141,24 +141,29 @@ public static class MarkdownExporter
     {
         var text = Json.Str(Json.Get(block, "text"));
         var metadata = Json.Get(block, "metadata") as JsonObject;
+        // Attribute spans are wrapped back into textual syntax for prose blocks;
+        // code/math/diagram/chart/frontmatter/image/table keep the raw text.
+        var spanned = type is "code" or "math" or "diagram" or "chart" or "frontmatter" or "image" or "table"
+            ? text
+            : ApplySpans(text, metadata);
         switch (type)
         {
             case "heading":
             {
                 var level = Math.Clamp(Json.Int(Json.Get(block, "headingLevel"), 1), 1, 6);
-                return new string('#', level) + " " + text;
+                return new string('#', level) + " " + spanned;
             }
             case "bullet":
-                return ListIndent(metadata) + "- " + text;
+                return ListIndent(metadata) + "- " + spanned;
             case "numberedList":
             {
                 var num = Math.Max(1, Json.Int(Json.Get(metadata, "listNumber"), 1));
-                return $"{ListIndent(metadata)}{num}. {text}";
+                return $"{ListIndent(metadata)}{num}. {spanned}";
             }
             case "todo":
-                return ListIndent(metadata) + (Json.Bool(Json.Get(metadata, "checked")) ? "- [x] " + text : "- [ ] " + text);
+                return ListIndent(metadata) + (Json.Bool(Json.Get(metadata, "checked")) ? "- [x] " + spanned : "- [ ] " + spanned);
             case "quote":
-                return string.Join('\n', text.Split('\n').Select(line => "> " + line));
+                return string.Join('\n', spanned.Split('\n').Select(line => "> " + line));
             case "code":
             {
                 var language = Json.Str(Json.Get(metadata, "codeLanguage"));
@@ -171,7 +176,7 @@ public static class MarkdownExporter
                 var calloutType = Json.Str(Json.Get(metadata, "calloutType"));
                 if (calloutType.Length == 0) calloutType = "NOTE";
                 var prefix = "> [!" + calloutType.ToUpperInvariant() + "]";
-                var lines = text.Split('\n');
+                var lines = spanned.Split('\n');
                 var sb = new System.Text.StringBuilder(prefix);
                 if (lines[0].Length > 0) sb.Append(' ').Append(lines[0]);
                 for (var i = 1; i < lines.Length; ++i) sb.Append("\n> ").Append(lines[i]);
@@ -187,7 +192,7 @@ public static class MarkdownExporter
             case "toggle":
             {
                 var collapsed = Json.Bool(Json.Get(metadata, "collapsed"), true);
-                return (collapsed ? "- [+] " : "- [-] ") + text;
+                return (collapsed ? "- [+] " : "- [-] ") + spanned;
             }
             case "columns":
             {
@@ -195,11 +200,59 @@ public static class MarkdownExporter
                 return ":::columns " + (count < 1 ? 2 : count);
             }
             case "column": return ":::column";
-            case "footnote": return text;
+            case "footnote": return spanned;
             case "frontmatter": return "---\n" + text + "\n---";
-            default: return text;
+            default: return spanned;
         }
     }
+
+    /// <summary>Wraps color/highlight/link span ranges in textual syntax
+    /// (&lt;color:name&gt;, &lt;mark&gt;, [text](href)) so exports stay lossless.</summary>
+    private static string ApplySpans(string text, JsonObject? metadata)
+    {
+        if (metadata is null || text.Length == 0) return text;
+        var spans = BlockSpanOps.Normalize(
+            BlockSpanOps.Parse(Json.ToVariant(Json.Get(metadata, BlockSpan.MetadataKey))), text.Length)
+            .Where(s => s.Kind is BlockSpan.Color or BlockSpan.Highlight or BlockSpan.Link)
+            .ToList();
+        if (spans.Count == 0) return text;
+
+        var points = new SortedSet<int> { 0, text.Length };
+        foreach (var span in spans) { points.Add(span.Start); points.Add(span.End); }
+        var ordered = points.ToList();
+
+        var sb = new System.Text.StringBuilder();
+        for (var i = 0; i < ordered.Count - 1; ++i)
+        {
+            var start = ordered[i];
+            var end = ordered[i + 1];
+            if (end <= start) continue;
+            var active = spans
+                .Where(s => s.Start <= start && s.End >= end)
+                .OrderBy(s => s.Start).ThenByDescending(s => s.End)
+                .ToList();
+            foreach (var span in active) sb.Append(OpenTag(span));
+            sb.Append(text, start, end - start);
+            for (var j = active.Count - 1; j >= 0; --j) sb.Append(CloseTag(active[j]));
+        }
+        return sb.ToString();
+    }
+
+    private static string OpenTag(BlockSpan span) => span.Kind switch
+    {
+        BlockSpan.Color => "<color:" + span.Value + ">",
+        BlockSpan.Highlight => string.IsNullOrEmpty(span.Value) ? "<mark>" : "<mark data-c=\"" + span.Value + "\">",
+        BlockSpan.Link => "[",
+        _ => string.Empty
+    };
+
+    private static string CloseTag(BlockSpan span) => span.Kind switch
+    {
+        BlockSpan.Color => "</color>",
+        BlockSpan.Highlight => "</mark>",
+        BlockSpan.Link => "](" + span.Value + ")",
+        _ => string.Empty
+    };
 
     private static string EmitTable(JsonObject? metadata, string fallback)
     {

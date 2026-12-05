@@ -190,6 +190,27 @@ public sealed class CrdtDocumentState : IDocumentState
                 }
             }
             resultOps = new List<Op>(1) { op };
+            // Keep attribute spans attached to their characters: when the edit
+            // moves them, append a spans SetMetadata op (applied incrementally
+            // right after the text op, and carried to peers on sync).
+            if (block.Spans.Count > 0)
+            {
+                var adjusted = BlockSpanOps.Remap(block.Spans, old, op.FullText);
+                if (!adjusted.SequenceEqual(block.Spans))
+                {
+                    resultOps.Add(new Op
+                    {
+                        Type = OpType.SetMetadata,
+                        Key = BlockSpan.MetadataKey,
+                        BlockId = command.BlockId,
+                        Actor = command.Actor.Clone(),
+                        Lamport = command.Lamport,
+                        Payload = adjusted.Count > 0
+                            ? Json.FromVariant(BlockSpanOps.ToVariant(adjusted))
+                            : null
+                    });
+                }
+            }
         }
         else
         {

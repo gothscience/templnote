@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Templnote.Engine;
 
 namespace Templnote.App;
 
@@ -110,9 +111,12 @@ public sealed partial class InlineTextModel
     public IReadOnlyList<SyntaxRun> Runs { get; }
     public bool[] Hidden { get; }
 
+    /// <summary>Attribute spans from the engine (color/highlight/link/…), in raw coordinates.</summary>
+    public IReadOnlyList<BlockSpan> EngineSpans { get; }
+
     private InlineTextModel(string raw, IReadOnlyList<InlineSpan> spans, IReadOnlyList<int> revealed,
         string display, IReadOnlyList<int> rawToDisplay, IReadOnlyList<int> displayToRaw,
-        IReadOnlyList<SyntaxRun> runs, bool[] hidden)
+        IReadOnlyList<SyntaxRun> runs, bool[] hidden, IReadOnlyList<BlockSpan>? engineSpans = null)
     {
         Raw = raw;
         Spans = spans;
@@ -122,9 +126,11 @@ public sealed partial class InlineTextModel
         DisplayToRaw = displayToRaw;
         Runs = runs;
         Hidden = hidden;
+        EngineSpans = engineSpans ?? Array.Empty<BlockSpan>();
     }
 
-    public static InlineTextModel Parse(string raw, IReadOnlyList<int> revealed)
+    public static InlineTextModel Parse(string raw, IReadOnlyList<int> revealed,
+        IReadOnlyList<BlockSpan>? engineSpans = null)
     {
         var spans = new List<InlineSpan>();
         var claimed = new bool[raw.Length];
@@ -159,13 +165,14 @@ public sealed partial class InlineTextModel
             }
         }
         spans.Sort((a, b) => a.RawStart.CompareTo(b.RawStart));
-        return BuildFromSpans(raw, spans, revealed);
+        return BuildFromSpans(raw, spans, revealed, engineSpans);
     }
 
     public InlineTextModel WithRevealed(IReadOnlyList<int> revealed)
-        => BuildFromSpans(Raw, Spans, revealed);
+        => BuildFromSpans(Raw, Spans, revealed, EngineSpans);
 
-    private static InlineTextModel BuildFromSpans(string raw, IReadOnlyList<InlineSpan> spans, IReadOnlyList<int> revealed)
+    private static InlineTextModel BuildFromSpans(string raw, IReadOnlyList<InlineSpan> spans, IReadOnlyList<int> revealed,
+        IReadOnlyList<BlockSpan>? engineSpans = null)
     {
         var hidden = new bool[raw.Length];
         for (var i = 0; i < spans.Count; ++i)
@@ -224,10 +231,31 @@ public sealed partial class InlineTextModel
             }
         }
 
+        // Engine attribute spans (color/highlight/link/…) map raw→display the
+        // same way; overlapping markdown runs compose in the layout builder.
+        if (engineSpans is { Count: > 0 })
+        {
+            foreach (var span in engineSpans)
+            {
+                var rawStart = Math.Clamp(span.Start, 0, raw.Length);
+                var rawEnd = Math.Clamp(span.End, 0, raw.Length);
+                var start = rawToDisplay[rawStart];
+                var end = rawToDisplay[rawEnd];
+                if (end > start) runs.Add(new SyntaxRun(start, end - start, EngineRunFormat(span), false));
+            }
+        }
+
         runs.Sort((a, b) => a.Start.CompareTo(b.Start));
         return new InlineTextModel(raw, spans, revealed, display.ToString(), rawToDisplay,
-            displayToRaw.ToArray(), runs, hidden);
+            displayToRaw.ToArray(), runs, hidden, engineSpans);
     }
+
+    private static string EngineRunFormat(BlockSpan span) => span.Kind switch
+    {
+        BlockSpan.Color => "color:" + span.Value,
+        BlockSpan.Highlight => string.IsNullOrEmpty(span.Value) ? "highlight" : "highlight:" + span.Value,
+        _ => span.Kind
+    };
 
     private static void AddRun(List<SyntaxRun> runs, int rawStart, int length, string? format, bool isSyntax,
         IReadOnlyList<int> rawToDisplay, bool[] hidden)

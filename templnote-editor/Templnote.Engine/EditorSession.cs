@@ -353,6 +353,8 @@ public sealed class EditorSession
                 or Command.CommandType.SetCodeLanguage
                 or Command.CommandType.SetImageSource
                 or Command.CommandType.SetImageWidthRatio
+                or Command.CommandType.ToggleSpan
+                or Command.CommandType.SetSpans
                 or Command.CommandType.MoveBlockToParent
                 ? block.Clone()
                 : null,
@@ -514,6 +516,8 @@ public sealed class EditorSession
             case Command.CommandType.SetCodeLanguage:
             case Command.CommandType.SetImageSource:
             case Command.CommandType.SetImageWidthRatio:
+            case Command.CommandType.ToggleSpan:
+            case Command.CommandType.SetSpans:
             case Command.CommandType.SetMetadata:
             {
                 forward.Add(command.Clone());

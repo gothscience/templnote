@@ -60,7 +60,8 @@ public sealed unsafe class FluentEmojiCache : IDisposable
         if (opacity < 0.999f)
         {
             var dest = new Box2D<float>(drawX, drawY, drawX + drawW, drawY + drawH);
-            _gpu.Context->DrawBitmap(bitmap, &dest, opacity, BitmapInterpolationMode.Linear, null);
+            // D2D1_BITMAP_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC = 5 (not exposed by Silk's enum).
+            _gpu.Context->DrawBitmap(bitmap, &dest, opacity, (BitmapInterpolationMode)5, null);
             return true;
         }
 

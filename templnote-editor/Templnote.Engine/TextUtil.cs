@@ -37,6 +37,29 @@ public static class TextUtil
             : index + 1;
     }
 
+    public static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c == '_';
+
+    /// <summary>Ctrl+Left target: start of the current/previous word.</summary>
+    public static int JumpWordLeft(string text, int index)
+    {
+        var i = Math.Clamp(index, 0, text.Length);
+        while (i > 0 && !IsWordChar(text[i - 1])) i = PreviousBoundary(text, i);
+        while (i > 0 && IsWordChar(text[i - 1])) i = PreviousBoundary(text, i);
+        return i;
+    }
+
+    /// <summary>Ctrl+Right target: start of the next word.</summary>
+    public static int JumpWordRight(string text, int index)
+    {
+        var i = Math.Clamp(index, 0, text.Length);
+        if (i < text.Length && IsWordChar(text[i]))
+        {
+            while (i < text.Length && IsWordChar(text[i])) i = NextBoundary(text, i);
+        }
+        while (i < text.Length && !IsWordChar(text[i])) i = NextBoundary(text, i);
+        return i;
+    }
+
     /// <summary>Truncates without splitting a UTF-16 surrogate pair.</summary>
     public static string Truncate(string text, int maxLength)
     {

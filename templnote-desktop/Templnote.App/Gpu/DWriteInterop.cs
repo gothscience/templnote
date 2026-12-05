@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+﻿using System.Runtime.InteropServices;
 
 namespace Templnote.App.Gpu;
 
@@ -40,6 +40,8 @@ internal struct DWriteHitTestMetrics
 internal static unsafe class DWriteCom
 {
     public static readonly Guid IID_IDWriteFactory = new("b859ee5a-d838-4b5b-a2e8-1adc7d93db48");
+    public static readonly Guid IID_IDWriteFactory1 = new("30572f99-dac6-41db-a16e-0486307e606a");
+    public static readonly Guid IID_IDWriteRenderingParams1 = new("94413cf4-a6fc-4248-8b50-6674348fcad3");
 
     [DllImport("dwrite.dll")]
     public static extern int DWriteCreateFactory(int factoryType, in Guid iid, out nint factory);
@@ -51,8 +53,170 @@ internal static unsafe class DWriteCom
         ((delegate* unmanaged[Stdcall]<nint, uint>)vtbl[2])(ptr);
     }
 
+    /// <summary>
+    /// Creates rendering parameters tuned for the grayscale antialiasing that
+    /// Direct2D is forced to use on the transparent UI surface. IDWriteFactory1
+    /// is preferred because it can set the grayscale-only contrast enhancement.
+    /// </summary>
+    public static int CreateCustomRenderingParams(
+        nint factory,
+        float gamma,
+        float enhancedContrast,
+        float grayscaleEnhancedContrast,
+        float clearTypeLevel,
+        int pixelGeometry,
+        int renderingMode,
+        out nint renderingParams)
+    {
+        var vtbl = *(nint**)factory;
+        var qi = (delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)vtbl[0];
+        var iidFactory1 = IID_IDWriteFactory1;
+        nint factory1 = 0;
+        if (qi(factory, &iidFactory1, &factory1) >= 0 && factory1 != 0)
+        {
+            var vtbl1 = *(nint**)factory1;
+            // IDWriteFactory1::CreateCustomRenderingParams is vtable slot 25.
+            var fn1 = (delegate* unmanaged[Stdcall]<nint, float, float, float, float, int, int, out nint, int>)vtbl1[25];
+            var hr1 = fn1(factory1, gamma, enhancedContrast, grayscaleEnhancedContrast,
+                clearTypeLevel, pixelGeometry, renderingMode, out renderingParams);
+            Release(factory1);
+            return hr1;
+        }
+
+        // IDWriteFactory::CreateCustomRenderingParams is vtable slot 12.
+        var fn = (delegate* unmanaged[Stdcall]<nint, float, float, float, int, int, out nint, int>)vtbl[12];
+        return fn(factory, gamma, enhancedContrast, clearTypeLevel, pixelGeometry, renderingMode, out renderingParams);
+    }
+
+    /// <summary>Creates the primary monitor's default rendering parameters.</summary>
+    public static int CreateRenderingParams(nint factory, out nint renderingParams)
+    {
+        var vtbl = *(nint**)factory;
+        // IDWriteFactory::CreateRenderingParams is vtable slot 10.
+        return ((delegate* unmanaged[Stdcall]<nint, out nint, int>)vtbl[10])(factory, out renderingParams);
+    }
+
+    public static float GetGamma(nint renderingParams)
+    {
+        var vtbl = *(nint**)renderingParams;
+        return ((delegate* unmanaged[Stdcall]<nint, float>)vtbl[3])(renderingParams);
+    }
+
+    public static float GetEnhancedContrast(nint renderingParams)
+    {
+        var vtbl = *(nint**)renderingParams;
+        return ((delegate* unmanaged[Stdcall]<nint, float>)vtbl[4])(renderingParams);
+    }
+
+    /// <summary>Gets the grayscale enhanced contrast from an IDWriteRenderingParams1, if available.</summary>
+    public static float GetGrayscaleEnhancedContrast(nint renderingParams, float fallback)
+    {
+        var vtbl = *(nint**)renderingParams;
+        var qi = (delegate* unmanaged[Stdcall]<nint, Guid*, nint*, int>)vtbl[0];
+        var iid = IID_IDWriteRenderingParams1;
+        nint params1 = 0;
+        if (qi(renderingParams, &iid, &params1) >= 0 && params1 != 0)
+        {
+            var vtbl1 = *(nint**)params1;
+            // IDWriteRenderingParams1::GetGrayscaleEnhancedContrast is vtable slot 8.
+            var value = ((delegate* unmanaged[Stdcall]<nint, float>)vtbl1[8])(params1);
+            Release(params1);
+            return value;
+        }
+        return fallback;
+    }
+
+    /// <summary>
+    /// Gets the system font collection (<c>IDWriteFactory::GetSystemFontCollection</c>,
+    /// slot 3). Passing false for localOnly includes every installed font family.
+    /// </summary>
+    public static int GetSystemFontCollection(nint factory, out nint collection)
+    {
+        var vtbl = *(nint**)factory;
+        nint created = 0;
+        var hr = ((delegate* unmanaged[Stdcall]<nint, nint*, int, int>)vtbl[3])(factory, &created, 0);
+        collection = created;
+        return hr;
+    }
+
+    /// <summary>
+    /// Enumerates the family names in a font collection, sorted case-insensitively.
+    /// Uses the en-US localized name when available, otherwise the first name.
+    /// </summary>
+    public static List<string> EnumerateFontFamilies(nint collection)
+    {
+        var result = new List<string>();
+        if (collection == 0) return result;
+        var vtbl = *(nint**)collection;
+        // IDWriteFontCollection::GetFontFamilyCount (slot 3), GetFontFamily (slot 4)
+        var count = ((delegate* unmanaged[Stdcall]<nint, uint>)vtbl[3])(collection);
+        var getFamily = (delegate* unmanaged[Stdcall]<nint, uint, nint*, int>)vtbl[4];
+
+        for (uint i = 0; i < count; i++)
+        {
+            nint family = 0;
+            if (getFamily(collection, i, &family) < 0 || family == 0) continue;
+            try
+            {
+                var familyVtbl = *(nint**)family;
+                // IDWriteFontFamily inherits IDWriteFontList (slots 3-5), so
+                // GetFamilyNames is slot 6.
+                nint names = 0;
+                if (((delegate* unmanaged[Stdcall]<nint, nint*, int>)familyVtbl[6])(family, &names) < 0 || names == 0)
+                    continue;
+                try
+                {
+                    var name = GetLocalizedString(names);
+                    if (!string.IsNullOrWhiteSpace(name)
+                        && !result.Contains(name, StringComparer.OrdinalIgnoreCase))
+                        result.Add(name);
+                }
+                finally { Release(names); }
+            }
+            finally { Release(family); }
+        }
+
+        result.Sort(StringComparer.OrdinalIgnoreCase);
+        return result;
+    }
+
+    private static string GetLocalizedString(nint localizedStrings)
+    {
+        var vtbl = *(nint**)localizedStrings;
+        // IDWriteLocalizedStrings::GetCount (slot 3)
+        var count = ((delegate* unmanaged[Stdcall]<nint, uint>)vtbl[3])(localizedStrings);
+        if (count == 0) return string.Empty;
+
+        uint index = 0;
+        for (uint i = 0; i < count; i++)
+        {
+            // GetLocaleNameLength (slot 5): (index, uint* length) -> hr
+            uint localeLen = 0;
+            if (((delegate* unmanaged[Stdcall]<nint, uint, uint*, int>)vtbl[5])(localizedStrings, i, &localeLen) < 0)
+                continue;
+            var localeBuf = new char[localeLen + 1];
+            fixed (char* p = localeBuf)
+                ((delegate* unmanaged[Stdcall]<nint, uint, char*, uint, int>)vtbl[6])(localizedStrings, i, p, localeLen + 1);
+            if (string.Equals(new string(localeBuf, 0, (int)localeLen), "en-US", StringComparison.OrdinalIgnoreCase))
+            {
+                index = i;
+                break;
+            }
+        }
+
+        // GetStringLength (slot 7): (index, uint* length) -> hr; GetString (slot 8)
+        uint length = 0;
+        if (((delegate* unmanaged[Stdcall]<nint, uint, uint*, int>)vtbl[7])(localizedStrings, index, &length) < 0
+            || length == 0)
+            return string.Empty;
+        var buffer = new char[length + 1];
+        fixed (char* p = buffer)
+            ((delegate* unmanaged[Stdcall]<nint, uint, char*, uint, int>)vtbl[8])(localizedStrings, index, p, length + 1);
+        return new string(buffer, 0, (int)length).TrimEnd('\0');
+    }
     public static int CreateTextFormat(
         nint factory,
+        nint fontCollection,
         string fontFamily,
         int weight,
         int style,
@@ -65,7 +229,7 @@ internal static unsafe class DWriteCom
         var fn = (delegate* unmanaged[Stdcall]<nint, char*, nint, int, int, int, float, char*, out nint, int>)vtbl[15];
         fixed (char* pFont = fontFamily)
         fixed (char* pLocale = locale)
-            return fn(factory, pFont, 0, weight, style, stretch, fontSize, pLocale, out textFormat);
+            return fn(factory, pFont, fontCollection, weight, style, stretch, fontSize, pLocale, out textFormat);
     }
 
     public static int CreateTextLayout(

@@ -56,14 +56,16 @@ internal sealed unsafe class WicBitmapLoader : IDisposable
             var initConv = (delegate* unmanaged[Stdcall]<nint, nint, in Guid, int, nint, double, int, int>)cVtbl[8];
             if (initConv(converter, frame, GUID_WICPixelFormat32bppPBGRA, 0, 0, 0.0, 0) < 0) return null;
 
-            var bpSrgb = new BitmapProperties
+            var imageProps = new BitmapProperties
             {
-                PixelFormat = new PixelFormat(Silk.NET.DXGI.Format.FormatB8G8R8A8UnormSrgb, AlphaMode.Premultiplied),
+                // The UI renders into an 8-bit sRGB surface, so WIC's PBGRA bytes
+                // (sRGB-encoded) should be interpreted as plain UNORM values.
+                PixelFormat = new PixelFormat(Silk.NET.DXGI.Format.FormatB8G8R8A8Unorm, AlphaMode.Premultiplied),
                 DpiX = 96f,
                 DpiY = 96f
             };
             ID2D1Bitmap* result = null;
-            if (gpu.Context->CreateBitmapFromWicBitmap((IWICBitmapSource*)converter, &bpSrgb, &result) >= 0)
+            if (gpu.Context->CreateBitmapFromWicBitmap((IWICBitmapSource*)converter, &imageProps, &result) >= 0)
                 return result;
             if (gpu.Context->CreateBitmapFromWicBitmap((IWICBitmapSource*)converter, (BitmapProperties*)null, &result) >= 0)
                 return result;
