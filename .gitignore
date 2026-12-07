@@ -38,3 +38,12 @@ Desktop.ini
 # workspace, so the lockfile should be committed for reproducible builds.
 # Likewise *.templ documents are not ignored (they may be test fixtures);
 # only their SQLite sidecar files are.
+
+# Regenerable wallpaper downscale cache (lives in the config dir;
+# ignore a repo-local copy if a library is ever opened in-tree)
+**/wallpaper-cache/
+
+# Screenshots / ad-hoc smoke-test artifacts
+snow-shot*.png
+bg-*.png
+*-shot*.png

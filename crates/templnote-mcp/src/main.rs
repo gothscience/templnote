@@ -8,14 +8,14 @@
 //! The workspace defaults to ~/Documents/Templnote (see templnote-storage).
 
 use base64::Engine;
-use editor_core::{BlockKind, NamedColor, generate_id, parse_inline_markdown};
+use editor_core::{BlockKind, CalloutKind, NamedColor, generate_id, parse_inline_markdown};
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
 use templnote_storage::{
-    BlockDto, PropertyDef, SegmentDto, Workspace, default_library_dir, open_library_default,
-    resolve_workspace_db,
+    BlockDto, PropertyDef, SegmentDto, TableDataDto, Workspace, default_library_dir,
+    open_library_default, resolve_workspace_db,
 };
 
 fn workspace_path_from_args() -> PathBuf {
@@ -72,8 +72,28 @@ fn main() {
 
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut reader = std::io::BufReader::new(stdin.lock());
+    // Bound per-message size so a buggy/malicious client cannot OOM
+    // the server with one endless line.
+    const MAX_LINE_BYTES: u64 = 256 * 1024 * 1024;
+    loop {
+        let mut raw_line = String::new();
+        let n = match reader
+            .by_ref()
+            .take(MAX_LINE_BYTES)
+            .read_line(&mut raw_line)
+        {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        if raw_line.len() as u64 >= MAX_LINE_BYTES && !raw_line.ends_with('\n') {
+            eprintln!("mcp: oversized message line; closing");
+            break;
+        }
+        let line = raw_line.as_str();
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -348,9 +368,15 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
         "add_attachment" => {
             let filename = require_string(args, "filename")?.to_owned();
             let encoded = require_string(args, "data_base64")?;
+            if encoded.trim().len() > 140_000_000 {
+                return Err("attachment exceeds 100 MiB limit".to_string());
+            }
             let data = base64::engine::general_purpose::STANDARD
                 .decode(encoded.trim())
                 .map_err(|e| format!("invalid base64 data: {e}"))?;
+            if data.len() > 100 * 1024 * 1024 {
+                return Err("attachment exceeds 100 MiB limit".to_string());
+            }
             let mime = args
                 .get("mime")
                 .and_then(Value::as_str)
@@ -446,8 +472,8 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         let level = level
             .as_u64()
             .ok_or("level must be a non-negative integer")? as u32;
-        if block.kind == "heading" && !(1..=3).contains(&level) {
-            return Err("heading level must be 1, 2 or 3".to_string());
+        if block.kind == "heading" && !(1..=6).contains(&level) {
+            return Err("heading level must be 1..=6".to_string());
         }
         block.level = level;
     }
@@ -478,6 +504,21 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
             )
         };
     }
+    if args.get("table").is_some() || args.get("rows").is_some() {
+        block.table = Some(parse_table_input(args)?);
+        if args.get("type").is_none() {
+            block.kind = "table".to_string();
+        }
+    }
+    if let Some(callout) = args.get("callout") {
+        let name = callout.as_str().ok_or("callout must be a string")?;
+        let kind = CalloutKind::from_name(name)
+            .ok_or_else(|| format!("invalid callout variant: {name}"))?;
+        block.callout = Some(kind.name().to_owned());
+    }
+    if let Some(collapsed) = args.get("collapsed") {
+        block.collapsed = collapsed.as_bool().ok_or("collapsed must be a boolean")?;
+    }
     // Normalize fields that only apply to specific kinds.
     if block.kind == "divider" {
         block.content = Vec::new();
@@ -485,8 +526,14 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     if block.kind != "todo" {
         block.checked = false;
     }
-    if block.kind != "code" {
+    if !matches!(block.kind.as_str(), "code" | "diagram" | "footnote") {
         block.language = None;
+    }
+    if block.kind != "table" {
+        block.table = None;
+    }
+    if block.kind != "callout" {
+        block.callout = None;
     }
     if !matches!(block.kind.as_str(), "image" | "audio" | "video" | "file") {
         block.attachment_id = None;
@@ -581,23 +628,65 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
         .map(str::to_owned);
     let content = match input.get("content") {
         None | Some(Value::Null) => Vec::new(),
-        Some(content) => content_from_input(content)?,
+        Some(content) => {
+            if matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram)
+                && let Some(text) = content.as_str()
+            {
+                // Source blocks keep their text verbatim (no Markdown
+                // interpretation of e.g. TeX or diagram source).
+                vec![SegmentDto {
+                    text: text.to_owned(),
+                    ..Default::default()
+                }]
+            } else {
+                content_from_input(content)?
+            }
+        }
     };
     let canonical_level = kind.heading_level().unwrap_or(level);
     let attachment_id = input
         .get("attachment_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let table = if kind == BlockKind::Table {
+        Some(parse_table_input(&Value::Object(input.clone()))?)
+    } else {
+        None
+    };
+    let callout = if kind == BlockKind::Callout {
+        Some(match input.get("callout") {
+            None | Some(Value::Null) => "note".to_string(),
+            Some(v) => {
+                let name = v.as_str().ok_or("callout must be a string")?;
+                CalloutKind::from_name(name)
+                    .ok_or_else(|| format!("invalid callout variant: {name}"))?
+                    .name()
+                    .to_owned()
+            }
+        })
+    } else {
+        None
+    };
+    let collapsed = input
+        .get("collapsed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(BlockDto {
         id: generate_id(),
         kind: kind.name().to_owned(),
         level: canonical_level,
         checked: kind == BlockKind::Todo && checked,
-        language: if kind == BlockKind::Code {
+        language: if matches!(
+            kind,
+            BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote
+        ) {
             language
         } else {
             None
         },
+        table,
+        callout,
+        collapsed,
         attachment_id: if matches!(
             kind,
             BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File
@@ -612,6 +701,55 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
             content
         },
     })
+}
+
+/// Parses a table payload: `{"rows": [[cell, ...], ...],
+/// "align": ["left", "center", ...]}` where a cell is a Markdown
+/// string or an array of segments. Also accepts the payload nested
+/// under a `"table"` key on the block/object.
+fn parse_table_input(input: &Value) -> Result<TableDataDto, String> {
+    let source = input.get("table").filter(|v| !v.is_null()).unwrap_or(input);
+    let rows_val = source
+        .get("rows")
+        .ok_or("table block requires a rows array")?;
+    let rows_arr = rows_val
+        .as_array()
+        .ok_or("table rows must be an array of arrays")?;
+    if rows_arr.len() > 512 {
+        return Err("table must have at most 512 rows".to_string());
+    }
+    let mut rows = Vec::with_capacity(rows_arr.len());
+    for row in rows_arr {
+        let cells = row
+            .as_array()
+            .ok_or("each table row must be an array of cells")?;
+        if cells.len() > 64 {
+            return Err("table must have at most 64 columns".to_string());
+        }
+        let mut out_row = Vec::with_capacity(cells.len());
+        for cell in cells {
+            out_row.push(content_from_input(cell)?);
+        }
+        rows.push(out_row);
+    }
+    let align = match source.get("align") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or("table align must be an array of strings")?;
+            let mut out = Vec::with_capacity(arr.len());
+            for a in arr {
+                let name = a.as_str().ok_or("table align entries must be strings")?;
+                match name {
+                    "left" | "center" | "right" => out.push(name.to_owned()),
+                    _ => return Err(format!("invalid table alignment: {name}")),
+                }
+            }
+            out
+        }
+    };
+    Ok(TableDataDto { align, rows })
 }
 
 fn content_from_input(content: &Value) -> Result<Vec<SegmentDto>, String> {
@@ -667,9 +805,20 @@ fn segment_from_input(segment: &Value) -> Result<SegmentDto, String> {
         italic: bool_field("italic")?,
         underline: bool_field("underline")?,
         strikethrough: bool_field("strikethrough")?,
+        subscript: bool_field("subscript")?,
+        superscript: bool_field("superscript")?,
         code: bool_field("code")?,
         color: color_field("color")?,
         highlight: color_field("highlight")?,
+        footnote: match segment.get("footnote") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or("segment field footnote must be a string")?
+                    .to_owned(),
+            ),
+        },
         link: match segment.get("link") {
             None | Some(Value::Null) => None,
             Some(value) => Some(
@@ -696,6 +845,9 @@ fn block_input_schema() -> Value {
             "color": {"type": "string", "enum": colors},
             "highlight": {"type": "string", "enum": colors},
             "link": {"type": "string"},
+            "footnote": {"type": "string", "description": "Footnote reference label (renders linked to its definition block)."},
+            "subscript": {"type": "boolean"},
+            "superscript": {"type": "boolean"},
         },
         "required": ["text"],
         "additionalProperties": false,
@@ -707,11 +859,21 @@ fn block_input_schema() -> Value {
                 "type": "string",
                 "enum": ["paragraph", "heading", "bulleted_list_item",
                          "numbered_list_item", "todo", "quote", "callout", "code", "divider",
-                         "image", "audio", "video", "file"],
+                         "image", "audio", "video", "file", "table", "math", "diagram", "footnote"],
                 "default": "paragraph",
             },
             "level": {"type": "integer", "minimum": 0,
-                      "description": "Heading level 1-3 for heading blocks; indent level otherwise."},
+                      "description": "Heading level 1-6 for heading blocks; indent level otherwise."},
+            "table": {"type": "object",
+                      "description": "Table blocks only: structured grid. rows is an array of rows; each cell is a Markdown string or segment array.",
+                      "properties": {
+                          "rows": {"type": "array", "items": {"type": "array"}},
+                          "align": {"type": "array", "items": {"type": "string", "enum": ["left", "center", "right"]}},
+                      },
+                      "required": ["rows"], "additionalProperties": false},
+            "callout": {"type": "string", "enum": ["note", "tip", "important", "warning", "caution"],
+                        "description": "Callout blocks only: alert variant (default note)."},
+            "collapsed": {"type": "boolean", "description": "Toggle blocks only."},
             "checked": {"type": "boolean", "description": "Todo blocks only."},
             "language": {"type": "string", "description": "Code blocks only, e.g. \"rust\"."},
             "attachment_id": {"type": "string", "description": "Media blocks only: attachment ID from add_attachment/list_attachments."},
@@ -782,7 +944,10 @@ fn tool_definitions() -> Vec<Value> {
                     "page_id": page_id_property(),
                     "block_id": {"type": "string"},
                     "revision": {"type": "integer"},
-                    "type": {"type": "string", "enum": ["paragraph", "heading", "bulleted_list_item", "numbered_list_item", "todo", "quote", "callout", "code", "divider", "image", "audio", "video", "file"]},
+                    "type": {"type": "string", "enum": ["paragraph", "heading", "bulleted_list_item", "numbered_list_item", "todo", "quote", "callout", "code", "divider", "image", "audio", "video", "file", "table", "math", "diagram", "footnote"]},
+                    "table": block_schema["properties"]["table"].clone(),
+                    "callout": block_schema["properties"]["callout"].clone(),
+                    "collapsed": block_schema["properties"]["collapsed"].clone(),
                     "level": {"type": "integer", "minimum": 0},
                     "checked": {"type": "boolean"},
                     "language": {"type": ["string", "null"]},

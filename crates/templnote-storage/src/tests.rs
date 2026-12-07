@@ -28,6 +28,9 @@ fn create_save_load_roundtrip() {
             checked: false,
             language: None,
             attachment_id: None,
+            table: None,
+            callout: None,
+            collapsed: false,
             content: vec![SegmentDto {
                 text: "Trip plan".into(),
                 ..Default::default()
@@ -40,6 +43,9 @@ fn create_save_load_roundtrip() {
             checked: true,
             language: None,
             attachment_id: None,
+            table: None,
+            callout: None,
+            collapsed: false,
             content: vec![
                 SegmentDto {
                     text: "Book ".into(),
@@ -84,6 +90,9 @@ fn apply_block_changes_upserts_and_deletes() {
         checked: false,
         language: None,
         attachment_id: None,
+        table: None,
+        callout: None,
+        collapsed: false,
         content: vec![SegmentDto {
             text: text.into(),
             ..Default::default()
@@ -263,4 +272,35 @@ fn ensure_default_page_creates_once() {
     assert_eq!(first.title, "Untitled");
     assert_eq!(ws.list_pages().unwrap().len(), 1);
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn import_table_headings_and_typed_callout() {
+    let md = "# Title\n\n#### Deep heading\n\n> [!warning] Watch out\n\n| Name | Status | Score |\n| :--- | :---: | ---: |\n| **Ada** | Done | 42 |\n| Grace | Doing | 7 |\n";
+    let blocks = crate::parse_markdown_document(md);
+    assert_eq!(blocks[0].kind, "heading");
+    assert_eq!(blocks[0].level, 1);
+    assert_eq!(blocks[1].kind, "heading");
+    assert_eq!(blocks[1].level, 4);
+    assert_eq!(blocks[2].kind, "callout");
+    assert_eq!(blocks[2].callout.as_deref(), Some("warning"));
+    let table = blocks[3].table.as_ref().expect("table payload");
+    assert_eq!(table.align, vec!["left", "center", "right"]);
+    assert_eq!(table.rows.len(), 3);
+    assert_eq!(table.rows[1][0][0].text, "Ada");
+    assert!(table.rows[1][0][0].bold);
+    // Round-trip through the core model keeps the grid intact.
+    let block = blocks[3].to_block().unwrap();
+    assert_eq!(block.table_cell_text(2, 1), "Doing");
+}
+
+#[test]
+fn import_details_becomes_toggle() {
+    let md = "<details>\n<summary>More</summary>\nChild line\n</details>\nAfter\n";
+    let blocks = crate::parse_markdown_document(md);
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(blocks[0].kind, "toggle");
+    assert_eq!(blocks[0].content[0].text, "More");
+    assert_eq!(blocks[1].level, 1);
+    assert_eq!(blocks[2].level, 0);
 }

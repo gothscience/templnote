@@ -291,6 +291,9 @@ impl App {
             BlockKind::Heading1 => "Heading 1".to_string(),
             BlockKind::Heading2 => "Heading 2".to_string(),
             BlockKind::Heading3 => "Heading 3".to_string(),
+            BlockKind::Heading4 => "Heading 4".to_string(),
+            BlockKind::Heading5 => "Heading 5".to_string(),
+            BlockKind::Heading6 => "Heading 6".to_string(),
             BlockKind::BulletList => "Bulleted list".to_string(),
             BlockKind::NumberedList => "Numbered list".to_string(),
             BlockKind::Todo => "To-do".to_string(),
@@ -305,6 +308,11 @@ impl App {
             BlockKind::Audio => "Audio".to_string(),
             BlockKind::Video => "Video".to_string(),
             BlockKind::File => "File".to_string(),
+            BlockKind::Table => "Table".to_string(),
+            BlockKind::Math => "Math".to_string(),
+            BlockKind::Diagram => "Diagram".to_string(),
+            BlockKind::Footnote => "Footnote".to_string(),
+            BlockKind::Toggle => "Toggle".to_string(),
         };
         StatusView {
             left: format!("{words} words · {chars} characters · {kind_label}"),
@@ -319,6 +327,32 @@ impl App {
 
     /// Settings popup rows: (label, current value).
     pub(crate) fn settings_rows(&self) -> Vec<(String, String)> {
+        let (background_value, wallpaper_value) =
+            if let Some(path) = self.background.strip_prefix("wallpaper:") {
+                let raw_name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Custom".to_string());
+                let name = if raw_name.chars().count() > 26 {
+                    let skip = raw_name.chars().count() - 25;
+                    format!(
+                        "\u{2026}{}",
+                        raw_name.chars().skip(skip).collect::<String>()
+                    )
+                } else {
+                    raw_name
+                };
+                ("Wallpaper active".to_string(), name)
+            } else {
+                let value = match self.background.as_str() {
+                    "gradient:0" => "Gradient · Dusk".to_string(),
+                    "gradient:1" => "Gradient · Aurora".to_string(),
+                    "gradient:2" => "Gradient · Ocean".to_string(),
+                    "gradient:3" => "Gradient · Ember".to_string(),
+                    _ => "None".to_string(),
+                };
+                (value, "None".to_string())
+            };
         vec![
             (
                 "Zoom".to_string(),
@@ -344,6 +378,20 @@ impl App {
             ("UI font".to_string(), self.ui_font.clone()),
             ("Code font".to_string(), self.code_font.clone()),
             ("Window size".to_string(), "Reset to default".to_string()),
+            (
+                "Snow theme (3D)".to_string(),
+                if self.snow_theme {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                },
+            ),
+            ("Background".to_string(), background_value),
+            ("Wallpaper".to_string(), wallpaper_value),
+            (
+                "Blur".to_string(),
+                format!("{}%", (self.backdrop_blur * 100.0).round() as i32),
+            ),
         ]
     }
 
@@ -365,6 +413,9 @@ impl App {
             ^ ((self.left_panel.open as u64) << 32)
             ^ ((self.right_panel.open as u64) << 33)
             ^ ((selected as u64) << 40);
+        version ^= (self.snow_theme as u64) << 36;
+        version ^= self.background_version.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        version ^= ((self.backdrop_blur * 100.0).round() as u64) << 24;
         if let Some(dd) = &mut self.font_dropdown {
             dd.sel_spring.retarget(dd.selected as f32);
         }
@@ -404,12 +455,14 @@ impl App {
                 .map_or(1.0, |s| s.value.clamp(0.0, 1.0)),
             self.settings_y_spring.as_ref().map_or(0.0, |s| s.value),
         );
+        let blur = Some((rows.len() - 1, self.backdrop_blur));
         Some(SettingsView {
             rows,
             selected,
             sel_y,
             version,
             dropdown,
+            blur,
             alpha,
             y_offset,
         })

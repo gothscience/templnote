@@ -85,6 +85,11 @@ pub struct InlineSpan {
     pub color: Option<NamedColor>,
     pub highlight: Option<NamedColor>,
     pub link: Option<String>,
+    /// Footnote reference label (definition blocks carry it in
+    /// their `language` field), e.g. `[^1]` -> Some("1").
+    pub footnote: Option<String>,
+    pub subscript: bool,
+    pub superscript: bool,
 }
 
 impl InlineSpan {
@@ -104,6 +109,9 @@ impl InlineSpan {
             && self.color == other.color
             && self.highlight == other.highlight
             && self.link == other.link
+            && self.footnote == other.footnote
+            && self.subscript == other.subscript
+            && self.superscript == other.superscript
     }
 }
 
@@ -114,6 +122,9 @@ pub enum BlockKind {
     Heading1,
     Heading2,
     Heading3,
+    Heading4,
+    Heading5,
+    Heading6,
     BulletList,
     NumberedList,
     Todo,
@@ -125,13 +136,23 @@ pub enum BlockKind {
     Audio,
     Video,
     File,
+    Table,
+    Math,
+    Diagram,
+    Footnote,
+    Toggle,
 }
 
 impl BlockKind {
     pub fn name(&self) -> &'static str {
         match self {
             BlockKind::Paragraph => "paragraph",
-            BlockKind::Heading1 | BlockKind::Heading2 | BlockKind::Heading3 => "heading",
+            BlockKind::Heading1
+            | BlockKind::Heading2
+            | BlockKind::Heading3
+            | BlockKind::Heading4
+            | BlockKind::Heading5
+            | BlockKind::Heading6 => "heading",
             BlockKind::BulletList => "bulleted_list_item",
             BlockKind::NumberedList => "numbered_list_item",
             BlockKind::Todo => "todo",
@@ -143,15 +164,23 @@ impl BlockKind {
             BlockKind::Audio => "audio",
             BlockKind::Video => "video",
             BlockKind::File => "file",
+            BlockKind::Table => "table",
+            BlockKind::Math => "math",
+            BlockKind::Diagram => "diagram",
+            BlockKind::Footnote => "footnote",
+            BlockKind::Toggle => "toggle",
         }
     }
 
-    /// Heading level (1..3) for heading kinds.
+    /// Heading level (1..6) for heading kinds.
     pub fn heading_level(&self) -> Option<u32> {
         match self {
             BlockKind::Heading1 => Some(1),
             BlockKind::Heading2 => Some(2),
             BlockKind::Heading3 => Some(3),
+            BlockKind::Heading4 => Some(4),
+            BlockKind::Heading5 => Some(5),
+            BlockKind::Heading6 => Some(6),
             _ => None,
         }
     }
@@ -162,7 +191,10 @@ impl BlockKind {
             "heading" => match level {
                 1 => BlockKind::Heading1,
                 2 => BlockKind::Heading2,
-                _ => BlockKind::Heading3,
+                3 => BlockKind::Heading3,
+                4 => BlockKind::Heading4,
+                5 => BlockKind::Heading5,
+                _ => BlockKind::Heading6,
             },
             "bulleted_list_item" | "bullet_list" | "bullet" => BlockKind::BulletList,
             "numbered_list_item" | "numbered_list" | "numbered" => BlockKind::NumberedList,
@@ -175,8 +207,125 @@ impl BlockKind {
             "audio" => BlockKind::Audio,
             "video" => BlockKind::Video,
             "file" => BlockKind::File,
+            "table" => BlockKind::Table,
+            "math" => BlockKind::Math,
+            "diagram" => BlockKind::Diagram,
+            "footnote" => BlockKind::Footnote,
+            "toggle" => BlockKind::Toggle,
             _ => return None,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CellAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+impl CellAlign {
+    pub fn name(&self) -> &'static str {
+        match self {
+            CellAlign::Left => "left",
+            CellAlign::Center => "center",
+            CellAlign::Right => "right",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_lowercase().as_str() {
+            "center" => CellAlign::Center,
+            "right" => CellAlign::Right,
+            _ => CellAlign::Left,
+        }
+    }
+}
+
+/// GitHub alert/callout variants (stored on Callout blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalloutKind {
+    #[default]
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl CalloutKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            CalloutKind::Note => "note",
+            CalloutKind::Tip => "tip",
+            CalloutKind::Important => "important",
+            CalloutKind::Warning => "warning",
+            CalloutKind::Caution => "caution",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_lowercase().as_str() {
+            "note" => CalloutKind::Note,
+            "tip" => CalloutKind::Tip,
+            "important" => CalloutKind::Important,
+            "warning" => CalloutKind::Warning,
+            "caution" => CalloutKind::Caution,
+            _ => return None,
+        })
+    }
+}
+
+/// Structured data for a Table block: alignments per column and
+/// rows of cells, each cell a list of inline spans. Row 0 is the
+/// header row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableData {
+    pub align: Vec<CellAlign>,
+    pub rows: Vec<Vec<Vec<InlineSpan>>>,
+}
+
+impl Default for TableData {
+    fn default() -> Self {
+        Self::default_grid()
+    }
+}
+
+impl TableData {
+    pub fn default_grid() -> Self {
+        Self {
+            align: vec![CellAlign::Left, CellAlign::Left],
+            rows: vec![vec![Vec::new(), Vec::new()], vec![Vec::new(), Vec::new()]],
+        }
+    }
+
+    pub fn cols(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| r.len())
+            .max()
+            .unwrap_or(0)
+            .max(self.align.len())
+    }
+
+    /// Pads alignments/rows so every row has the same column count
+    /// covering at least `row`/`col`.
+    pub fn ensure_shape(&mut self, row: usize, col: usize) {
+        let cols = self.cols().max(col + 1).max(1);
+        self.align.resize(cols, CellAlign::Left);
+        while self.rows.len() <= row {
+            self.rows.push(vec![Vec::new(); cols]);
+        }
+        for r in &mut self.rows {
+            r.resize(cols, Vec::new());
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        let cols = self.cols().max(1);
+        self.ensure_shape(0, cols - 1);
+        self
     }
 }
 
@@ -190,6 +339,12 @@ pub struct Block {
     /// For media kinds (image/audio/video/file): the attachment holding
     /// the actual bytes (see templnote-storage's attachments table).
     pub attachment_id: Option<String>,
+    /// Structured grid for Table blocks (None for other kinds).
+    pub table: Option<TableData>,
+    /// Alert variant for Callout blocks (Note for legacy rows).
+    pub callout_kind: CalloutKind,
+    /// Collapsed state for Toggle blocks (later phases).
+    pub collapsed: bool,
     pub content: Vec<InlineSpan>,
 }
 
@@ -202,6 +357,9 @@ impl Block {
             checked: false,
             language: None,
             attachment_id: None,
+            table: None,
+            callout_kind: CalloutKind::Note,
+            collapsed: false,
             content: if text.is_empty() {
                 Vec::new()
             } else {
@@ -211,7 +369,34 @@ impl Block {
     }
 
     pub fn plain_text(&self) -> String {
+        if let Some(table) = &self.table {
+            return table
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| {
+                            cell.iter()
+                                .map(|span| span.text.as_str())
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         self.content.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// Plain text of one table cell (empty for non-table blocks).
+    pub fn table_cell_text(&self, row: usize, col: usize) -> String {
+        self.table
+            .as_ref()
+            .and_then(|t| t.rows.get(row))
+            .and_then(|r| r.get(col))
+            .map(|cell| cell.iter().map(|s| s.text.as_str()).collect())
+            .unwrap_or_default()
     }
 
     pub fn byte_len(&self) -> usize {
@@ -419,9 +604,42 @@ impl Document {
     }
 
     pub fn place_cursor(&mut self, cursor: Cursor, extend: bool) {
-        let clamped = self.clamp_cursor(cursor);
+        let mut clamped = self.clamp_cursor(cursor);
+        // Jumping to a block hidden inside a collapsed toggle
+        // expands the toggle(s) so the caret stays visible.
+        while let Some(toggle_idx) = self.hidden_toggle_ancestor(clamped.block_index) {
+            self.blocks[toggle_idx].collapsed = false;
+        }
+        clamped.byte_offset =
+            clamp_offset_to_boundary(&self.blocks[clamped.block_index], clamped.byte_offset);
         self.prepare_move(extend);
         self.cursor = clamped;
+    }
+
+    /// Index of the innermost collapsed Toggle hiding `idx`, if any.
+    /// Toggle children are the following blocks with greater level.
+    pub fn hidden_toggle_ancestor(&self, idx: usize) -> Option<usize> {
+        let mut stack: Vec<(u32, bool, usize)> = Vec::new();
+        for (i, block) in self.blocks.iter().enumerate().take(idx + 1) {
+            while matches!(stack.last(), Some(&(lvl, _, _)) if lvl >= block.level) {
+                stack.pop();
+            }
+            if i == idx {
+                return stack
+                    .iter()
+                    .rev()
+                    .find(|(_, collapsed, _)| *collapsed)
+                    .map(|(_, _, ti)| *ti);
+            }
+            if block.kind == BlockKind::Toggle {
+                stack.push((block.level, block.collapsed, i));
+            }
+        }
+        None
+    }
+
+    pub fn is_block_hidden(&self, idx: usize) -> bool {
+        self.hidden_toggle_ancestor(idx).is_some()
     }
 
     pub fn set_cursor(&mut self, block_index: usize, byte_offset: usize) {
@@ -675,6 +893,9 @@ impl Document {
             let mut new_content = part_spans;
             new_content.extend(right);
             let new_block = Block {
+                table: None,
+                callout_kind: CalloutKind::Note,
+                collapsed: false,
                 id: generate_id(),
                 kind,
                 level,
@@ -769,7 +990,12 @@ impl Document {
             _ if soft
                 && matches!(
                     kind,
-                    BlockKind::Paragraph | BlockKind::Quote | BlockKind::Callout | BlockKind::Code
+                    BlockKind::Paragraph
+                        | BlockKind::Quote
+                        | BlockKind::Callout
+                        | BlockKind::Code
+                        | BlockKind::Math
+                        | BlockKind::Diagram
                 ) =>
             {
                 self.insert_in_block_newline();
@@ -788,6 +1014,9 @@ impl Document {
                         self.blocks.insert(
                             idx + 1,
                             Block {
+                                table: None,
+                                callout_kind: CalloutKind::Note,
+                                collapsed: false,
                                 id: generate_id(),
                                 kind: BlockKind::Paragraph,
                                 level: 0,
@@ -809,6 +1038,9 @@ impl Document {
             }
             BlockKind::Divider => {
                 let new_block = Block {
+                    table: None,
+                    callout_kind: CalloutKind::Note,
+                    collapsed: false,
                     id: generate_id(),
                     kind: BlockKind::Paragraph,
                     level: 0,
@@ -839,7 +1071,12 @@ impl Document {
                 self.cursor.byte_offset = 0;
                 self.selection_anchor = None;
             }
-            BlockKind::Heading1 | BlockKind::Heading2 | BlockKind::Heading3 => {
+            BlockKind::Heading1
+            | BlockKind::Heading2
+            | BlockKind::Heading3
+            | BlockKind::Heading4
+            | BlockKind::Heading5
+            | BlockKind::Heading6 => {
                 self.split_block_inner(BlockKind::Paragraph, 0, false, None);
             }
             BlockKind::BulletList | BlockKind::NumberedList => {
@@ -848,6 +1085,9 @@ impl Document {
             BlockKind::Todo => {
                 self.split_block_inner(BlockKind::Todo, level, false, None);
             }
+            BlockKind::Toggle => {
+                self.split_block_inner(BlockKind::Paragraph, level + 1, false, None);
+            }
             BlockKind::Quote | BlockKind::Callout => {
                 self.split_block_inner(kind, level, false, None);
             }
@@ -855,6 +1095,10 @@ impl Document {
             | BlockKind::Audio
             | BlockKind::Video
             | BlockKind::File
+            | BlockKind::Table
+            | BlockKind::Math
+            | BlockKind::Diagram
+            | BlockKind::Footnote
             | BlockKind::Paragraph => {
                 self.split_block_inner(BlockKind::Paragraph, level, false, None);
             }
@@ -897,6 +1141,9 @@ impl Document {
         let (left, right) = split_content(&self.blocks[idx].content, offset);
         self.blocks[idx].content = left;
         let new_block = Block {
+            table: None,
+            callout_kind: CalloutKind::Note,
+            collapsed: false,
             id: generate_id(),
             kind: new_kind,
             level: new_level,
@@ -938,13 +1185,21 @@ impl Document {
                 BlockKind::Heading1
                 | BlockKind::Heading2
                 | BlockKind::Heading3
+                | BlockKind::Heading4
+                | BlockKind::Heading5
+                | BlockKind::Heading6
                 | BlockKind::BulletList
                 | BlockKind::NumberedList
                 | BlockKind::Todo
                 | BlockKind::Quote
                 | BlockKind::Callout
                 | BlockKind::Code
-                | BlockKind::Divider => {
+                | BlockKind::Divider
+                | BlockKind::Table
+                | BlockKind::Math
+                | BlockKind::Diagram
+                | BlockKind::Footnote
+                | BlockKind::Toggle => {
                     self.begin_edit(EditKind::Other);
                     let block = &mut self.blocks[idx];
                     block.kind = BlockKind::Paragraph;
@@ -952,6 +1207,8 @@ impl Document {
                     block.checked = false;
                     block.language = None;
                     block.attachment_id = None;
+                    block.table = None;
+                    block.collapsed = false;
                     self.selection_anchor = None;
                     return;
                 }
@@ -1194,6 +1451,9 @@ impl Document {
             self.blocks.insert(
                 idx + 1,
                 Block {
+                    table: None,
+                    callout_kind: CalloutKind::Note,
+                    collapsed: false,
                     id: generate_id(),
                     kind,
                     level: 0,
@@ -1346,7 +1606,14 @@ impl Document {
             block.checked = false;
             block.language = None;
             block.attachment_id = None;
+            block.table = None;
+            block.callout_kind = CalloutKind::Note;
+            block.collapsed = false;
             if kind == BlockKind::Divider {
+                block.content = Vec::new();
+            }
+            if kind == BlockKind::Table {
+                block.table = Some(TableData::default_grid());
                 block.content = Vec::new();
             }
         }
@@ -1355,6 +1622,9 @@ impl Document {
             self.blocks.insert(
                 idx + 1,
                 Block {
+                    table: None,
+                    callout_kind: CalloutKind::Note,
+                    collapsed: false,
                     id: generate_id(),
                     kind: BlockKind::Paragraph,
                     level: 0,
@@ -1392,6 +1662,81 @@ impl Document {
         }
         self.begin_edit(EditKind::Other);
         self.blocks[block_index].checked = !self.blocks[block_index].checked;
+        true
+    }
+
+    /// Replaces one cell of a Table block (creating rows/columns
+    /// as needed). Used by the grid cell editor.
+    pub fn set_table_cell(
+        &mut self,
+        block_index: usize,
+        row: usize,
+        col: usize,
+        spans: Vec<InlineSpan>,
+    ) -> bool {
+        let Some(block) = self.blocks.get(block_index) else {
+            return false;
+        };
+        if block.kind != BlockKind::Table {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        let table = self.blocks[block_index]
+            .table
+            .get_or_insert_with(TableData::default_grid);
+        table.ensure_shape(row, col);
+        table.rows[row][col] = spans;
+        true
+    }
+
+    /// Appends an empty row to a Table block.
+    pub fn push_table_row(&mut self, block_index: usize) -> bool {
+        let Some(block) = self.blocks.get(block_index) else {
+            return false;
+        };
+        if block.kind != BlockKind::Table {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        let table = self.blocks[block_index]
+            .table
+            .get_or_insert_with(TableData::default_grid);
+        let cols = table.cols().max(1);
+        table.align.resize(cols, CellAlign::Left);
+        table.rows.push(vec![Vec::new(); cols]);
+        true
+    }
+
+    /// Sets the alert variant of a Callout block.
+    pub fn set_callout_kind(&mut self, block_index: usize, kind: CalloutKind) -> bool {
+        let Some(block) = self.blocks.get(block_index) else {
+            return false;
+        };
+        if block.kind != BlockKind::Callout {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.blocks[block_index].callout_kind = kind;
+        true
+    }
+
+    /// Flips a Toggle block's collapsed state.
+    pub fn toggle_collapsed(&mut self, block_index: usize) -> bool {
+        let Some(block) = self.blocks.get(block_index) else {
+            return false;
+        };
+        if block.kind != BlockKind::Toggle {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.blocks[block_index].collapsed = !self.blocks[block_index].collapsed;
+        if self.blocks[block_index].collapsed && self.is_block_hidden(self.cursor.block_index) {
+            self.cursor = Cursor {
+                block_index,
+                byte_offset: 0,
+            };
+            self.selection_anchor = None;
+        }
         true
     }
 
@@ -1538,6 +1883,12 @@ impl Document {
             (BlockKind::Code, 3, 0)
         } else if prefix == "- [ ] " || prefix == "* [ ] " {
             (BlockKind::Todo, 6, self.blocks[idx].level)
+        } else if prefix == "###### " {
+            (BlockKind::Heading6, 7, 0)
+        } else if prefix == "##### " {
+            (BlockKind::Heading5, 6, 0)
+        } else if prefix == "#### " {
+            (BlockKind::Heading4, 5, 0)
         } else if prefix == "### " {
             (BlockKind::Heading3, 4, 0)
         } else if prefix == "## " {
@@ -1573,6 +1924,9 @@ impl Document {
             self.blocks.insert(
                 idx + 1,
                 Block {
+                    table: None,
+                    callout_kind: CalloutKind::Note,
+                    collapsed: false,
                     id: generate_id(),
                     kind: BlockKind::Paragraph,
                     level: 0,
@@ -1592,6 +1946,13 @@ impl Document {
             block.level = new_level;
             block.checked = false;
             block.language = None;
+            if kind == BlockKind::Callout
+                && let Some(name) = prefix
+                    .strip_prefix("> [!")
+                    .and_then(|r| r.strip_suffix("] "))
+            {
+                block.callout_kind = CalloutKind::from_name(name).unwrap_or_default();
+            }
             self.cursor.byte_offset = 0;
         }
         self.selection_anchor = None;
@@ -1836,20 +2197,28 @@ impl Document {
     }
 
     fn move_up_inner(&mut self) {
-        if self.cursor.block_index > 0 {
-            self.cursor.block_index -= 1;
-            let idx = self.cursor.block_index;
-            self.cursor.byte_offset =
-                clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
+        let mut idx = self.cursor.block_index;
+        while idx > 0 {
+            idx -= 1;
+            if !self.is_block_hidden(idx) {
+                self.cursor.block_index = idx;
+                self.cursor.byte_offset =
+                    clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
+                return;
+            }
         }
     }
 
     fn move_down_inner(&mut self) {
-        if self.cursor.block_index + 1 < self.blocks.len() {
-            self.cursor.block_index += 1;
-            let idx = self.cursor.block_index;
-            self.cursor.byte_offset =
-                clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
+        let mut idx = self.cursor.block_index;
+        while idx + 1 < self.blocks.len() {
+            idx += 1;
+            if !self.is_block_hidden(idx) {
+                self.cursor.block_index = idx;
+                self.cursor.byte_offset =
+                    clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
+                return;
+            }
         }
     }
 
@@ -1858,9 +2227,20 @@ impl Document {
             if self.cursor.block_index == 0 {
                 return;
             }
-            // Cross into the previous block and keep scanning there, so
-            // one press lands at the start of its last word.
-            self.cursor.block_index -= 1;
+            // Cross into the previous visible block and keep
+            // scanning there, so one press lands at the start of
+            // its last word.
+            let mut target = self.cursor.block_index;
+            while target > 0 {
+                target -= 1;
+                if !self.is_block_hidden(target) {
+                    break;
+                }
+            }
+            if target == self.cursor.block_index {
+                return;
+            }
+            self.cursor.block_index = target;
             self.cursor.byte_offset = self.blocks[self.cursor.block_index].byte_len();
             if self.cursor.byte_offset == 0 {
                 return;
@@ -1900,9 +2280,19 @@ impl Document {
             if idx + 1 >= self.blocks.len() {
                 return;
             }
-            // Cross into the next block and keep scanning there, so one
-            // press lands at the end of its first word.
-            self.cursor.block_index += 1;
+            // Cross into the next visible block and keep scanning
+            // there, so one press lands at the end of its first word.
+            let mut target = idx;
+            while target + 1 < self.blocks.len() {
+                target += 1;
+                if !self.is_block_hidden(target) {
+                    break;
+                }
+            }
+            if self.is_block_hidden(target) {
+                return;
+            }
+            self.cursor.block_index = target;
             self.cursor.byte_offset = 0;
             if self.blocks[self.cursor.block_index].byte_len() == 0 {
                 return;

@@ -36,6 +36,12 @@ struct WindowSettings {
     ui_font: Option<String>,
     #[serde(default)]
     code_font: Option<String>,
+    #[serde(default)]
+    snow_theme: Option<bool>,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    backdrop_blur: Option<f32>,
 }
 
 /// Default font families (bundled in `assets/fonts/`).
@@ -51,6 +57,12 @@ pub struct PersistedSettings {
     pub editor_font: String,
     pub ui_font: String,
     pub code_font: String,
+    /// Trial 3D snow theme (default on for evaluation).
+    pub snow_theme: bool,
+    /// App background spec: `none` / `gradient:N` / `wallpaper:/path`.
+    pub background: String,
+    /// Backdrop blur strength 0..=1.
+    pub backdrop_blur: f32,
 }
 
 /// Opens a link URL with the system opener (http/https/mailto only).
@@ -90,7 +102,7 @@ pub(crate) fn snap_zoom(zoom: f32) -> f32 {
         .unwrap_or(1.0)
 }
 
-fn settings_path() -> PathBuf {
+pub(crate) fn settings_path() -> PathBuf {
     let config_dir = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .map(PathBuf::from)
@@ -124,6 +136,9 @@ pub(crate) fn load_settings() -> PersistedSettings {
             editor_font: DEFAULT_EDITOR_FONT.to_string(),
             ui_font: DEFAULT_UI_FONT.to_string(),
             code_font: DEFAULT_CODE_FONT.to_string(),
+            snow_theme: false,
+            background: "none".to_string(),
+            backdrop_blur: 0.6,
             size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             left: PanelState {
                 open: false,
@@ -143,6 +158,9 @@ pub(crate) fn load_settings() -> PersistedSettings {
             editor_font: DEFAULT_EDITOR_FONT.to_string(),
             ui_font: DEFAULT_UI_FONT.to_string(),
             code_font: DEFAULT_CODE_FONT.to_string(),
+            snow_theme: false,
+            background: "none".to_string(),
+            backdrop_blur: 0.6,
             size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             left: PanelState {
                 open: false,
@@ -170,6 +188,12 @@ pub(crate) fn load_settings() -> PersistedSettings {
             .code_font
             .clone()
             .unwrap_or_else(|| DEFAULT_CODE_FONT.to_string()),
+        snow_theme: settings.snow_theme.unwrap_or(false),
+        background: settings
+            .background
+            .clone()
+            .unwrap_or_else(|| "none".to_string()),
+        backdrop_blur: settings.backdrop_blur.unwrap_or(0.6).clamp(0.0, 1.0),
         size: (
             settings.width.max(MIN_WINDOW_WIDTH),
             settings.height.max(MIN_WINDOW_HEIGHT),
@@ -203,6 +227,9 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
         editor_font: Some(settings.editor_font.clone()),
         ui_font: Some(settings.ui_font.clone()),
         code_font: Some(settings.code_font.clone()),
+        snow_theme: Some(settings.snow_theme),
+        background: Some(settings.background.clone()),
+        backdrop_blur: Some(settings.backdrop_blur),
     };
     if let Ok(text) = serde_json::to_string_pretty(&serialized) {
         let _ = std::fs::write(&path, text);

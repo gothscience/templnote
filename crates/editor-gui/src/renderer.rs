@@ -1,4 +1,6 @@
-use editor_core::{BlockKind, Cursor, Document, InlineSpan, NamedColor};
+use editor_core::{
+    BlockKind, CalloutKind, CellAlign, Cursor, Document, InlineSpan, NamedColor, TableData,
+};
 use glyphon::{
     Attrs, Buffer, Cache, Color, Cursor as TextCursor, Family, FontSystem, Metrics, Resolution,
     Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight,
@@ -13,14 +15,16 @@ use wgpu::util::DeviceExt as _;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
+mod backdrop;
 mod highlight;
+mod snow3d;
 mod views;
 
 use highlight::highlight_code_spans;
 pub use views::{
     DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, PanelSide,
     RightPanelView, SettingsView, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherView,
-    ToolbarAction, ToolbarView,
+    TableFocusView, ToolbarAction, ToolbarView,
 };
 
 const MARGIN_LEFT: f32 = 40.0;
@@ -86,7 +90,12 @@ fn metrics_for(kind: BlockKind) -> Metrics {
         BlockKind::Heading1 => Metrics::new(40.0, 48.0),
         BlockKind::Heading2 => Metrics::new(32.0, 40.0),
         BlockKind::Heading3 => Metrics::new(26.0, 34.0),
-        BlockKind::Code => Metrics::new(20.0, 28.0),
+        BlockKind::Heading4 => Metrics::new(24.0, 32.0),
+        BlockKind::Heading5 => Metrics::new(22.0, 30.0),
+        BlockKind::Heading6 => Metrics::new(20.0, 28.0),
+        BlockKind::Code | BlockKind::Math | BlockKind::Diagram => Metrics::new(20.0, 28.0),
+        BlockKind::Footnote => Metrics::new(15.0, 20.0),
+        BlockKind::Toggle => Metrics::new(24.0, 32.0),
         _ => Metrics::new(22.0, LINE_HEIGHT),
     }
 }
@@ -102,6 +111,10 @@ fn placeholder_text(kind: BlockKind) -> &'static str {
         BlockKind::Quote => "Quote",
         BlockKind::Callout => "Callout",
         BlockKind::Code => "Type code...",
+        BlockKind::Math => "Type math, e.g. \\frac{1}{2}...",
+        BlockKind::Diagram => "Diagram source (mermaid)...",
+        BlockKind::Footnote => "Footnote...",
+        BlockKind::Toggle => "Toggle title...",
         _ => "Type something, press Enter for new block...",
     }
 }
@@ -113,12 +126,13 @@ fn attrs_for_span<'a>(
     editor_font: &'a str,
     code_font: &'a str,
 ) -> Attrs<'a> {
-    let family = if span.code || kind == BlockKind::Code {
-        Family::Name(code_font)
-    } else {
-        Family::Name(editor_font)
-    };
-    let weight = if span.bold || kind.heading_level().is_some() {
+    let family =
+        if span.code || matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram) {
+            Family::Name(code_font)
+        } else {
+            Family::Name(editor_font)
+        };
+    let weight = if span.bold || kind.heading_level().is_some() || kind == BlockKind::Toggle {
         Weight::BOLD
     } else {
         Weight::NORMAL
@@ -133,7 +147,9 @@ fn attrs_for_span<'a>(
             let (r, g, b) = palette_rgb(named);
             Color::rgb(r, g, b)
         }
-        None if span.link.is_some() => Color::rgb(95, 155, 250),
+        None if span.subscript => Color::rgb(150, 160, 175),
+        None if span.superscript => Color::rgb(120, 180, 255),
+        None if span.link.is_some() || span.footnote.is_some() => Color::rgb(95, 155, 250),
         None => default_color,
     };
     let mut attrs = Attrs::new()
@@ -235,6 +251,10 @@ struct LaidOutBlock {
     left: f32,
     /// Screen x where indent/prefixes begin.
     prefix_left: f32,
+    /// Table geometry (unscrolled doc coords): (row, col, x1, y1, x2, y2).
+    table_cells: Vec<(usize, usize, f32, f32, f32, f32)>,
+    table_col_widths: Vec<f32>,
+    table_row_heights: Vec<f32>,
 }
 
 /// One visual (possibly wrapped) line within a block.
@@ -259,6 +279,8 @@ struct FrameBlock {
     kind: BlockKind,
     left: f32,
     buffer: Rc<Buffer>,
+    /// Table cells in screen coords: (row, col, x1, y1, x2, y2).
+    table_cells: Vec<(usize, usize, f32, f32, f32, f32)>,
 }
 
 /// Identity of the cached offscreen scene. The caret is *not* part of
@@ -726,6 +748,8 @@ struct LayoutCtx {
 struct LayoutOutput {
     laid_out: Vec<LaidOutBlock>,
     prefix_buffers: Vec<(Rc<Buffer>, f32, f32)>,
+    /// (buffer, left, unscrolled top) per table cell.
+    table_buffers: Vec<(Rc<Buffer>, f32, f32)>,
     code_labels: Vec<(Rc<Buffer>, f32, f32)>,
     caret_pos: (f32, f32),
     caret_height: f32,
@@ -747,6 +771,10 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         "rotate-cw" => include_str!("../assets/icons/rotate-cw.svg"),
         "settings" => include_str!("../assets/icons/settings.svg"),
         "lightbulb" => include_str!("../assets/icons/lightbulb.svg"),
+        "info" => include_str!("../assets/icons/info.svg"),
+        "flag" => include_str!("../assets/icons/flag.svg"),
+        "triangle-alert" => include_str!("../assets/icons/triangle-alert.svg"),
+        "octagon-alert" => include_str!("../assets/icons/octagon-alert.svg"),
         "square" => include_str!("../assets/icons/square.svg"),
         "square-check-big" => include_str!("../assets/icons/square-check-big.svg"),
         "folder" => include_str!("../assets/icons/folder.svg"),
@@ -799,6 +827,14 @@ pub struct Renderer {
     last_emoji_hits: Vec<(f32, f32, f32, f32, usize)>,
     /// (x, y, w, h) of the status-bar settings gear button.
     last_settings_button: Option<(f32, f32, f32, f32)>,
+    /// (x, y, w, h) of the settings Blur slider track (hit area).
+    last_blur_slider: Option<(f32, f32, f32, f32)>,
+    /// Latest table focus/edit view (for caret computation).
+    last_table_focus: Option<TableFocusView>,
+    /// (x, y, w, h, block_index) toggle chevron hit rects (screen coords).
+    last_toggle_hits: Vec<(f32, f32, f32, f32, usize)>,
+    /// Edit-caret positions from the last layout: (block,row,col) -> (x,y,h) unscrolled.
+    table_carets: HashMap<(usize, usize, usize), (f32, f32, f32)>,
     /// (x, y, w, h) of the settings page in the center panel.
     last_settings_rect: Option<(f32, f32, f32, f32)>,
     last_right_hits: Vec<(f32, f32, f32, f32, String)>,
@@ -845,6 +881,16 @@ pub struct Renderer {
     caret_after: bool,
     /// IME composing text shown at the caret (not part of the document).
     ime_preedit: Option<String>,
+    /// Trial 3D snow theme (own pass after the blit; see snow3d.rs).
+    snow: snow3d::SnowTheme,
+    bloom: snow3d::BloomChain,
+    /// App background (wallpaper/gradient, frosted behind panels).
+    backdrop: backdrop::Backdrop,
+    /// Frosted-surface rects collected during `draw_frame_quads`.
+    pending_frost: Vec<QuadInstance>,
+    depth_texture: Option<wgpu::Texture>,
+    last_snow_frame: Option<Instant>,
+    last_snow_scroll: f32,
 }
 
 impl Renderer {
@@ -896,6 +942,9 @@ impl Renderer {
             create_blit_pipeline(&device, config.format);
         let media_pipeline =
             create_media_pipeline(&device, config.format, &blit_layout, &globals_layout);
+        let snow = snow3d::SnowTheme::new(&device, config.format);
+        let bloom = snow3d::BloomChain::new(&device, config.format);
+        let backdrop = backdrop::Backdrop::new(&device, &queue, config.format);
 
         // Bundled default fonts (also selectable in settings; system
         // fonts are loaded by FontSystem::new as well).
@@ -961,6 +1010,10 @@ impl Renderer {
             last_font_dropdown_hits: Vec::new(),
             last_emoji_hits: Vec::new(),
             last_settings_button: None,
+            last_blur_slider: None,
+            last_table_focus: None,
+            last_toggle_hits: Vec::new(),
+            table_carets: HashMap::new(),
             last_settings_rect: None,
             last_right_hits: Vec::new(),
             last_toolbar_hits: Vec::new(),
@@ -992,6 +1045,13 @@ impl Renderer {
             scale: os_scale,
             caret_after: false,
             ime_preedit: None,
+            snow,
+            bloom,
+            backdrop,
+            pending_frost: Vec::new(),
+            depth_texture: None,
+            last_snow_frame: None,
+            last_snow_scroll: 0.0,
         }
     }
 
@@ -1059,6 +1119,134 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&[alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0]),
         );
+    }
+
+    /// Enables/disables the trial 3D snow theme.
+    /// Sets the app background (`none` / `gradient:N` /
+    /// `wallpaper:/path`) and invalidates the cached scene.
+    pub fn set_background(&mut self, spec: &str) {
+        self.backdrop.set_source(&self.device, &self.queue, spec);
+        self.scene_epoch += 1;
+    }
+
+    pub fn set_backdrop_blur(&mut self, level: f32) {
+        self.backdrop.set_blur_level(level);
+        self.scene_epoch += 1;
+    }
+
+    pub fn bump_scene_epoch(&mut self) {
+        self.scene_epoch += 1;
+    }
+
+    pub fn backdrop_transitioning(&self) -> bool {
+        self.backdrop.transitioning()
+    }
+
+    pub fn backdrop_pending(&self) -> bool {
+        self.backdrop.has_pending()
+    }
+
+    pub fn backdrop_on(&self) -> bool {
+        self.backdrop.enabled()
+    }
+
+    pub fn set_snow_theme(&mut self, on: bool) {
+        self.snow.set_enabled(on);
+    }
+
+    pub fn snow_active(&self) -> bool {
+        self.snow.active()
+    }
+
+    fn ensure_depth_view(&mut self) -> Option<wgpu::TextureView> {
+        let (w, h) = (self.config.width, self.config.height);
+        let needs = match &self.depth_texture {
+            Some(t) => t.width() != w || t.height() != h,
+            None => true,
+        };
+        if needs {
+            self.depth_texture = Some(self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Snow3D Depth"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth24Plus,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            }));
+        }
+        self.depth_texture
+            .as_ref()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
+    }
+
+    /// Updates + draws the 3D snow pass into `encoder` over `view`.
+    fn draw_snow(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        if !self.snow.active() {
+            return;
+        }
+        let lw = self.logical_width();
+        let lh = self.logical_height();
+        let now = Instant::now();
+        let dt = self
+            .last_snow_frame
+            .map_or(0.016, |t| now.duration_since(t).as_secs_f32());
+        self.last_snow_frame = Some(now);
+        let scroll_delta = self.scroll_offset - self.last_snow_scroll;
+        self.last_snow_scroll = self.scroll_offset;
+        let left_edge = self.last_left_divider_x;
+        let right_edge = self.last_right_divider_x;
+        self.snow
+            .update(&self.queue, dt, lw, lh, left_edge, right_edge, scroll_delta);
+        let Some(depth_view) = self.ensure_depth_view() else {
+            return;
+        };
+        if !self
+            .bloom
+            .ensure(&self.device, self.config.width, self.config.height)
+        {
+            return;
+        }
+        let Some(snow_view) = self.bloom.snow_view() else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Snow3D Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &snow_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.snow.draw(&mut pass);
+        drop(pass);
+        self.bloom
+            .composite(&self.device, &self.queue, encoder, view);
     }
 
     /// All font family names known to the font DB (system + bundled),
@@ -1384,6 +1572,7 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.depth_texture = None;
         self.clamp_scroll();
         self.surface.configure(&self.device, &self.config);
         self.queue.write_buffer(
@@ -1554,12 +1743,56 @@ impl Renderer {
             .frame_blocks
             .iter()
             .find(|b| b.block_index == cursor.block_index)?;
+        if block.kind == BlockKind::Table {
+            if let Some(tf) = &self.last_table_focus
+                && tf.block_index == cursor.block_index
+            {
+                if let Some((ex, ey, eh)) =
+                    self.table_carets.get(&(cursor.block_index, tf.row, tf.col))
+                {
+                    return Some((*ex, ey - self.scroll_offset, *eh));
+                }
+                if let Some(cell) = block
+                    .table_cells
+                    .iter()
+                    .find(|(r, c, ..)| *r == tf.row && *c == tf.col)
+                {
+                    return Some((cell.2 + 8.0, cell.3 + 4.0, 30.0));
+                }
+            }
+            if let Some(cell) = block.table_cells.first() {
+                return Some((cell.2 + 8.0, cell.3 + 4.0, 30.0));
+            }
+            return None;
+        }
         let (cx, cy) = self.cursor_local_pos(cursor)?;
         Some((
             block.left + cx,
             block.top + block.media_height + cy,
             block.line_height,
         ))
+    }
+
+    /// Document table cell (block, row, col) at a point, if any.
+    pub fn doc_table_cell_at_point(&self, x: f32, y: f32) -> Option<(usize, usize, usize)> {
+        for block in &self.frame_blocks {
+            if block.kind != BlockKind::Table {
+                continue;
+            }
+            for (r, c, x1, y1, x2, y2) in &block.table_cells {
+                if x >= *x1 && x < *x2 && y >= *y1 && y < *y2 {
+                    return Some((block.block_index, *r, *c));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn toggle_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        self.last_toggle_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, idx)| *idx)
     }
 
     /// Window index of the emoji picker cell at a point, if any.
@@ -1596,6 +1829,18 @@ impl Renderer {
     pub fn settings_button_at_point(&self, x: f32, y: f32) -> bool {
         self.last_settings_button
             .is_some_and(|(hx, hy, hw, hh)| x >= hx && x < hx + hw && y >= hy && y < hy + hh)
+    }
+
+    /// Blur-slider fraction at a point (hit + drag), if any.
+    pub fn blur_slider_fraction_at(&self, x: f32, y: f32) -> Option<f32> {
+        let (tx, ty, tw, th) = self.last_blur_slider?;
+        (x >= tx - 6.0 && x <= tx + tw + 6.0 && y >= ty && y < ty + th)
+            .then(|| ((x - tx) / tw).clamp(0.0, 1.0))
+    }
+
+    pub fn blur_slider_x_fraction(&self, x: f32) -> Option<f32> {
+        let (tx, _ty, tw, _th) = self.last_blur_slider?;
+        Some(((x - tx) / tw).clamp(0.0, 1.0))
     }
 
     pub fn sidebar_at_point(&self, x: f32, y: f32) -> Option<String> {
@@ -1749,6 +1994,14 @@ impl Renderer {
             .frame_blocks
             .iter()
             .find(|b| b.block_index == cursor.block_index)?;
+        if block.kind == BlockKind::Table {
+            let (x, y, h) = self.caret_screen_pos(cursor)?;
+            return Some(QuadInstance {
+                pos: [x + self.caret_offset.0, y + 2.0 + self.caret_offset.1],
+                size: [2.0, (h - 4.0).max(1.0)],
+                color: [0.35, 0.65, 1.0, 1.0],
+            });
+        }
         let (cx, cy) = self.cursor_local_pos(cursor)?;
         Some(QuadInstance {
             pos: [
@@ -2147,6 +2400,7 @@ impl Renderer {
                 pass.draw(0..6, 0..1);
             }
         }
+        self.draw_snow(&mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.note_frame(false);
@@ -2163,12 +2417,21 @@ impl Renderer {
         let mut laid_out: Vec<LaidOutBlock> = Vec::with_capacity(doc.blocks().len());
         // (buffer, left, unscrolled top) for bullet/number/todo prefixes.
         let mut prefix_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
+        let mut table_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
+        self.table_carets.clear();
         let mut prefix_icons: Vec<Option<&'static str>> = Vec::with_capacity(doc.blocks().len());
         let mut code_labels: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
         let mut caret_pos = (base_x, content_top);
         let mut caret_height = LINE_HEIGHT;
         let mut y_cursor = content_top;
         let mut numbered_counters: HashMap<u32, usize> = HashMap::new();
+        let mut skip_below_level: Option<u32> = None;
+        let empty_buffer: Rc<Buffer> = {
+            let mut buf = Buffer::new(&mut self.font_system, Metrics::new(22.0, LINE_HEIGHT));
+            buf.set_size(Some(column_width), None);
+            buf.shape_until_scroll(&mut self.font_system, false);
+            Rc::new(buf)
+        };
 
         // 1. Get a shaped Buffer per block (cached by id + signature +
         //    width) and stack them vertically at unscrolled positions.
@@ -2176,12 +2439,231 @@ impl Renderer {
             let is_active = idx == cursor.block_index;
             let metrics = metrics_for(block.kind);
 
+            if skip_below_level.is_some_and(|limit| block.level > limit) {
+                numbered_counters.clear();
+                prefix_icons.push(None);
+                laid_out.push(LaidOutBlock {
+                    buffer: empty_buffer.clone(),
+                    base_top: y_cursor,
+                    buffer_top: y_cursor,
+                    height: 0.0,
+                    line_height: 30.0,
+                    media_height: 0.0,
+                    media_width: 0.0,
+                    media_texture: None,
+                    attachment_id: None,
+                    is_empty: true,
+                    kind: block.kind,
+                    left: base_x + block.level as f32 * LEVEL_INDENT,
+                    prefix_left: base_x + block.level as f32 * LEVEL_INDENT,
+                    table_cells: Vec::new(),
+                    table_col_widths: Vec::new(),
+                    table_row_heights: Vec::new(),
+                });
+                continue;
+            }
+            skip_below_level = None;
+
+            if block.kind == BlockKind::Table {
+                numbered_counters.clear();
+                prefix_icons.push(None);
+                let focus = self.last_table_focus.clone();
+                let default_table;
+                let table: &TableData = match &block.table {
+                    Some(t) => t,
+                    None => {
+                        default_table = TableData::default_grid();
+                        &default_table
+                    }
+                };
+                let cols = table.cols().max(1);
+                let col_w = column_width / cols as f32;
+                let cell_metrics = Metrics::new(15.0, 20.0);
+                let mut cells: Vec<(usize, usize, f32, f32, f32, f32)> = Vec::new();
+                let mut row_heights: Vec<f32> = Vec::new();
+                let mut ty = y_cursor;
+                for (r, row) in table.rows.iter().enumerate() {
+                    let mut row_buffers: Vec<(Rc<Buffer>, f32, bool, usize, f32)> = Vec::new();
+                    let mut row_h = 30.0f32;
+                    for c in 0..cols {
+                        let base_spans: &[InlineSpan] =
+                            row.get(c).map(|s| s.as_slice()).unwrap_or(&[]);
+                        let editing_here = matches!(&focus, Some(tf)
+                            if tf.block_index == idx
+                                && tf.row == r
+                                && tf.col == c
+                                && tf.editing.is_some());
+                        let edit_owned: Vec<InlineSpan>;
+                        let spans: &[InlineSpan] = if editing_here {
+                            let text = focus.as_ref().unwrap().editing.as_ref().unwrap().0.clone();
+                            let plain: String =
+                                base_spans.iter().map(|s| s.text.as_str()).collect();
+                            edit_owned = if text == plain {
+                                base_spans.to_vec()
+                            } else if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                let mut span = base_spans.first().cloned().unwrap_or_default();
+                                span.text = text;
+                                span.link = None;
+                                span.footnote = None;
+                                span.subscript = false;
+                                span.superscript = false;
+                                vec![span]
+                            };
+                            &edit_owned
+                        } else {
+                            base_spans
+                        };
+                        let cell_w = (col_w - 16.0).max(20.0);
+                        let signature = spans_signature(BlockKind::Paragraph, spans, cell_w);
+                        let cache_key = format!("{}:table:{r}:{c}", block.id);
+                        let buffer: Rc<Buffer> = match self.buffer_cache.get(&cache_key) {
+                            Some(cached)
+                                if cached.signature == signature && cached.max_width == cell_w =>
+                            {
+                                cached.buffer.clone()
+                            }
+                            _ => {
+                                let mut buf = Buffer::new(&mut self.font_system, cell_metrics);
+                                buf.set_size(Some(cell_w), None);
+                                let default_attrs = attrs_for_span(
+                                    &InlineSpan::new(""),
+                                    BlockKind::Paragraph,
+                                    Color::rgb(235, 238, 242),
+                                    &self.editor_font,
+                                    &self.code_font,
+                                );
+                                let rich: Vec<(String, Attrs)> = spans
+                                    .iter()
+                                    .map(|span| {
+                                        let mut a = attrs_for_span(
+                                            span,
+                                            BlockKind::Paragraph,
+                                            Color::rgb(235, 238, 242),
+                                            &self.editor_font,
+                                            &self.code_font,
+                                        );
+                                        if r == 0 {
+                                            a = a.weight(Weight::BOLD);
+                                        }
+                                        (span.text.clone(), a)
+                                    })
+                                    .collect();
+                                buf.set_rich_text(
+                                    rich.iter().map(|(t, a)| (t.as_str(), a.clone())),
+                                    &default_attrs,
+                                    Shaping::Advanced,
+                                    None,
+                                );
+                                buf.shape_until_scroll(&mut self.font_system, false);
+                                let rc = Rc::new(buf);
+                                self.buffer_cache.insert(
+                                    cache_key,
+                                    CachedBuffer {
+                                        signature,
+                                        max_width: cell_w,
+                                        buffer: rc.clone(),
+                                    },
+                                );
+                                rc
+                            }
+                        };
+                        let bh = buffer
+                            .layout_runs()
+                            .map(|run| run.line_height)
+                            .sum::<f32>()
+                            .max(cell_metrics.line_height);
+                        row_h = row_h.max(bh + 8.0);
+                        let text_w = buffer
+                            .layout_runs()
+                            .map(|run| run.line_w)
+                            .fold(0.0f32, f32::max);
+                        row_buffers.push((
+                            buffer,
+                            base_x + c as f32 * col_w,
+                            editing_here,
+                            c,
+                            text_w,
+                        ));
+                    }
+                    for (buffer, cell_x, editing_here, c, text_w) in &row_buffers {
+                        let top = ty + 4.0;
+                        let align = table.align.get(*c).copied().unwrap_or_default();
+                        let text_x = match align {
+                            CellAlign::Left => cell_x + 8.0,
+                            CellAlign::Center => cell_x + ((col_w - text_w) / 2.0).max(8.0),
+                            CellAlign::Right => cell_x + (col_w - 8.0 - text_w).max(8.0),
+                        };
+                        table_buffers.push((buffer.clone(), text_x, top));
+                        cells.push((r, *c, *cell_x, ty, cell_x + col_w, ty + row_h));
+                        if *editing_here {
+                            let (text, caret_byte) =
+                                focus.as_ref().unwrap().editing.as_ref().unwrap();
+                            let (cx, cy) =
+                                compute_cursor_pos(buffer, *caret_byte, text.is_empty(), false);
+                            self.table_carets.insert(
+                                (idx, r, *c),
+                                (text_x + cx, top + cy, cell_metrics.line_height),
+                            );
+                        }
+                    }
+                    row_heights.push(row_h);
+                    ty += row_h;
+                }
+                let height = ty - y_cursor;
+                if is_active {
+                    let mut placed = false;
+                    if let Some(tf) = &focus
+                        && tf.block_index == idx
+                        && let Some(cell) =
+                            cells.iter().find(|(r, c, ..)| *r == tf.row && *c == tf.col)
+                    {
+                        caret_pos = (cell.2 + 8.0, cell.3 + 4.0);
+                        placed = true;
+                    }
+                    if !placed && let Some(cell) = cells.first() {
+                        caret_pos = (cell.2 + 8.0, cell.3 + 4.0);
+                    }
+                    caret_height = 30.0;
+                }
+                let mut dummy = Buffer::new(&mut self.font_system, metrics);
+                dummy.set_size(Some(column_width), None);
+                dummy.shape_until_scroll(&mut self.font_system, false);
+                laid_out.push(LaidOutBlock {
+                    buffer: Rc::new(dummy),
+                    base_top: y_cursor,
+                    buffer_top: y_cursor,
+                    height,
+                    line_height: 30.0,
+                    media_height: 0.0,
+                    media_width: 0.0,
+                    media_texture: None,
+                    attachment_id: None,
+                    is_empty: table.rows.iter().all(|row| {
+                        row.iter()
+                            .all(|cell| cell.iter().all(|s| s.text.is_empty()))
+                    }),
+                    kind: BlockKind::Table,
+                    left: base_x,
+                    prefix_left: base_x,
+                    table_cells: cells,
+                    table_col_widths: vec![col_w; cols],
+                    table_row_heights: row_heights,
+                });
+                y_cursor += height + BLOCK_GAP;
+                continue;
+            }
+
             // Indent + prefix geometry.
             let prefix_left = base_x + block.level as f32 * LEVEL_INDENT;
             let (prefix_text, prefix_width): (Option<String>, f32) = match block.kind {
                 // Callout/todo/bullet prefixes are drawn as icons
                 // (see draw_frame_quads), not text.
-                BlockKind::Callout | BlockKind::BulletList | BlockKind::Todo => (None, 32.0),
+                BlockKind::Callout
+                | BlockKind::BulletList
+                | BlockKind::Todo
+                | BlockKind::Toggle => (None, 32.0),
                 BlockKind::NumberedList => {
                     numbered_counters.retain(|lvl, _| *lvl <= block.level);
                     let counter = numbered_counters.entry(block.level).or_insert(0);
@@ -2206,13 +2688,44 @@ impl Renderer {
                     (Some(label), measured + 14.0)
                 }
                 BlockKind::Quote => (None, 20.0),
+                BlockKind::Footnote => {
+                    let label = format!("[{}]", block.language.as_deref().unwrap_or("?"));
+                    let mut buf = Buffer::new(&mut self.font_system, metrics);
+                    buf.set_size(None, None);
+                    buf.set_text(
+                        &label,
+                        &Attrs::new()
+                            .family(Family::Name(&self.ui_font))
+                            .color(Color::rgb(95, 155, 250)),
+                        Shaping::Advanced,
+                        None,
+                    );
+                    buf.shape_until_scroll(&mut self.font_system, false);
+                    let measured = buf
+                        .layout_runs()
+                        .next()
+                        .map(|run| run.line_w)
+                        .unwrap_or(16.0);
+                    (Some(label), measured + 10.0)
+                }
                 _ => (None, 0.0),
             };
             if block.kind != BlockKind::NumberedList {
                 numbered_counters.clear();
             }
             prefix_icons.push(match block.kind {
-                BlockKind::Callout => Some("lightbulb"),
+                BlockKind::Toggle => Some(if block.collapsed {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                }),
+                BlockKind::Callout => Some(match block.callout_kind {
+                    CalloutKind::Note => "info",
+                    CalloutKind::Tip => "lightbulb",
+                    CalloutKind::Important => "flag",
+                    CalloutKind::Warning => "triangle-alert",
+                    CalloutKind::Caution => "octagon-alert",
+                }),
                 BlockKind::Todo => Some(if block.checked {
                     "square-check-big"
                 } else {
@@ -2408,9 +2921,23 @@ impl Renderer {
             }
 
             if show_doc
-                && block.kind == BlockKind::Code
-                && let Some(lang) = &block.language
+                && matches!(
+                    block.kind,
+                    BlockKind::Code | BlockKind::Math | BlockKind::Diagram
+                )
             {
+                let lang_owned;
+                let lang: &str = match &block.language {
+                    Some(l) => l,
+                    None => {
+                        lang_owned = match block.kind {
+                            BlockKind::Math => "math",
+                            BlockKind::Diagram => "diagram",
+                            _ => "code",
+                        };
+                        lang_owned
+                    }
+                };
                 // Language label at the code panel's top-right.
                 let key = (format!("lang:{lang}"), 13.0f32.to_bits(), 18.0f32.to_bits());
                 let label_buf: Rc<Buffer> = match self.prefix_cache.get(&key) {
@@ -2505,8 +3032,14 @@ impl Renderer {
                 kind: block.kind,
                 left: text_left,
                 prefix_left,
+                table_cells: Vec::new(),
+                table_col_widths: Vec::new(),
+                table_row_heights: Vec::new(),
             });
             y_cursor += block_height + BLOCK_GAP;
+            if block.kind == BlockKind::Toggle && block.collapsed {
+                skip_below_level = Some(block.level);
+            }
         }
 
         self.content_height = (y_cursor - BLOCK_GAP) + MARGIN_TOP;
@@ -2530,12 +3063,25 @@ impl Renderer {
                 kind: block.kind,
                 left: block.left,
                 buffer: block.buffer.clone(),
+                table_cells: block
+                    .table_cells
+                    .iter()
+                    .map(|(r, c, x1, y1, x2, y2)| (*r, *c, *x1, *y1 - scroll, *x2, *y2 - scroll))
+                    .collect(),
             })
             .collect();
         // Cache visual lines once per full frame (nav keys reuse them
         // instead of re-walking every buffer's runs per keypress).
         self.frame_lines.clear();
         for block in &self.frame_blocks {
+            if block.kind == BlockKind::Table {
+                self.frame_lines.push(VisualLine {
+                    block_index: block.block_index,
+                    line_top: 0.0,
+                    line_height: block.height,
+                });
+                continue;
+            }
             for run in block.buffer.layout_runs() {
                 self.frame_lines.push(VisualLine {
                     block_index: block.block_index,
@@ -2552,6 +3098,7 @@ impl Renderer {
         LayoutOutput {
             laid_out,
             prefix_buffers,
+            table_buffers,
             code_labels,
             caret_pos,
             caret_height,
@@ -2580,6 +3127,7 @@ impl Renderer {
         settings: Option<&SettingsView>,
         emoji: Option<&EmojiView>,
         prefix_icons: &[Option<&'static str>],
+        table_focus: Option<&TableFocusView>,
         base_x: f32,
         column_width: f32,
         content_top: f32,
@@ -2590,13 +3138,24 @@ impl Renderer {
         media_instances: &mut Vec<MediaQuad>,
         media_draws: &mut Vec<(String, usize)>,
     ) -> PopupRects {
+        self.pending_frost.clear();
+        self.last_blur_slider = None;
+        self.last_toggle_hits.clear();
         let show_doc = database.is_none() && settings.is_none();
         // Top toolbar (full width, above the panels).
-        quads.push(QuadInstance {
-            pos: [0.0, 0.0],
-            size: [self.logical_width(), TOOLBAR_H],
-            color: [0.1, 0.11, 0.13, 1.0],
-        });
+        if self.backdrop_on() {
+            self.pending_frost.push(QuadInstance {
+                pos: [0.0, 0.0],
+                size: [self.logical_width(), TOOLBAR_H],
+                color: [0.05, 0.06, 0.09, 0.62],
+            });
+        } else {
+            quads.push(QuadInstance {
+                pos: [0.0, 0.0],
+                size: [self.logical_width(), TOOLBAR_H],
+                color: [0.1, 0.11, 0.13, 1.0],
+            });
+        }
         quads.push(QuadInstance {
             pos: [0.0, TOOLBAR_H - 1.0],
             size: [self.logical_width(), 1.0],
@@ -2634,11 +3193,19 @@ impl Renderer {
         }
         // Left panel background + selected row + divider.
         if sidebar.open {
-            quads.push(QuadInstance {
-                pos: [0.0, TOOLBAR_H],
-                size: [sidebar.width, self.logical_height() - TOOLBAR_H],
-                color: [0.07, 0.08, 0.1, 1.0],
-            });
+            if self.backdrop_on() {
+                self.pending_frost.push(QuadInstance {
+                    pos: [0.0, TOOLBAR_H],
+                    size: [sidebar.width, self.logical_height() - TOOLBAR_H],
+                    color: [0.05, 0.06, 0.08, 0.66],
+                });
+            } else {
+                quads.push(QuadInstance {
+                    pos: [0.0, TOOLBAR_H],
+                    size: [sidebar.width, self.logical_height() - TOOLBAR_H],
+                    color: [0.07, 0.08, 0.1, 1.0],
+                });
+            }
             for row in &sidebar.rows {
                 let row_y = row.y + row.y_offset;
                 if row.selected {
@@ -2733,11 +3300,19 @@ impl Renderer {
         // Right panel background + selected row + divider.
         if right.open {
             let panel_x = self.logical_width() - right.width;
-            quads.push(QuadInstance {
-                pos: [panel_x, TOOLBAR_H],
-                size: [right.width, self.logical_height() - TOOLBAR_H],
-                color: [0.07, 0.08, 0.1, 1.0],
-            });
+            if self.backdrop_on() {
+                self.pending_frost.push(QuadInstance {
+                    pos: [panel_x, TOOLBAR_H],
+                    size: [right.width, self.logical_height() - TOOLBAR_H],
+                    color: [0.05, 0.06, 0.08, 0.66],
+                });
+            } else {
+                quads.push(QuadInstance {
+                    pos: [panel_x, TOOLBAR_H],
+                    size: [right.width, self.logical_height() - TOOLBAR_H],
+                    color: [0.07, 0.08, 0.1, 1.0],
+                });
+            }
             for row in &right.rows {
                 let row_y = row.y + row.y_offset;
                 if row.selected {
@@ -2820,6 +3395,18 @@ impl Renderer {
                 color: [0.3, 0.33, 0.38, 1.0],
             });
         }
+        if self.backdrop_on() {
+            let center_x = if sidebar.open { sidebar.width } else { 0.0 };
+            let center_right = self.logical_width() - if right.open { right.width } else { 0.0 };
+            self.pending_frost.push(QuadInstance {
+                pos: [center_x, TOOLBAR_H],
+                size: [
+                    (center_right - center_x).max(0.0),
+                    (self.logical_height() - TOOLBAR_H - STATUS_H).max(0.0),
+                ],
+                color: [0.04, 0.05, 0.07, 0.78],
+            });
+        }
         if show_doc {
             for (idx, laid_out) in laid_out.iter().enumerate() {
                 if laid_out.base_top + laid_out.height < view_top || laid_out.base_top > view_bottom
@@ -2827,22 +3414,103 @@ impl Renderer {
                     continue;
                 }
                 let top_screen = laid_out.buffer_top - scroll;
-                if laid_out.kind == BlockKind::Code {
+                if laid_out.kind == BlockKind::Table {
+                    let top = laid_out.base_top - scroll;
+                    let grid_x = base_x;
+                    let grid_w = column_width;
+                    let total_h: f32 = laid_out.table_row_heights.iter().sum();
+                    if let Some(h0) = laid_out.table_row_heights.first() {
+                        quads.push(QuadInstance {
+                            pos: [grid_x, top],
+                            size: [grid_w, *h0],
+                            color: [0.16, 0.18, 0.24, 0.95],
+                        });
+                    }
+                    let sep = [0.22, 0.24, 0.30, 1.0];
+                    let mut cy = top;
+                    for rh in &laid_out.table_row_heights {
+                        quads.push(QuadInstance {
+                            pos: [grid_x, cy],
+                            size: [grid_w, 1.0],
+                            color: sep,
+                        });
+                        cy += rh;
+                    }
+                    quads.push(QuadInstance {
+                        pos: [grid_x, cy],
+                        size: [grid_w, 1.0],
+                        color: sep,
+                    });
+                    let mut cx = grid_x;
+                    for cw in &laid_out.table_col_widths {
+                        quads.push(QuadInstance {
+                            pos: [cx, top],
+                            size: [1.0, total_h],
+                            color: sep,
+                        });
+                        cx += cw;
+                    }
+                    quads.push(QuadInstance {
+                        pos: [cx, top],
+                        size: [1.0, total_h],
+                        color: sep,
+                    });
+                    if let Some(tf) = table_focus
+                        && tf.block_index == idx
+                        && let Some(cell) = laid_out
+                            .table_cells
+                            .iter()
+                            .find(|(r, c, ..)| *r == tf.row && *c == tf.col)
+                    {
+                        let wdt = if tf.editing.is_some() { 3.0 } else { 2.0 };
+                        let (fx1, fy1) = (cell.2, cell.3 - scroll);
+                        let (fw, fh) = (cell.4 - cell.2, cell.5 - cell.3);
+                        let fc = [0.35, 0.60, 1.0, 1.0];
+                        quads.push(QuadInstance {
+                            pos: [fx1, fy1],
+                            size: [fw, wdt],
+                            color: fc,
+                        });
+                        quads.push(QuadInstance {
+                            pos: [fx1, fy1 + fh - wdt],
+                            size: [fw, wdt],
+                            color: fc,
+                        });
+                        quads.push(QuadInstance {
+                            pos: [fx1, fy1],
+                            size: [wdt, fh],
+                            color: fc,
+                        });
+                        quads.push(QuadInstance {
+                            pos: [fx1 + fw - wdt, fy1],
+                            size: [wdt, fh],
+                            color: fc,
+                        });
+                    }
+                } else if matches!(
+                    laid_out.kind,
+                    BlockKind::Code | BlockKind::Math | BlockKind::Diagram
+                ) {
                     // Tinted panel behind the whole code block (with a
                     // slightly lighter 1px border), spanning the column.
                     let bg_x = laid_out.prefix_left - 10.0;
                     let bg_top = laid_out.base_top - scroll - 6.0;
                     let bg_w = (base_x + column_width + 10.0 - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
+                    let (panel_a, panel_b) = match laid_out.kind {
+                        BlockKind::Math => ([0.16, 0.12, 0.26, 1.0], [0.09, 0.07, 0.17, 1.0]),
+                        BlockKind::Diagram => ([0.07, 0.18, 0.19, 1.0], [0.04, 0.11, 0.12, 1.0]),
+                        _ => ([0.20, 0.23, 0.30, 1.0], [0.115, 0.135, 0.185, 1.0]),
+                    };
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
                         size: [bg_w, bg_h],
-                        color: [0.20, 0.23, 0.30, 1.0],
+                        color: panel_a,
                     });
                     quads.push(QuadInstance {
                         pos: [bg_x + 1.0, bg_top + 1.0],
                         size: [(bg_w - 2.0).max(0.0), (bg_h - 2.0).max(0.0)],
-                        color: [0.115, 0.135, 0.185, 1.0],
+                        color: panel_b,
                     });
                 }
                 if laid_out.kind == BlockKind::Callout {
@@ -2851,15 +3519,24 @@ impl Renderer {
                     let bg_top = laid_out.base_top - scroll - 6.0;
                     let bg_w = (base_x + column_width + 8.0 - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
+                    let (callout_bg, callout_accent) = match doc.blocks()[idx].callout_kind {
+                        CalloutKind::Note => ([0.10, 0.14, 0.20, 1.0], [0.30, 0.50, 0.85, 1.0]),
+                        CalloutKind::Tip => ([0.06, 0.16, 0.11, 1.0], [0.25, 0.75, 0.45, 1.0]),
+                        CalloutKind::Important => {
+                            ([0.16, 0.10, 0.24, 1.0], [0.62, 0.42, 0.95, 1.0])
+                        }
+                        CalloutKind::Warning => ([0.20, 0.16, 0.06, 1.0], [0.90, 0.68, 0.20, 1.0]),
+                        CalloutKind::Caution => ([0.20, 0.08, 0.09, 1.0], [0.92, 0.35, 0.35, 1.0]),
+                    };
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
                         size: [bg_w, bg_h],
-                        color: [0.10, 0.14, 0.20, 1.0],
+                        color: callout_bg,
                     });
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
                         size: [3.0, bg_h],
-                        color: [0.30, 0.50, 0.85, 1.0],
+                        color: callout_accent,
                     });
                 }
                 if laid_out.kind == BlockKind::Divider {
@@ -2888,6 +3565,15 @@ impl Renderer {
                         size: [6.0, 6.0],
                         color: [0.784, 0.804, 0.843, 1.0],
                     });
+                }
+                if laid_out.kind == BlockKind::Toggle {
+                    self.last_toggle_hits.push((
+                        laid_out.prefix_left + 4.0,
+                        top_screen,
+                        24.0,
+                        laid_out.line_height.max(24.0),
+                        idx,
+                    ));
                 }
                 if let Some(icon) = prefix_icons.get(idx).copied().flatten() {
                     self.push_icon(
@@ -2957,6 +3643,10 @@ impl Renderer {
                             }
                             if let Some(url) = &span.link {
                                 self.last_link_hits.push((x, y, w, h, url.clone()));
+                            }
+                            if let Some(label) = &span.footnote {
+                                self.last_link_hits
+                                    .push((x, y, w, h, format!("footnote:{label}")));
                             }
                             if span.strikethrough {
                                 quads.push(QuadInstance {
@@ -3192,11 +3882,19 @@ impl Renderer {
             let page_right = self.logical_width() - if right.open { right.width } else { 0.0 };
             let page_w = (page_right - page_x).max(0.0);
             let page_h = self.logical_height() - STATUS_H - TOOLBAR_H;
-            quads.push(QuadInstance {
-                pos: [page_x, TOOLBAR_H],
-                size: [page_w, page_h],
-                color: [0.09, 0.1, 0.12, sv.alpha],
-            });
+            if self.backdrop_on() {
+                self.pending_frost.push(QuadInstance {
+                    pos: [page_x, TOOLBAR_H],
+                    size: [page_w, page_h],
+                    color: [0.04, 0.05, 0.08, 0.85 * sv.alpha],
+                });
+            } else {
+                quads.push(QuadInstance {
+                    pos: [page_x, TOOLBAR_H],
+                    size: [page_w, page_h],
+                    color: [0.09, 0.1, 0.12, sv.alpha],
+                });
+            }
             if sv.selected < sv.rows.len() {
                 let sel_slide = sv.sel_y.clamp(0.0, (sv.rows.len() - 1) as f32);
                 let y = content_top + 56.0 + sel_slide * 34.0 + sv.y_offset;
@@ -3204,6 +3902,34 @@ impl Renderer {
                     pos: [base_x, y],
                     size: [column_width, 30.0],
                     color: [0.2, 0.28, 0.42, sv.alpha],
+                });
+            }
+            if let Some((brow, level)) = sv.blur
+                && brow < sv.rows.len()
+            {
+                let track_w = 120.0;
+                let track_x = base_x + column_width - 12.0 - track_w;
+                let row_y = content_top + 56.0 + brow as f32 * 34.0 + sv.y_offset;
+                let track_y = row_y + 15.0;
+                let frac = level.clamp(0.0, 1.0);
+                self.last_blur_slider = Some((track_x, row_y, track_w, 34.0));
+                quads.push(QuadInstance {
+                    pos: [track_x, track_y],
+                    size: [track_w, 4.0],
+                    color: [0.22, 0.24, 0.30, sv.alpha],
+                });
+                if frac > 0.0 {
+                    quads.push(QuadInstance {
+                        pos: [track_x, track_y],
+                        size: [track_w * frac, 4.0],
+                        color: [0.35, 0.60, 1.0, sv.alpha],
+                    });
+                }
+                let kx = track_x + track_w * frac;
+                quads.push(QuadInstance {
+                    pos: [kx - 3.0, track_y - 5.0],
+                    size: [6.0, 14.0],
+                    color: [0.85, 0.90, 1.0, sv.alpha],
                 });
             }
             settings_rect = Some((page_x, TOOLBAR_H, page_w, page_h));
@@ -3266,11 +3992,19 @@ impl Renderer {
                 (row_top - 4.0 - drawn_h).max(TOOLBAR_H + 4.0)
             };
             let alpha = sv.alpha * dd.alpha.clamp(0.0, 1.0);
-            quads.push(QuadInstance {
-                pos: [x, y],
-                size: [panel_w, drawn_h],
-                color: [0.07, 0.08, 0.11, alpha],
-            });
+            if self.backdrop_on() {
+                self.pending_frost.push(QuadInstance {
+                    pos: [x, y],
+                    size: [panel_w, drawn_h],
+                    color: [0.04, 0.05, 0.08, 0.88 * alpha],
+                });
+            } else {
+                quads.push(QuadInstance {
+                    pos: [x, y],
+                    size: [panel_w, drawn_h],
+                    color: [0.07, 0.08, 0.11, alpha],
+                });
+            }
             if dd.selected_in_window < dd.options.len()
                 && 4.0 + dd.sel_y.clamp(0.0, (dd.options.len() - 1) as f32) * 24.0 + 24.0 <= drawn_h
             {
@@ -3301,7 +4035,17 @@ impl Renderer {
         settings: Option<&SettingsView>,
         emoji: Option<&EmojiView>,
         status: &StatusView,
+        table_focus: Option<&TableFocusView>,
     ) {
+        if self.backdrop.poll(&self.device, &self.queue) {
+            self.scene_epoch += 1;
+        }
+        self.last_table_focus = table_focus.cloned();
+        if self.backdrop.transitioning() {
+            // Crossfade in progress: force full renders so the
+            // frost blend animates instead of freezing.
+            self.scene_epoch += 1;
+        }
         let show_doc = database.is_none() && settings.is_none();
         let sidebar_width = if sidebar.open { sidebar.width } else { 0.0 };
         let right_width = if right.open { right.width } else { 0.0 };
@@ -3341,8 +4085,15 @@ impl Renderer {
 
         // Drop cached buffers for blocks that no longer exist.
         let live_ids: HashSet<&str> = doc.blocks().iter().map(|b| b.id.as_str()).collect();
-        self.buffer_cache
-            .retain(|id, _| live_ids.contains(id.as_str()));
+        self.buffer_cache.retain(|id, _| {
+            // Plain block buffers are keyed by block id; table-cell
+            // buffers by "<id>:table:<row>:<col>".
+            live_ids.contains(id.as_str())
+                || id
+                    .split(':')
+                    .next()
+                    .is_some_and(|owner| live_ids.contains(owner))
+        });
 
         let layout = self.layout_document(
             doc,
@@ -3355,6 +4106,7 @@ impl Renderer {
         );
         let laid_out = layout.laid_out;
         let prefix_buffers = layout.prefix_buffers;
+        let table_buffers = layout.table_buffers;
         let code_labels = layout.code_labels;
         let caret_pos = layout.caret_pos;
         let caret_height = layout.caret_height;
@@ -3370,6 +4122,7 @@ impl Renderer {
         let mut media_instances: Vec<MediaQuad> = Vec::new();
         let mut media_draws: Vec<(String, usize)> = Vec::new();
         self.last_link_hits.clear();
+        let table_focus_arg = self.last_table_focus.clone();
         let (slash_rect, settings_rect, emoji_rect, font_dropdown_rect) = self.draw_frame_quads(
             doc,
             &laid_out,
@@ -3382,6 +4135,7 @@ impl Renderer {
             settings,
             emoji,
             &prefix_icons,
+            table_focus_arg.as_ref(),
             base_x,
             column_width,
             content_top,
@@ -3424,11 +4178,19 @@ impl Renderer {
         // Bottom status bar (background; text is added via extra_specs).
         {
             let bar_y = self.logical_height() - STATUS_H;
-            quads.push(QuadInstance {
-                pos: [0.0, bar_y],
-                size: [self.logical_width(), STATUS_H],
-                color: [0.13, 0.14, 0.17, 1.0],
-            });
+            if self.backdrop_on() {
+                self.pending_frost.push(QuadInstance {
+                    pos: [0.0, bar_y],
+                    size: [self.logical_width(), STATUS_H],
+                    color: [0.05, 0.06, 0.08, 0.72],
+                });
+            } else {
+                quads.push(QuadInstance {
+                    pos: [0.0, bar_y],
+                    size: [self.logical_width(), STATUS_H],
+                    color: [0.13, 0.14, 0.17, 1.0],
+                });
+            }
             quads.push(QuadInstance {
                 pos: [0.0, bar_y],
                 size: [self.logical_width(), 1.0],
@@ -3548,6 +4310,22 @@ impl Renderer {
                         scale: self.scale,
                         bounds,
                         default_color: Color::rgb(200, 205, 215),
+                        custom_glyphs: &[],
+                    }),
+            );
+            areas.extend(
+                table_buffers
+                    .iter()
+                    .filter(|(_, _, base_top)| {
+                        *base_top >= view_top - 40.0 && *base_top <= view_bottom
+                    })
+                    .map(|(buf, left, base_top)| TextArea {
+                        buffer: buf,
+                        left: *left * self.scale,
+                        top: (base_top - scroll) * self.scale,
+                        scale: self.scale,
+                        bounds,
+                        default_color: Color::rgb(235, 238, 242),
                         custom_glyphs: &[],
                     }),
             );
@@ -3971,9 +4749,14 @@ impl Renderer {
                         .next()
                         .map(|run| run.line_w)
                         .unwrap_or(0.0);
+                    let value_inset = if sv.blur.is_some_and(|(brow, _)| brow == i) {
+                        144.0
+                    } else {
+                        12.0
+                    };
                     extra_specs.push((
                         Rc::new(value_buf),
-                        base_x + column_width - 12.0 - value_w,
+                        base_x + column_width - value_inset - value_w,
                         y + 4.0,
                         page_bounds,
                         color,
@@ -4235,6 +5018,27 @@ impl Renderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        if self.backdrop.enabled() {
+            self.backdrop.update(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                self.config.width,
+                self.config.height,
+            );
+        }
+        let frost_buffer = if self.backdrop_on() && !self.pending_frost.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Backdrop Frost Quads"),
+                        contents: bytemuck::cast_slice(&self.pending_frost),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
         {
             // Full scene (decorations + text, no caret) into the cache.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4258,6 +5062,15 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+
+            if let Some(frost_buffer) = &frost_buffer
+                && let Some(frost_bg) = self.backdrop.frost_bind_group()
+            {
+                pass.set_pipeline(self.backdrop.frost_pipeline());
+                pass.set_bind_group(0, frost_bg, &[]);
+                pass.set_vertex_buffer(0, frost_buffer.slice(..));
+                pass.draw(0..6, 0..self.pending_frost.len() as u32);
+            }
 
             if let Some(quad_buffer) = &quad_buffer {
                 pass.set_pipeline(&self.quad_pipeline);
@@ -4331,6 +5144,7 @@ impl Renderer {
             }
         }
 
+        self.draw_snow(&mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.scene_key = Some(self.scene_key(

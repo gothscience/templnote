@@ -397,6 +397,9 @@ impl App {
                 editor_font: self.editor_font.clone(),
                 ui_font: self.ui_font.clone(),
                 code_font: self.code_font.clone(),
+                snow_theme: self.snow_theme,
+                background: self.background.clone(),
+                backdrop_blur: self.backdrop_blur,
             });
         }
     }

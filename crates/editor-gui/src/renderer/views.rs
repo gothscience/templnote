@@ -31,6 +31,8 @@ pub struct SettingsView {
     pub y_offset: f32,
     /// Open font dropdown for a settings row, if any.
     pub dropdown: Option<FontDropdownView>,
+    /// (row index, level 0..=1) of the graphical Blur slider, if any.
+    pub blur: Option<(usize, f32)>,
 }
 
 /// Visible window of a font dropdown list.
@@ -125,6 +127,16 @@ pub struct SlashView {
     pub sel_y: f32,
     pub alpha: f32,
     pub y_offset: f32,
+}
+
+/// Table-block cell focus/edit state for the renderer.
+#[derive(Debug, Clone)]
+pub struct TableFocusView {
+    pub block_index: usize,
+    pub row: usize,
+    pub col: usize,
+    /// (text, caret byte offset) while a cell edit is active.
+    pub editing: Option<(String, usize)>,
 }
 
 pub struct DatabaseView {

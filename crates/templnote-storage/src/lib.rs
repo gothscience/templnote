@@ -15,7 +15,7 @@ mod index;
 
 pub use dto::{
     AttachmentData, AttachmentSummary, BlockDto, BlockUpsert, DatabaseDto, PageData, PageSummary,
-    PropertyDef, RowDto, SegmentDto, block_to_dto, document_to_block_dtos,
+    PropertyDef, RowDto, SegmentDto, TableDataDto, block_to_dto, document_to_block_dtos,
 };
 pub use import::{import_markdown_file, parse_markdown_document};
 pub use index::{IndexedPage, LibraryIndex, SearchHit, scan_templ_files};
@@ -166,6 +166,9 @@ CREATE TABLE blocks (
     checked INTEGER NOT NULL DEFAULT 0,
     language TEXT,
     attachment_id TEXT,
+    table_data TEXT,
+    callout_kind TEXT NOT NULL DEFAULT 'note',
+    collapsed INTEGER NOT NULL DEFAULT 0,
     content_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -218,6 +221,12 @@ CREATE TABLE page_properties (
 );
 ";
 
+const MIGRATION_V3_TO_V4: &str = "
+ALTER TABLE blocks ADD COLUMN table_data TEXT;
+ALTER TABLE blocks ADD COLUMN callout_kind TEXT NOT NULL DEFAULT 'note';
+ALTER TABLE blocks ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;
+";
+
 const MIGRATION_V1_TO_V2: &str = "
 ALTER TABLE blocks ADD COLUMN attachment_id TEXT;
 CREATE TABLE attachments (
@@ -264,7 +273,7 @@ impl Workspace {
             0 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(SCHEMA_V3)?;
-                tx.pragma_update(None, "user_version", 3)?;
+                tx.pragma_update(None, "user_version", 4)?;
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('created_at', ?1)",
                     params![now_ms().to_string()],
@@ -276,18 +285,27 @@ impl Workspace {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V1_TO_V2)?;
                 tx.execute_batch(MIGRATION_V2_TO_V3)?;
-                tx.pragma_update(None, "user_version", 3)?;
+                tx.execute_batch(MIGRATION_V3_TO_V4)?;
+                tx.pragma_update(None, "user_version", 4)?;
                 tx.commit()?;
                 Ok(())
             }
             2 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V2_TO_V3)?;
-                tx.pragma_update(None, "user_version", 3)?;
+                tx.execute_batch(MIGRATION_V3_TO_V4)?;
+                tx.pragma_update(None, "user_version", 4)?;
                 tx.commit()?;
                 Ok(())
             }
-            3 => Ok(()),
+            3 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(MIGRATION_V3_TO_V4)?;
+                tx.pragma_update(None, "user_version", 4)?;
+                tx.commit()?;
+                Ok(())
+            }
+            4 => Ok(()),
             other => Err(StorageError::UnsupportedSchema(other)),
         }
     }
@@ -387,7 +405,8 @@ impl Workspace {
 
     pub fn get_blocks(&self, page_id: &str) -> Result<Vec<BlockDto>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, kind, level, checked, language, content_json, attachment_id
+            "SELECT id, kind, level, checked, language, content_json, attachment_id,
+                    table_data, callout_kind, collapsed
              FROM blocks WHERE page_id = ?1 ORDER BY pos ASC",
         )?;
         let rows = stmt.query_map(params![page_id], |row| {
@@ -399,12 +418,30 @@ impl Workspace {
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, i64>(9)? != 0,
             ))
         })?;
         let mut blocks = Vec::new();
         for row in rows {
-            let (id, kind, level, checked, language, content_json, attachment_id) = row?;
+            let (
+                id,
+                kind,
+                level,
+                checked,
+                language,
+                content_json,
+                attachment_id,
+                table_data,
+                callout_kind,
+                collapsed,
+            ) = row?;
             let content: Vec<SegmentDto> = serde_json::from_str(&content_json)?;
+            let table: Option<TableDataDto> = match &table_data {
+                Some(json) => Some(serde_json::from_str(json)?),
+                None => None,
+            };
             blocks.push(BlockDto {
                 id,
                 kind,
@@ -412,6 +449,9 @@ impl Workspace {
                 checked,
                 language,
                 attachment_id,
+                table,
+                callout: Some(callout_kind),
+                collapsed,
                 content,
             });
         }
@@ -482,8 +522,9 @@ impl Workspace {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO blocks (id, page_id, parent_block_id, pos, kind, level,
-                                     checked, language, attachment_id, content_json, created_at, updated_at)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                                     checked, language, attachment_id, table_data,
+                                     callout_kind, collapsed, content_json, created_at, updated_at)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
             )?;
             for (i, block) in blocks.iter().enumerate() {
                 // Validate the DTO before it reaches disk.
@@ -497,6 +538,13 @@ impl Workspace {
                     i64::from(block.checked),
                     block.language,
                     block.attachment_id,
+                    block
+                        .table
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    block.callout.as_deref().unwrap_or("note"),
+                    i64::from(block.collapsed),
                     serde_json::to_string(&block.content)?,
                     now,
                 ])?;
@@ -565,8 +613,9 @@ impl Workspace {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO blocks (id, page_id, parent_block_id, pos, kind, level,
-                                     checked, language, attachment_id, content_json, created_at, updated_at)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+                                     checked, language, attachment_id, table_data,
+                                     callout_kind, collapsed, content_json, created_at, updated_at)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
                  ON CONFLICT(id) DO UPDATE SET
                    page_id = excluded.page_id,
                    parent_block_id = excluded.parent_block_id,
@@ -576,6 +625,9 @@ impl Workspace {
                    checked = excluded.checked,
                    language = excluded.language,
                    attachment_id = excluded.attachment_id,
+                   table_data = excluded.table_data,
+                   callout_kind = excluded.callout_kind,
+                   collapsed = excluded.collapsed,
                    content_json = excluded.content_json,
                    updated_at = excluded.updated_at",
             )?;
@@ -590,6 +642,13 @@ impl Workspace {
                     i64::from(block.checked),
                     block.language,
                     block.attachment_id,
+                    block
+                        .table
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                    block.callout.as_deref().unwrap_or("note"),
+                    i64::from(block.collapsed),
                     serde_json::to_string(&block.content)?,
                     now,
                 ])?;

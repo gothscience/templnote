@@ -5,6 +5,7 @@ mod app_input;
 mod app_media;
 mod app_panels;
 mod app_storage;
+mod app_table;
 mod app_tree;
 mod app_views;
 mod settings;
@@ -14,11 +15,11 @@ use settings::{
     save_settings,
 };
 
-use editor_core::{Block, BlockKind, Cursor, Document};
+use editor_core::{Block, BlockKind, CalloutKind, Cursor, Document};
 use renderer::{
     DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, PanelSide, Renderer,
     RightPanelView, SIDEBAR_ROW_H, SettingsView, SidebarRowView, SidebarView, StatusView,
-    SwitcherView, ToolbarAction, ToolbarView,
+    SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -244,6 +245,16 @@ struct DbRow {
     values: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+/// In-progress table-cell edit (plain text; committed as one span).
+struct TableEditState {
+    block_index: usize,
+    row: usize,
+    col: usize,
+    text: String,
+    caret: usize,
+    original_spans: Vec<editor_core::InlineSpan>,
+}
+
 struct DatabaseState {
     database_id: String,
     page_id: String,
@@ -277,6 +288,7 @@ struct HistoryEntry {
 #[derive(Debug, Clone, Copy)]
 enum SlashAction {
     Block(BlockKind),
+    Callout(CalloutKind),
     Media(BlockKind),
     Database,
 }
@@ -304,9 +316,29 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
         action: SlashAction::Block(BlockKind::Heading2),
     },
     SlashCommand {
+        name: "Table",
+        aliases: &["table", "grid"],
+        action: SlashAction::Block(BlockKind::Table),
+    },
+    SlashCommand {
         name: "Heading 3",
         aliases: &["h3"],
         action: SlashAction::Block(BlockKind::Heading3),
+    },
+    SlashCommand {
+        name: "Heading 4",
+        aliases: &["h4"],
+        action: SlashAction::Block(BlockKind::Heading4),
+    },
+    SlashCommand {
+        name: "Heading 5",
+        aliases: &["h5"],
+        action: SlashAction::Block(BlockKind::Heading5),
+    },
+    SlashCommand {
+        name: "Heading 6",
+        aliases: &["h6"],
+        action: SlashAction::Block(BlockKind::Heading6),
     },
     SlashCommand {
         name: "Bulleted list",
@@ -331,12 +363,47 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "Callout",
         aliases: &["note", "info", "highlight"],
-        action: SlashAction::Block(BlockKind::Callout),
+        action: SlashAction::Callout(CalloutKind::Note),
+    },
+    SlashCommand {
+        name: "Callout · Tip",
+        aliases: &["tip", "hint"],
+        action: SlashAction::Callout(CalloutKind::Tip),
+    },
+    SlashCommand {
+        name: "Callout · Important",
+        aliases: &["important"],
+        action: SlashAction::Callout(CalloutKind::Important),
+    },
+    SlashCommand {
+        name: "Callout · Warning",
+        aliases: &["warning", "warn"],
+        action: SlashAction::Callout(CalloutKind::Warning),
+    },
+    SlashCommand {
+        name: "Callout · Caution",
+        aliases: &["caution", "danger"],
+        action: SlashAction::Callout(CalloutKind::Caution),
     },
     SlashCommand {
         name: "Code",
         aliases: &["codeblock", "snippet"],
         action: SlashAction::Block(BlockKind::Code),
+    },
+    SlashCommand {
+        name: "Toggle",
+        aliases: &["toggle", "details", "collapse", "fold"],
+        action: SlashAction::Block(BlockKind::Toggle),
+    },
+    SlashCommand {
+        name: "Math",
+        aliases: &["math", "latex", "equation", "tex"],
+        action: SlashAction::Block(BlockKind::Math),
+    },
+    SlashCommand {
+        name: "Diagram",
+        aliases: &["diagram", "mermaid", "chart", "graph"],
+        action: SlashAction::Block(BlockKind::Diagram),
     },
     SlashCommand {
         name: "Divider",
@@ -443,6 +510,7 @@ struct App {
     /// Block-local x to keep while moving up/down through visual lines.
     desired_column: Option<f32>,
     dragging: bool,
+    dragging_blur: bool,
     cursor_pos: PhysicalPosition<f64>,
     last_click: Option<(Instant, PhysicalPosition<f64>, u32)>,
     storage: Option<Workspace>,
@@ -490,6 +558,8 @@ struct App {
     slash_menu: Option<SlashState>,
     slash_version_counter: u64,
     database: Option<DatabaseState>,
+    table_focus: Option<(usize, usize, usize)>,
+    table_edit: Option<TableEditState>,
     database_focused: bool,
     db_version_counter: u64,
     history_back: Vec<HistoryEntry>,
@@ -511,6 +581,12 @@ struct App {
     font_dropdown: Option<FontDropdownState>,
     /// Whether the settings popup (from the status-bar gear) is open.
     settings_open: bool,
+    /// Trial 3D snow theme on/off (Settings row).
+    snow_theme: bool,
+    /// App background spec (`none`/`gradient:N`/`wallpaper:/path`).
+    background: String,
+    background_version: u64,
+    backdrop_blur: f32,
     settings_sel_spring: Option<Spring>,
     settings_alpha_spring: Option<Spring>,
     settings_y_spring: Option<Spring>,
@@ -1009,6 +1085,18 @@ impl App {
             || self
                 .renderer
                 .as_ref()
+                .is_some_and(|renderer| renderer.snow_active())
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.backdrop_pending())
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.backdrop_transitioning())
+            || self
+                .renderer
+                .as_ref()
                 .is_some_and(|renderer| renderer.insert_flash_active())
     }
 }
@@ -1031,6 +1119,9 @@ impl ApplicationHandler for App {
         let mut renderer = Renderer::new(window.clone(), event_loop.owned_display_handle());
         renderer.set_zoom(self.zoom);
         renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
+        renderer.set_snow_theme(self.snow_theme);
+        renderer.set_background(&self.background);
+        renderer.set_backdrop_blur(self.backdrop_blur);
 
         // Open the workspace and load its default page (in-memory only if
         // storage is unavailable). A positional file argument may be a
@@ -1230,6 +1321,16 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                     return;
                 }
+                if self.dragging_blur
+                    && let Some(frac) = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|renderer| renderer.blur_slider_x_fraction(lx))
+                {
+                    self.apply_backdrop_blur(frac);
+                    self.request_redraw();
+                    return;
+                }
                 if let Some(side) = self.dragging_divider {
                     let window_width = self.logical_window_width();
                     let width = match side {
@@ -1268,6 +1369,7 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.dragging = false;
+                self.dragging_blur = false;
                 self.dragging_scrollbar = None;
                 if self.dragging_divider.take().is_some() {
                     self.mark_settings_dirty();
@@ -1347,6 +1449,7 @@ impl ApplicationHandler for App {
                 let status = self.status_view();
                 let settings = self.settings_view();
                 let emoji = self.emoji_view();
+                let table_focus = self.table_focus_view();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_after(self.caret_after);
                     renderer.render(
@@ -1360,6 +1463,7 @@ impl ApplicationHandler for App {
                         settings.as_ref(),
                         emoji.as_ref(),
                         &status,
+                        table_focus.as_ref(),
                     );
                 }
                 self.sample_caret_after_render();
@@ -1478,6 +1582,7 @@ fn main() {
         internal_clipboard: String::new(),
         desired_column: None,
         dragging: false,
+        dragging_blur: false,
         cursor_pos: PhysicalPosition::new(0.0, 0.0),
         last_click: None,
         storage: None,
@@ -1520,6 +1625,8 @@ fn main() {
         slash_menu: None,
         slash_version_counter: 0,
         database: None,
+        table_focus: None,
+        table_edit: None,
         database_focused: false,
         db_version_counter: 0,
         history_back: Vec::new(),
@@ -1537,6 +1644,10 @@ fn main() {
         code_font: persisted.code_font,
         font_dropdown: None,
         settings_open: false,
+        snow_theme: persisted.snow_theme,
+        background: persisted.background,
+        background_version: 0,
+        backdrop_blur: persisted.backdrop_blur,
         settings_sel_spring: None,
         settings_alpha_spring: None,
         settings_y_spring: None,

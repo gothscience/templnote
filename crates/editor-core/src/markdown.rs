@@ -38,6 +38,47 @@ pub(crate) fn push_span(out: &mut Vec<InlineSpan>, span: InlineSpan) {
 pub(crate) fn parse_into(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>) {
     let mut i = 0usize;
     while i < text.len() {
+        // <sub>..</sub> / <sup>..</sup> (GitHub HTML styling tags)
+        if text[i..].starts_with('<') {
+            let (tag, closing) = if text[i..].starts_with("<sub>") {
+                ("<sub>", "</sub>")
+            } else if text[i..].starts_with("<sup>") {
+                ("<sup>", "</sup>")
+            } else {
+                ("", "")
+            };
+            if !tag.is_empty()
+                && let Some(rel_end) = text[i + tag.len()..].find(closing)
+            {
+                let inner_start = i + tag.len();
+                let inner_end = inner_start + rel_end;
+                let mut inner_base = base.clone();
+                if tag == "<sub>" {
+                    inner_base.subscript = true;
+                    inner_base.superscript = false;
+                } else {
+                    inner_base.superscript = true;
+                    inner_base.subscript = false;
+                }
+                parse_into(&text[inner_start..inner_end], &inner_base, out);
+                i = inner_end + closing.len();
+                continue;
+            }
+        }
+        // [^label] footnote reference
+        if text[i..].starts_with("[^")
+            && let Some(close) = text[i + 2..].find(']')
+        {
+            let label = &text[i + 2..i + 2 + close];
+            if !label.is_empty() && !label.chars().any(|c| c.is_whitespace() || c == '[') {
+                let mut span = base.clone();
+                span.text = label.to_owned();
+                span.footnote = Some(label.to_owned());
+                push_span(out, span);
+                i += 2 + close + 1;
+                continue;
+            }
+        }
         // [label]{attrs}
         if text[i..].starts_with('[')
             && let Some(b) = text[i..].find("]{")

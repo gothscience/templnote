@@ -26,7 +26,14 @@ pub struct SearchHit {
 
 /// Recursively finds `*.templ` files under `dir` (sorted).
 pub fn scan_templ_files(dir: &Path) -> Vec<PathBuf> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, visited: &mut std::collections::HashSet<PathBuf>) {
+        // Guard against symlink cycles (and duplicate visits via
+        // linked dirs) with canonical-path tracking.
+        if let Ok(canon) = dir.canonicalize()
+            && !visited.insert(canon)
+        {
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -37,14 +44,15 @@ pub fn scan_templ_files(dir: &Path) -> Vec<PathBuf> {
                 if name.starts_with('.') || name == "attachments" {
                     continue;
                 }
-                walk(&path, out);
+                walk(&path, out, visited);
             } else if path.extension().is_some_and(|ext| ext == "templ") {
                 out.push(path);
             }
         }
     }
     let mut out = Vec::new();
-    walk(dir, &mut out);
+    let mut visited = std::collections::HashSet::new();
+    walk(dir, &mut out, &mut visited);
     out.sort();
     out
 }

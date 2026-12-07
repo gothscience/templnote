@@ -2,7 +2,9 @@
 //! plus their conversions to/from the editor-core model.
 
 use super::{Result, StorageError};
-use editor_core::{Block, BlockKind, Document, InlineSpan, NamedColor};
+use editor_core::{
+    Block, BlockKind, CalloutKind, CellAlign, Document, InlineSpan, NamedColor, TableData,
+};
 use serde::{Deserialize, Serialize};
 
 fn is_false(b: &bool) -> bool {
@@ -28,6 +30,12 @@ pub struct SegmentDto {
     pub highlight: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footnote: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subscript: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub superscript: bool,
 }
 
 impl SegmentDto {
@@ -54,6 +62,9 @@ impl SegmentDto {
                 None => None,
             },
             link: self.link.clone(),
+            footnote: self.footnote.clone(),
+            subscript: self.subscript,
+            superscript: self.superscript,
         })
     }
 }
@@ -70,6 +81,54 @@ impl From<&InlineSpan> for SegmentDto {
             color: span.color.map(|c| c.name().to_owned()),
             highlight: span.highlight.map(|c| c.name().to_owned()),
             link: span.link.clone(),
+            footnote: span.footnote.clone(),
+            subscript: span.subscript,
+            superscript: span.superscript,
+        }
+    }
+}
+
+/// Structured grid payload for Table blocks (stored as JSON).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableDataDto {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub align: Vec<String>,
+    pub rows: Vec<Vec<Vec<SegmentDto>>>,
+}
+
+impl TableDataDto {
+    pub fn to_table(&self) -> Result<TableData> {
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let mut out_row = Vec::with_capacity(row.len());
+            for cell in row {
+                let mut spans = Vec::with_capacity(cell.len());
+                for segment in cell {
+                    spans.push(segment.to_span()?);
+                }
+                out_row.push(spans);
+            }
+            rows.push(out_row);
+        }
+        Ok(TableData {
+            align: self.align.iter().map(|a| CellAlign::from_name(a)).collect(),
+            rows,
+        }
+        .normalized())
+    }
+
+    pub fn from_table(table: &TableData) -> Self {
+        Self {
+            align: table.align.iter().map(|a| a.name().to_owned()).collect(),
+            rows: table
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| cell.iter().map(SegmentDto::from).collect())
+                        .collect()
+                })
+                .collect(),
         }
     }
 }
@@ -87,6 +146,15 @@ pub struct BlockDto {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_id: Option<String>,
+    /// Structured grid for Table blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<TableDataDto>,
+    /// Alert variant for Callout blocks (`note` when None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callout: Option<String>,
+    /// Collapsed state for Toggle blocks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
     pub content: Vec<SegmentDto>,
 }
 
@@ -100,7 +168,10 @@ impl BlockDto {
             (
                 self.level,
                 self.checked && kind == BlockKind::Todo,
-                if kind == BlockKind::Code {
+                if matches!(
+                    kind,
+                    BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote
+                ) {
                     self.language.clone()
                 } else {
                     None
@@ -119,6 +190,15 @@ impl BlockDto {
         } else {
             None
         };
+        let table = match (&self.table, kind) {
+            (Some(dto), BlockKind::Table) => Some(dto.to_table()?),
+            _ => None,
+        };
+        let callout_kind = self
+            .callout
+            .as_deref()
+            .and_then(CalloutKind::from_name)
+            .unwrap_or_default();
         Ok(Block {
             id: self.id.clone(),
             kind,
@@ -126,11 +206,27 @@ impl BlockDto {
             checked,
             language,
             attachment_id,
+            table,
+            callout_kind,
+            collapsed: self.collapsed,
             content,
         })
     }
 
     pub fn plain_text(&self) -> String {
+        if let Some(table) = &self.table {
+            return table
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| cell.iter().map(|s| s.text.as_str()).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         self.content.iter().map(|s| s.text.as_str()).collect()
     }
 }
@@ -148,7 +244,10 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
         kind: block.kind.name().to_owned(),
         level: block.kind.heading_level().unwrap_or(block.level),
         checked: block.kind == BlockKind::Todo && block.checked,
-        language: if block.kind == BlockKind::Code {
+        language: if matches!(
+            block.kind,
+            BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote
+        ) {
             block.language.clone()
         } else {
             None
@@ -161,6 +260,17 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
         } else {
             None
         },
+        table: if block.kind == BlockKind::Table {
+            block.table.as_ref().map(TableDataDto::from_table)
+        } else {
+            None
+        },
+        callout: if block.kind == BlockKind::Callout {
+            Some(block.callout_kind.name().to_owned())
+        } else {
+            None
+        },
+        collapsed: block.collapsed,
         content: block.content.iter().map(SegmentDto::from).collect(),
     }
 }

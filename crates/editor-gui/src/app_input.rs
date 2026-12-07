@@ -264,6 +264,12 @@ impl App {
             SlashAction::Block(kind) => {
                 self.doc.execute_slash_command(kind);
             }
+            SlashAction::Callout(variant) => {
+                if self.doc.execute_slash_command(BlockKind::Callout) {
+                    let idx = self.doc.cursor().block_index;
+                    self.doc.set_callout_kind(idx, variant);
+                }
+            }
             SlashAction::Media(kind) => {
                 if let Some(path) = pick_file_dialog("Insert Media", None)
                     && let Some((_file_kind, attachment_id)) = self.ingest_media_path(&path)
@@ -437,6 +443,12 @@ impl App {
         }
         if self.sidebar_edit.is_some() {
             self.handle_sidebar_edit_key(logical_key);
+            return;
+        }
+        if self.table_edit.is_some() && self.handle_table_edit_key(logical_key.clone()) {
+            return;
+        }
+        if self.handle_table_block_key(logical_key.clone()) {
             return;
         }
         if !command {
@@ -883,6 +895,17 @@ impl App {
                 self.close_settings();
                 self.request_redraw();
             } else {
+                if let Some(frac) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| renderer.blur_slider_fraction_at(lx, ly))
+                {
+                    self.settings_selected = 10;
+                    self.apply_backdrop_blur(frac);
+                    self.dragging_blur = true;
+                    self.request_redraw();
+                    return;
+                }
                 let (row, in_page) = self.renderer.as_ref().map_or((None, false), |renderer| {
                     (
                         renderer.settings_at_point(lx, ly),
@@ -1029,6 +1052,29 @@ impl App {
             return;
         }
 
+        // Plain click on a footnote reference jumps to its definition.
+        if let Some(url) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.link_at_point(lx, ly))
+            && let Some(label) = url.strip_prefix("footnote:")
+            && let Some(def_idx) =
+                self.doc.blocks().iter().position(|b| {
+                    b.kind == BlockKind::Footnote && b.language.as_deref() == Some(label)
+                })
+        {
+            self.doc.place_cursor(
+                Cursor {
+                    block_index: def_idx,
+                    byte_offset: 0,
+                },
+                false,
+            );
+            self.desired_column = None;
+            self.request_redraw();
+            return;
+        }
+
         // Ctrl+click on a link opens it (plain click places the caret).
         if (self.modifiers.control_key() || self.modifiers.super_key())
             && let Some(url) = self
@@ -1041,6 +1087,34 @@ impl App {
             return;
         }
 
+        if let Some(toggle_idx) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.toggle_at_point(lx, ly))
+            && self.doc.toggle_collapsed(toggle_idx)
+        {
+            self.request_redraw();
+            return;
+        }
+        if let Some((tb, tr, tc)) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.doc_table_cell_at_point(lx, ly))
+        {
+            if self.table_edit.is_some() {
+                self.commit_table_edit();
+            }
+            self.doc.place_cursor(
+                Cursor {
+                    block_index: tb,
+                    byte_offset: 0,
+                },
+                false,
+            );
+            self.start_table_edit(tb, tr, tc);
+            self.request_redraw();
+            return;
+        }
         let Some(cursor) = self
             .renderer
             .as_ref()
@@ -1099,13 +1173,13 @@ impl App {
                 self.settings_selected = self.settings_selected.saturating_sub(1);
             }
             Key::Named(NamedKey::ArrowDown) => {
-                self.settings_selected = (self.settings_selected + 1).min(6);
+                self.settings_selected = (self.settings_selected + 1).min(10);
             }
             Key::Named(NamedKey::Tab) => {
                 if self.modifiers.shift_key() {
-                    self.settings_selected = (self.settings_selected + 6) % 7;
+                    self.settings_selected = (self.settings_selected + 10) % 11;
                 } else {
-                    self.settings_selected = (self.settings_selected + 1) % 7;
+                    self.settings_selected = (self.settings_selected + 1) % 11;
                 }
             }
             Key::Named(NamedKey::ArrowRight)
@@ -1120,6 +1194,62 @@ impl App {
 
     /// Applies a settings row: `forward` picks the "increase/activate"
     /// direction for zoom (Left steps back down).
+    pub(crate) fn apply_background(&mut self, spec: String) {
+        self.background = spec;
+        self.background_version = self.background_version.wrapping_add(1);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_background(&self.background.clone());
+        }
+        self.mark_settings_dirty();
+    }
+
+    /// Cycles the Background row through Off + gradient presets
+    /// only. Picking a gradient disables any active wallpaper
+    /// (the Wallpaper row has its own picker).
+    pub(crate) fn cycle_background(&mut self, forward: bool) {
+        let options: Vec<String> = vec![
+            "none".to_string(),
+            "gradient:0".to_string(),
+            "gradient:1".to_string(),
+            "gradient:2".to_string(),
+            "gradient:3".to_string(),
+        ];
+        // A wallpaper spec has no gradient index: cycling from it
+        // lands on the first/last gradient, disabling the wallpaper.
+        let cur = options
+            .iter()
+            .position(|o| o == &self.background)
+            .unwrap_or(0);
+        let next = if forward {
+            options[(cur + 1) % options.len()].clone()
+        } else if cur == 0 {
+            options[options.len() - 1].clone()
+        } else {
+            options[cur - 1].clone()
+        };
+        self.apply_background(next);
+    }
+
+    /// Wallpaper row: Enter/Right opens the image picker (choosing
+    /// one disables any gradient); Left clears an active wallpaper.
+    pub(crate) fn activate_wallpaper_row(&mut self, forward: bool) {
+        if forward {
+            if let Some(path) = pick_file_dialog("Choose wallpaper", None) {
+                self.apply_background(format!("wallpaper:{}", path.display()));
+            }
+        } else if self.background.starts_with("wallpaper:") {
+            self.apply_background("none".to_string());
+        }
+    }
+
+    pub(crate) fn apply_backdrop_blur(&mut self, level: f32) {
+        self.backdrop_blur = level.clamp(0.0, 1.0);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_backdrop_blur(self.backdrop_blur);
+        }
+        self.mark_settings_dirty();
+    }
+
     pub(crate) fn activate_settings_row(&mut self, forward: bool) {
         match self.settings_selected {
             0 => {
@@ -1135,6 +1265,20 @@ impl App {
             3 => self.open_font_dropdown(FontCategory::Editor),
             4 => self.open_font_dropdown(FontCategory::Ui),
             5 => self.open_font_dropdown(FontCategory::Code),
+            8 => self.cycle_background(forward),
+            9 => self.activate_wallpaper_row(forward),
+            10 => {
+                let delta = if forward { 0.1 } else { -0.1 };
+                let level = self.backdrop_blur + delta;
+                self.apply_backdrop_blur(level);
+            }
+            7 => {
+                self.snow_theme = !self.snow_theme;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_snow_theme(self.snow_theme);
+                }
+                self.mark_settings_dirty();
+            }
             6 => {
                 if forward && let Some(window) = &self.window {
                     let _ = window.request_inner_size(winit::dpi::LogicalSize::new(
