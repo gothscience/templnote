@@ -1,0 +1,564 @@
+//! Page/storage lifecycle: opening files and pages, autosave
+//! diffing, the filesystem watcher, history, clipboard, and
+//! window-size persistence.
+use super::*;
+
+impl App {
+    pub(crate) fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    pub(crate) fn copy_selection(&mut self) {
+        if !self.doc.has_selection() {
+            return;
+        }
+        let text = self.doc.selected_text();
+        self.internal_clipboard = text.clone();
+        if let Some(clipboard) = &mut self.clipboard
+            && let Err(e) = clipboard.set_text(text)
+        {
+            eprintln!("Failed to copy to the OS clipboard: {e}");
+        }
+    }
+
+    pub(crate) fn cut_selection(&mut self) {
+        self.copy_selection();
+        self.doc.delete_selection();
+    }
+
+    pub(crate) fn paste(&mut self) {
+        let text = match &mut self.clipboard {
+            Some(clipboard) => match clipboard.get_text() {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("Failed to read the OS clipboard ({e}); using internal copy");
+                    self.internal_clipboard.clone()
+                }
+            },
+            None => self.internal_clipboard.clone(),
+        };
+        if !text.is_empty() {
+            self.doc.insert_text(&text);
+        }
+    }
+
+    /// Watches the workspace database files; on change, wakes the event
+    /// loop so the next redraw reloads the page immediately. Events are
+    /// debounced (150 ms) because a single SQLite commit touches the WAL
+    /// several times.
+    pub(crate) fn start_storage_watcher(&self, db_path: &Path) {
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
+        let dir = match db_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let db_name = db_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled.templ".to_string());
+        std::thread::spawn(move || {
+            let last_send = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+            let last_send_cb = Arc::clone(&last_send);
+            let proxy_cb = proxy.clone();
+            let wal_name = format!("{db_name}-wal");
+            let shm_name = format!("{db_name}-shm");
+            use notify::Watcher as _;
+            let mut watcher =
+                match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    let Ok(event) = res else { return };
+                    let relevant = event.paths.iter().any(|path| {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| {
+                                name == db_name.as_str()
+                                    || name == wal_name.as_str()
+                                    || name == shm_name.as_str()
+                            })
+                    });
+                    if !relevant {
+                        return;
+                    }
+                    let mut last = last_send_cb
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if last.elapsed() >= Duration::from_millis(150) {
+                        *last = Instant::now();
+                        drop(last);
+                        let _ = proxy_cb.send_event(());
+                    }
+                }) {
+                    Ok(watcher) => watcher,
+                    Err(e) => {
+                        eprintln!("Failed to create storage watcher: {e}");
+                        return;
+                    }
+                };
+            if let Err(e) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+                eprintln!("Failed to watch {}: {e}", dir.display());
+                return;
+            }
+            loop {
+                std::thread::park();
+            }
+        });
+    }
+
+    /// Pushes attachment labels/image bytes for the current document
+    /// into the renderer.
+    pub(crate) fn open_storage_at(&mut self, db_path: PathBuf) -> bool {
+        self.pending_history_prev = self.current_entry();
+        // Save the outgoing page's view under the *old* file before the
+        // storage swap (the inner switch_to_page must not re-save it
+        // under the new file, hence clearing page_id).
+        self.remember_page_view();
+        self.page_id = None;
+        match Workspace::open(&db_path) {
+            Ok(ws) => {
+                let opened_path = ws.db_path().to_path_buf();
+                self.storage = Some(ws);
+                match self.storage.as_mut().unwrap().ensure_default_page() {
+                    Ok(page) => {
+                        let page_id = page.id.clone();
+                        let switched = self.switch_to_page(&page_id);
+                        if switched {
+                            self.start_storage_watcher(&opened_path);
+                        }
+                        switched
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to open default page: {e}");
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Failed to open workspace at {}: {e}", db_path.display());
+                false
+            }
+        }
+    }
+
+    pub(crate) fn apply_link_from_clipboard(&mut self) {
+        let text = match &mut self.clipboard {
+            Some(clipboard) => clipboard
+                .get_text()
+                .unwrap_or_else(|_| self.internal_clipboard.clone()),
+            None => self.internal_clipboard.clone(),
+        };
+        let url = text.trim();
+        if url.contains("://") || url.starts_with("www.") {
+            self.doc.set_link_on_selection(url.to_owned());
+        } else {
+            eprintln!("Ctrl+K: clipboard does not contain a URL");
+        }
+    }
+
+    /// Ctrl+Enter: the primary action for the current block — toggle a
+    /// todo, play/pause media, open a file block, or (otherwise) Enter.
+    pub(crate) fn new_page(&mut self) {
+        let created = match &mut self.storage {
+            Some(storage) => storage.create_page("Untitled"),
+            None => return,
+        };
+        match created {
+            Ok(page) => {
+                self.switch_to_page(&page.id);
+            }
+            Err(e) => eprintln!("Failed to create page: {e}"),
+        }
+    }
+
+    pub(crate) fn cycle_page(&mut self, forward: bool) {
+        let pages = match &self.storage {
+            Some(storage) => match storage.list_pages() {
+                Ok(pages) => pages,
+                Err(e) => {
+                    eprintln!("Failed to list pages: {e}");
+                    return;
+                }
+            },
+            None => return,
+        };
+        if pages.len() < 2 {
+            return;
+        }
+        let current = pages
+            .iter()
+            .position(|page| self.page_id.as_ref().is_some_and(|id| id == &page.id));
+        let next = match current {
+            Some(i) if forward => (i + 1) % pages.len(),
+            Some(i) => (i + pages.len() - 1) % pages.len(),
+            None => 0,
+        };
+        let next_id = pages[next].id.clone();
+        self.switch_to_page(&next_id);
+    }
+
+    /// Rebaselines the incremental-save state from the current doc.
+    pub(crate) fn reset_saved_blocks(&mut self) {
+        self.last_saved_blocks = self
+            .doc
+            .blocks()
+            .iter()
+            .enumerate()
+            .map(|(pos, block)| {
+                (
+                    block.id.clone(),
+                    (block_fingerprint(block, pos), block_to_dto(block)),
+                )
+            })
+            .collect();
+        self.last_saved_order = self.doc.blocks().iter().map(|b| b.id.clone()).collect();
+    }
+
+    /// Computes upserts/deletions against the last-saved state without
+    /// cloning unchanged blocks into DTOs. Returns the new saved state
+    /// (to install only after a successful write).
+    pub(crate) fn compute_incremental_save(
+        &mut self,
+    ) -> (Vec<BlockUpsert>, Vec<String>, SavedBlocks, Vec<String>) {
+        let mut old_map = std::mem::take(&mut self.last_saved_blocks);
+        let mut new_map: SavedBlocks = HashMap::new();
+        let mut order = Vec::with_capacity(self.doc.blocks().len());
+        let mut upserts = Vec::new();
+        for (pos, block) in self.doc.blocks().iter().enumerate() {
+            order.push(block.id.clone());
+            let fp = block_fingerprint(block, pos);
+            let unchanged = matches!(old_map.get(&block.id), Some((old_fp, _)) if *old_fp == fp);
+            if unchanged {
+                let (_, dto) = old_map.remove(&block.id).expect("checked above");
+                new_map.insert(block.id.clone(), (fp, dto));
+            } else {
+                let dto = block_to_dto(block);
+                upserts.push(BlockUpsert {
+                    block: dto.clone(),
+                    pos: pos as f64 * 1024.0,
+                });
+                new_map.insert(block.id.clone(), (fp, dto));
+            }
+        }
+        let deleted: Vec<String> = self
+            .last_saved_order
+            .iter()
+            .filter(|id| !new_map.contains_key(id.as_str()))
+            .cloned()
+            .collect();
+        (upserts, deleted, new_map, order)
+    }
+
+    pub(crate) fn switch_to_page(&mut self, page_id: &str) -> bool {
+        self.remember_page_view();
+        let entry_prev = self.current_entry();
+        let loaded = match &self.storage {
+            Some(storage) => storage.load_document(page_id),
+            None => return false,
+        };
+        match loaded {
+            Ok(Some((title, doc, revision))) => {
+                self.doc = doc;
+                self.page_id = Some(page_id.to_owned());
+                self.page_title = title.clone();
+                self.page_revision = revision;
+                self.saved_doc_revision = self.doc.revision();
+                self.last_seen_doc_revision = self.doc.revision();
+                self.reset_saved_blocks();
+                self.save_deadline = None;
+                self.desired_column = None;
+                // Restore this page's saved caret/scroll, if any.
+                let view_key = self
+                    .storage
+                    .as_ref()
+                    .map(|st| (st.db_path().to_path_buf(), page_id.to_owned()));
+                if let Some(key) = view_key
+                    && let Some((saved_cursor, saved_scroll)) = self.page_views.get(&key).copied()
+                {
+                    self.doc.place_cursor(saved_cursor, false);
+                    self.caret_after = false;
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.set_scroll(saved_scroll);
+                    }
+                }
+                self.videos.clear();
+                self.video_deadline = None;
+                self.audio_player = None;
+                self.audio_playing = None;
+                self.database_focused = false;
+                self.refresh_database_state();
+                if let Some(window) = &self.window {
+                    window.set_title(&format!("Mini GPU Editor — {title}"));
+                }
+                self.refresh_media_cache();
+                let prev = self.pending_history_prev.take().or(entry_prev);
+                if self.suppress_history {
+                    self.suppress_history = false;
+                } else if let Some(prev) = prev
+                    && (prev.page_id != page_id
+                        || self
+                            .storage
+                            .as_ref()
+                            .is_some_and(|s| s.db_path() != prev.file.as_path()))
+                {
+                    self.history_back.push(prev);
+                    self.history_forward.clear();
+                }
+                self.toolbar_version += 1;
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("Failed to load page from storage: {e}");
+                false
+            }
+        }
+    }
+
+    pub(crate) fn start_indexer(&self, dir: PathBuf) {
+        let Some(proxy) = self.event_proxy.clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let Ok(mut index) = LibraryIndex::open(&dir) else {
+                return;
+            };
+            if index.reindex_all(&dir).is_err() {
+                return;
+            }
+            let _ = proxy.send_event(());
+            let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
+            use notify::Watcher as _;
+            let mut watcher =
+                match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                    if let Ok(event) = res {
+                        for path in event.paths {
+                            if path.extension().is_some_and(|ext| ext == "templ") {
+                                let _ = tx.send(path);
+                            }
+                        }
+                    }
+                }) {
+                    Ok(watcher) => watcher,
+                    Err(_) => return,
+                };
+            if watcher
+                .watch(&dir, notify::RecursiveMode::Recursive)
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let first = match rx.recv() {
+                    Ok(path) => path,
+                    Err(_) => return,
+                };
+                let mut pending: HashSet<PathBuf> = HashSet::from([first]);
+                std::thread::sleep(Duration::from_millis(300));
+                while let Ok(path) = rx.try_recv() {
+                    pending.insert(path);
+                }
+                for path in pending {
+                    let _ = index.reindex_file(&path);
+                }
+                let _ = proxy.send_event(());
+            }
+        });
+    }
+
+    pub(crate) fn flush_window_size(&mut self) {
+        self.size_save_deadline = None;
+        let mut dirty = self.settings_dirty;
+        if let Some((width, height)) = self.pending_window_size.take()
+            && (width, height) != self.last_saved_size
+        {
+            self.last_saved_size = (width, height);
+            dirty = true;
+        }
+        if dirty {
+            self.settings_dirty = false;
+            save_settings(&PersistedSettings {
+                size: self.last_saved_size,
+                left: self.left_panel.clone(),
+                right: self.right_panel.clone(),
+                zoom: self.zoom,
+            });
+        }
+    }
+
+    pub(crate) fn mark_settings_dirty(&mut self) {
+        self.settings_dirty = true;
+        self.size_save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+    }
+
+    pub(crate) fn apply_zoom(&mut self, zoom: f32) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_zoom(zoom);
+            self.zoom = renderer.zoom();
+        } else {
+            self.zoom = clamp_zoom(zoom);
+        }
+        self.mark_settings_dirty();
+    }
+
+    pub(crate) fn current_entry(&self) -> Option<HistoryEntry> {
+        let page_id = self.page_id.clone()?;
+        let file = self.storage.as_ref()?.db_path().to_path_buf();
+        Some(HistoryEntry { file, page_id })
+    }
+
+    pub(crate) fn remember_page_view(&mut self) {
+        let (Some(storage), Some(page_id)) = (&self.storage, &self.page_id) else {
+            return;
+        };
+        let key = (storage.db_path().to_path_buf(), page_id.clone());
+        let scroll = self.renderer.as_ref().map_or(0.0, |r| r.scroll_offset());
+        self.page_views.insert(key, (self.doc.cursor(), scroll));
+    }
+
+    pub(crate) fn navigate_entry(&mut self, entry: &HistoryEntry) {
+        let current_path = self
+            .storage
+            .as_ref()
+            .map(|storage| storage.db_path().to_path_buf());
+        if current_path.as_deref() != Some(entry.file.as_path()) {
+            self.open_storage_at(entry.file.clone());
+        }
+        self.switch_to_page(&entry.page_id);
+    }
+
+    pub(crate) fn go_back(&mut self) {
+        let Some(target) = self.history_back.pop() else {
+            return;
+        };
+        if let Some(current) = self.current_entry() {
+            self.history_forward.push(current);
+        }
+        self.suppress_history = true;
+        self.navigate_entry(&target);
+        self.toolbar_version += 1;
+    }
+
+    pub(crate) fn go_forward(&mut self) {
+        let Some(target) = self.history_forward.pop() else {
+            return;
+        };
+        if let Some(current) = self.current_entry() {
+            self.history_back.push(current);
+        }
+        self.suppress_history = true;
+        self.navigate_entry(&target);
+        self.toolbar_version += 1;
+    }
+
+    pub(crate) fn reload_from_storage(&mut self) -> bool {
+        let Some(page_id) = self.page_id.clone() else {
+            return false;
+        };
+        self.switch_to_page(&page_id)
+    }
+
+    /// Autosaves after edits and picks up external (e.g. MCP) changes.
+    /// Called before every frame. Local saves are debounced (300 ms after
+    /// the last edit) and write only changed blocks; with `force` (on
+    /// quit) the debounce is bypassed so nothing pending is lost.
+    pub(crate) fn sync_storage(&mut self, force: bool) {
+        let Some(page_id) = self.page_id.clone() else {
+            return;
+        };
+        if self.storage.is_none() {
+            return;
+        }
+        // External-edit detection is throttled: a SQLite revision query
+        // on every redraw (every keystroke/video frame) is wasteful;
+        // 500ms latency on external reloads is imperceptible here.
+        let now = Instant::now();
+        let check_due = force
+            || self
+                .last_ext_check
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(500));
+        if check_due {
+            self.last_ext_check = Some(now);
+            let db_revision = match self.storage.as_ref().unwrap().page_revision(&page_id) {
+                Ok(revision) => revision,
+                Err(e) => {
+                    eprintln!("Failed to check page revision: {e}");
+                    None
+                }
+            };
+            if let Some(db_revision) = db_revision
+                && db_revision != self.page_revision
+            {
+                eprintln!("Page changed externally (revision {db_revision}); reloading");
+                self.reload_from_storage();
+            }
+        }
+        if self.doc.revision() == self.saved_doc_revision {
+            self.save_deadline = None;
+            return;
+        }
+        // Debounce: push the deadline out on each new edit so a burst of
+        // keystrokes becomes a single incremental save.
+        if self.doc.revision() != self.last_seen_doc_revision {
+            self.last_seen_doc_revision = self.doc.revision();
+            self.save_deadline = Some(now + SAVE_DEBOUNCE);
+        }
+        if !force
+            && let Some(deadline) = self.save_deadline
+            && now < deadline
+        {
+            return;
+        }
+        let (upserts, deleted, new_saved, new_order) = self.compute_incremental_save();
+        if upserts.is_empty() && deleted.is_empty() {
+            self.saved_doc_revision = self.doc.revision();
+            self.last_saved_blocks = new_saved;
+            self.last_saved_order = new_order;
+            self.save_deadline = None;
+            return;
+        }
+        let deleted_refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
+        let result = {
+            let storage = self.storage.as_mut().unwrap();
+            storage.apply_block_changes(&page_id, &upserts, &deleted_refs, Some(self.page_revision))
+        };
+        match result {
+            Ok(new_revision) => {
+                self.page_revision = new_revision;
+                self.saved_doc_revision = self.doc.revision();
+                self.last_saved_blocks = new_saved;
+                self.last_saved_order = new_order;
+                self.save_deadline = None;
+                // Auto-title from the first block's text.
+                let derived: String = self
+                    .doc
+                    .blocks()
+                    .first()
+                    .map(|block| block.plain_text())
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .take(48)
+                    .collect();
+                if !derived.is_empty() && derived != self.page_title {
+                    let renamed = match &mut self.storage {
+                        Some(storage) => storage.rename_page(&page_id, &derived),
+                        None => Ok(false),
+                    };
+                    if renamed.is_ok() {
+                        self.page_title = derived.clone();
+                        if let Some(window) = &self.window {
+                            window.set_title(&format!("Mini GPU Editor — {derived}"));
+                        }
+                    }
+                }
+            }
+            Err(templnote_storage::StorageError::RevisionConflict { .. }) => {
+                eprintln!("Save conflict; reloading the external version");
+                self.reload_from_storage();
+            }
+            Err(e) => eprintln!("Failed to autosave page: {e}"),
+        }
+    }
+}

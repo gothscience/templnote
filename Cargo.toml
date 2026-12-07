@@ -1,0 +1,8 @@
+[workspace]
+members = [
+    "crates/editor-core",
+    "crates/editor-gui",
+    "crates/templnote-storage",
+    "crates/templnote-mcp",
+]
+resolver = "2"

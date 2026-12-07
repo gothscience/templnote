@@ -1,0 +1,40 @@
+# Build artifacts (cargo)
+debug/
+target/
+**/*.rs.bk
+*.pdb
+incremental/
+
+# SQLite runtime sidecars / app-generated state if a library is ever
+# opened inside the repo (real libraries live in ~/Documents/Templnote)
+*.templ-wal
+*.templ-shm
+*.db-wal
+*.db-shm
+.templnote-index.db
+.templnote-index.db-*
+.trash/
+
+# Logs
+*.log
+
+# Editor / IDE
+.idea/
+.vscode/
+*.iml
+*~
+*.swp
+*.swo
+.*.swp
+.*.swo
+
+# OS noise
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# NOTE: Cargo.lock is intentionally NOT ignored — this is a binary
+# workspace, so the lockfile should be committed for reproducible builds.
+# Likewise *.templ documents are not ignored (they may be test fixtures);
+# only their SQLite sidecar files are.

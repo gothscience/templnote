@@ -1,0 +1,904 @@
+//! Basic MCP server for Templnote workspaces over stdio.
+//!
+//! Speaks JSON-RPC 2.0 (newline-delimited) as required by the Model
+//! Context Protocol: `initialize`, `ping`, `tools/list`, `tools/call`.
+//! All diagnostics go to stderr; stdout is protocol-only.
+//!
+//! Usage: templnote-mcp [--workspace <path>]
+//! The workspace defaults to ~/Documents/Templnote (see templnote-storage).
+
+use base64::Engine;
+use editor_core::{BlockKind, NamedColor, generate_id, parse_inline_markdown};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use templnote_storage::{
+    BlockDto, PropertyDef, SegmentDto, Workspace, default_library_dir, open_library_default,
+    resolve_workspace_db,
+};
+
+fn workspace_path_from_args() -> PathBuf {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--workspace"
+            && let Some(value) = args.next()
+        {
+            return PathBuf::from(&value);
+        }
+        if let Some(value) = arg.strip_prefix("--workspace=") {
+            return PathBuf::from(value);
+        }
+    }
+    default_library_dir()
+}
+
+fn main() {
+    let db_path = workspace_path_from_args();
+    // Library directories open their most recent .templ document.
+    let library_dir = if db_path.is_dir() {
+        Some(db_path.clone())
+    } else {
+        db_path.parent().map(Path::to_path_buf)
+    };
+    let open_result =
+        if db_path.is_dir() || db_path.file_name().is_some_and(|n| n == "workspace.db") {
+            match &library_dir {
+                Some(dir) => open_library_default(dir),
+                None => Workspace::open(&db_path),
+            }
+        } else {
+            Workspace::open(&resolve_workspace_db(&db_path))
+        };
+    let mut workspace = match open_result {
+        Ok(ws) => ws,
+        Err(e) => {
+            eprintln!(
+                "templnote-mcp: failed to open workspace {}: {e}",
+                db_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = workspace.ensure_default_page() {
+        eprintln!("templnote-mcp: failed to ensure default page: {e}");
+        std::process::exit(1);
+    }
+    eprintln!(
+        "templnote-mcp serving workspace {} ({} tools); waiting on stdin",
+        db_path.display(),
+        tool_definitions().len()
+    );
+
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line) else {
+            let _ = write_response(
+                &mut stdout,
+                Value::Null,
+                Err((-32700, "parse error".to_string())),
+            );
+            continue;
+        };
+        // Notifications have no id and get no response.
+        let Some(id) = message.get("id").cloned().filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let response = handle(&mut workspace, method, &params);
+        if write_response(&mut stdout, id, response).is_err() {
+            break;
+        }
+    }
+}
+
+fn write_response(
+    stdout: &mut impl Write,
+    id: Value,
+    result: Result<Value, (i64, String)>,
+) -> std::io::Result<()> {
+    let payload = match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, message)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": code, "message": message},
+        }),
+    };
+    writeln!(stdout, "{payload}")?;
+    stdout.flush()
+}
+
+fn handle(workspace: &mut Workspace, method: &str, params: &Value) -> Result<Value, (i64, String)> {
+    match method {
+        "initialize" => {
+            let protocol = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-03-26");
+            Ok(json!({
+                "protocolVersion": protocol,
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "templnote-mcp",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": "Templnote block editor. Read with get_document, \
+                    edit with insert_blocks/update_block/delete_blocks/move_block. \
+                    Block content is extended Markdown (**bold**, *italic*, `code`, \
+                    ~~strike~~, ==highlight==, [span]{color=red,bold}) or a segment array. \
+                    Pass the revision you read to mutating tools to avoid overwriting \
+                    concurrent human edits.",
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": tool_definitions()})),
+        "tools/call" => Ok(call_tool(workspace, params)),
+        other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+fn tool_result(payload: Value) -> Value {
+    json!({
+        "content": [{"type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default()}],
+        "isError": false,
+    })
+}
+
+fn tool_error(message: String) -> Value {
+    json!({
+        "content": [{"type": "text", "text": message}],
+        "isError": true,
+    })
+}
+
+fn call_tool(workspace: &mut Workspace, params: &Value) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return tool_error("tools/call missing string params.name".to_string());
+    };
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !args.is_object() {
+        return tool_error("params.arguments must be an object".to_string());
+    }
+    match dispatch(workspace, name, &args) {
+        Ok(payload) => tool_result(payload),
+        Err(message) => tool_error(message),
+    }
+}
+
+type ToolResult<T> = Result<T, String>;
+
+fn resolve_page_id(workspace: &mut Workspace, args: &Value) -> ToolResult<String> {
+    if let Some(id) = args.get("page_id").and_then(Value::as_str)
+        && !id.is_empty()
+    {
+        return Ok(id.to_owned());
+    }
+    workspace
+        .ensure_default_page()
+        .map(|page| page.id)
+        .map_err(|e| e.to_string())
+}
+
+fn expected_revision(args: &Value) -> Option<u64> {
+    args.get("revision").and_then(Value::as_u64)
+}
+
+fn require_string<'a>(args: &'a Value, key: &str) -> ToolResult2<'a> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing required string argument: {key}"))
+}
+
+type ToolResult2<'a> = Result<&'a str, String>;
+
+fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<Value> {
+    match name {
+        "list_pages" => {
+            let pages = workspace.list_pages().map_err(|e| e.to_string())?;
+            Ok(json!({"pages": serde_json::to_value(pages).unwrap_or(Value::Null)}))
+        }
+        "get_document" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let page = workspace
+                .get_page(&page_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("page not found: {page_id}"))?;
+            Ok(serde_json::to_value(page).unwrap_or(Value::Null))
+        }
+        "get_block" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let block_id = require_string(args, "block_id")?.to_owned();
+            let block = workspace
+                .get_block(&page_id, &block_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("block not found: {block_id}"))?;
+            Ok(serde_json::to_value(block).unwrap_or(Value::Null))
+        }
+        "insert_blocks" => insert_blocks(workspace, args),
+        "update_block" => update_block(workspace, args),
+        "delete_blocks" => delete_blocks(workspace, args),
+        "move_block" => move_block(workspace, args),
+        "get_database" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let database = workspace
+                .get_database_for_page(&page_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("page is not a database: {page_id}"))?;
+            let rows = workspace.list_rows(&page_id).map_err(|e| e.to_string())?;
+            Ok(json!({
+                "database": serde_json::to_value(database).unwrap_or(Value::Null),
+                "rows": serde_json::to_value(rows).unwrap_or(Value::Null),
+            }))
+        }
+        "create_database" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Database")
+                .to_owned();
+            let schema_input = args
+                .get("schema")
+                .and_then(Value::as_array)
+                .ok_or("missing required array argument: schema")?;
+            let mut schema: Vec<PropertyDef> = Vec::new();
+            for (i, item) in schema_input.iter().enumerate() {
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or("schema property missing name")?
+                    .to_owned();
+                let kind = item
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or("schema property missing kind")?
+                    .to_owned();
+                if !matches!(
+                    kind.as_str(),
+                    "title" | "text" | "number" | "select" | "checkbox" | "date"
+                ) {
+                    return Err(format!("invalid property kind: {kind}"));
+                }
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let slug: String = name
+                            .to_lowercase()
+                            .chars()
+                            .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                            .collect();
+                        let slug = slug.trim_matches('_');
+                        if schema.iter().any(|p: &PropertyDef| p.id == slug) {
+                            format!("{slug}_{i}")
+                        } else {
+                            slug.to_owned()
+                        }
+                    });
+                let options = item
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                schema.push(PropertyDef {
+                    id,
+                    name,
+                    kind,
+                    options,
+                });
+            }
+            if !schema.iter().any(|p| p.kind == "title") {
+                schema.insert(
+                    0,
+                    PropertyDef {
+                        id: "title".into(),
+                        name: "Name".into(),
+                        kind: "title".into(),
+                        options: vec![],
+                    },
+                );
+            }
+            let database = workspace
+                .create_database(&page_id, &title, schema)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(database).unwrap_or(Value::Null))
+        }
+        "add_row" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let title = args.get("title").and_then(Value::as_str).unwrap_or("");
+            let row = workspace
+                .create_row(&page_id, title)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(row).unwrap_or(Value::Null))
+        }
+        "set_property" => {
+            let page_id = require_string(args, "page_id")?.to_owned();
+            let database_id = require_string(args, "database_id")?.to_owned();
+            let property_id = require_string(args, "property_id")?.to_owned();
+            let value = args
+                .get("value")
+                .ok_or("missing required argument: value")?
+                .clone();
+            workspace
+                .set_property(&page_id, &database_id, &property_id, &value)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true}))
+        }
+        "list_attachments" => {
+            let attachments = workspace.list_attachments().map_err(|e| e.to_string())?;
+            Ok(json!({"attachments": serde_json::to_value(attachments).unwrap_or(Value::Null)}))
+        }
+        "add_attachment" => {
+            let filename = require_string(args, "filename")?.to_owned();
+            let encoded = require_string(args, "data_base64")?;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .map_err(|e| format!("invalid base64 data: {e}"))?;
+            let mime = args
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let summary = workspace
+                .add_attachment(&filename, &mime, &data)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(summary).unwrap_or(Value::Null))
+        }
+        other => Err(format!("unknown tool: {other}")),
+    }
+}
+
+fn load_blocks(workspace: &Workspace, page_id: &str) -> ToolResult<Vec<BlockDto>> {
+    workspace.get_blocks(page_id).map_err(|e| e.to_string())
+}
+
+fn save_blocks(
+    workspace: &mut Workspace,
+    page_id: &str,
+    blocks: &[BlockDto],
+    args: &Value,
+) -> ToolResult<u64> {
+    workspace
+        .save_blocks(page_id, blocks, expected_revision(args))
+        .map_err(|e| e.to_string())
+}
+
+fn insert_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
+    let page_id = resolve_page_id(workspace, args)?;
+    let inputs = args
+        .get("blocks")
+        .and_then(Value::as_array)
+        .ok_or("missing required array argument: blocks")?;
+    if inputs.is_empty() {
+        return Err("blocks must not be empty".to_string());
+    }
+    let mut new_blocks = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        new_blocks.push(block_dto_from_input(input)?);
+    }
+    let mut blocks = load_blocks(workspace, &page_id)?;
+    let insert_at = match args.get("after_block_id") {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(after_id)) => blocks
+            .iter()
+            .position(|b| &b.id == after_id)
+            .map(|i| i + 1)
+            .ok_or_else(|| format!("after_block_id not found: {after_id}"))?,
+        Some(_) => return Err("after_block_id must be a string or null".to_string()),
+    };
+    let inserted_ids: Vec<String> = new_blocks.iter().map(|b| b.id.clone()).collect();
+    for (offset, block) in new_blocks.into_iter().enumerate() {
+        blocks.insert(insert_at + offset, block);
+    }
+    let revision = save_blocks(workspace, &page_id, &blocks, args)?;
+    Ok(json!({
+        "page_id": page_id,
+        "revision": revision,
+        "inserted_block_ids": inserted_ids,
+    }))
+}
+
+fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
+    let page_id = resolve_page_id(workspace, args)?;
+    let block_id = require_string(args, "block_id")?.to_owned();
+    let mut blocks = load_blocks(workspace, &page_id)?;
+    let Some(block) = blocks.iter_mut().find(|b| b.id == block_id) else {
+        return Err(format!("block not found: {block_id}"));
+    };
+    if let Some(content) = args.get("content") {
+        block.content = content_from_input(content)?;
+    }
+    if let Some(type_name) = args.get("type") {
+        let type_name = type_name.as_str().ok_or("type must be a string")?;
+        let level =
+            args.get("level")
+                .and_then(Value::as_u64)
+                .unwrap_or(if block.kind == "heading" {
+                    u64::from(block.level)
+                } else {
+                    1
+                }) as u32;
+        let kind = BlockKind::from_name(type_name, level)
+            .ok_or_else(|| format!("invalid block type: {type_name}"))?;
+        block.kind = kind.name().to_owned();
+        if kind.heading_level().is_some() {
+            block.level = kind.heading_level().unwrap();
+        }
+    }
+    if let Some(level) = args.get("level") {
+        let level = level
+            .as_u64()
+            .ok_or("level must be a non-negative integer")? as u32;
+        if block.kind == "heading" && !(1..=3).contains(&level) {
+            return Err("heading level must be 1, 2 or 3".to_string());
+        }
+        block.level = level;
+    }
+    if let Some(checked) = args.get("checked") {
+        block.checked = checked.as_bool().ok_or("checked must be a boolean")?;
+    }
+    if let Some(attachment_id) = args.get("attachment_id") {
+        block.attachment_id = if attachment_id.is_null() {
+            None
+        } else {
+            Some(
+                attachment_id
+                    .as_str()
+                    .ok_or("attachment_id must be a string or null")?
+                    .to_owned(),
+            )
+        };
+    }
+    if let Some(language) = args.get("language") {
+        block.language = if language.is_null() {
+            None
+        } else {
+            Some(
+                language
+                    .as_str()
+                    .ok_or("language must be a string or null")?
+                    .to_owned(),
+            )
+        };
+    }
+    // Normalize fields that only apply to specific kinds.
+    if block.kind == "divider" {
+        block.content = Vec::new();
+    }
+    if block.kind != "todo" {
+        block.checked = false;
+    }
+    if block.kind != "code" {
+        block.language = None;
+    }
+    if !matches!(block.kind.as_str(), "image" | "audio" | "video" | "file") {
+        block.attachment_id = None;
+    }
+    let updated = block.clone();
+    let revision = save_blocks(workspace, &page_id, &blocks, args)?;
+    Ok(json!({
+        "page_id": page_id,
+        "revision": revision,
+        "block": serde_json::to_value(updated).unwrap_or(Value::Null),
+    }))
+}
+
+fn delete_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
+    let page_id = resolve_page_id(workspace, args)?;
+    let ids = args
+        .get("block_ids")
+        .and_then(Value::as_array)
+        .ok_or("missing required array argument: block_ids")?;
+    let mut to_delete: HashSet<String> = HashSet::new();
+    for id in ids {
+        let id = id.as_str().ok_or("block_ids must contain only strings")?;
+        to_delete.insert(id.to_owned());
+    }
+    let mut blocks = load_blocks(workspace, &page_id)?;
+    for id in &to_delete {
+        if !blocks.iter().any(|b| &b.id == id) {
+            return Err(format!("block not found: {id}"));
+        }
+    }
+    blocks.retain(|b| !to_delete.contains(&b.id));
+    let revision = save_blocks(workspace, &page_id, &blocks, args)?;
+    let mut deleted: Vec<String> = to_delete.into_iter().collect();
+    deleted.sort();
+    Ok(json!({
+        "page_id": page_id,
+        "revision": revision,
+        "deleted_block_ids": deleted,
+    }))
+}
+
+fn move_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
+    let page_id = resolve_page_id(workspace, args)?;
+    let block_id = require_string(args, "block_id")?.to_owned();
+    let mut blocks = load_blocks(workspace, &page_id)?;
+    let Some(old_index) = blocks.iter().position(|b| b.id == block_id) else {
+        return Err(format!("block not found: {block_id}"));
+    };
+    let block = blocks.remove(old_index);
+    let insert_at = match args.get("after_block_id") {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(after_id)) => {
+            if after_id == &block_id {
+                return Err("cannot move a block after itself".to_string());
+            }
+            blocks
+                .iter()
+                .position(|b| &b.id == after_id)
+                .map(|i| i + 1)
+                .ok_or_else(|| format!("after_block_id not found: {after_id}"))?
+        }
+        Some(_) => return Err("after_block_id must be a string or null".to_string()),
+    };
+    blocks.insert(insert_at, block);
+    let revision = save_blocks(workspace, &page_id, &blocks, args)?;
+    Ok(json!({
+        "page_id": page_id,
+        "revision": revision,
+        "block_id": block_id,
+    }))
+}
+
+fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
+    let input = input.as_object().ok_or("each block must be an object")?;
+    let type_name = input
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("paragraph");
+    let level = input
+        .get("level")
+        .and_then(Value::as_u64)
+        .unwrap_or(if type_name == "heading" { 1 } else { 0 }) as u32;
+    let kind = BlockKind::from_name(type_name, level)
+        .ok_or_else(|| format!("invalid block type: {type_name}"))?;
+    let checked = input
+        .get("checked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let language = input
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let content = match input.get("content") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(content) => content_from_input(content)?,
+    };
+    let canonical_level = kind.heading_level().unwrap_or(level);
+    let attachment_id = input
+        .get("attachment_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(BlockDto {
+        id: generate_id(),
+        kind: kind.name().to_owned(),
+        level: canonical_level,
+        checked: kind == BlockKind::Todo && checked,
+        language: if kind == BlockKind::Code {
+            language
+        } else {
+            None
+        },
+        attachment_id: if matches!(
+            kind,
+            BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File
+        ) {
+            attachment_id
+        } else {
+            None
+        },
+        content: if kind == BlockKind::Divider {
+            Vec::new()
+        } else {
+            content
+        },
+    })
+}
+
+fn content_from_input(content: &Value) -> Result<Vec<SegmentDto>, String> {
+    match content {
+        Value::String(text) => Ok(parse_inline_markdown(text)
+            .iter()
+            .map(SegmentDto::from)
+            .collect()),
+        Value::Array(segments) => {
+            let mut out = Vec::with_capacity(segments.len());
+            for segment in segments {
+                out.push(segment_from_input(segment)?);
+            }
+            Ok(out)
+        }
+        _ => Err("content must be a string or an array of segments".to_string()),
+    }
+}
+
+fn segment_from_input(segment: &Value) -> Result<SegmentDto, String> {
+    let segment = segment
+        .as_object()
+        .ok_or("each content segment must be an object")?;
+    let text = segment
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or("segment missing required string field: text")?
+        .to_owned();
+    let bool_field = |key: &str| -> Result<bool, String> {
+        match segment.get(key) {
+            None | Some(Value::Null) => Ok(false),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("segment field {key} must be a boolean")),
+        }
+    };
+    let color_field = |key: &str| -> Result<Option<String>, String> {
+        match segment.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => {
+                let name = value
+                    .as_str()
+                    .ok_or_else(|| format!("segment field {key} must be a string"))?;
+                NamedColor::from_name(name)
+                    .map(|c| Some(c.name().to_owned()))
+                    .ok_or_else(|| format!("invalid color for {key}: {name}"))
+            }
+        }
+    };
+    Ok(SegmentDto {
+        text,
+        bold: bool_field("bold")?,
+        italic: bool_field("italic")?,
+        underline: bool_field("underline")?,
+        strikethrough: bool_field("strikethrough")?,
+        code: bool_field("code")?,
+        color: color_field("color")?,
+        highlight: color_field("highlight")?,
+        link: match segment.get("link") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .ok_or("segment field link must be a string")?
+                    .to_owned(),
+            ),
+        },
+    })
+}
+
+fn block_input_schema() -> Value {
+    let colors: Vec<&str> = NamedColor::ALL.iter().map(|c| c.name()).collect();
+    let segment_schema = json!({
+        "type": "object",
+        "properties": {
+            "text": {"type": "string"},
+            "bold": {"type": "boolean"},
+            "italic": {"type": "boolean"},
+            "underline": {"type": "boolean"},
+            "strikethrough": {"type": "boolean"},
+            "code": {"type": "boolean"},
+            "color": {"type": "string", "enum": colors},
+            "highlight": {"type": "string", "enum": colors},
+            "link": {"type": "string"},
+        },
+        "required": ["text"],
+        "additionalProperties": false,
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": ["paragraph", "heading", "bulleted_list_item",
+                         "numbered_list_item", "todo", "quote", "callout", "code", "divider",
+                         "image", "audio", "video", "file"],
+                "default": "paragraph",
+            },
+            "level": {"type": "integer", "minimum": 0,
+                      "description": "Heading level 1-3 for heading blocks; indent level otherwise."},
+            "checked": {"type": "boolean", "description": "Todo blocks only."},
+            "language": {"type": "string", "description": "Code blocks only, e.g. \"rust\"."},
+            "attachment_id": {"type": "string", "description": "Media blocks only: attachment ID from add_attachment/list_attachments."},
+            "content": {
+                "description": "Extended Markdown string, or an array of formatted segments.",
+                "anyOf": [{"type": "string"}, {"type": "array", "items": segment_schema}],
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn page_id_property() -> Value {
+    json!({"type": "string", "description": "Page ID from list_pages. Omit for the default (most recent) page."})
+}
+
+fn tool_definitions() -> Vec<Value> {
+    let block_schema = block_input_schema();
+    vec![
+        json!({
+            "name": "list_pages",
+            "description": "List pages in the workspace with IDs, titles and revisions.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        }),
+        json!({
+            "name": "get_document",
+            "description": "Get a page's full canonical blocks (id, type, level, checked, language, content segments) and its current revision. Pass revision back to mutating tools.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"page_id": page_id_property()},
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "get_block",
+            "description": "Get one canonical block by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "block_id": {"type": "string"},
+                },
+                "required": ["block_id"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "insert_blocks",
+            "description": "Insert one or more blocks after after_block_id (or at the start when omitted/null). One call is one atomic save. Content accepts extended Markdown: **bold**, *italic*, `code`, ~~strike~~, ==highlight==, [span]{color=red,bold}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "after_block_id": {"type": ["string", "null"]},
+                    "revision": {"type": "integer", "description": "Expected page revision (optimistic concurrency)."},
+                    "blocks": {"type": "array", "items": block_schema, "minItems": 1},
+                },
+                "required": ["blocks"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "update_block",
+            "description": "Update fields of one block: content (extended Markdown or segments), type, level, checked, language. Unspecified fields are unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "block_id": {"type": "string"},
+                    "revision": {"type": "integer"},
+                    "type": {"type": "string", "enum": ["paragraph", "heading", "bulleted_list_item", "numbered_list_item", "todo", "quote", "callout", "code", "divider", "image", "audio", "video", "file"]},
+                    "level": {"type": "integer", "minimum": 0},
+                    "checked": {"type": "boolean"},
+                    "language": {"type": ["string", "null"]},
+                    "attachment_id": {"type": ["string", "null"]},
+                    "content": block_schema["properties"]["content"].clone(),
+                },
+                "required": ["block_id"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "delete_blocks",
+            "description": "Delete one or more blocks by ID (all-or-nothing).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "revision": {"type": "integer"},
+                    "block_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                },
+                "required": ["block_ids"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "move_block",
+            "description": "Move a block to after after_block_id, or to the start of the page when omitted/null.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "revision": {"type": "integer"},
+                    "block_id": {"type": "string"},
+                    "after_block_id": {"type": ["string", "null"]},
+                },
+                "required": ["block_id"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "get_database",
+            "description": "Get the database hosted on a page (schema) plus its rows (child pages with property values).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"page_id": page_id_property()},
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "create_database",
+            "description": "Turn a page into a database by attaching a property schema (kinds: title, text, number, select, checkbox, date). A title property is added if missing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "title": {"type": "string"},
+                    "schema": {
+                        "type": "array",
+                        "description": "Properties: {name, kind, options?} (options for select).",
+                        "items": {"type": "object", "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["title", "text", "number", "select", "checkbox", "date"]},
+                            "options": {"type": "array", "items": {"type": "string"}},
+                        }, "required": ["name", "kind"], "additionalProperties": false},
+                    },
+                },
+                "required": ["schema"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "add_row",
+            "description": "Add a row (child page) to the database hosted on a page.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "title": {"type": "string"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "set_property",
+            "description": "Set one property value on a row page (title property renames the page).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": {"type": "string"},
+                    "database_id": {"type": "string"},
+                    "property_id": {"type": "string"},
+                    "value": {},
+                },
+                "required": ["page_id", "database_id", "property_id", "value"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "list_attachments",
+            "description": "List stored media attachments (id, filename, mime, size, sha256).",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        }),
+        json!({
+            "name": "add_attachment",
+            "description": "Store a media file (base64-encoded bytes) in the workspace; returns its attachment ID for use in image/audio/video/file blocks. Identical bytes deduplicate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string"},
+                    "mime": {"type": "string"},
+                    "data_base64": {"type": "string"},
+                },
+                "required": ["filename", "data_base64"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}

@@ -1,0 +1,778 @@
+use super::*;
+
+fn texts(doc: &Document) -> Vec<String> {
+    doc.blocks().iter().map(|b| b.plain_text()).collect()
+}
+
+fn type_str(doc: &mut Document, s: &str) {
+    for ch in s.chars() {
+        doc.insert_char(ch);
+    }
+}
+
+#[test]
+fn typing_and_unicode_backspace() {
+    let mut doc = Document::new();
+    doc.insert_char('h');
+    doc.insert_char('é');
+    doc.insert_char('🙂');
+    assert_eq!(texts(&doc), ["hé🙂"]);
+    assert_eq!(doc.cursor().byte_offset, "hé🙂".len());
+    doc.backspace();
+    assert_eq!(texts(&doc), ["hé"]);
+    doc.move_left(false);
+    assert_eq!(doc.cursor().byte_offset, "h".len());
+    doc.backspace();
+    assert_eq!(texts(&doc), ["é"]);
+}
+
+#[test]
+fn split_and_merge() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "hello");
+    doc.move_left(false);
+    doc.move_left(false);
+    doc.split_block();
+    assert_eq!(texts(&doc), ["hel", "lo"]);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 1,
+            byte_offset: 0
+        }
+    );
+    doc.backspace();
+    assert_eq!(texts(&doc), ["hello"]);
+    assert_eq!(doc.cursor().byte_offset, 3);
+}
+
+#[test]
+fn delete_forward_merges_blocks() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "ab");
+    doc.split_block();
+    type_str(&mut doc, "cd");
+    doc.set_cursor(0, 2);
+    doc.delete_forward();
+    assert_eq!(texts(&doc), ["abcd"]);
+    doc.set_cursor(0, 4);
+    doc.delete_forward();
+    assert_eq!(texts(&doc), ["abcd"]);
+}
+
+#[test]
+fn home_end_and_word_motion() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "foo  bar baz");
+    doc.move_home(false);
+    assert_eq!(doc.cursor().byte_offset, 0);
+    doc.move_word_right(false);
+    assert_eq!(doc.cursor().byte_offset, 3);
+    doc.move_word_right(false);
+    assert_eq!(doc.cursor().byte_offset, 8);
+    doc.move_end(false);
+    assert_eq!(doc.cursor().byte_offset, 12);
+    doc.move_word_left(false);
+    assert_eq!(doc.cursor().byte_offset, 9);
+    doc.delete_word_left();
+    assert_eq!(texts(&doc), ["foo  baz"]);
+    assert_eq!(doc.cursor().byte_offset, 5);
+    doc.delete_word_right();
+    assert_eq!(texts(&doc), ["foo  "]);
+}
+
+#[test]
+fn selection_extend_replace_and_text() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "abcd");
+    doc.split_block();
+    type_str(&mut doc, "efgh");
+    doc.set_cursor(0, 2);
+    doc.move_down(true);
+    doc.move_right(true);
+    assert!(doc.has_selection());
+    assert_eq!(doc.selected_text(), "cd\nefg");
+    doc.insert_char('X');
+    assert_eq!(texts(&doc), ["abXh"]);
+    assert!(!doc.has_selection());
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 0,
+            byte_offset: 3
+        }
+    );
+}
+
+#[test]
+fn select_word_and_select_all() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "hello world");
+    doc.set_cursor(0, 2);
+    doc.select_word_at_cursor();
+    assert_eq!(doc.selected_text(), "hello");
+    doc.select_all();
+    assert_eq!(doc.selected_text(), "hello world");
+    assert!(doc.delete_selection());
+    assert_eq!(texts(&doc), [""]);
+}
+
+#[test]
+fn set_cursor_clamps_to_boundary() {
+    let mut doc = Document::new();
+    doc.insert_char('é');
+    doc.set_cursor(99, 99);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 0,
+            byte_offset: 2
+        }
+    );
+    doc.set_cursor(0, 1);
+    assert_eq!(doc.cursor().byte_offset, 0);
+}
+
+#[test]
+fn undo_groups_typing_and_deleting() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "abc");
+    assert!(doc.undo());
+    assert_eq!(texts(&doc), [""]);
+    assert!(doc.redo());
+    assert_eq!(texts(&doc), ["abc"]);
+
+    // Consecutive backspaces coalesce into one undo step.
+    doc.backspace();
+    doc.backspace();
+    assert_eq!(texts(&doc), ["a"]);
+    assert!(doc.undo());
+    assert_eq!(texts(&doc), ["abc"]);
+    // The typing run is still its own step underneath.
+    assert!(doc.undo());
+    assert_eq!(texts(&doc), [""]);
+}
+
+#[test]
+fn undo_history_is_capped() {
+    let mut doc = Document::new();
+    for _ in 0..300 {
+        doc.press_enter();
+    }
+    let mut undone = 0;
+    while doc.undo() {
+        undone += 1;
+    }
+    assert!(undone <= 200, "expected cap, got {undone}");
+    assert!(undone > 100);
+}
+
+#[test]
+fn undo_split_and_paste_multiline() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "ab");
+    doc.set_cursor(0, 1);
+    doc.insert_text("x\ny");
+    assert_eq!(texts(&doc), ["ax", "yb"]);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 1,
+            byte_offset: 1
+        }
+    );
+    assert!(doc.undo());
+    assert_eq!(texts(&doc), ["ab"]);
+    assert!(doc.redo());
+    assert_eq!(texts(&doc), ["ax", "yb"]);
+}
+
+#[test]
+fn movement_does_not_break_redo_but_edit_does() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "ab");
+    doc.split_block();
+    assert!(doc.undo());
+    assert_eq!(texts(&doc), ["ab"]);
+    doc.move_left(false);
+    assert!(doc.redo());
+    assert_eq!(texts(&doc), ["ab", ""]);
+}
+
+#[test]
+fn markdown_shortcuts_convert_blocks() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "# Title");
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Heading1);
+    assert_eq!(texts(&doc), ["Title"]);
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "- [ ] buy milk");
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Todo);
+    assert!(!doc.blocks()[0].checked);
+    doc.toggle_checked(0);
+    assert!(doc.blocks()[0].checked);
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "---");
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Divider);
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "```");
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Code);
+}
+
+#[test]
+fn enter_semantics_by_kind() {
+    // Heading -> paragraph below.
+    let mut doc = Document::new();
+    type_str(&mut doc, "# Head");
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+
+    // Bullet -> bullet; empty bullet -> paragraph.
+    let mut doc = Document::new();
+    type_str(&mut doc, "- one");
+    doc.press_enter();
+    assert_eq!(doc.blocks()[1].kind, BlockKind::BulletList);
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+
+    // Todo -> new unchecked todo.
+    let mut doc = Document::new();
+    type_str(&mut doc, "- [ ] task");
+    doc.toggle_checked(0);
+    doc.press_enter();
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Todo);
+    assert!(!doc.blocks()[1].checked);
+
+    // Code: Shift+Enter inserts a newline inside the same block;
+    // plain Enter at the end exits to a paragraph below.
+    let mut doc = Document::new();
+    type_str(&mut doc, "```");
+    type_str(&mut doc, "ab");
+    doc.press_shift_enter();
+    type_str(&mut doc, "c");
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(texts(&doc), ["ab\nc"]);
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(doc.cursor().block_index, 1);
+}
+
+#[test]
+fn backspace_at_start_converts_kind_first() {
+    // Even at the very start of the document, Backspace converts a
+    // heading to a paragraph instead of doing nothing.
+    let mut doc = Document::new();
+    type_str(&mut doc, "# Head");
+    doc.set_cursor(0, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), ["Head"]);
+
+    // In a later block it converts instead of merging with the previous.
+    let mut doc = Document::new();
+    type_str(&mut doc, "para");
+    doc.press_enter();
+    type_str(&mut doc, "# Head");
+    doc.set_cursor(1, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), ["para", "Head"]);
+}
+
+#[test]
+fn tab_indents_or_inserts_spaces() {
+    let mut doc = Document::new();
+    doc.press_tab(); // at block start -> indent
+    assert_eq!(doc.blocks()[0].level, 1);
+    assert_eq!(texts(&doc), [""]);
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "- item");
+    doc.press_tab(); // list item mid-text -> indent
+    assert_eq!(doc.blocks()[0].level, 1);
+    assert_eq!(texts(&doc), ["item"]);
+    doc.outdent();
+    assert_eq!(doc.blocks()[0].level, 0);
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "ab");
+    doc.press_tab(); // paragraph mid-text -> spaces
+    assert_eq!(texts(&doc), ["ab  "]); // tab stop: pads to column 4
+    assert_eq!(doc.blocks()[0].level, 0);
+}
+
+#[test]
+fn inline_markdown_transforms() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "**bold**");
+    assert_eq!(texts(&doc), ["bold"]);
+    assert_eq!(doc.blocks()[0].content.len(), 1);
+    assert!(doc.blocks()[0].content[0].bold);
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "a ==hi== b");
+    assert_eq!(texts(&doc), ["a hi b"]);
+    // ("hi" is highlighted; the following space/`b` inherit the
+    // highlight because typing continues the marks at the caret.)
+    let span = doc.blocks()[0]
+        .content
+        .iter()
+        .find(|s| s.text.contains("hi"))
+        .unwrap();
+    assert_eq!(span.highlight, Some(NamedColor::Yellow));
+
+    let mut doc = Document::new();
+    type_str(&mut doc, "[red]{color=red}");
+    assert_eq!(texts(&doc), ["red"]);
+    assert_eq!(doc.blocks()[0].content[0].color, Some(NamedColor::Red));
+}
+
+#[test]
+fn parse_inline_markdown_nested_and_link() {
+    let spans = parse_inline_markdown("a **b `c` d** [x](https://example.com)");
+    let plain: String = spans.iter().map(|s| s.text.as_str()).collect();
+    assert_eq!(plain, "a b c d x");
+    assert!(spans.iter().any(|s| s.text == "b " && s.bold));
+    assert!(spans.iter().any(|s| s.text == "c" && s.code && s.bold));
+    let link = spans.iter().find(|s| s.text == "x").unwrap();
+    assert_eq!(link.link.as_deref(), Some("https://example.com"));
+}
+
+#[test]
+fn media_block_enter_and_backspace() {
+    let mut block = Block::new(BlockKind::Image, "");
+    block.attachment_id = Some("att-1".to_string());
+    let mut doc = Document::from_blocks(vec![block]);
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Image);
+    assert_eq!(doc.blocks()[0].attachment_id.as_deref(), Some("att-1"));
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+
+    // Backspace at a media block start converts it to a paragraph and
+    // drops the attachment reference.
+    doc.set_cursor(0, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(doc.blocks()[0].attachment_id, None);
+}
+
+#[test]
+fn code_enter_exits_at_end_and_newlines_mid_block() {
+    // At the end of a code block, Enter moves into the existing
+    // next block without creating a new one.
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Code, "let x;"),
+        Block::new(BlockKind::Paragraph, "after"),
+    ]);
+    doc.set_cursor(0, "let x;".len());
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 1,
+            byte_offset: 0
+        }
+    );
+
+    // As the last block, Enter creates a paragraph below.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Code, "let x;")]);
+    doc.set_cursor(0, "let x;".len());
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(doc.cursor().block_index, 1);
+
+    // Mid-block, Enter inserts an in-block newline.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Code, "let x;")]);
+    doc.set_cursor(0, 3);
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(texts(&doc), ["let\n x;"]);
+    assert_eq!(doc.cursor().byte_offset, 4);
+}
+
+#[test]
+fn shift_enter_soft_newline_in_multiline_kinds() {
+    // Paragraph: newline inside the block, no split.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "hello")]);
+    doc.set_cursor(0, 2);
+    doc.press_shift_enter();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(texts(&doc), ["he\nllo"]);
+    assert_eq!(doc.cursor().byte_offset, 3);
+
+    // Quote: newline inside the block, no split.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Quote, "hi")]);
+    doc.set_cursor(0, 2);
+    doc.press_shift_enter();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Quote);
+    assert_eq!(texts(&doc), ["hi\n"]);
+
+    // Code at end: newline inside (does not exit).
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Code, "let x;")]);
+    doc.set_cursor(0, "let x;".len());
+    doc.press_shift_enter();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(texts(&doc), ["let x;\n"]);
+
+    // Heading is single-line: Shift+Enter behaves like Enter (split).
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Heading1, "Title")]);
+    doc.set_cursor(0, "Title".len());
+    doc.press_shift_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(doc.cursor().block_index, 1);
+
+    // List item likewise continues the list.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::BulletList, "item")]);
+    doc.set_cursor(0, "item".len());
+    doc.press_shift_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::BulletList);
+}
+
+#[test]
+fn callout_enter_backspace_and_shortcut() {
+    // Enter continues the callout; Shift+Enter soft-breaks inside.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Callout, "note")]);
+    doc.set_cursor(0, 2);
+    doc.press_shift_enter();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(texts(&doc), ["no\nte"]);
+    doc.set_cursor(0, "no\nte".len());
+    doc.press_enter();
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Callout);
+
+    // Empty callout Enter converts to a paragraph.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Callout, "")]);
+    doc.press_enter();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+
+    // GitHub-style prefix converts to a callout.
+    let mut doc = Document::new();
+    type_str(&mut doc, "> [!note] ");
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Callout);
+    assert_eq!(texts(&doc), [""]);
+
+    // Backspace at start converts back to a paragraph.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Callout, "x")]);
+    doc.set_cursor(0, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), ["x"]);
+}
+
+#[test]
+fn block_reorder_duplicate_delete() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "one"),
+        Block::new(BlockKind::Paragraph, "two"),
+        Block::new(BlockKind::Paragraph, "three"),
+    ]);
+    doc.set_cursor(1, 1);
+    assert!(doc.reorder_block_up());
+    assert_eq!(texts(&doc), ["two", "one", "three"]);
+    assert_eq!(doc.cursor().block_index, 0);
+    assert!(!doc.reorder_block_up());
+    assert!(doc.reorder_block_down());
+    assert!(doc.reorder_block_down());
+    assert_eq!(texts(&doc), ["one", "three", "two"]);
+    assert!(!doc.reorder_block_down());
+
+    // Duplicate lands below the original with the caret inside.
+    doc.set_cursor(0, 1);
+    assert!(doc.duplicate_block());
+    assert_eq!(texts(&doc), ["one", "one", "three", "two"]);
+    assert_eq!(doc.cursor().block_index, 1);
+
+    // Delete moves the caret to the end of the previous block.
+    assert!(doc.delete_block());
+    assert_eq!(texts(&doc), ["one", "three", "two"]);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 0,
+            byte_offset: 3
+        }
+    );
+
+    // Deleting the sole block resets it instead of emptying the doc.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Heading1, "Title")]);
+    assert!(doc.delete_block());
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), [""]);
+}
+
+#[test]
+fn toggle_marks_and_link_on_selection() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "hello");
+    doc.select_all();
+    doc.toggle_bold();
+    assert!(doc.blocks()[0].content[0].bold);
+    doc.toggle_italic();
+    assert!(doc.blocks()[0].content[0].italic);
+    doc.toggle_bold();
+    assert!(!doc.blocks()[0].content[0].bold);
+    assert!(doc.blocks()[0].content[0].italic);
+
+    assert!(doc.set_link_on_selection("https://example.com".to_string()));
+    assert_eq!(
+        doc.blocks()[0].content[0].link.as_deref(),
+        Some("https://example.com")
+    );
+
+    // No selection: toggles and link marking are no-ops.
+    doc.clear_selection();
+    let revision = doc.revision();
+    doc.toggle_bold();
+    assert!(!doc.set_link_on_selection("https://x.example".to_string()));
+    assert_eq!(doc.revision(), revision);
+}
+
+#[test]
+fn slash_command_transforms_block() {
+    let mut doc = Document::new();
+    doc.insert_char('/');
+    assert!(doc.execute_slash_command(BlockKind::Heading1));
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Heading1);
+    assert_eq!(texts(&doc), [""]);
+
+    let mut doc = Document::new();
+    doc.insert_char('/');
+    assert!(doc.execute_slash_command(BlockKind::Divider));
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Divider);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(doc.cursor().block_index, 1);
+
+    // Without the leading slash it refuses.
+    let mut doc = Document::new();
+    type_str(&mut doc, "hello");
+    assert!(!doc.execute_slash_command(BlockKind::Heading1));
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+}
+
+#[test]
+fn grapheme_movement_and_backspace() {
+    let mut doc = Document::new();
+    // "e" + combining acute (2 scalars, 1 grapheme), then a ZWJ
+    // family emoji (several scalars, 1 grapheme).
+    doc.insert_str("e\u{301}");
+    doc.insert_str("X");
+    assert_eq!(doc.cursor().byte_offset, "e\u{301}X".len());
+    doc.move_left(false);
+    assert_eq!(doc.cursor().byte_offset, "e\u{301}".len());
+    doc.move_left(false);
+    assert_eq!(doc.cursor().byte_offset, 0);
+
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    doc.insert_str(family);
+    doc.backspace();
+    assert_eq!(texts(&doc), ["e\u{301}X"]);
+}
+
+#[test]
+fn stepwise_backspace_semantics() {
+    // Indented bullet: outdent first, then convert at level 0.
+    let mut doc = Document::new();
+    type_str(&mut doc, "- item");
+    doc.press_tab();
+    assert_eq!(doc.blocks()[0].level, 1);
+    doc.set_cursor(0, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::BulletList);
+    assert_eq!(doc.blocks()[0].level, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), ["item"]);
+
+    // Code block converts instead of merging into the previous block.
+    let mut doc = Document::new();
+    type_str(&mut doc, "```");
+    type_str(&mut doc, "code");
+    doc.set_cursor(0, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), ["code"]);
+
+    // Media block is deleted outright.
+    let mut image = Block::new(BlockKind::Image, "");
+    image.attachment_id = Some("a1".to_string());
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "before"),
+        image,
+        Block::new(BlockKind::Paragraph, "after"),
+    ]);
+    doc.set_cursor(1, 0);
+    doc.backspace();
+    assert_eq!(texts(&doc), ["before", "after"]);
+    assert_eq!(doc.cursor().block_index, 0);
+}
+
+#[test]
+fn arrow_collapses_selection_to_edge() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "hello");
+    doc.set_cursor(0, 1);
+    doc.move_right(true);
+    doc.move_right(true);
+    assert_eq!(doc.selected_text(), "el");
+    doc.move_left(false);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 0,
+            byte_offset: 1
+        }
+    );
+    assert!(!doc.has_selection());
+    doc.move_right(true);
+    doc.move_right(true);
+    doc.move_right(false);
+    assert_eq!(doc.cursor().byte_offset, 3);
+    assert!(!doc.has_selection());
+}
+
+#[test]
+fn tab_advances_to_tab_stop() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "a");
+    doc.press_tab();
+    assert_eq!(texts(&doc), ["a   "]);
+    doc.press_tab();
+    assert_eq!(texts(&doc), ["a       "]);
+}
+
+#[test]
+fn word_jump_crosses_block_boundaries() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "first block"),
+        Block::new(BlockKind::Paragraph, "second block"),
+    ]);
+    doc.set_cursor(1, 0);
+    doc.move_word_left(false);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 0,
+            byte_offset: "first ".len()
+        }
+    );
+    doc.set_cursor(0, "first block".len());
+    doc.move_word_right(false);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 1,
+            byte_offset: "second".len()
+        }
+    );
+}
+
+#[test]
+fn block_jump_moves() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "one"),
+        Block::new(BlockKind::Paragraph, "two"),
+    ]);
+    doc.set_cursor(0, 2);
+    doc.move_block_down(false);
+    assert_eq!(doc.cursor().byte_offset, 3);
+    doc.move_block_down(false);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 1,
+            byte_offset: 3
+        }
+    );
+    doc.move_block_up(false);
+    assert_eq!(
+        doc.cursor(),
+        Cursor {
+            block_index: 1,
+            byte_offset: 0
+        }
+    );
+    doc.move_block_up(false);
+    assert_eq!(doc.cursor().block_index, 0);
+}
+
+#[test]
+fn typing_in_divider_converts_and_delete_adjacent_nontextual() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "before"),
+        Block::new(BlockKind::Divider, ""),
+        Block::new(BlockKind::Paragraph, "after"),
+    ]);
+    // Typing in the divider converts it to a paragraph.
+    doc.set_cursor(1, 0);
+    doc.insert_char('x');
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(texts(&doc), ["before", "x", "after"]);
+
+    // Forward-delete at the end of "before" removes the divider
+    // block converted back to a divider... (use a fresh divider)
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "before"),
+        Block::new(BlockKind::Divider, ""),
+        Block::new(BlockKind::Paragraph, "after"),
+    ]);
+    doc.set_cursor(0, "before".len());
+    doc.delete_forward();
+    assert_eq!(texts(&doc), ["before", "after"]);
+    assert_eq!(doc.cursor().block_index, 0);
+
+    // Backspace at the start of "after" removes a preceding media
+    // block instead of merging into it.
+    let mut image = Block::new(BlockKind::Image, "");
+    image.attachment_id = Some("a1".to_string());
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "before"),
+        image,
+        Block::new(BlockKind::Paragraph, "after"),
+    ]);
+    doc.set_cursor(2, 0);
+    doc.backspace();
+    assert_eq!(texts(&doc), ["before", "after"]);
+    assert_eq!(doc.cursor().block_index, 1);
+}
+
+#[test]
+fn code_fence_language_capture() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "```rust ");
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Code);
+    assert_eq!(doc.blocks()[0].language.as_deref(), Some("rust"));
+    assert_eq!(texts(&doc), [""]);
+    // Ordinary first-line code is untouched once a language is set.
+    type_str(&mut doc, "let x = 1;");
+    assert_eq!(texts(&doc), ["let x = 1;"]);
+    assert_eq!(doc.blocks()[0].language.as_deref(), Some("rust"));
+}
+
+#[test]
+fn typing_inherits_marks() {
+    let mut doc = Document::new();
+    doc.insert_text("**ab**");
+    doc.insert_char('c');
+    assert_eq!(texts(&doc), ["abc"]);
+    assert_eq!(doc.blocks()[0].content.len(), 1);
+    assert!(doc.blocks()[0].content[0].bold);
+}

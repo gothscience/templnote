@@ -1,0 +1,453 @@
+//! Side panels: toggling, assigning items (File Explorer/Outline),
+//! resizing, focus cycling, and panel keyboard handling.
+use super::*;
+
+impl App {
+    pub(crate) fn move_sidebar_selection(&mut self, side: PanelSide, delta: i32) {
+        if self.tree_nodes.is_empty() {
+            return;
+        }
+        let current = self.selected_index().unwrap_or(0) as i32;
+        let next = (current + delta).clamp(0, self.tree_nodes.len() as i32 - 1) as usize;
+        self.selected_node = Some(self.tree_nodes[next].node_id.clone());
+        self.ensure_selected_visible_for(side);
+        self.bump_panel_version(side);
+    }
+
+    pub(crate) fn handle_sidebar_edit_key(&mut self, logical_key: Key) {
+        match logical_key {
+            Key::Named(NamedKey::Enter) => self.commit_sidebar_rename(),
+            Key::Named(NamedKey::Escape) => {
+                self.sidebar_edit = None;
+                self.sidebar_version += 1;
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(edit) = &mut self.sidebar_edit {
+                    edit.buffer.pop();
+                }
+                self.sidebar_version += 1;
+            }
+            Key::Character(s) => {
+                if let Some(edit) = &mut self.sidebar_edit {
+                    for ch in s.chars().filter(|c| !c.is_control()) {
+                        edit.buffer.push(ch);
+                    }
+                }
+                self.sidebar_version += 1;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_panel_key(&mut self, side: PanelSide, logical_key: Key) {
+        let item = match side {
+            PanelSide::Left => self.left_panel.item,
+            PanelSide::Right => self.right_panel.item,
+        };
+        if item.is_none() {
+            let unassigned = self.unassigned_items();
+            let selected_field = match side {
+                PanelSide::Left => &mut self.left_empty_selected,
+                PanelSide::Right => &mut self.right_empty_selected,
+            };
+            match logical_key {
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                    let idx = (*selected_field).min(unassigned.len().saturating_sub(1));
+                    if let Some(item) = unassigned.get(idx).copied() {
+                        self.assign_item_to(side, item);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    *selected_field = (*selected_field + 1).min(unassigned.len().saturating_sub(1));
+                    self.bump_panel_version(side);
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    *selected_field = selected_field.saturating_sub(1);
+                    self.bump_panel_version(side);
+                }
+                Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
+                Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Tab) => {
+                    self.panel_focus = PanelFocus::Editor;
+                    self.bump_panel_version(side);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if item == Some(PanelItem::Outline) {
+            self.handle_outline_key(side, logical_key);
+            return;
+        }
+        match logical_key {
+            Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
+            Key::Named(NamedKey::Tab) | Key::Named(NamedKey::Escape) => {
+                self.panel_focus = PanelFocus::Editor;
+                self.bump_panel_version(side);
+            }
+            Key::Named(NamedKey::ArrowUp) => self.move_sidebar_selection(side, -1),
+            Key::Named(NamedKey::ArrowDown) => self.move_sidebar_selection(side, 1),
+            Key::Named(NamedKey::PageUp) => self.move_sidebar_selection(side, -10),
+            Key::Named(NamedKey::PageDown) => self.move_sidebar_selection(side, 10),
+            Key::Named(NamedKey::Home) => {
+                if let Some(first) = self.tree_nodes.first() {
+                    self.selected_node = Some(first.node_id.clone());
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(last) = self.tree_nodes.last() {
+                    self.selected_node = Some(last.node_id.clone());
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                let Some(index) = self.selected_index() else {
+                    return;
+                };
+                let node = self.tree_nodes[index].clone();
+                if self.expanded_nodes.remove(&node.node_id) {
+                    self.rebuild_library_tree();
+                } else {
+                    let depth = node.depth;
+                    if let Some(parent) = self.tree_nodes[..index]
+                        .iter()
+                        .rev()
+                        .find(|n| n.depth < depth)
+                    {
+                        self.selected_node = Some(parent.node_id.clone());
+                        self.ensure_selected_visible_for(side);
+                        self.bump_panel_version(side);
+                    }
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                let Some(index) = self.selected_index() else {
+                    return;
+                };
+                let node = self.tree_nodes[index].clone();
+                if node.expandable && !self.expanded_nodes.contains(&node.node_id) {
+                    self.expanded_nodes.insert(node.node_id.clone());
+                    self.rebuild_library_tree();
+                } else if let Some(next) = self.tree_nodes.get(index + 1)
+                    && next.depth > node.depth
+                {
+                    self.selected_node = Some(next.node_id.clone());
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(id) = self.selected_node.clone() {
+                    self.activate_node(&id);
+                }
+            }
+            Key::Named(NamedKey::F2) => {
+                if let Some(index) = self.selected_index() {
+                    let node = self.tree_nodes[index].clone();
+                    let buffer = match &node.kind {
+                        TreeKind::Folder(path) | TreeKind::File(path) => path
+                            .file_stem()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        _ => node
+                            .label
+                            .split_once(' ')
+                            .map(|(_, rest)| {
+                                rest.trim_start_matches(['•', '▦', '▸', '▾', ' '])
+                                    .to_owned()
+                            })
+                            .unwrap_or_default(),
+                    };
+                    self.sidebar_edit = Some(SidebarEditState {
+                        node_id: node.node_id.clone(),
+                        buffer,
+                    });
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(id) = self.selected_node.clone() {
+                    self.delete_node(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn sidebar_context_dir(&self) -> Option<PathBuf> {
+        let node = self
+            .selected_node
+            .as_ref()
+            .and_then(|id| self.tree_nodes.iter().find(|n| &n.node_id == id));
+        match node.map(|n| &n.kind) {
+            Some(TreeKind::Folder(path)) => Some(path.clone()),
+            Some(TreeKind::File(path)) => path.parent().map(Path::to_path_buf),
+            Some(
+                TreeKind::Page { file, .. }
+                | TreeKind::DatabasePage { file, .. }
+                | TreeKind::RowPage { file, .. },
+            ) => file.parent().map(Path::to_path_buf),
+            None => self.library_dir.clone(),
+        }
+    }
+
+    pub(crate) fn panel_mut(&mut self, side: PanelSide) -> &mut PanelState {
+        match side {
+            PanelSide::Left => &mut self.left_panel,
+            PanelSide::Right => &mut self.right_panel,
+        }
+    }
+
+    pub(crate) fn bump_panel_version(&mut self, side: PanelSide) {
+        match side {
+            PanelSide::Left => self.sidebar_version += 1,
+            PanelSide::Right => self.right_version += 1,
+        }
+    }
+
+    pub(crate) fn toggle_panel(&mut self, side: PanelSide) {
+        let panel = self.panel_mut(side);
+        panel.open = !panel.open;
+        let now_open = panel.open;
+        if !now_open
+            && self.panel_focus
+                == match side {
+                    PanelSide::Left => PanelFocus::Left,
+                    PanelSide::Right => PanelFocus::Right,
+                }
+        {
+            self.panel_focus = PanelFocus::Editor;
+        }
+        self.bump_panel_version(side);
+        self.mark_settings_dirty();
+    }
+
+    pub(crate) fn cycle_panel_focus(&mut self) {
+        let mut order = vec![PanelFocus::Editor];
+        if self.left_panel.open {
+            order.insert(0, PanelFocus::Left);
+        }
+        if self.right_panel.open {
+            order.push(PanelFocus::Right);
+        }
+        let current = order
+            .iter()
+            .position(|f| *f == self.panel_focus)
+            .unwrap_or(0);
+        self.panel_focus = order[(current + 1) % order.len()];
+        self.sidebar_version += 1;
+        self.right_version += 1;
+    }
+
+    pub(crate) fn assign_item_to(&mut self, side: PanelSide, item: PanelItem) {
+        match side {
+            PanelSide::Left => {
+                self.left_panel.item = Some(item);
+                self.left_panel.open = true;
+                if self.right_panel.item == Some(item) {
+                    self.right_panel.item = None;
+                }
+                self.panel_focus = PanelFocus::Left;
+            }
+            PanelSide::Right => {
+                self.right_panel.item = Some(item);
+                self.right_panel.open = true;
+                if self.left_panel.item == Some(item) {
+                    self.left_panel.item = None;
+                }
+                self.panel_focus = PanelFocus::Right;
+            }
+        }
+        self.sidebar_version += 1;
+        self.right_version += 1;
+        self.mark_settings_dirty();
+    }
+
+    pub(crate) fn unassigned_items(&self) -> Vec<PanelItem> {
+        [PanelItem::FileExplorer, PanelItem::Outline]
+            .into_iter()
+            .filter(|item| {
+                self.left_panel.item != Some(*item) && self.right_panel.item != Some(*item)
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_outline_panel(&mut self) {
+        self.assign_item_to(PanelSide::Right, PanelItem::Outline);
+        if let Some(&first) = self.heading_block_indices().first() {
+            self.selected_node = Some(format!("outline:{first}"));
+        }
+        self.ensure_selected_visible_for(PanelSide::Right);
+    }
+
+    pub(crate) fn heading_block_indices(&self) -> Vec<usize> {
+        self.doc
+            .blocks()
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.kind.heading_level().is_some())
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub(crate) fn outline_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
+        let row_h = SIDEBAR_ROW_H;
+        let headings = self.heading_block_indices();
+        if headings.is_empty() {
+            return vec![SidebarRowView {
+                node_id: "outline:none".to_owned(),
+                label: "(No headings)".to_owned(),
+                depth: 0,
+                y: renderer::TOOLBAR_H + 8.0,
+                selected: false,
+            }];
+        }
+        let start = (scroll / row_h).floor().max(0.0) as usize;
+        headings
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(80)
+            .map(|(i, &block_idx)| {
+                let block = &self.doc.blocks()[block_idx];
+                let level = block.kind.heading_level().unwrap_or(1) as usize;
+                let text = block.plain_text();
+                let label = if text.trim().is_empty() {
+                    format!("Heading {level}")
+                } else {
+                    text.trim().to_owned()
+                };
+                let node_id = format!("outline:{block_idx}");
+                SidebarRowView {
+                    selected: self.selected_node.as_ref() == Some(&node_id),
+                    node_id,
+                    label,
+                    depth: (level - 1) + block.level as usize,
+                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn jump_to_outline_block(&mut self, block_idx: usize) {
+        self.doc.place_cursor(
+            Cursor {
+                block_index: block_idx,
+                byte_offset: 0,
+            },
+            false,
+        );
+        self.panel_focus = PanelFocus::Editor;
+        self.database_focused = false;
+        self.desired_column = None;
+        self.sidebar_version += 1;
+        self.right_version += 1;
+    }
+
+    pub(crate) fn handle_outline_key(&mut self, side: PanelSide, logical_key: Key) {
+        let headings = self.heading_block_indices();
+        let current_pos = self.selected_node.as_ref().and_then(|id| {
+            let block_idx: usize = id.strip_prefix("outline:")?.parse().ok()?;
+            headings.iter().position(|&b| b == block_idx)
+        });
+        match logical_key {
+            Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
+            Key::Named(NamedKey::Tab) | Key::Named(NamedKey::Escape) => {
+                self.panel_focus = PanelFocus::Editor;
+                self.bump_panel_version(side);
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if !headings.is_empty() {
+                    let pos = current_pos.unwrap_or(0).saturating_sub(1);
+                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if !headings.is_empty() {
+                    let pos = (current_pos.unwrap_or(0) + 1).min(headings.len() - 1);
+                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(&first) = headings.first() {
+                    self.selected_node = Some(format!("outline:{first}"));
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(&last) = headings.last() {
+                    self.selected_node = Some(format!("outline:{last}"));
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(pos) = current_pos {
+                    let block_idx = headings[pos];
+                    self.jump_to_outline_block(block_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn resize_panel_to(&mut self, side: PanelSide, width: f32) {
+        let window_width = self.logical_window_width();
+        let other_width = match side {
+            PanelSide::Left if self.right_panel.open => {
+                self.effective_panel_width(PanelSide::Right)
+            }
+            PanelSide::Right if self.left_panel.open => self.effective_panel_width(PanelSide::Left),
+            _ => 0.0,
+        };
+        let max_width = (window_width - other_width - 320.0).clamp(180.0, 1000.0);
+        let clamped = width.clamp(180.0, max_width);
+        let panel = self.panel_mut(side);
+        if let Some(current) = panel.user_width
+            && (current - clamped).abs() < 0.5
+        {
+            return;
+        }
+        panel.user_width = Some(clamped);
+        self.bump_panel_version(side);
+        self.mark_settings_dirty();
+    }
+
+    /// Current mouse position in logical coordinates (all renderer
+    /// hit-testing is logical; winit reports physical pixels).
+    pub(crate) fn logical_mouse_pos(&self) -> (f32, f32) {
+        let scale = self.renderer.as_ref().map_or(1.0, |r| r.scale());
+        (
+            self.cursor_pos.x as f32 / scale,
+            self.cursor_pos.y as f32 / scale,
+        )
+    }
+
+    pub(crate) fn logical_window_width(&self) -> f32 {
+        self.renderer.as_ref().map_or(1200.0, |r| r.logical_width())
+    }
+
+    pub(crate) fn logical_window_height(&self) -> f32 {
+        self.renderer.as_ref().map_or(800.0, |r| r.logical_height())
+    }
+
+    /// Applies a new user zoom level to the renderer and persists it.
+    pub(crate) fn effective_panel_width(&self, side: PanelSide) -> f32 {
+        let (state, min_w, max_w) = match side {
+            PanelSide::Left => (&self.left_panel, 220.0, 360.0),
+            PanelSide::Right => (&self.right_panel, 240.0, 380.0),
+        };
+        if let Some(user_width) = state.user_width {
+            return clamp_panel_width(user_width, 280.0);
+        }
+        let window_width = self.logical_window_width();
+        (window_width * 0.20).clamp(min_w, max_w)
+    }
+}

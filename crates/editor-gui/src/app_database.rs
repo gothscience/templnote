@@ -1,0 +1,444 @@
+//! Database pages: grid state, cell editing, and keyboard handling
+//! over the rows/properties stored in the page's `.templ` file.
+use super::*;
+
+impl App {
+    pub(crate) fn db_touch(&mut self) {
+        self.db_version_counter += 1;
+        if let Some(db) = &mut self.database {
+            db.version = self.db_version_counter;
+        }
+    }
+
+    pub(crate) fn refresh_database_state(&mut self) {
+        let Some(page_id) = self.page_id.clone() else {
+            self.database = None;
+            return;
+        };
+        let loaded = match &self.storage {
+            Some(storage) => match storage.get_database_for_page(&page_id) {
+                Ok(db) => db,
+                Err(e) => {
+                    eprintln!("Failed to load database: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let Some(db) = loaded else {
+            self.database = None;
+            self.database_focused = false;
+            return;
+        };
+        let rows_data = match &self.storage {
+            Some(storage) => storage.list_rows(&page_id).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let (mut selected, scroll_x, scroll_y, editing) = match &self.database {
+            Some(old) if old.page_id == page_id => (
+                old.selected,
+                old.scroll_x,
+                old.scroll_y,
+                old.editing.clone(),
+            ),
+            _ => ((0, 0), 0.0, 0.0, None),
+        };
+        let rows: Vec<DbRow> = rows_data
+            .into_iter()
+            .map(|row| DbRow {
+                page_id: row.page_id,
+                title: row.title,
+                values: row.properties,
+            })
+            .collect();
+        if !rows.is_empty() {
+            selected.0 = selected.0.min(rows.len() - 1);
+        } else {
+            selected.0 = 0;
+        }
+        if !db.schema.is_empty() {
+            selected.1 = selected.1.min(db.schema.len() - 1);
+        }
+        self.db_version_counter += 1;
+        self.database = Some(DatabaseState {
+            database_id: db.id,
+            page_id: db.page_id.clone(),
+            schema: db.schema,
+            rows,
+            selected,
+            editing,
+            scroll_x,
+            scroll_y,
+            version: self.db_version_counter,
+        });
+    }
+
+    pub(crate) fn create_database_current(&mut self) {
+        let Some(page_id) = self.page_id.clone() else {
+            return;
+        };
+        let schema = vec![
+            PropertyDef {
+                id: "title".into(),
+                name: "Name".into(),
+                kind: "title".into(),
+                options: vec![],
+            },
+            PropertyDef {
+                id: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                options: vec!["Todo".into(), "Doing".into(), "Done".into()],
+            },
+        ];
+        let result = match &mut self.storage {
+            Some(storage) => storage.create_database(&page_id, &self.page_title.clone(), schema),
+            None => return,
+        };
+        match result {
+            Ok(_) => {
+                self.refresh_database_state();
+                self.database_focused = true;
+            }
+            Err(e) => eprintln!("Failed to create database: {e}"),
+        }
+    }
+
+    pub(crate) fn db_cell_string(&self, row: usize, col: usize) -> String {
+        let Some(db) = &self.database else {
+            return String::new();
+        };
+        let (Some(row_data), Some(property)) = (db.rows.get(row), db.schema.get(col)) else {
+            return String::new();
+        };
+        if property.kind == "title" {
+            return row_data.title.clone();
+        }
+        match row_data.values.get(&property.id) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(serde_json::Value::Bool(b)) => b.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn commit_cell_edit(&mut self) {
+        let Some(db) = &self.database else {
+            return;
+        };
+        let Some(editing) = db.editing.clone() else {
+            return;
+        };
+        let (row_idx, col_idx) = db.selected;
+        let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
+            return;
+        };
+        let row_page = row.page_id.clone();
+        let database_id = db.database_id.clone();
+        let property_id = property.id.clone();
+        let value = match property.kind.as_str() {
+            "number" => match editing.trim().parse::<f64>() {
+                Ok(n) => serde_json::json!(n),
+                Err(_) => {
+                    eprintln!("Invalid number: {editing}");
+                    return;
+                }
+            },
+            "date" => {
+                let trimmed = editing.trim();
+                let valid =
+                    trimmed.len() == 10 && trimmed.chars().all(|c| c.is_ascii_digit() || c == '-');
+                if !valid {
+                    eprintln!("Invalid date (expected YYYY-MM-DD): {editing}");
+                    return;
+                }
+                serde_json::json!(trimmed)
+            }
+            _ => serde_json::json!(editing),
+        };
+        if let Some(db) = &mut self.database {
+            db.editing = None;
+        }
+        if let Some(storage) = &mut self.storage
+            && let Err(e) = storage.set_property(&row_page, &database_id, &property_id, &value)
+        {
+            eprintln!("Failed to save cell value: {e}");
+        }
+        self.refresh_database_state();
+    }
+
+    pub(crate) fn cycle_select_cell(&mut self) {
+        let Some(db) = &self.database else {
+            return;
+        };
+        let (row_idx, col_idx) = db.selected;
+        let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
+            return;
+        };
+        if property.kind != "select" {
+            return;
+        }
+        let current = row
+            .values
+            .get(&property.id)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut options = vec![String::new()];
+        options.extend(property.options.iter().cloned());
+        let index = options.iter().position(|o| *o == current).unwrap_or(0);
+        let next = options[(index + 1) % options.len()].clone();
+        let row_page = row.page_id.clone();
+        let database_id = db.database_id.clone();
+        let property_id = property.id.clone();
+        if let Some(storage) = &mut self.storage {
+            let _ = storage.set_property(
+                &row_page,
+                &database_id,
+                &property_id,
+                &serde_json::json!(next),
+            );
+        }
+        self.refresh_database_state();
+    }
+
+    pub(crate) fn toggle_checkbox_cell(&mut self) {
+        let Some(db) = &self.database else {
+            return;
+        };
+        let (row_idx, col_idx) = db.selected;
+        let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
+            return;
+        };
+        if property.kind != "checkbox" {
+            return;
+        }
+        let current = row
+            .values
+            .get(&property.id)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let row_page = row.page_id.clone();
+        let database_id = db.database_id.clone();
+        let property_id = property.id.clone();
+        if let Some(storage) = &mut self.storage {
+            let _ = storage.set_property(
+                &row_page,
+                &database_id,
+                &property_id,
+                &serde_json::json!(!current),
+            );
+        }
+        self.refresh_database_state();
+    }
+
+    pub(crate) fn add_database_row(&mut self) {
+        let Some(page_id) = self.database.as_ref().map(|db| db.page_id.clone()) else {
+            return;
+        };
+        let created = match &mut self.storage {
+            Some(storage) => storage.create_row(&page_id, ""),
+            None => return,
+        };
+        match created {
+            Ok(_) => {
+                self.refresh_database_state();
+                if let Some(db) = &mut self.database {
+                    if !db.rows.is_empty() {
+                        db.selected = (db.rows.len() - 1, 0);
+                    }
+                    db.editing = Some(String::new());
+                }
+                self.database_focused = true;
+                self.db_touch();
+            }
+            Err(e) => eprintln!("Failed to add row: {e}"),
+        }
+    }
+
+    pub(crate) fn delete_current_row(&mut self) {
+        let Some(db) = &self.database else {
+            return;
+        };
+        let Some(row) = db.rows.get(db.selected.0) else {
+            return;
+        };
+        let row_page = row.page_id.clone();
+        if let Some(storage) = &mut self.storage {
+            let _ = storage.delete_page(&row_page);
+        }
+        self.refresh_database_state();
+    }
+
+    pub(crate) fn ensure_cell_visible(&mut self) {
+        let Some(db) = &mut self.database else {
+            return;
+        };
+        let (row, col) = db.selected;
+        let col_x: f32 = db
+            .schema
+            .iter()
+            .enumerate()
+            .take(col)
+            .map(|(i, _)| if i == 0 { 280.0 } else { 170.0 })
+            .sum();
+        let col_w = if col == 0 { 280.0 } else { 170.0 };
+        let cell_y = row as f32 * 36.0;
+        if cell_y < db.scroll_y {
+            db.scroll_y = cell_y;
+        } else if cell_y + 36.0 > db.scroll_y + 400.0 {
+            db.scroll_y = cell_y + 36.0 - 400.0;
+        }
+        if col_x < db.scroll_x {
+            db.scroll_x = col_x;
+        } else if col_x + col_w > db.scroll_x + 600.0 {
+            db.scroll_x = col_x + col_w - 600.0;
+        }
+    }
+
+    pub(crate) fn handle_database_key(&mut self, logical_key: Key) {
+        if self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some())
+        {
+            match logical_key {
+                Key::Named(NamedKey::Enter) => self.commit_cell_edit(),
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(db) = &mut self.database {
+                        db.editing = None;
+                    }
+                    self.db_touch();
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(db) = &mut self.database
+                        && let Some(editing) = &mut db.editing
+                    {
+                        editing.pop();
+                    }
+                    self.db_touch();
+                }
+                Key::Named(NamedKey::Tab) => {
+                    self.commit_cell_edit();
+                    self.handle_database_key(Key::Named(NamedKey::Tab));
+                }
+                Key::Named(NamedKey::Space) => {
+                    if let Some(db) = &mut self.database
+                        && let Some(editing) = &mut db.editing
+                    {
+                        editing.push(' ');
+                    }
+                    self.db_touch();
+                }
+                Key::Character(s) => {
+                    if let Some(db) = &mut self.database
+                        && let Some(editing) = &mut db.editing
+                    {
+                        for ch in s.chars().filter(|c| !c.is_control()) {
+                            editing.push(ch);
+                        }
+                    }
+                    self.db_touch();
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(db) = &self.database else {
+            return;
+        };
+        let (row_count, col_count) = (db.rows.len(), db.schema.len());
+        if self.modifiers.alt_key() && matches!(logical_key, Key::Named(NamedKey::Backspace)) {
+            self.delete_current_row();
+            return;
+        }
+        if row_count == 0 || col_count == 0 {
+            if matches!(logical_key, Key::Named(NamedKey::Escape)) {
+                self.database_focused = false;
+            }
+            return;
+        }
+        let (mut row, mut col) = db.selected;
+        match logical_key {
+            Key::Named(NamedKey::ArrowUp) => row = row.saturating_sub(1),
+            Key::Named(NamedKey::ArrowDown) => row = (row + 1).min(row_count - 1),
+            Key::Named(NamedKey::ArrowLeft) => col = col.saturating_sub(1),
+            Key::Named(NamedKey::ArrowRight) => col = (col + 1).min(col_count - 1),
+            Key::Named(NamedKey::Home) => col = 0,
+            Key::Named(NamedKey::End) => col = col_count - 1,
+            Key::Named(NamedKey::Tab) => {
+                if self.modifiers.shift_key() {
+                    if col == 0 {
+                        row = row.saturating_sub(1);
+                        col = col_count - 1;
+                    } else {
+                        col -= 1;
+                    }
+                } else {
+                    col += 1;
+                    if col >= col_count {
+                        col = 0;
+                        row = (row + 1).min(row_count - 1);
+                    }
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.database_focused = false;
+                return;
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                let kind = db.schema[col].kind.clone();
+                match kind.as_str() {
+                    "checkbox" => self.toggle_checkbox_cell(),
+                    "select" => self.cycle_select_cell(),
+                    "title" | "text" | "number" | "date" => {
+                        let current = self.db_cell_string(row, col);
+                        if let Some(db) = &mut self.database {
+                            db.editing = Some(current);
+                        }
+                        self.db_touch();
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Key::Character(s) => {
+                let first = s.chars().next().unwrap_or_default();
+                let kind = db.schema[col].kind.clone();
+                if kind == "select" {
+                    let options = db.schema[col].options.clone();
+                    if let Some(option) = options.iter().find(|o| {
+                        o.to_lowercase()
+                            .starts_with(&first.to_lowercase().collect::<String>())
+                    }) {
+                        let value = option.clone();
+                        let row_page = db.rows[row].page_id.clone();
+                        let database_id = db.database_id.clone();
+                        let property_id = db.schema[col].id.clone();
+                        if let Some(storage) = &mut self.storage {
+                            let _ = storage.set_property(
+                                &row_page,
+                                &database_id,
+                                &property_id,
+                                &serde_json::json!(value),
+                            );
+                        }
+                        self.refresh_database_state();
+                    }
+                } else if matches!(kind.as_str(), "title" | "text" | "number" | "date") {
+                    if let Some(db) = &mut self.database {
+                        db.editing = Some(s.chars().filter(|c| !c.is_control()).collect());
+                    }
+                    self.db_touch();
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some(db) = &mut self.database {
+            db.selected = (row, col);
+        }
+        self.ensure_cell_visible();
+        self.db_touch();
+    }
+}

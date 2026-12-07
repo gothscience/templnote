@@ -1,0 +1,32 @@
+[package]
+name = "editor-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
+bytemuck = "1.25.2"
+editor-core = {path = "../editor-core"}
+glyphon = "0.12.0"
+image = "0.25.10"
+notify = "9.0.0"
+pollster = "1.0.3"
+rodio = "0.23.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+templnote-storage = { version = "0.1.0", path = "../templnote-storage" }
+tree-sitter = "0.27.2"
+tree-sitter-bash = "0.25.1"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-css = "0.25.0"
+tree-sitter-go = "0.25.0"
+tree-sitter-html = "0.23.2"
+tree-sitter-java = "0.23.5"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-json = "0.24.8"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+wgpu = "30"
+winit = { version = "0.30", features = ["wayland"] }

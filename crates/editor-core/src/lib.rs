@@ -1,0 +1,1939 @@
+//! Block-based document model with inline formatting segments.
+//!
+//! A `Document` is a list of `Block`s. Each block has a kind (paragraph,
+//! heading, list item, ...), an indent level, and content made of
+//! `InlineSpan` segments. The plain text of a block is the concatenation
+//! of its segment texts; cursor byte offsets always refer to that plain
+//! text. This is the canonical model that storage and MCP serialize.
+
+use std::collections::VecDeque;
+
+use unicode_segmentation::UnicodeSegmentation;
+
+mod markdown;
+mod spans;
+
+pub use markdown::parse_inline_markdown;
+use spans::*;
+pub use spans::{SpanAttrs, parse_span_attrs};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NamedColor {
+    Gray,
+    Brown,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+    Pink,
+    Red,
+}
+
+impl NamedColor {
+    pub fn name(&self) -> &'static str {
+        match self {
+            NamedColor::Gray => "gray",
+            NamedColor::Brown => "brown",
+            NamedColor::Orange => "orange",
+            NamedColor::Yellow => "yellow",
+            NamedColor::Green => "green",
+            NamedColor::Blue => "blue",
+            NamedColor::Purple => "purple",
+            NamedColor::Pink => "pink",
+            NamedColor::Red => "red",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "gray" | "grey" => NamedColor::Gray,
+            "brown" => NamedColor::Brown,
+            "orange" => NamedColor::Orange,
+            "yellow" => NamedColor::Yellow,
+            "green" => NamedColor::Green,
+            "blue" => NamedColor::Blue,
+            "purple" => NamedColor::Purple,
+            "pink" => NamedColor::Pink,
+            "red" => NamedColor::Red,
+            _ => return None,
+        })
+    }
+
+    pub const ALL: [NamedColor; 9] = [
+        NamedColor::Gray,
+        NamedColor::Brown,
+        NamedColor::Orange,
+        NamedColor::Yellow,
+        NamedColor::Green,
+        NamedColor::Blue,
+        NamedColor::Purple,
+        NamedColor::Pink,
+        NamedColor::Red,
+    ];
+}
+
+/// Formatting carried by one run of text.
+#[derive(Debug, Clone, PartialEq, Default, Hash)]
+pub struct InlineSpan {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub code: bool,
+    pub color: Option<NamedColor>,
+    pub highlight: Option<NamedColor>,
+    pub link: Option<String>,
+}
+
+impl InlineSpan {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    fn same_marks(&self, other: &InlineSpan) -> bool {
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.strikethrough == other.strikethrough
+            && self.code == other.code
+            && self.color == other.color
+            && self.highlight == other.highlight
+            && self.link == other.link
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum BlockKind {
+    #[default]
+    Paragraph,
+    Heading1,
+    Heading2,
+    Heading3,
+    BulletList,
+    NumberedList,
+    Todo,
+    Quote,
+    Callout,
+    Code,
+    Divider,
+    Image,
+    Audio,
+    Video,
+    File,
+}
+
+impl BlockKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BlockKind::Paragraph => "paragraph",
+            BlockKind::Heading1 | BlockKind::Heading2 | BlockKind::Heading3 => "heading",
+            BlockKind::BulletList => "bulleted_list_item",
+            BlockKind::NumberedList => "numbered_list_item",
+            BlockKind::Todo => "todo",
+            BlockKind::Quote => "quote",
+            BlockKind::Callout => "callout",
+            BlockKind::Code => "code",
+            BlockKind::Divider => "divider",
+            BlockKind::Image => "image",
+            BlockKind::Audio => "audio",
+            BlockKind::Video => "video",
+            BlockKind::File => "file",
+        }
+    }
+
+    /// Heading level (1..3) for heading kinds.
+    pub fn heading_level(&self) -> Option<u32> {
+        match self {
+            BlockKind::Heading1 => Some(1),
+            BlockKind::Heading2 => Some(2),
+            BlockKind::Heading3 => Some(3),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str, level: u32) -> Option<Self> {
+        Some(match name.trim() {
+            "paragraph" => BlockKind::Paragraph,
+            "heading" => match level {
+                1 => BlockKind::Heading1,
+                2 => BlockKind::Heading2,
+                _ => BlockKind::Heading3,
+            },
+            "bulleted_list_item" | "bullet_list" | "bullet" => BlockKind::BulletList,
+            "numbered_list_item" | "numbered_list" | "numbered" => BlockKind::NumberedList,
+            "todo" | "to_do" => BlockKind::Todo,
+            "quote" => BlockKind::Quote,
+            "callout" => BlockKind::Callout,
+            "code" => BlockKind::Code,
+            "divider" => BlockKind::Divider,
+            "image" => BlockKind::Image,
+            "audio" => BlockKind::Audio,
+            "video" => BlockKind::Video,
+            "file" => BlockKind::File,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub id: String,
+    pub kind: BlockKind,
+    pub level: u32,
+    pub checked: bool,
+    pub language: Option<String>,
+    /// For media kinds (image/audio/video/file): the attachment holding
+    /// the actual bytes (see templnote-storage's attachments table).
+    pub attachment_id: Option<String>,
+    pub content: Vec<InlineSpan>,
+}
+
+impl Block {
+    pub fn new(kind: BlockKind, text: &str) -> Self {
+        Self {
+            id: generate_id(),
+            kind,
+            level: 0,
+            checked: false,
+            language: None,
+            attachment_id: None,
+            content: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![InlineSpan::new(text)]
+            },
+        }
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.content.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.content.iter().map(|s| s.text.len()).sum()
+    }
+
+    pub fn is_text_empty(&self) -> bool {
+        self.byte_len() == 0
+    }
+
+    pub fn text_range(&self, start: usize, end: usize) -> String {
+        content_text_range(&self.content, start, end)
+    }
+}
+
+pub fn generate_id() -> String {
+    ulid::Ulid::generate().to_string()
+}
+
+const MAX_INDENT_LEVEL: u32 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Cursor {
+    pub block_index: usize,
+    pub byte_offset: usize,
+}
+
+#[derive(Debug, Clone)]
+struct Snapshot {
+    blocks: Vec<Block>,
+    cursor: Cursor,
+    selection_anchor: Option<Cursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Typing,
+    /// Consecutive deletions (Backspace/Delete/word-delete) coalesce.
+    Deleting,
+    Other,
+}
+
+const MAX_UNDO_STEPS: usize = 200;
+/// Upper bound on the retained size of one undo/redo stack. Snapshots
+/// deep-clone the whole document, so on huge documents the step cap
+/// alone could retain hundreds of MB; the oldest entries are dropped
+/// once the estimated total exceeds this budget (64 MiB).
+const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+
+pub struct Document {
+    blocks: Vec<Block>,
+    cursor: Cursor,
+    selection_anchor: Option<Cursor>,
+    undo_stack: VecDeque<Snapshot>,
+    redo_stack: VecDeque<Snapshot>,
+    last_edit_kind: Option<EditKind>,
+    revision: u64,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Document {
+    pub fn new() -> Self {
+        Self::from_blocks(vec![Block::new(BlockKind::Paragraph, "")])
+    }
+
+    pub fn from_blocks(blocks: Vec<Block>) -> Self {
+        Self::from_blocks_with_revision(blocks, 0)
+    }
+
+    pub fn from_blocks_with_revision(blocks: Vec<Block>, revision: u64) -> Self {
+        let blocks = if blocks.is_empty() {
+            vec![Block::new(BlockKind::Paragraph, "")]
+        } else {
+            blocks
+        };
+        Self {
+            blocks,
+            cursor: Cursor {
+                block_index: 0,
+                byte_offset: 0,
+            },
+            selection_anchor: None,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+            last_edit_kind: None,
+            revision,
+        }
+    }
+
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// Monotonic mutation counter (incremented by edits, undo and redo).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    // ----- selection -----------------------------------------------------
+
+    pub fn selection_anchor(&self) -> Option<Cursor> {
+        self.selection_anchor
+    }
+
+    pub fn selection_range(&self) -> Option<(Cursor, Cursor)> {
+        let anchor = self.selection_anchor?;
+        if anchor == self.cursor {
+            return None;
+        }
+        Some(if anchor < self.cursor {
+            (anchor, self.cursor)
+        } else {
+            (self.cursor, anchor)
+        })
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    pub fn selected_text(&self) -> String {
+        let Some((start, end)) = self.selection_range() else {
+            return String::new();
+        };
+        if start.block_index == end.block_index {
+            return self.blocks[start.block_index].text_range(start.byte_offset, end.byte_offset);
+        }
+        let mut out = String::new();
+        let first = &self.blocks[start.block_index];
+        out.push_str(&first.text_range(start.byte_offset, first.byte_len()));
+        for block in &self.blocks[start.block_index + 1..end.block_index] {
+            out.push('\n');
+            out.push_str(&block.plain_text());
+        }
+        out.push('\n');
+        out.push_str(&self.blocks[end.block_index].text_range(0, end.byte_offset));
+        out
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection_anchor = None;
+        self.break_undo_group();
+    }
+
+    pub fn select_all(&mut self) {
+        let last = self.blocks.len() - 1;
+        self.selection_anchor = Some(Cursor {
+            block_index: 0,
+            byte_offset: 0,
+        });
+        self.cursor = Cursor {
+            block_index: last,
+            byte_offset: self.blocks[last].byte_len(),
+        };
+        self.break_undo_group();
+    }
+
+    pub fn select_word_at_cursor(&mut self) {
+        let block_idx = self.cursor.block_index;
+        let text = self.blocks[block_idx].plain_text();
+        let offset = self.cursor.byte_offset.min(text.len());
+        if text.is_empty() {
+            self.selection_anchor = Some(self.cursor);
+            return;
+        }
+        let probe = if offset < text.len() {
+            offset
+        } else {
+            prev_char_boundary(&text, offset)
+        };
+        let probe_class = char_class(text[probe..].chars().next().unwrap());
+        let mut start = offset;
+        while start > 0 {
+            let prev = prev_char_boundary(&text, start);
+            if char_class(text[prev..].chars().next().unwrap()) != probe_class {
+                break;
+            }
+            start = prev;
+        }
+        let mut end = offset;
+        while end < text.len() {
+            if char_class(text[end..].chars().next().unwrap()) != probe_class {
+                break;
+            }
+            end = next_char_boundary(&text, end);
+        }
+        self.selection_anchor = Some(Cursor {
+            block_index: block_idx,
+            byte_offset: start,
+        });
+        self.cursor = Cursor {
+            block_index: block_idx,
+            byte_offset: end,
+        };
+        self.break_undo_group();
+    }
+
+    pub fn place_cursor(&mut self, cursor: Cursor, extend: bool) {
+        let clamped = self.clamp_cursor(cursor);
+        self.prepare_move(extend);
+        self.cursor = clamped;
+    }
+
+    pub fn set_cursor(&mut self, block_index: usize, byte_offset: usize) {
+        self.place_cursor(
+            Cursor {
+                block_index,
+                byte_offset,
+            },
+            false,
+        );
+    }
+
+    fn clamp_cursor(&self, cursor: Cursor) -> Cursor {
+        let block_index = cursor.block_index.min(self.blocks.len() - 1);
+        Cursor {
+            block_index,
+            byte_offset: clamp_offset_to_boundary(&self.blocks[block_index], cursor.byte_offset),
+        }
+    }
+
+    fn prepare_move(&mut self, extend: bool) {
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.break_undo_group();
+    }
+
+    // ----- undo / redo -----------------------------------------------------
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            blocks: self.blocks.clone(),
+            cursor: self.cursor,
+            selection_anchor: self.selection_anchor,
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot) {
+        self.blocks = snapshot.blocks;
+        self.cursor = snapshot.cursor;
+        self.selection_anchor = snapshot.selection_anchor;
+        self.last_edit_kind = None;
+    }
+
+    fn break_undo_group(&mut self) {
+        self.last_edit_kind = None;
+    }
+
+    fn push_snapshot(stack: &mut VecDeque<Snapshot>, snapshot: Snapshot) {
+        fn snapshot_bytes(snapshot: &Snapshot) -> usize {
+            snapshot
+                .blocks
+                .iter()
+                .map(|block| {
+                    96 + block
+                        .content
+                        .iter()
+                        .map(|span| 48 + span.text.len() + span.link.as_deref().map_or(0, str::len))
+                        .sum::<usize>()
+                })
+                .sum()
+        }
+        stack.push_back(snapshot);
+        while stack.len() > MAX_UNDO_STEPS {
+            stack.pop_front();
+        }
+        let mut total: usize = stack.iter().map(snapshot_bytes).sum();
+        while total > MAX_UNDO_BYTES && stack.len() > 1 {
+            let old = stack.pop_front().expect("len > 1 checked");
+            total -= snapshot_bytes(&old);
+        }
+    }
+
+    fn begin_edit(&mut self, kind: EditKind) {
+        let coalesce = self.last_edit_kind == Some(kind)
+            && matches!(kind, EditKind::Typing | EditKind::Deleting)
+            && !self.has_selection();
+        if !coalesce {
+            let snapshot = self.snapshot();
+            Self::push_snapshot(&mut self.undo_stack, snapshot);
+            self.redo_stack.clear();
+        }
+        self.last_edit_kind = Some(kind);
+        self.revision += 1;
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snapshot) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let current = self.snapshot();
+        Self::push_snapshot(&mut self.redo_stack, current);
+        self.restore(snapshot);
+        self.revision += 1;
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(snapshot) = self.redo_stack.pop_back() else {
+            return false;
+        };
+        let current = self.snapshot();
+        Self::push_snapshot(&mut self.undo_stack, current);
+        self.restore(snapshot);
+        self.revision += 1;
+        true
+    }
+
+    // ----- editing ---------------------------------------------------------
+
+    pub fn insert_char(&mut self, ch: char) {
+        match ch {
+            '\n' => self.press_enter(),
+            '\r' => {}
+            _ => {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf).to_owned();
+                self.insert_segment(&s, EditKind::Typing, InsertStyle::Inherit);
+                // Markdown block shortcuts trigger on the completing char.
+                if matches!(ch, ' ' | '-' | '`') && self.try_block_markdown_shortcut() {
+                    // Block converted; no inline transform applies.
+                } else if matches!(ch, '*' | '`' | '~' | '=' | '}' | ')') {
+                    self.try_inline_markdown_transform();
+                }
+            }
+        }
+    }
+
+    pub fn insert_str(&mut self, s: &str) {
+        if s.contains('\n') || s.contains('\r') {
+            self.insert_text(s);
+        } else {
+            self.insert_segment(s, EditKind::Typing, InsertStyle::Inherit);
+        }
+    }
+
+    /// Inserts spaces to the next multiple-of-4 tab stop (its own undo
+    /// step; mid-text Tab behaviour).
+    pub fn insert_tab(&mut self) {
+        let block = &self.blocks[self.cursor.block_index];
+        let before = block.text_range(0, self.cursor.byte_offset);
+        let column = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .graphemes(true)
+            .count();
+        let spaces = 4 - (column % 4);
+        let padding = " ".repeat(spaces);
+        self.insert_segment(&padding, EditKind::Other, InsertStyle::Inherit);
+    }
+
+    /// Tab: indents the touched blocks, or inserts spaces mid-text/code.
+    pub fn press_tab(&mut self) {
+        let (kind, offset) = {
+            let block = &self.blocks[self.cursor.block_index];
+            (block.kind, self.cursor.byte_offset)
+        };
+        let indentable = matches!(
+            kind,
+            BlockKind::Paragraph
+                | BlockKind::BulletList
+                | BlockKind::NumberedList
+                | BlockKind::Todo
+                | BlockKind::Quote
+                | BlockKind::Callout
+        );
+        if indentable && (offset == 0 || !matches!(kind, BlockKind::Paragraph)) {
+            self.indent();
+        } else {
+            self.insert_tab();
+        }
+    }
+
+    pub fn indent(&mut self) {
+        let range = self.touched_block_range();
+        if range
+            .iter()
+            .filter(|&&i| is_indentable(self.blocks[i].kind))
+            .all(|&i| self.blocks[i].level >= MAX_INDENT_LEVEL)
+        {
+            return;
+        }
+        self.begin_edit(EditKind::Other);
+        for i in range {
+            if is_indentable(self.blocks[i].kind) {
+                self.blocks[i].level = (self.blocks[i].level + 1).min(MAX_INDENT_LEVEL);
+            }
+        }
+    }
+
+    pub fn outdent(&mut self) {
+        let range = self.touched_block_range();
+        if range.iter().all(|&i| self.blocks[i].level == 0) {
+            return;
+        }
+        self.begin_edit(EditKind::Other);
+        for i in range {
+            self.blocks[i].level = self.blocks[i].level.saturating_sub(1);
+        }
+    }
+
+    fn touched_block_range(&self) -> Vec<usize> {
+        match self.selection_range() {
+            Some((start, end)) => (start.block_index..=end.block_index).collect(),
+            None => vec![self.cursor.block_index],
+        }
+    }
+
+    /// Pastes possibly multi-line text. Inline Markdown in the pasted text
+    /// is parsed into formatted segments.
+    pub fn insert_text(&mut self, text: &str) {
+        let normalized: String = text.replace("\r\n", "\n").replace('\r', "\n");
+        if normalized.is_empty() {
+            return;
+        }
+        self.begin_edit(EditKind::Other);
+        if let Some(range) = self.selection_range() {
+            self.delete_range_internal(range);
+        }
+        self.convert_current_nontextual();
+        let mut parts = normalized.split('\n');
+        let first = parts.next().unwrap_or_default();
+        let first_spans = parse_inline_markdown(first);
+        let first_len: usize = first_spans.iter().map(|s| s.text.len()).sum();
+        {
+            let cursor = self.cursor;
+            insert_spans_into_content(
+                &mut self.blocks[cursor.block_index].content,
+                cursor.byte_offset,
+                first_spans,
+            );
+            self.cursor.byte_offset += first_len;
+        }
+        for part in parts {
+            let part_spans = parse_inline_markdown(part);
+            let part_len: usize = part_spans.iter().map(|s| s.text.len()).sum();
+            // Split at the cursor and prepend this line to the remainder.
+            let kind = self.blocks[self.cursor.block_index].kind;
+            let level = self.blocks[self.cursor.block_index].level;
+            let language = self.blocks[self.cursor.block_index].language.clone();
+            let (left, right) = split_content(
+                &self.blocks[self.cursor.block_index].content,
+                self.cursor.byte_offset,
+            );
+            self.blocks[self.cursor.block_index].content = left;
+            let mut new_content = part_spans;
+            new_content.extend(right);
+            let new_block = Block {
+                id: generate_id(),
+                kind,
+                level,
+                checked: false,
+                language,
+                attachment_id: None,
+                content: new_content,
+            };
+            self.cursor.block_index += 1;
+            self.cursor.byte_offset = part_len;
+            self.blocks.insert(self.cursor.block_index, new_block);
+        }
+        self.selection_anchor = None;
+    }
+
+    /// Typing/pasting into a non-textual block (divider/media) converts
+    /// it to a paragraph first, so the text goes somewhere visible
+    /// instead of into a block that never renders its content.
+    fn convert_current_nontextual(&mut self) {
+        let idx = self.cursor.block_index;
+        if is_nontextual(self.blocks[idx].kind) {
+            let block = &mut self.blocks[idx];
+            block.kind = BlockKind::Paragraph;
+            block.level = 0;
+            block.checked = false;
+            block.language = None;
+            block.attachment_id = None;
+            self.cursor.byte_offset = 0;
+        }
+    }
+
+    fn insert_segment(&mut self, s: &str, kind: EditKind, style: InsertStyle) {
+        if s.is_empty() {
+            return;
+        }
+        self.begin_edit(kind);
+        if let Some(range) = self.selection_range() {
+            self.delete_range_internal(range);
+        }
+        self.convert_current_nontextual();
+        let cursor = self.cursor;
+        insert_into_content(
+            &mut self.blocks[cursor.block_index].content,
+            cursor.byte_offset,
+            s,
+            style,
+        );
+        self.cursor.byte_offset += s.len();
+        self.selection_anchor = None;
+    }
+
+    /// Enter key. Splits the block at the caret (the caret lands in the
+    /// new block below), with two exceptions: in a code block mid-text
+    /// Enter inserts an in-block newline, and at the very end of a code
+    /// block it exits the block (moving into the existing next block, or
+    /// creating a paragraph below when the code block is last).
+    pub fn press_enter(&mut self) {
+        self.press_enter_inner(false);
+    }
+
+    /// Shift+Enter key. In the multi-line-capable kinds (paragraph,
+    /// quote, code) this inserts a newline inside the block instead of
+    /// splitting it; in all other kinds it behaves exactly like Enter.
+    pub fn press_shift_enter(&mut self) {
+        self.press_enter_inner(true);
+    }
+
+    fn insert_in_block_newline(&mut self) {
+        let cursor = self.cursor;
+        insert_into_content(
+            &mut self.blocks[cursor.block_index].content,
+            cursor.byte_offset,
+            "\n",
+            InsertStyle::Inherit,
+        );
+        self.cursor.byte_offset += 1;
+        self.selection_anchor = None;
+    }
+
+    fn press_enter_inner(&mut self, soft: bool) {
+        self.begin_edit(EditKind::Other);
+        if let Some(range) = self.selection_range() {
+            self.delete_range_internal(range);
+        }
+        let idx = self.cursor.block_index;
+        let (kind, level, language) = {
+            let block = &self.blocks[idx];
+            (block.kind, block.level, block.language.clone())
+        };
+        match kind {
+            // Shift+Enter: soft newline inside multi-line-capable blocks.
+            _ if soft
+                && matches!(
+                    kind,
+                    BlockKind::Paragraph | BlockKind::Quote | BlockKind::Callout | BlockKind::Code
+                ) =>
+            {
+                self.insert_in_block_newline();
+            }
+            BlockKind::Code => {
+                let at_end = self.cursor.byte_offset >= self.blocks[idx].byte_len();
+                if at_end {
+                    // Exit the code block: into the existing next block,
+                    // or a fresh paragraph when the code block is last.
+                    if idx + 1 < self.blocks.len() {
+                        self.cursor = Cursor {
+                            block_index: idx + 1,
+                            byte_offset: 0,
+                        };
+                    } else {
+                        self.blocks.insert(
+                            idx + 1,
+                            Block {
+                                id: generate_id(),
+                                kind: BlockKind::Paragraph,
+                                level: 0,
+                                checked: false,
+                                language: None,
+                                attachment_id: None,
+                                content: Vec::new(),
+                            },
+                        );
+                        self.cursor = Cursor {
+                            block_index: idx + 1,
+                            byte_offset: 0,
+                        };
+                    }
+                    self.selection_anchor = None;
+                } else {
+                    self.insert_in_block_newline();
+                }
+            }
+            BlockKind::Divider => {
+                let new_block = Block {
+                    id: generate_id(),
+                    kind: BlockKind::Paragraph,
+                    level: 0,
+                    checked: false,
+                    language: None,
+                    attachment_id: None,
+                    content: Vec::new(),
+                };
+                self.blocks.insert(idx + 1, new_block);
+                self.cursor = Cursor {
+                    block_index: idx + 1,
+                    byte_offset: 0,
+                };
+                self.selection_anchor = None;
+            }
+            BlockKind::BulletList
+            | BlockKind::NumberedList
+            | BlockKind::Todo
+            | BlockKind::Quote
+            | BlockKind::Callout
+                if self.blocks[idx].is_text_empty() =>
+            {
+                let block = &mut self.blocks[idx];
+                block.kind = BlockKind::Paragraph;
+                block.level = 0;
+                block.checked = false;
+                block.language = None;
+                self.cursor.byte_offset = 0;
+                self.selection_anchor = None;
+            }
+            BlockKind::Heading1 | BlockKind::Heading2 | BlockKind::Heading3 => {
+                self.split_block_inner(BlockKind::Paragraph, 0, false, None);
+            }
+            BlockKind::BulletList | BlockKind::NumberedList => {
+                self.split_block_inner(kind, level, false, None);
+            }
+            BlockKind::Todo => {
+                self.split_block_inner(BlockKind::Todo, level, false, None);
+            }
+            BlockKind::Quote | BlockKind::Callout => {
+                self.split_block_inner(kind, level, false, None);
+            }
+            BlockKind::Image
+            | BlockKind::Audio
+            | BlockKind::Video
+            | BlockKind::File
+            | BlockKind::Paragraph => {
+                self.split_block_inner(BlockKind::Paragraph, level, false, None);
+            }
+        }
+        let _ = language;
+    }
+
+    /// Physical split at the cursor (the new block inherits the kind).
+    pub fn split_block(&mut self) {
+        self.begin_edit(EditKind::Other);
+        if let Some(range) = self.selection_range() {
+            self.delete_range_internal(range);
+        }
+        let idx = self.cursor.block_index;
+        let (kind, level, checked, language) = {
+            let block = &self.blocks[idx];
+            (
+                block.kind,
+                block.level,
+                if block.kind == BlockKind::Todo {
+                    false
+                } else {
+                    block.checked
+                },
+                block.language.clone(),
+            )
+        };
+        self.split_block_inner(kind, level, checked, language);
+    }
+
+    fn split_block_inner(
+        &mut self,
+        new_kind: BlockKind,
+        new_level: u32,
+        new_checked: bool,
+        new_language: Option<String>,
+    ) {
+        let idx = self.cursor.block_index;
+        let offset = self.cursor.byte_offset;
+        let (left, right) = split_content(&self.blocks[idx].content, offset);
+        self.blocks[idx].content = left;
+        let new_block = Block {
+            id: generate_id(),
+            kind: new_kind,
+            level: new_level,
+            checked: new_checked,
+            language: new_language,
+            attachment_id: None,
+            content: right,
+        };
+        self.blocks.insert(idx + 1, new_block);
+        self.cursor = Cursor {
+            block_index: idx + 1,
+            byte_offset: 0,
+        };
+        self.selection_anchor = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if let Some(range) = self.selection_range() {
+            self.begin_edit(EditKind::Deleting);
+            self.delete_range_internal(range);
+            return;
+        }
+        let idx = self.cursor.block_index;
+        if self.cursor.byte_offset == 0 {
+            match self.blocks[idx].kind {
+                // Indented list/quote: outdent one level first.
+                BlockKind::BulletList
+                | BlockKind::NumberedList
+                | BlockKind::Todo
+                | BlockKind::Quote
+                | BlockKind::Callout
+                    if self.blocks[idx].level > 0 =>
+                {
+                    self.begin_edit(EditKind::Other);
+                    self.blocks[idx].level -= 1;
+                    return;
+                }
+                // Typed blocks convert back to a paragraph in place.
+                BlockKind::Heading1
+                | BlockKind::Heading2
+                | BlockKind::Heading3
+                | BlockKind::BulletList
+                | BlockKind::NumberedList
+                | BlockKind::Todo
+                | BlockKind::Quote
+                | BlockKind::Callout
+                | BlockKind::Code
+                | BlockKind::Divider => {
+                    self.begin_edit(EditKind::Other);
+                    let block = &mut self.blocks[idx];
+                    block.kind = BlockKind::Paragraph;
+                    block.level = 0;
+                    block.checked = false;
+                    block.language = None;
+                    block.attachment_id = None;
+                    self.selection_anchor = None;
+                    return;
+                }
+                // Media blocks are deleted outright (a sole block
+                // converts instead, keeping the document non-empty).
+                BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File => {
+                    self.begin_edit(EditKind::Other);
+                    self.delete_media_block(idx);
+                    return;
+                }
+                BlockKind::Paragraph => {
+                    if idx == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        self.begin_edit(EditKind::Deleting);
+        self.backspace_inner();
+    }
+
+    /// Deletes the media block at `idx` (or converts it to a paragraph
+    /// when it is the document's only block). Caller handles undo/edit
+    /// bookkeeping.
+    fn delete_media_block(&mut self, idx: usize) {
+        if self.blocks.len() == 1 {
+            let block = &mut self.blocks[idx];
+            block.kind = BlockKind::Paragraph;
+            block.attachment_id = None;
+        } else {
+            self.blocks.remove(idx);
+            self.cursor = if idx > 0 {
+                let prev_len = self.blocks[idx - 1].byte_len();
+                Cursor {
+                    block_index: idx - 1,
+                    byte_offset: prev_len,
+                }
+            } else {
+                Cursor {
+                    block_index: 0,
+                    byte_offset: 0,
+                }
+            };
+        }
+        self.selection_anchor = None;
+    }
+
+    fn backspace_inner(&mut self) {
+        let idx = self.cursor.block_index;
+        let offset = self.cursor.byte_offset;
+        if offset > 0 {
+            let prev = prev_offset_in_block(&self.blocks[idx], offset);
+            delete_content_range(&mut self.blocks[idx].content, prev..offset);
+            self.cursor.byte_offset = prev;
+        } else if idx > 0 {
+            if is_nontextual(self.blocks[idx - 1].kind) {
+                // Backspace at the start of the block after a divider /
+                // media block removes that block instead of merging
+                // this block's text into it.
+                self.blocks.remove(idx - 1);
+                self.cursor = Cursor {
+                    block_index: idx - 1,
+                    byte_offset: 0,
+                };
+                self.selection_anchor = None;
+                return;
+            }
+            let current = self.blocks.remove(idx);
+            let prev_idx = idx - 1;
+            let join_offset = self.blocks[prev_idx].byte_len();
+            let mut merged = std::mem::take(&mut self.blocks[prev_idx].content);
+            merged.extend(current.content);
+            normalize_spans(&mut merged);
+            self.blocks[prev_idx].content = merged;
+            self.cursor = Cursor {
+                block_index: prev_idx,
+                byte_offset: join_offset,
+            };
+        }
+        self.selection_anchor = None;
+    }
+
+    pub fn delete_forward(&mut self) {
+        if let Some(range) = self.selection_range() {
+            self.begin_edit(EditKind::Deleting);
+            self.delete_range_internal(range);
+            return;
+        }
+        let idx = self.cursor.block_index;
+        if self.blocks[idx].kind == BlockKind::Divider {
+            self.begin_edit(EditKind::Other);
+            self.blocks[idx].kind = BlockKind::Paragraph;
+            return;
+        }
+        if matches!(
+            self.blocks[idx].kind,
+            BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File
+        ) {
+            // Delete on a media block deletes it outright (mirrors
+            // Backspace); a sole block converts instead.
+            self.begin_edit(EditKind::Other);
+            self.delete_media_block(idx);
+            return;
+        }
+        let at_end =
+            idx + 1 >= self.blocks.len() && self.cursor.byte_offset >= self.blocks[idx].byte_len();
+        if at_end {
+            return;
+        }
+        self.begin_edit(EditKind::Deleting);
+        self.delete_forward_inner();
+    }
+
+    fn delete_forward_inner(&mut self) {
+        let idx = self.cursor.block_index;
+        let offset = self.cursor.byte_offset;
+        if offset < self.blocks[idx].byte_len() {
+            let next = next_offset_in_block(&self.blocks[idx], offset);
+            delete_content_range(&mut self.blocks[idx].content, offset..next);
+        } else if idx + 1 < self.blocks.len() {
+            if is_nontextual(self.blocks[idx + 1].kind) {
+                // Forward-deleting into a divider/media block removes
+                // just that block; merging would silently swallow it
+                // (and its attachment reference).
+                self.blocks.remove(idx + 1);
+            } else {
+                let next_block = self.blocks.remove(idx + 1);
+                let mut merged = std::mem::take(&mut self.blocks[idx].content);
+                merged.extend(next_block.content);
+                normalize_spans(&mut merged);
+                self.blocks[idx].content = merged;
+            }
+        }
+        self.selection_anchor = None;
+    }
+
+    /// Moves the caret's block one position up, swapping it with the
+    /// block above; the caret follows the block. Returns false at the
+    /// top of the document.
+    pub fn reorder_block_up(&mut self) -> bool {
+        self.reorder_block(-1)
+    }
+
+    /// Moves the caret's block one position down (see `reorder_block_up`).
+    pub fn reorder_block_down(&mut self) -> bool {
+        self.reorder_block(1)
+    }
+
+    fn reorder_block(&mut self, delta: i32) -> bool {
+        let idx = self.cursor.block_index;
+        let target = idx as i32 + delta;
+        if target < 0 || target as usize >= self.blocks.len() {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.blocks.swap(idx, target as usize);
+        self.cursor.block_index = target as usize;
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Duplicates the caret's block directly below it (new block id;
+    /// todos are copied unchecked) and moves the caret into the copy.
+    pub fn duplicate_block(&mut self) -> bool {
+        let idx = self.cursor.block_index;
+        self.begin_edit(EditKind::Other);
+        let mut clone = self.blocks[idx].clone();
+        clone.id = generate_id();
+        if clone.kind == BlockKind::Todo {
+            clone.checked = false;
+        }
+        self.blocks.insert(idx + 1, clone);
+        self.cursor.block_index = idx + 1;
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Deletes the caret's block outright (unlike Backspace at a block
+    /// start, which converts/merges). The caret lands at the end of the
+    /// previous block, or at the start of the next when deleting the
+    /// first block. A sole block is reset to an empty paragraph so the
+    /// document is never empty.
+    pub fn delete_block(&mut self) -> bool {
+        let idx = self.cursor.block_index;
+        self.begin_edit(EditKind::Other);
+        if self.blocks.len() == 1 {
+            self.blocks[idx] = Block::new(BlockKind::Paragraph, "");
+            self.cursor = Cursor {
+                block_index: 0,
+                byte_offset: 0,
+            };
+        } else {
+            self.blocks.remove(idx);
+            self.cursor = if idx > 0 {
+                let prev_len = self.blocks[idx - 1].byte_len();
+                Cursor {
+                    block_index: idx - 1,
+                    byte_offset: prev_len,
+                }
+            } else {
+                Cursor {
+                    block_index: 0,
+                    byte_offset: 0,
+                }
+            };
+        }
+        self.selection_anchor = None;
+        true
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some(range) = self.selection_range() else {
+            return false;
+        };
+        self.begin_edit(EditKind::Deleting);
+        self.delete_range_internal(range);
+        true
+    }
+
+    /// Inserts a media block (image/audio/video/file) referencing an
+    /// attachment, at the cursor. An empty paragraph at the cursor is
+    /// converted in place. Returns the new block's index.
+    pub fn insert_media_block(&mut self, kind: BlockKind, attachment_id: String) -> usize {
+        self.begin_edit(EditKind::Other);
+        if let Some(range) = self.selection_range() {
+            self.delete_range_internal(range);
+        }
+        let idx = self.cursor.block_index;
+        let current_is_empty_paragraph = {
+            let block = &self.blocks[idx];
+            block.kind == BlockKind::Paragraph && block.is_text_empty()
+        };
+        if current_is_empty_paragraph {
+            let block = &mut self.blocks[idx];
+            block.kind = kind;
+            block.attachment_id = Some(attachment_id);
+            self.cursor.byte_offset = 0;
+            idx
+        } else {
+            self.blocks.insert(
+                idx + 1,
+                Block {
+                    id: generate_id(),
+                    kind,
+                    level: 0,
+                    checked: false,
+                    language: None,
+                    attachment_id: Some(attachment_id),
+                    content: Vec::new(),
+                },
+            );
+            self.cursor = Cursor {
+                block_index: idx + 1,
+                byte_offset: 0,
+            };
+            idx + 1
+        }
+    }
+
+    /// Toggles bold on the selection (adds it unless every selected
+    /// character already has it). No-op without a selection.
+    pub fn toggle_bold(&mut self) {
+        self.toggle_mark_selection(MarkToggle::Bold);
+    }
+
+    pub fn toggle_italic(&mut self) {
+        self.toggle_mark_selection(MarkToggle::Italic);
+    }
+
+    pub fn toggle_underline(&mut self) {
+        self.toggle_mark_selection(MarkToggle::Underline);
+    }
+
+    fn toggle_mark_selection(&mut self, which: MarkToggle) {
+        let Some((start, end)) = self.selection_range() else {
+            return;
+        };
+        self.begin_edit(EditKind::Other);
+        for (block_idx, block) in self
+            .blocks
+            .iter_mut()
+            .enumerate()
+            .skip(start.block_index)
+            .take(end.block_index - start.block_index + 1)
+        {
+            let seg_start = if block_idx == start.block_index {
+                start.byte_offset
+            } else {
+                0
+            };
+            let seg_end = if block_idx == end.block_index {
+                end.byte_offset
+            } else {
+                block.byte_len()
+            };
+            if seg_start >= seg_end {
+                continue;
+            }
+            // Does every character in range already carry the mark?
+            let mut all_have = true;
+            {
+                let mut pos = 0usize;
+                for span in &block.content {
+                    let span_end = pos + span.text.len();
+                    if span_end > seg_start && pos < seg_end {
+                        let has = match which {
+                            MarkToggle::Bold => span.bold,
+                            MarkToggle::Italic => span.italic,
+                            MarkToggle::Underline => span.underline,
+                        };
+                        if !has {
+                            all_have = false;
+                            break;
+                        }
+                    }
+                    pos = span_end;
+                }
+            }
+            let (left, rest) = split_content(&block.content, seg_start);
+            let (mut mid, right) = split_content(&rest, seg_end - seg_start);
+            for span in &mut mid {
+                let value = !all_have;
+                match which {
+                    MarkToggle::Bold => span.bold = value,
+                    MarkToggle::Italic => span.italic = value,
+                    MarkToggle::Underline => span.underline = value,
+                }
+            }
+            let mut merged = left;
+            merged.extend(mid);
+            merged.extend(right);
+            normalize_spans(&mut merged);
+            block.content = merged;
+        }
+    }
+
+    /// Applies a link to the current selection. Returns whether it applied.
+    pub fn set_link_on_selection(&mut self, url: String) -> bool {
+        let Some((start, end)) = self.selection_range() else {
+            return false;
+        };
+        self.begin_edit(EditKind::Other);
+        for (block_idx, block) in self
+            .blocks
+            .iter_mut()
+            .enumerate()
+            .skip(start.block_index)
+            .take(end.block_index - start.block_index + 1)
+        {
+            let seg_start = if block_idx == start.block_index {
+                start.byte_offset
+            } else {
+                0
+            };
+            let seg_end = if block_idx == end.block_index {
+                end.byte_offset
+            } else {
+                block.byte_len()
+            };
+            if seg_start < seg_end {
+                apply_op_to_range(
+                    &mut block.content,
+                    seg_start..seg_end,
+                    MarkOp::Link(url.clone()),
+                );
+            }
+        }
+        true
+    }
+
+    /// Executes a slash command on the current block: consumes the
+    /// leading `/` (typed into an empty block to open the menu) and
+    /// transforms the block to `kind`. A divider transform also inserts
+    /// a fresh paragraph below it. One undo step.
+    pub fn execute_slash_command(&mut self, kind: BlockKind) -> bool {
+        let idx = self.cursor.block_index;
+        let plain = self.blocks[idx].plain_text();
+        if !plain.starts_with('/') {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        if let Some(range) = self.selection_range() {
+            self.delete_range_internal(range);
+        }
+        delete_content_range(&mut self.blocks[self.cursor.block_index].content, 0..1);
+        self.cursor.byte_offset = 0;
+        let idx = self.cursor.block_index;
+        {
+            let block = &mut self.blocks[idx];
+            block.kind = kind;
+            block.level = 0;
+            block.checked = false;
+            block.language = None;
+            block.attachment_id = None;
+            if kind == BlockKind::Divider {
+                block.content = Vec::new();
+            }
+        }
+        self.selection_anchor = None;
+        if kind == BlockKind::Divider {
+            self.blocks.insert(
+                idx + 1,
+                Block {
+                    id: generate_id(),
+                    kind: BlockKind::Paragraph,
+                    level: 0,
+                    checked: false,
+                    language: None,
+                    attachment_id: None,
+                    content: Vec::new(),
+                },
+            );
+            self.cursor = Cursor {
+                block_index: idx + 1,
+                byte_offset: 0,
+            };
+        }
+        true
+    }
+
+    /// Attaches media bytes (by attachment ID) to a block.
+    pub fn set_block_attachment(&mut self, block_index: usize, attachment_id: String) -> bool {
+        let Some(_block) = self.blocks.get_mut(block_index) else {
+            return false;
+        };
+        self.begin_edit(EditKind::Other);
+        self.blocks[block_index].attachment_id = Some(attachment_id);
+        true
+    }
+
+    /// Flips a todo block's checked state. Returns whether it applied.
+    pub fn toggle_checked(&mut self, block_index: usize) -> bool {
+        let Some(block) = self.blocks.get_mut(block_index) else {
+            return false;
+        };
+        if block.kind != BlockKind::Todo {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.blocks[block_index].checked = !self.blocks[block_index].checked;
+        true
+    }
+
+    pub fn delete_word_left(&mut self) {
+        if self.has_selection() {
+            self.delete_selection();
+            return;
+        }
+        if self.cursor.block_index == 0 && self.cursor.byte_offset == 0 {
+            return;
+        }
+        self.begin_edit(EditKind::Deleting);
+        let end = self.cursor;
+        self.move_word_left_inner();
+        let start = self.cursor;
+        self.delete_range_internal((start, end));
+    }
+
+    pub fn delete_word_right(&mut self) {
+        if self.has_selection() {
+            self.delete_selection();
+            return;
+        }
+        let last = self.blocks.len() - 1;
+        if self.cursor.block_index == last
+            && self.cursor.byte_offset >= self.blocks[last].byte_len()
+        {
+            return;
+        }
+        self.begin_edit(EditKind::Deleting);
+        let start = self.cursor;
+        self.move_word_right_inner();
+        let end = self.cursor;
+        self.delete_range_internal((start, end));
+    }
+
+    fn delete_range_internal(&mut self, (start, end): (Cursor, Cursor)) {
+        if start.block_index == end.block_index {
+            delete_content_range(
+                &mut self.blocks[start.block_index].content,
+                start.byte_offset..end.byte_offset,
+            );
+        } else {
+            let (_, tail) = split_content(&self.blocks[end.block_index].content, end.byte_offset);
+            let (head, _) =
+                split_content(&self.blocks[start.block_index].content, start.byte_offset);
+            self.blocks[start.block_index].content = head;
+            self.blocks.drain(start.block_index + 1..=end.block_index);
+            let mut merged = std::mem::take(&mut self.blocks[start.block_index].content);
+            merged.extend(tail);
+            normalize_spans(&mut merged);
+            self.blocks[start.block_index].content = merged;
+        }
+        self.cursor = start;
+        self.selection_anchor = None;
+    }
+
+    // ----- markdown shortcuts ---------------------------------------------
+
+    /// If the text before the cursor completes a block shortcut pattern
+    /// (`# `, `- [ ] `, `---`, ...), convert the block. Returns whether a
+    /// conversion happened. Part of the current typing undo step.
+    fn try_block_markdown_shortcut(&mut self) -> bool {
+        let idx = self.cursor.block_index;
+        let current_kind = self.blocks[idx].kind;
+        // ```rust<space>: a freshly-created code block whose entire
+        // content is one bare word plus the triggering space captures
+        // that word as its syntax-highlighting language.
+        if current_kind == BlockKind::Code {
+            let cursor = self.cursor.byte_offset;
+            let whole =
+                self.blocks[idx].byte_len() == cursor && self.blocks[idx].language.is_none();
+            if whole && cursor > 1 && cursor <= 32 {
+                let before = self.blocks[idx].text_range(0, cursor);
+                if let Some(word) = before.strip_suffix(' ')
+                    && !word.is_empty()
+                    && word.len() <= 20
+                    && !word.contains('\n')
+                    && word
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "+#_-".contains(c))
+                {
+                    delete_content_range(&mut self.blocks[idx].content, 0..cursor);
+                    self.blocks[idx].language = Some(word.to_owned());
+                    self.cursor.byte_offset = 0;
+                    self.selection_anchor = None;
+                    return true;
+                }
+            }
+            return false;
+        }
+        // `> ` already converted the block to a quote; completing
+        // `[!note] ` inside it turns it into a callout instead.
+        if current_kind == BlockKind::Quote {
+            let cursor = self.cursor.byte_offset;
+            if self.blocks[idx].byte_len() == cursor && cursor <= 32 {
+                let before = self.blocks[idx].text_range(0, cursor);
+                let valid = before
+                    .strip_prefix("[!")
+                    .and_then(|s| s.strip_suffix("] "))
+                    .is_some_and(|inner| {
+                        !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphabetic())
+                    });
+                if valid {
+                    delete_content_range(&mut self.blocks[idx].content, 0..cursor);
+                    self.blocks[idx].kind = BlockKind::Callout;
+                    self.cursor.byte_offset = 0;
+                    self.selection_anchor = None;
+                    return true;
+                }
+            }
+            return false;
+        }
+        if current_kind != BlockKind::Paragraph && current_kind != BlockKind::BulletList {
+            return false;
+        }
+        // All patterns are short prefixes at the block start; only the
+        // first `cursor` bytes are needed, and only when the cursor is
+        // still within pattern reach.
+        let cursor = self.cursor.byte_offset;
+        if cursor > 64 {
+            return false;
+        }
+        let plain_prefix = self.blocks[idx].text_range(0, cursor);
+        let prefix = plain_prefix.as_str();
+
+        // "- [ ] " first becomes a bullet at "- "; completing "[ ] " in a
+        // bullet block then converts it to a todo.
+        if current_kind == BlockKind::BulletList && prefix == "[ ] " {
+            delete_content_range(&mut self.blocks[idx].content, 0..4);
+            self.blocks[idx].kind = BlockKind::Todo;
+            self.blocks[idx].checked = false;
+            self.cursor.byte_offset = 0;
+            self.selection_anchor = None;
+            return true;
+        }
+        if current_kind != BlockKind::Paragraph {
+            return false;
+        }
+
+        let (kind, pattern_len, new_level): (BlockKind, usize, u32) = if prefix == "---" {
+            (BlockKind::Divider, 3, 0)
+        } else if prefix == "```" {
+            (BlockKind::Code, 3, 0)
+        } else if prefix == "- [ ] " || prefix == "* [ ] " {
+            (BlockKind::Todo, 6, self.blocks[idx].level)
+        } else if prefix == "### " {
+            (BlockKind::Heading3, 4, 0)
+        } else if prefix == "## " {
+            (BlockKind::Heading2, 3, 0)
+        } else if prefix == "# " {
+            (BlockKind::Heading1, 2, 0)
+        } else if prefix == "- " || prefix == "* " {
+            (BlockKind::BulletList, 2, self.blocks[idx].level)
+        } else if callout_pattern_len(prefix).is_some() {
+            (BlockKind::Callout, prefix.len(), self.blocks[idx].level)
+        } else if prefix == "> " {
+            (BlockKind::Quote, 2, self.blocks[idx].level)
+        } else if let Some(digits) = prefix.strip_suffix(". ")
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            (
+                BlockKind::NumberedList,
+                prefix.len(),
+                self.blocks[idx].level,
+            )
+        } else {
+            return false;
+        };
+
+        delete_content_range(&mut self.blocks[idx].content, 0..pattern_len);
+        if kind == BlockKind::Divider {
+            // Remaining text after the cursor becomes a new paragraph below.
+            let remaining = std::mem::take(&mut self.blocks[idx].content);
+            self.blocks[idx].kind = BlockKind::Divider;
+            self.blocks[idx].level = 0;
+            self.blocks[idx].language = None;
+            self.blocks.insert(
+                idx + 1,
+                Block {
+                    id: generate_id(),
+                    kind: BlockKind::Paragraph,
+                    level: 0,
+                    checked: false,
+                    language: None,
+                    attachment_id: None,
+                    content: remaining,
+                },
+            );
+            self.cursor = Cursor {
+                block_index: idx + 1,
+                byte_offset: 0,
+            };
+        } else {
+            let block = &mut self.blocks[idx];
+            block.kind = kind;
+            block.level = new_level;
+            block.checked = false;
+            block.language = None;
+            self.cursor.byte_offset = 0;
+        }
+        self.selection_anchor = None;
+        true
+    }
+
+    /// If the text before the cursor just completed an inline Markdown
+    /// construct (`**bold**`, `==hi==`, `[x]{color=red}`, `[x](url)`),
+    /// strip the syntax and apply the marks to the inner text.
+    fn try_inline_markdown_transform(&mut self) -> bool {
+        let idx = self.cursor.block_index;
+        // Only a window before the cursor is examined (indices below are
+        // window-relative; `base` converts them to block offsets), so
+        // trigger keystrokes in huge blocks stay cheap. Constructs longer
+        // than the window simply don't transform while typing.
+        const WINDOW: usize = 8192;
+        let end = self.cursor.byte_offset.min(self.blocks[idx].byte_len());
+        let base = clamp_offset_to_boundary(&self.blocks[idx], end.saturating_sub(WINDOW));
+        let plain = self.blocks[idx].text_range(base, end);
+        let prefix = plain.as_str();
+
+        // Delimiter pairs, longest first.
+        const DELIMS: &[(&str, InlineMark)] = &[
+            ("***", InlineMark::BoldItalic),
+            ("**", InlineMark::Bold),
+            ("~~", InlineMark::Strike),
+            ("==", InlineMark::Highlight),
+            ("*", InlineMark::Italic),
+            ("`", InlineMark::Code),
+        ];
+        for &(delim, mark) in DELIMS {
+            if !prefix.ends_with(delim) {
+                continue;
+            }
+            let close_start = prefix.len() - delim.len();
+            // The opening delimiter must not be part of a longer run of
+            // the same character (so the first `*` of a closing `**` does
+            // not prematurely trigger the single-`*` italic transform).
+            let delim_byte = delim.as_bytes()[0];
+            let open = prefix[..close_start]
+                .match_indices(delim)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .find(|&open| {
+                    let before_ok = open == 0 || prefix.as_bytes()[open - 1] != delim_byte;
+                    let after_ok = open + delim.len() >= close_start
+                        || prefix.as_bytes()[open + delim.len()] != delim_byte;
+                    before_ok && after_ok
+                });
+            let Some(open) = open else {
+                continue;
+            };
+            let inner_start = open + delim.len();
+            if inner_start >= close_start {
+                continue;
+            }
+            let inner = &prefix[inner_start..close_start];
+            if inner.contains('\n') || inner.contains(delim) {
+                continue;
+            }
+            apply_mark_to_range(
+                &mut self.blocks[idx].content,
+                base + inner_start..base + close_start,
+                mark,
+            );
+            delete_content_range(&mut self.blocks[idx].content, base + close_start..end);
+            delete_content_range(
+                &mut self.blocks[idx].content,
+                base + open..base + inner_start,
+            );
+            self.cursor.byte_offset = base + open + inner.len();
+            self.selection_anchor = None;
+            return true;
+        }
+
+        // [label]{attrs}
+        if prefix.ends_with('}')
+            && let Some(attr_brace) = prefix.rfind("]{")
+        {
+            let attrs_str = &prefix[attr_brace + 2..prefix.len() - 1];
+            if let Some(marks) = parse_span_attrs(attrs_str)
+                && let Some(open) = prefix[..attr_brace].rfind('[')
+            {
+                let inner_start = open + 1;
+                let inner_end = attr_brace;
+                if inner_start < inner_end {
+                    let inner_len = inner_end - inner_start;
+                    apply_attrs_to_range(
+                        &mut self.blocks[idx].content,
+                        base + inner_start..base + inner_end,
+                        &marks,
+                    );
+                    delete_content_range(&mut self.blocks[idx].content, base + attr_brace..end);
+                    delete_content_range(
+                        &mut self.blocks[idx].content,
+                        base + open..base + inner_start,
+                    );
+                    self.cursor.byte_offset = base + open + inner_len;
+                    self.selection_anchor = None;
+                    return true;
+                }
+            }
+        }
+
+        // [label](url)
+        if prefix.ends_with(')')
+            && let Some(mid) = prefix.rfind("](")
+        {
+            let url = &prefix[mid + 2..prefix.len() - 1];
+            if !url.is_empty()
+                && !url.contains(char::is_whitespace)
+                && let Some(open) = prefix[..mid].rfind('[')
+            {
+                let inner_start = open + 1;
+                let inner_end = mid;
+                if inner_start < inner_end {
+                    let inner_len = inner_end - inner_start;
+                    let url = url.to_owned();
+                    apply_op_to_range(
+                        &mut self.blocks[idx].content,
+                        base + inner_start..base + inner_end,
+                        MarkOp::Link(url),
+                    );
+                    delete_content_range(&mut self.blocks[idx].content, base + mid..end);
+                    delete_content_range(
+                        &mut self.blocks[idx].content,
+                        base + open..base + inner_start,
+                    );
+                    self.cursor.byte_offset = base + open + inner_len;
+                    self.selection_anchor = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // ----- movement ----------------------------------------------------------
+
+    pub fn move_left(&mut self, extend: bool) {
+        if !extend && let Some((start, _end)) = self.selection_range() {
+            self.cursor = start;
+            self.selection_anchor = None;
+            self.break_undo_group();
+            return;
+        }
+        self.prepare_move(extend);
+        self.move_left_inner();
+    }
+
+    pub fn move_right(&mut self, extend: bool) {
+        if !extend && let Some((_start, end)) = self.selection_range() {
+            self.cursor = end;
+            self.selection_anchor = None;
+            self.break_undo_group();
+            return;
+        }
+        self.prepare_move(extend);
+        self.move_right_inner();
+    }
+
+    pub fn move_up(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        self.move_up_inner();
+    }
+
+    pub fn move_down(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        self.move_down_inner();
+    }
+
+    pub fn move_home(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        self.cursor.byte_offset = 0;
+    }
+
+    pub fn move_end(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        let idx = self.cursor.block_index;
+        self.cursor.byte_offset = self.blocks[idx].byte_len();
+    }
+
+    pub fn move_word_left(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        self.move_word_left_inner();
+    }
+
+    pub fn move_word_right(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        self.move_word_right_inner();
+    }
+
+    /// Ctrl+Up: jump to the current block's start, or to the previous
+    /// block's start when already there.
+    pub fn move_block_up(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        if self.cursor.byte_offset > 0 {
+            self.cursor.byte_offset = 0;
+        } else if self.cursor.block_index > 0 {
+            self.cursor.block_index -= 1;
+            self.cursor.byte_offset = 0;
+        }
+    }
+
+    /// Ctrl+Down: jump to the current block's end, or to the next
+    /// block's end when already there.
+    pub fn move_block_down(&mut self, extend: bool) {
+        self.prepare_move(extend);
+        let idx = self.cursor.block_index;
+        if self.cursor.byte_offset < self.blocks[idx].byte_len() {
+            self.cursor.byte_offset = self.blocks[idx].byte_len();
+        } else if idx + 1 < self.blocks.len() {
+            self.cursor.block_index += 1;
+            let next = self.cursor.block_index;
+            self.cursor.byte_offset = self.blocks[next].byte_len();
+        }
+    }
+
+    fn move_left_inner(&mut self) {
+        if self.cursor.byte_offset > 0 {
+            self.cursor.byte_offset = prev_offset_in_block(
+                &self.blocks[self.cursor.block_index],
+                self.cursor.byte_offset,
+            );
+        } else if self.cursor.block_index > 0 {
+            self.cursor.block_index -= 1;
+            self.cursor.byte_offset = self.blocks[self.cursor.block_index].byte_len();
+        }
+    }
+
+    fn move_right_inner(&mut self) {
+        let idx = self.cursor.block_index;
+        if self.cursor.byte_offset < self.blocks[idx].byte_len() {
+            self.cursor.byte_offset =
+                next_offset_in_block(&self.blocks[idx], self.cursor.byte_offset);
+        } else if idx + 1 < self.blocks.len() {
+            self.cursor.block_index += 1;
+            self.cursor.byte_offset = 0;
+        }
+    }
+
+    fn move_up_inner(&mut self) {
+        if self.cursor.block_index > 0 {
+            self.cursor.block_index -= 1;
+            let idx = self.cursor.block_index;
+            self.cursor.byte_offset =
+                clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
+        }
+    }
+
+    fn move_down_inner(&mut self) {
+        if self.cursor.block_index + 1 < self.blocks.len() {
+            self.cursor.block_index += 1;
+            let idx = self.cursor.block_index;
+            self.cursor.byte_offset =
+                clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
+        }
+    }
+
+    fn move_word_left_inner(&mut self) {
+        if self.cursor.byte_offset == 0 {
+            if self.cursor.block_index == 0 {
+                return;
+            }
+            // Cross into the previous block and keep scanning there, so
+            // one press lands at the start of its last word.
+            self.cursor.block_index -= 1;
+            self.cursor.byte_offset = self.blocks[self.cursor.block_index].byte_len();
+            if self.cursor.byte_offset == 0 {
+                return;
+            }
+        }
+        let idx = self.cursor.block_index;
+        // Single-span blocks (the common case) scan in place without
+        // allocating a concatenated copy of the block text.
+        let owned_text: String;
+        let text: &str = if self.blocks[idx].content.len() == 1 {
+            &self.blocks[idx].content[0].text
+        } else {
+            owned_text = self.blocks[idx].plain_text();
+            &owned_text
+        };
+        let mut offset = self.cursor.byte_offset;
+        while offset > 0 {
+            let prev = prev_char_boundary(text, offset);
+            if is_word_char(text[prev..].chars().next().unwrap()) {
+                break;
+            }
+            offset = prev;
+        }
+        while offset > 0 {
+            let prev = prev_char_boundary(text, offset);
+            if !is_word_char(text[prev..].chars().next().unwrap()) {
+                break;
+            }
+            offset = prev;
+        }
+        self.cursor.byte_offset = offset;
+    }
+
+    fn move_word_right_inner(&mut self) {
+        let idx = self.cursor.block_index;
+        if self.cursor.byte_offset >= self.blocks[idx].byte_len() {
+            if idx + 1 >= self.blocks.len() {
+                return;
+            }
+            // Cross into the next block and keep scanning there, so one
+            // press lands at the end of its first word.
+            self.cursor.block_index += 1;
+            self.cursor.byte_offset = 0;
+            if self.blocks[self.cursor.block_index].byte_len() == 0 {
+                return;
+            }
+        }
+        let idx = self.cursor.block_index;
+        // Single-span blocks (the common case) scan in place without
+        // allocating a concatenated copy of the block text.
+        let owned_text: String;
+        let text: &str = if self.blocks[idx].content.len() == 1 {
+            &self.blocks[idx].content[0].text
+        } else {
+            owned_text = self.blocks[idx].plain_text();
+            &owned_text
+        };
+        let mut offset = self.cursor.byte_offset;
+        while offset < text.len() {
+            if is_word_char(text[offset..].chars().next().unwrap()) {
+                break;
+            }
+            offset = next_char_boundary(text, offset);
+        }
+        while offset < text.len() {
+            if !is_word_char(text[offset..].chars().next().unwrap()) {
+                break;
+            }
+            offset = next_char_boundary(text, offset);
+        }
+        self.cursor.byte_offset = offset;
+    }
+}
+
+#[cfg(test)]
+mod tests;
