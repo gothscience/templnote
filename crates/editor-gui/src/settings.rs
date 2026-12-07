@@ -30,13 +30,27 @@ struct WindowSettings {
     right_width: Option<f32>,
     #[serde(default)]
     zoom: Option<f32>,
+    #[serde(default)]
+    editor_font: Option<String>,
+    #[serde(default)]
+    ui_font: Option<String>,
+    #[serde(default)]
+    code_font: Option<String>,
 }
+
+/// Default font families (bundled in `assets/fonts/`).
+pub const DEFAULT_EDITOR_FONT: &str = "Lilex";
+pub const DEFAULT_UI_FONT: &str = "IBM Plex Sans";
+pub const DEFAULT_CODE_FONT: &str = "Lilex";
 
 pub struct PersistedSettings {
     pub size: (u32, u32),
     pub left: PanelState,
     pub right: PanelState,
     pub zoom: f32,
+    pub editor_font: String,
+    pub ui_font: String,
+    pub code_font: String,
 }
 
 /// Opens a link URL with the system opener (http/https/mailto only).
@@ -52,6 +66,28 @@ pub(crate) fn clamp_zoom(zoom: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Discrete zoom levels shared by every zoom entry point (keyboard,
+/// wheel, settings row) so steps are consistent and reversible and
+/// 100% is always a real stop.
+pub const ZOOM_LADDER: &[f32] = &[
+    0.50, 0.67, 0.75, 0.80, 0.90, 1.00, 1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00,
+];
+
+/// Snaps an arbitrary zoom value to the nearest ladder step.
+pub(crate) fn snap_zoom(zoom: f32) -> f32 {
+    let zoom = clamp_zoom(zoom);
+    ZOOM_LADDER
+        .iter()
+        .min_by(|a, b| {
+            (**a - zoom)
+                .abs()
+                .partial_cmp(&(**b - zoom).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .copied()
+        .unwrap_or(1.0)
 }
 
 fn settings_path() -> PathBuf {
@@ -85,6 +121,9 @@ pub(crate) fn load_settings() -> PersistedSettings {
     let Ok(text) = std::fs::read_to_string(settings_path()) else {
         return PersistedSettings {
             zoom: 1.0,
+            editor_font: DEFAULT_EDITOR_FONT.to_string(),
+            ui_font: DEFAULT_UI_FONT.to_string(),
+            code_font: DEFAULT_CODE_FONT.to_string(),
             size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             left: PanelState {
                 open: false,
@@ -101,6 +140,9 @@ pub(crate) fn load_settings() -> PersistedSettings {
     let Ok(settings) = serde_json::from_str::<WindowSettings>(&text) else {
         return PersistedSettings {
             zoom: 1.0,
+            editor_font: DEFAULT_EDITOR_FONT.to_string(),
+            ui_font: DEFAULT_UI_FONT.to_string(),
+            code_font: DEFAULT_CODE_FONT.to_string(),
             size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
             left: PanelState {
                 open: false,
@@ -115,7 +157,19 @@ pub(crate) fn load_settings() -> PersistedSettings {
         };
     };
     PersistedSettings {
-        zoom: clamp_zoom(settings.zoom.unwrap_or(1.0)),
+        zoom: snap_zoom(settings.zoom.unwrap_or(1.0)),
+        editor_font: settings
+            .editor_font
+            .clone()
+            .unwrap_or_else(|| DEFAULT_EDITOR_FONT.to_string()),
+        ui_font: settings
+            .ui_font
+            .clone()
+            .unwrap_or_else(|| DEFAULT_UI_FONT.to_string()),
+        code_font: settings
+            .code_font
+            .clone()
+            .unwrap_or_else(|| DEFAULT_CODE_FONT.to_string()),
         size: (
             settings.width.max(MIN_WINDOW_WIDTH),
             settings.height.max(MIN_WINDOW_HEIGHT),
@@ -146,8 +200,27 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
         right_item: settings.right.item.map(|item| item.name().to_owned()),
         right_width: settings.right.user_width,
         zoom: Some(clamp_zoom(settings.zoom)),
+        editor_font: Some(settings.editor_font.clone()),
+        ui_font: Some(settings.ui_font.clone()),
+        code_font: Some(settings.code_font.clone()),
     };
     if let Ok(text) = serde_json::to_string_pretty(&serialized) {
         let _ = std::fs::write(&path, text);
+    }
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::{ZOOM_LADDER, snap_zoom};
+
+    #[test]
+    fn snap_zoom_picks_nearest_ladder_step() {
+        // The historical drift value from mixed step factors.
+        assert_eq!(snap_zoom(1.0514812), 1.10);
+        assert_eq!(snap_zoom(1.0), 1.0);
+        assert_eq!(snap_zoom(1.04), 1.0);
+        assert_eq!(snap_zoom(0.4), 0.5);
+        assert_eq!(snap_zoom(9.0), 3.0);
+        assert!(ZOOM_LADDER.contains(&1.0));
     }
 }

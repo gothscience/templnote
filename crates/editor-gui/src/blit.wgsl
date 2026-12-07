@@ -1,6 +1,16 @@
 @group(0) @binding(0) var scene: texture_2d<f32>;
 @group(0) @binding(1) var scene_sampler: sampler;
 
+struct Fx {
+    // Crossfade alpha: 1.0 = fully opaque scene, 0.0 = pure background.
+    alpha: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(2) var<uniform> fx: Fx;
+
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -28,5 +38,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return textureSample(scene, scene_sampler, in.uv);
+    let c = textureSample(scene, scene_sampler, in.uv);
+    // Page-crossfade: mix scene toward the clear colour by fx.alpha.
+    return vec4<f32>(mix(vec3<f32>(0.098), c.rgb, fx.alpha), 1.0);
 }

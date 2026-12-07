@@ -43,14 +43,95 @@ impl App {
         }
     }
 
+    /// Starts the two-way close animations: popups fade/rise back
+    /// out and are removed once their springs settle.
+    pub(crate) fn close_switcher(&mut self) {
+        if let Some(sw) = &mut self.switcher {
+            sw.closing = true;
+            sw.alpha_spring.retarget(0.0);
+            sw.y_spring.retarget(10.0);
+        }
+    }
+
+    pub(crate) fn close_slash_menu(&mut self) {
+        if let Some(state) = &mut self.slash_menu {
+            state.closing = true;
+            state.alpha_spring.retarget(0.0);
+            state.y_spring.retarget(10.0);
+        }
+    }
+
+    pub(crate) fn close_emoji_picker(&mut self) {
+        if let Some(picker) = &mut self.emoji_picker {
+            picker.closing = true;
+            picker.alpha_spring.retarget(0.0);
+            picker.y_spring.retarget(10.0);
+        }
+    }
+
+    pub(crate) fn close_font_dropdown(&mut self) {
+        if let Some(dd) = &mut self.font_dropdown {
+            dd.closing = true;
+            dd.alpha_spring.retarget(0.0);
+            dd.grow_spring.retarget(0.0);
+        }
+    }
+
+    pub(crate) fn close_settings(&mut self) {
+        self.settings_open = false;
+        if let Some(spring) = &mut self.settings_alpha_spring {
+            spring.retarget(0.0);
+        }
+        if let Some(spring) = &mut self.settings_y_spring {
+            spring.retarget(10.0);
+        }
+        self.close_font_dropdown();
+    }
+
+    pub(crate) fn toggle_settings(&mut self) {
+        if self.settings_open {
+            self.close_settings();
+            return;
+        }
+        self.settings_open = true;
+        match &mut self.settings_alpha_spring {
+            Some(spring) => spring.retarget(1.0),
+            None => {
+                self.settings_alpha_spring = Some(Spring::new(0.0, 1.0, 300.0, 30.0));
+            }
+        }
+        match &mut self.settings_y_spring {
+            Some(spring) => spring.retarget(0.0),
+            None => {
+                self.settings_y_spring = Some(Spring::new(10.0, 0.0, 300.0, 24.0));
+            }
+        }
+    }
+
     pub(crate) fn open_switcher(&mut self) {
         let results = self.search_library_pages("", 50);
+        if let Some(sw) = &mut self.switcher {
+            // Reopening mid-close: reverse the springs in place.
+            sw.closing = false;
+            sw.alpha_spring.retarget(1.0);
+            sw.y_spring.retarget(0.0);
+            sw.query.clear();
+            sw.results = results;
+            sw.selected = 0;
+            sw.start = 0;
+            sw.version += 1;
+            return;
+        }
         self.switcher = Some(SwitcherState {
             query: String::new(),
             results,
             selected: 0,
             start: 0,
             version: 1,
+            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
+            y_spring: Spring::new(10.0, 0.0, 300.0, 24.0),
+            sel_spring: Spring::new(0.0, 0.0, 300.0, 28.0),
+            closing: false,
         });
     }
 
@@ -58,6 +139,10 @@ impl App {
         let Some(mut sw) = self.switcher.take() else {
             return;
         };
+        if sw.closing {
+            self.switcher = Some(sw);
+            return;
+        }
         sw.results = self.search_library_pages(&sw.query.clone(), 50);
         sw.selected = 0;
         sw.start = 0;
@@ -66,12 +151,14 @@ impl App {
     }
 
     pub(crate) fn activate_switcher_selection(&mut self) {
-        let Some(sw) = self.switcher.take() else {
+        let Some(hit) = self
+            .switcher
+            .as_ref()
+            .and_then(|sw| sw.results.get(sw.selected).cloned())
+        else {
             return;
         };
-        let Some(hit) = sw.results.get(sw.selected).cloned() else {
-            return;
-        };
+        self.close_switcher();
         let file = PathBuf::from(&hit.file_path);
         let current = self
             .storage
@@ -85,9 +172,12 @@ impl App {
     }
 
     pub(crate) fn handle_switcher_key(&mut self, logical_key: Key) {
+        if self.switcher.as_ref().is_some_and(|sw| sw.closing) {
+            return;
+        }
         match logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.switcher = None;
+                self.close_switcher();
             }
             Key::Named(NamedKey::Enter) => self.activate_switcher_selection(),
             Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
@@ -138,23 +228,38 @@ impl App {
 
     pub(crate) fn open_slash_menu(&mut self) {
         self.slash_version_counter += 1;
+        if let Some(state) = &mut self.slash_menu {
+            state.closing = false;
+            state.alpha_spring.retarget(1.0);
+            state.y_spring.retarget(0.0);
+            state.query.clear();
+            state.selected = 0;
+            state.start = 0;
+            state.version = self.slash_version_counter;
+            return;
+        }
         self.slash_menu = Some(SlashState {
             query: String::new(),
             selected: 0,
             start: 0,
             version: self.slash_version_counter,
+            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
+            y_spring: Spring::new(10.0, 0.0, 300.0, 24.0),
+            sel_spring: Spring::new(0.0, 0.0, 300.0, 28.0),
+            closing: false,
         });
     }
 
     pub(crate) fn activate_slash_selection(&mut self) {
-        let Some(state) = self.slash_menu.take() else {
+        let Some(action) = self.slash_menu.as_ref().and_then(|state| {
+            let filtered = slash_filtered_commands(&state.query);
+            filtered
+                .get(state.selected)
+                .map(|&i| SLASH_COMMANDS[i].action)
+        }) else {
             return;
         };
-        let filtered = slash_filtered_commands(&state.query);
-        let Some(&cmd_idx) = filtered.get(state.selected) else {
-            return;
-        };
-        let action = SLASH_COMMANDS[cmd_idx].action;
+        self.close_slash_menu();
         match action {
             SlashAction::Block(kind) => {
                 self.doc.execute_slash_command(kind);
@@ -180,9 +285,12 @@ impl App {
     }
 
     pub(crate) fn handle_slash_key(&mut self, logical_key: Key) {
+        if self.slash_menu.as_ref().is_some_and(|state| state.closing) {
+            return;
+        }
         match logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.slash_menu = None;
+                self.close_slash_menu();
             }
             Key::Named(NamedKey::Enter) => self.activate_slash_selection(),
             Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
@@ -243,6 +351,7 @@ impl App {
     /// ArrowUp/Down by one page of visual lines falls back to block motion
     /// before the first frame has been rendered.
     pub(crate) fn apply_visual_move(&mut self, line_delta: i32, extend: bool) {
+        self.scroll_spring = None;
         self.caret_after = line_delta > 0;
         let result = self.renderer.as_ref().and_then(|renderer| {
             renderer.visual_move_cursor(self.doc.cursor(), line_delta, self.desired_column)
@@ -318,6 +427,14 @@ impl App {
             self.handle_slash_key(logical_key);
             return;
         }
+        if self.emoji_picker.is_some() {
+            self.handle_emoji_picker_key(logical_key);
+            return;
+        }
+        if self.settings_open {
+            self.handle_settings_key(logical_key);
+            return;
+        }
         if self.sidebar_edit.is_some() {
             self.handle_sidebar_edit_key(logical_key);
             return;
@@ -386,9 +503,11 @@ impl App {
                             self.desired_column = None;
                         }
                     }
-                    "d" if extend => self.create_database_current(),
+                    "d" if extend && alt => self.create_database_current(),
+                    "d" if extend => self.open_daily_note(),
                     "b" => self.doc.toggle_bold(),
                     "i" => self.doc.toggle_italic(),
+                    "e" if extend => self.open_emoji_picker(),
                     "u" => self.doc.toggle_underline(),
                     "s" => self.sync_storage(true),
                     "o" if extend => self.open_outline_panel(),
@@ -420,11 +539,11 @@ impl App {
                     "k" => self.apply_link_from_clipboard(),
                     "m" if extend => self.insert_media_via_dialog(),
                     "+" | "=" => {
-                        let zoom = self.zoom * 1.2;
+                        let zoom = self.zoom_up();
                         self.apply_zoom(zoom);
                     }
                     "-" | "_" => {
-                        let zoom = self.zoom / 1.2;
+                        let zoom = self.zoom_down();
                         self.apply_zoom(zoom);
                     }
                     "0" => self.apply_zoom(1.0),
@@ -499,16 +618,8 @@ impl App {
                     self.doc.reorder_block_down();
                     self.desired_column = None;
                 }
-                Key::Named(NamedKey::ArrowUp) => {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.scroll_by_lines(-3.0);
-                    }
-                }
-                Key::Named(NamedKey::ArrowDown) => {
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.scroll_by_lines(3.0);
-                    }
-                }
+                Key::Named(NamedKey::ArrowUp) => self.queue_scroll(-90.0),
+                Key::Named(NamedKey::ArrowDown) => self.queue_scroll(90.0),
                 Key::Named(NamedKey::ArrowLeft) => self.go_back(),
                 Key::Named(NamedKey::ArrowRight) => self.go_forward(),
                 _ => {}
@@ -618,6 +729,16 @@ impl App {
         };
         self.last_click = Some((now, pos, count));
         let (lx, ly) = self.logical_mouse_pos();
+        // Status-bar settings gear button (topmost status-bar hit).
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.settings_button_at_point(lx, ly))
+        {
+            self.toggle_settings();
+            self.request_redraw();
+            return;
+        }
         if ly >= self.logical_window_height() - renderer::STATUS_H {
             return;
         }
@@ -669,7 +790,7 @@ impl App {
         }
 
         // Slash menu clicks.
-        if self.slash_menu.is_some() {
+        if self.slash_menu.as_ref().is_some_and(|state| !state.closing) {
             if let Some(relative) = self
                 .renderer
                 .as_ref()
@@ -684,11 +805,11 @@ impl App {
             }
             // Click outside dismisses the menu; fall through to normal
             // click handling below.
-            self.slash_menu = None;
+            self.close_slash_menu();
         }
 
         // Quick switcher clicks.
-        if self.switcher.is_some() {
+        if self.switcher.as_ref().is_some_and(|sw| !sw.closing) {
             if let Some(relative) = self
                 .renderer
                 .as_ref()
@@ -699,9 +820,87 @@ impl App {
                 }
                 self.activate_switcher_selection();
             } else {
-                self.switcher = None;
+                self.close_switcher();
             }
             return;
+        }
+
+        // Emoji picker clicks insert; outside clicks dismiss.
+        if self
+            .emoji_picker
+            .as_ref()
+            .is_some_and(|picker| !picker.closing)
+        {
+            let chosen = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.emoji_at_point(lx, ly))
+                .and_then(|idx| {
+                    let picker = self.emoji_picker.as_ref()?;
+                    picker
+                        .results
+                        .get(picker.scroll_row * EMOJI_COLS + idx)
+                        .map(|s| s.to_string())
+                });
+            match chosen {
+                Some(chars) => self.insert_picker_emoji(&chars),
+                None => self.close_emoji_picker(),
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Settings page clicks: rows select + activate, clicks inside
+        // the page do nothing, clicks outside close it (and fall through).
+        // With a font dropdown open, clicks pick an option (or close
+        // just the dropdown when clicking elsewhere on the page).
+        if self.settings_open {
+            if self.font_dropdown.as_ref().is_some_and(|dd| !dd.closing) {
+                let chosen = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| renderer.font_dropdown_at_point(lx, ly))
+                    .and_then(|idx| {
+                        let dd = self.font_dropdown.as_ref()?;
+                        let family = dd.options.get(dd.scroll + idx)?;
+                        Some((dd.category, family.clone()))
+                    });
+                if let Some((category, family)) = chosen {
+                    self.apply_font_choice(category, &family);
+                    self.close_font_dropdown();
+                    self.request_redraw();
+                    return;
+                }
+                let in_page = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.settings_page_at_point(lx, ly));
+                self.close_font_dropdown();
+                if in_page {
+                    self.request_redraw();
+                    return;
+                }
+                self.close_settings();
+                self.request_redraw();
+            } else {
+                let (row, in_page) = self.renderer.as_ref().map_or((None, false), |renderer| {
+                    (
+                        renderer.settings_at_point(lx, ly),
+                        renderer.settings_page_at_point(lx, ly),
+                    )
+                });
+                if let Some(row) = row {
+                    self.settings_selected = row;
+                    self.activate_settings_row(true);
+                    self.request_redraw();
+                    return;
+                }
+                if in_page {
+                    return;
+                }
+                self.close_settings();
+                self.request_redraw();
+            }
         }
 
         // Divider drags resize panels.
@@ -882,5 +1081,409 @@ impl App {
         self.desired_column = None;
         self.caret_after = false;
         self.request_redraw();
+    }
+
+    /// Keyboard handling for the settings popup (modal, like the
+    /// switcher): arrows move, Enter/Space/Right activate forward,
+    /// Left activates backward, Esc closes.
+    pub(crate) fn handle_settings_key(&mut self, logical_key: Key) {
+        if self.font_dropdown.as_ref().is_some_and(|dd| !dd.closing) {
+            self.handle_font_dropdown_key(logical_key);
+            return;
+        }
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_settings();
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.settings_selected = self.settings_selected.saturating_sub(1);
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.settings_selected = (self.settings_selected + 1).min(6);
+            }
+            Key::Named(NamedKey::Tab) => {
+                if self.modifiers.shift_key() {
+                    self.settings_selected = (self.settings_selected + 6) % 7;
+                } else {
+                    self.settings_selected = (self.settings_selected + 1) % 7;
+                }
+            }
+            Key::Named(NamedKey::ArrowRight)
+            | Key::Named(NamedKey::Enter)
+            | Key::Named(NamedKey::Space) => self.activate_settings_row(true),
+            Key::Named(NamedKey::ArrowLeft) => self.activate_settings_row(false),
+            Key::Character(s) if s == "+" || s == "=" => self.activate_settings_row(true),
+            Key::Character(s) if s == "-" => self.activate_settings_row(false),
+            _ => {}
+        }
+    }
+
+    /// Applies a settings row: `forward` picks the "increase/activate"
+    /// direction for zoom (Left steps back down).
+    pub(crate) fn activate_settings_row(&mut self, forward: bool) {
+        match self.settings_selected {
+            0 => {
+                let zoom = if forward {
+                    self.zoom_up()
+                } else {
+                    self.zoom_down()
+                };
+                self.apply_zoom(zoom);
+            }
+            1 => self.toggle_panel(PanelSide::Left),
+            2 => self.toggle_panel(PanelSide::Right),
+            3 => self.open_font_dropdown(FontCategory::Editor),
+            4 => self.open_font_dropdown(FontCategory::Ui),
+            5 => self.open_font_dropdown(FontCategory::Code),
+            6 => {
+                if forward && let Some(window) = &self.window {
+                    let _ = window.request_inner_size(winit::dpi::LogicalSize::new(
+                        DEFAULT_WINDOW_WIDTH as f64,
+                        DEFAULT_WINDOW_HEIGHT as f64,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens the font dropdown for a category, listing every family
+    /// available in the font DB (system fonts + bundled defaults).
+    pub(crate) fn open_font_dropdown(&mut self, category: FontCategory) {
+        let current = match category {
+            FontCategory::Editor => self.editor_font.clone(),
+            FontCategory::Ui => self.ui_font.clone(),
+            FontCategory::Code => self.code_font.clone(),
+        };
+        let mut options = self
+            .renderer
+            .as_mut()
+            .map(|renderer| renderer.available_font_families())
+            .unwrap_or_default();
+        if options.is_empty() {
+            options.push(current.clone());
+        }
+        let selected = options.iter().position(|f| f == &current).unwrap_or(0);
+        let scroll = (selected / 8) * 8;
+        if let Some(dd) = &mut self.font_dropdown {
+            dd.closing = false;
+            dd.alpha_spring.retarget(1.0);
+            dd.grow_spring.retarget(1.0);
+            dd.category = category;
+            dd.options = options;
+            dd.selected = selected;
+            dd.scroll = scroll;
+            dd.sel_spring = Spring::new(selected as f32, selected as f32, 300.0, 28.0);
+            return;
+        }
+        self.font_dropdown = Some(FontDropdownState {
+            category,
+            options,
+            selected,
+            scroll,
+            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
+            grow_spring: Spring::new(0.0, 1.0, 300.0, 24.0),
+            sel_spring: Spring::new(selected as f32, selected as f32, 300.0, 28.0),
+            closing: false,
+        });
+    }
+
+    pub(crate) fn apply_font_choice(&mut self, category: FontCategory, family: &str) {
+        match category {
+            FontCategory::Editor => self.editor_font = family.to_string(),
+            FontCategory::Ui => self.ui_font = family.to_string(),
+            FontCategory::Code => self.code_font = family.to_string(),
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
+        }
+        self.mark_settings_dirty();
+    }
+
+    pub(crate) fn handle_font_dropdown_key(&mut self, logical_key: Key) {
+        if self.font_dropdown.as_ref().is_some_and(|dd| dd.closing) {
+            return;
+        }
+        enum Action {
+            None,
+            Close,
+            Apply(String),
+        }
+        let action = {
+            let Some(dd) = self.font_dropdown.as_mut() else {
+                return;
+            };
+            let adjust_scroll = |dd: &mut FontDropdownState| {
+                if dd.selected < dd.scroll {
+                    dd.scroll = dd.selected;
+                } else if dd.selected >= dd.scroll + 8 {
+                    dd.scroll = dd.selected - 7;
+                }
+            };
+            match logical_key {
+                Key::Named(NamedKey::Escape) => Action::Close,
+                Key::Named(NamedKey::Enter) => dd
+                    .options
+                    .get(dd.selected)
+                    .map(|f| Action::Apply(f.clone()))
+                    .unwrap_or(Action::None),
+                Key::Named(NamedKey::ArrowUp) => {
+                    dd.selected = dd.selected.saturating_sub(1);
+                    adjust_scroll(dd);
+                    Action::None
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if !dd.options.is_empty() {
+                        dd.selected = (dd.selected + 1).min(dd.options.len() - 1);
+                    }
+                    adjust_scroll(dd);
+                    Action::None
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    dd.selected = dd.selected.saturating_sub(8);
+                    adjust_scroll(dd);
+                    Action::None
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    if !dd.options.is_empty() {
+                        dd.selected = (dd.selected + 8).min(dd.options.len() - 1);
+                    }
+                    adjust_scroll(dd);
+                    Action::None
+                }
+                Key::Named(NamedKey::Home) => {
+                    dd.selected = 0;
+                    adjust_scroll(dd);
+                    Action::None
+                }
+                Key::Named(NamedKey::End) => {
+                    if !dd.options.is_empty() {
+                        dd.selected = dd.options.len() - 1;
+                    }
+                    adjust_scroll(dd);
+                    Action::None
+                }
+                _ => Action::None,
+            }
+        };
+        match action {
+            Action::Close => self.close_font_dropdown(),
+            Action::Apply(family) => {
+                if let Some(dd) = &self.font_dropdown {
+                    let category = dd.category;
+                    self.apply_font_choice(category, &family);
+                }
+                self.close_font_dropdown();
+            }
+            Action::None => {}
+        }
+    }
+
+    pub(crate) fn open_emoji_picker(&mut self) {
+        if let Some(picker) = &mut self.emoji_picker {
+            picker.closing = false;
+            picker.alpha_spring.retarget(1.0);
+            picker.y_spring.retarget(0.0);
+            picker.query.clear();
+            picker.results = filter_emoji("");
+            picker.selected = 0;
+            picker.scroll_row = 0;
+            picker.version += 1;
+            return;
+        }
+        self.emoji_picker = Some(EmojiPickerState {
+            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
+            y_spring: Spring::new(10.0, 0.0, 300.0, 24.0),
+            sel_spring: Spring::new(0.0, 0.0, 300.0, 28.0),
+            closing: false,
+            query: String::new(),
+            results: filter_emoji(""),
+            selected: 0,
+            scroll_row: 0,
+            version: 1,
+        });
+    }
+
+    pub(crate) fn insert_picker_emoji(&mut self, chars: &str) {
+        self.close_emoji_picker();
+        self.close_settings();
+        self.panel_focus = PanelFocus::Editor;
+        self.database_focused = false;
+        self.doc.insert_str(chars);
+        self.desired_column = None;
+        self.caret_after = true;
+    }
+
+    pub(crate) fn handle_emoji_picker_key(&mut self, logical_key: Key) {
+        if self
+            .emoji_picker
+            .as_ref()
+            .is_some_and(|picker| picker.closing)
+        {
+            return;
+        }
+        enum Action {
+            None,
+            Close,
+            Insert(String),
+        }
+        let action = {
+            let Some(picker) = self.emoji_picker.as_mut() else {
+                return;
+            };
+            match logical_key {
+                Key::Named(NamedKey::Escape) => Action::Close,
+                Key::Named(NamedKey::Enter) => picker
+                    .results
+                    .get(picker.selected)
+                    .map(|s| Action::Insert(s.to_string()))
+                    .unwrap_or(Action::None),
+                Key::Named(NamedKey::Backspace) => {
+                    picker.query.pop();
+                    refresh_emoji_picker(picker);
+                    Action::None
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    picker.selected = picker.selected.saturating_sub(1);
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if !picker.results.is_empty() {
+                        picker.selected = (picker.selected + 1).min(picker.results.len() - 1);
+                    }
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    picker.selected = picker.selected.saturating_sub(EMOJI_COLS);
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if !picker.results.is_empty() {
+                        picker.selected =
+                            (picker.selected + EMOJI_COLS).min(picker.results.len() - 1);
+                    }
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::Home) => {
+                    picker.selected = 0;
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::End) => {
+                    if !picker.results.is_empty() {
+                        picker.selected = picker.results.len() - 1;
+                    }
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    picker.selected = picker
+                        .selected
+                        .saturating_sub(EMOJI_COLS * EMOJI_VISIBLE_ROWS);
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::PageDown) => {
+                    if !picker.results.is_empty() {
+                        picker.selected = (picker.selected + EMOJI_COLS * EMOJI_VISIBLE_ROWS)
+                            .min(picker.results.len() - 1);
+                    }
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                    Action::None
+                }
+                Key::Named(NamedKey::Space) => {
+                    picker.query.push(' ');
+                    refresh_emoji_picker(picker);
+                    Action::None
+                }
+                Key::Character(text) => {
+                    if self.modifiers.control_key() || self.modifiers.super_key() {
+                        Action::None
+                    } else {
+                        for ch in text.chars().filter(|c| !c.is_control()) {
+                            picker.query.push(ch);
+                        }
+                        refresh_emoji_picker(picker);
+                        Action::None
+                    }
+                }
+                _ => Action::None,
+            }
+        };
+        match action {
+            Action::Close => self.close_emoji_picker(),
+            Action::Insert(chars) => self.insert_picker_emoji(&chars),
+            Action::None => {}
+        }
+    }
+}
+
+/// All picker emojis as (character, lowercase search haystack of
+/// CLDR name + shortcodes), skin-tone variants excluded. Built once
+/// from the `emojis` data tables — rendering itself uses the system
+/// colour-emoji font, so no artwork is bundled.
+fn emoji_entries() -> &'static Vec<(&'static str, String)> {
+    static ENTRIES: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        emojis::iter()
+            .filter(|e| !e.name().contains("skin tone"))
+            .map(|e| {
+                let mut haystack = e.name().to_lowercase();
+                for shortcode in e.shortcodes() {
+                    haystack.push(' ');
+                    haystack.push_str(shortcode);
+                }
+                (e.as_str(), haystack)
+            })
+            .collect()
+    })
+}
+
+fn filter_emoji(query: &str) -> Vec<&'static str> {
+    let entries = emoji_entries();
+    if query.trim().is_empty() {
+        return entries.iter().map(|(ch, _)| *ch).collect();
+    }
+    let terms: Vec<String> = query
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    entries
+        .iter()
+        .filter(|(_, haystack)| terms.iter().all(|t| haystack.contains(t)))
+        .map(|(ch, _)| *ch)
+        .collect()
+}
+
+fn refresh_emoji_picker(picker: &mut EmojiPickerState) {
+    picker.results = filter_emoji(&picker.query);
+    picker.selected = 0;
+    picker.scroll_row = 0;
+    picker.version += 1;
+}
+
+fn adjust_emoji_scroll(picker: &mut EmojiPickerState) {
+    if picker.results.is_empty() {
+        picker.scroll_row = 0;
+        return;
+    }
+    let row = picker.selected / EMOJI_COLS;
+    if row < picker.scroll_row {
+        picker.scroll_row = row;
+    } else if row >= picker.scroll_row + EMOJI_VISIBLE_ROWS {
+        picker.scroll_row = row + 1 - EMOJI_VISIBLE_ROWS;
     }
 }

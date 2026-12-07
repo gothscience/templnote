@@ -10,13 +10,15 @@ mod app_views;
 mod settings;
 
 use settings::{
-    PersistedSettings, clamp_panel_width, clamp_zoom, load_settings, open_url, save_settings,
+    PersistedSettings, ZOOM_LADDER, clamp_panel_width, clamp_zoom, load_settings, open_url,
+    save_settings,
 };
 
 use editor_core::{Block, BlockKind, Cursor, Document};
 use renderer::{
-    DatabaseView, PanelSide, Renderer, RightPanelView, SIDEBAR_ROW_H, SidebarRowView, SidebarView,
-    StatusView, SwitcherView, ToolbarAction, ToolbarView,
+    DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, PanelSide, Renderer,
+    RightPanelView, SIDEBAR_ROW_H, SettingsView, SidebarRowView, SidebarView, StatusView,
+    SwitcherView, ToolbarAction, ToolbarView,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -104,6 +106,8 @@ struct TreeNode {
     label: String,
     depth: usize,
     kind: TreeKind,
+    icon: Option<&'static str>,
+    chevron_down: Option<bool>,
     /// Whether this node has children worth revealing (an arrow is
     /// shown only then). Plain single-page files are leaves.
     expandable: bool,
@@ -114,12 +118,124 @@ struct SidebarEditState {
     buffer: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontCategory {
+    Editor,
+    Ui,
+    Code,
+}
+
+struct FontDropdownState {
+    category: FontCategory,
+    options: Vec<String>,
+    selected: usize,
+    scroll: usize,
+    alpha_spring: Spring,
+    grow_spring: Spring,
+    sel_spring: Spring,
+    /// Playing the two-way close animation (fade/grow back out).
+    closing: bool,
+}
+
+/// Damped harmonic-oscillator animation (physics-based easing):
+/// acceleration = -k*(value-target) - c*velocity, integrated with
+/// semi-implicit Euler substeps. Damping ratio \u{3b6} = c / (2\u{221a}(k\u{00b7}m)):
+/// \u{3b6}=1 is critically damped (smooth, no overshoot), \u{3b6}\u{2248}0.5-0.7 bounces.
+#[derive(Debug, Clone, Copy)]
+struct Spring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+}
+
+impl Spring {
+    fn new(value: f32, target: f32, stiffness: f32, damping: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+            target,
+            stiffness,
+            damping,
+        }
+    }
+
+    fn step(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let steps = (dt / (1.0 / 120.0)).ceil().max(1.0) as u32;
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            let accel = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+    }
+
+    fn retarget(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    fn settled(&self, eps: f32) -> bool {
+        (self.value - self.target).abs() <= eps && self.velocity.abs() <= eps * 20.0
+    }
+}
+
+/// Per-node accordion animation for tree rows (staggered unfold).
+struct RowAnim {
+    /// Earliest start (stagger delay after expansion).
+    at: Instant,
+    alpha: Spring,
+    y: Spring,
+}
+
+/// A row animating out after collapse (rendered briefly as it folds
+/// back into its parent). `frac` is its starting fractional tree
+/// index (its old slot in the new layout); `y` springs it from 0 to
+/// the parent slot offset while `alpha` springs 1 -> 0.
+struct DepartingRow {
+    frac: f32,
+    node_id: String,
+    label: String,
+    depth: usize,
+    icon: Option<&'static str>,
+    chevron_down: Option<bool>,
+    selected: bool,
+    alpha: Spring,
+    y: Spring,
+}
+
+/// Standard ease-out cubic (used for departing-row fades).
+fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+struct EmojiPickerState {
+    alpha_spring: Spring,
+    y_spring: Spring,
+    sel_spring: Spring,
+    closing: bool,
+    query: String,
+    /// Filtered emoji characters (all, when the query is empty).
+    results: Vec<&'static str>,
+    selected: usize,
+    scroll_row: usize,
+    version: u64,
+}
+
 struct SwitcherState {
     query: String,
     results: Vec<SearchHit>,
     selected: usize,
     start: usize,
     version: u64,
+    alpha_spring: Spring,
+    y_spring: Spring,
+    sel_spring: Spring,
+    closing: bool,
 }
 
 struct DbRow {
@@ -138,6 +254,11 @@ struct DatabaseState {
     scroll_x: f32,
     scroll_y: f32,
     version: u64,
+    sel_col_spring: Spring,
+    sel_row_spring: Spring,
+    editor_spring: Spring,
+    last_row_count: usize,
+    row_birth: Option<(Instant, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +426,10 @@ struct SlashState {
     selected: usize,
     start: usize,
     version: u64,
+    alpha_spring: Spring,
+    y_spring: Spring,
+    sel_spring: Spring,
+    closing: bool,
 }
 
 struct App {
@@ -361,6 +486,7 @@ struct App {
     library_dirty: bool,
     sidebar_edit: Option<SidebarEditState>,
     switcher: Option<SwitcherState>,
+    emoji_picker: Option<EmojiPickerState>,
     slash_menu: Option<SlashState>,
     slash_version_counter: u64,
     database: Option<DatabaseState>,
@@ -377,6 +503,45 @@ struct App {
     size_save_deadline: Option<Instant>,
     /// User zoom (multiplied by the OS scale factor in the renderer).
     zoom: f32,
+    /// Selected font families per category (persisted in settings).
+    editor_font: String,
+    ui_font: String,
+    code_font: String,
+    /// Open font dropdown in the settings page, if any.
+    font_dropdown: Option<FontDropdownState>,
+    /// Whether the settings popup (from the status-bar gear) is open.
+    settings_open: bool,
+    settings_sel_spring: Option<Spring>,
+    settings_alpha_spring: Option<Spring>,
+    settings_y_spring: Option<Spring>,
+    /// Caret-slide animation: (start, from-position).
+    caret_anim: Option<(Spring, Spring)>,
+    last_caret_pos: Option<(f32, f32)>,
+    /// Smooth-scroll target, if a wheel/keyboard scroll is settling.
+    scroll_spring: Option<Spring>,
+    /// Smooth panel (sidebar) scrolling springs.
+    sidebar_scroll_spring: Option<Spring>,
+    right_scroll_spring: Option<Spring>,
+    /// Accordion animations for entering tree rows, keyed by node id.
+    row_anims: HashMap<String, RowAnim>,
+    /// Rows folding away after a collapse (kept ~180ms).
+    departing_rows: Vec<DepartingRow>,
+    /// Sliding selection-highlight springs per panel.
+    left_sel_spring: Option<Spring>,
+    right_sel_spring: Option<Spring>,
+    /// Per-row hover-reveal springs per panel (two-way: spring to 1
+    /// on hover, back to 0 on leave, velocity preserved).
+    left_hover_anims: HashMap<String, Spring>,
+    right_hover_anims: HashMap<String, Spring>,
+    /// Per-node chevron flip animations (0 = right, 1 = down).
+    chevron_anims: HashMap<String, Spring>,
+    /// Page-crossfade start time.
+    fade_anim: Option<Spring>,
+    last_anim_instant: Option<Instant>,
+    /// Panel slide animations: (start, from_width, to_width).
+    left_panel_anim: Option<Spring>,
+    right_panel_anim: Option<Spring>,
+    settings_selected: usize,
     /// IME composing text, mirrored into the renderer for display.
     ime_preedit: Option<String>,
     /// Scrollbar thumb grab offset (pointer y - thumb top), while dragging.
@@ -556,6 +721,298 @@ fn probe_video_dimensions(path: &Path) -> (u32, u32) {
     }
 }
 
+impl App {
+    /// Advances all running animations by one frame (called at the top
+    /// of every redraw): caret slide, smooth scroll, panel cleanup,
+    /// and the page crossfade.
+    pub(crate) fn update_animations(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_anim_instant
+            .map(|t| now.duration_since(t).as_secs_f32().min(0.05))
+            .unwrap_or(0.016);
+        self.last_anim_instant = Some(now);
+        // Caret spring: step toward the target sampled after the last
+        // render (see `sample_caret_after_render`); retargeting keeps
+        // velocity, so continuous typing/backspacing glides smoothly.
+        if let Some((sx, sy)) = &mut self.caret_anim
+            && let Some(pos) = self.last_caret_pos
+        {
+            sx.retarget(pos.0);
+            sy.retarget(pos.1);
+            sx.step(dt);
+            sy.step(dt);
+            let off = (sx.value - pos.0, sy.value - pos.1);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_caret_offset(off);
+            }
+            if sx.settled(0.5) && sy.settled(0.5) {
+                self.caret_anim = None;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_caret_offset((0.0, 0.0));
+                }
+            }
+        }
+        if let Some(spring) = &mut self.scroll_spring {
+            spring.step(dt);
+            if let Some(renderer) = &mut self.renderer {
+                if spring.settled(0.5) {
+                    renderer.set_scroll(spring.target);
+                } else {
+                    renderer.set_scroll(spring.value.clamp(0.0, renderer.max_scroll()));
+                }
+            }
+            if spring.settled(0.5) {
+                self.scroll_spring = None;
+            }
+        }
+        for anim in [&mut self.left_panel_anim, &mut self.right_panel_anim] {
+            if let Some(spring) = anim {
+                spring.step(dt);
+                if spring.settled(0.5) {
+                    *anim = None;
+                }
+            }
+        }
+        if let Some(sw) = &mut self.switcher {
+            sw.alpha_spring.step(dt);
+            sw.y_spring.step(dt);
+            sw.sel_spring.step(dt);
+        }
+        if self.switcher.as_ref().is_some_and(|sw| {
+            sw.closing && sw.alpha_spring.settled(0.001) && sw.y_spring.settled(0.05)
+        }) {
+            self.switcher = None;
+        }
+        if let Some(state) = &mut self.slash_menu {
+            state.alpha_spring.step(dt);
+            state.y_spring.step(dt);
+            state.sel_spring.step(dt);
+        }
+        if self.slash_menu.as_ref().is_some_and(|state| {
+            state.closing && state.alpha_spring.settled(0.001) && state.y_spring.settled(0.05)
+        }) {
+            self.slash_menu = None;
+        }
+        if let Some(picker) = &mut self.emoji_picker {
+            picker.alpha_spring.step(dt);
+            picker.y_spring.step(dt);
+            picker.sel_spring.step(dt);
+        }
+        if self.emoji_picker.as_ref().is_some_and(|picker| {
+            picker.closing && picker.alpha_spring.settled(0.001) && picker.y_spring.settled(0.05)
+        }) {
+            self.emoji_picker = None;
+        }
+        if let Some(dd) = &mut self.font_dropdown {
+            dd.alpha_spring.step(dt);
+            dd.grow_spring.step(dt);
+            dd.sel_spring.step(dt);
+        }
+        if self.font_dropdown.as_ref().is_some_and(|dd| {
+            dd.closing && dd.alpha_spring.settled(0.001) && dd.grow_spring.settled(0.005)
+        }) {
+            self.font_dropdown = None;
+        }
+        if let Some(spring) = &mut self.settings_sel_spring {
+            spring.step(dt);
+        }
+        if let Some(db) = &mut self.database {
+            db.sel_col_spring.step(dt);
+            db.sel_row_spring.step(dt);
+            db.editor_spring.step(dt);
+        }
+        if let Some(spring) = &mut self.sidebar_scroll_spring {
+            spring.step(dt);
+            self.sidebar_scroll = spring.value.max(0.0);
+            if spring.settled(0.5) {
+                self.sidebar_scroll = spring.target.max(0.0);
+                self.sidebar_scroll_spring = None;
+            }
+        }
+        if let Some(spring) = &mut self.right_scroll_spring {
+            spring.step(dt);
+            self.right_scroll = spring.value.max(0.0);
+            if spring.settled(0.5) {
+                self.right_scroll = spring.target.max(0.0);
+                self.right_scroll_spring = None;
+            }
+        }
+        if let Some(spring) = &mut self.settings_alpha_spring {
+            spring.step(dt);
+        }
+        if let Some(spring) = &mut self.settings_y_spring {
+            spring.step(dt);
+        }
+        // Settings fully closed: drop the springs so the page goes away.
+        if !self.settings_open
+            && self
+                .settings_alpha_spring
+                .as_ref()
+                .is_some_and(|spring| spring.target == 0.0 && spring.settled(0.001))
+        {
+            self.settings_alpha_spring = None;
+            self.settings_y_spring = None;
+        }
+        self.row_anims.retain(|_, anim| {
+            if Instant::now() >= anim.at {
+                anim.alpha.step(dt);
+                anim.y.step(dt);
+            }
+            !(anim.alpha.settled(0.001) && anim.y.settled(0.5))
+        });
+        self.departing_rows.retain_mut(|dep| {
+            dep.alpha.step(dt);
+            dep.y.step(dt);
+            !(dep.alpha.settled(0.001) && dep.y.settled(0.5))
+        });
+        if let Some(spring) = &mut self.left_sel_spring {
+            spring.step(dt);
+        }
+        if let Some(spring) = &mut self.right_sel_spring {
+            spring.step(dt);
+        }
+        for anims in [&mut self.left_hover_anims, &mut self.right_hover_anims] {
+            for spring in anims.values_mut() {
+                spring.step(dt);
+            }
+            anims.retain(|_, spring| spring.target > 0.5 || !spring.settled(0.001));
+        }
+        self.chevron_anims.retain(|_, spring| {
+            spring.step(dt);
+            !spring.settled(0.05)
+        });
+        if let Some(spring) = &mut self.fade_anim {
+            spring.step(dt);
+            if let Some(renderer) = &self.renderer {
+                renderer.set_fade(spring.value.clamp(0.0, 1.0));
+            }
+            if spring.settled(0.005) {
+                self.fade_anim = None;
+                if let Some(renderer) = &self.renderer {
+                    renderer.set_fade(1.0);
+                }
+            }
+        }
+    }
+
+    /// Samples the caret's true screen position after a render (the
+    /// layout is fresh, so the offset is always valid — sampling
+    /// pre-render from the previous frame's layout could read past
+    /// the old buffer's end after an edit and fall back to (0,0)).
+    /// Starts/retargets the caret spring when the caret has moved.
+    pub(crate) fn sample_caret_after_render(&mut self) {
+        let Some((px, py, _ph)) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.caret_screen_pos(self.doc.cursor()))
+        else {
+            return;
+        };
+        let pos = (px, py);
+        if let Some(prev) = self.last_caret_pos {
+            let dist = ((pos.0 - prev.0).powi(2) + (pos.1 - prev.1).powi(2)).sqrt();
+            if dist > 2.0 {
+                match &mut self.caret_anim {
+                    Some((sx, sy)) => {
+                        sx.retarget(pos.0);
+                        sy.retarget(pos.1);
+                    }
+                    None => {
+                        self.caret_anim = Some((
+                            Spring::new(prev.0, pos.0, 550.0, 46.0),
+                            Spring::new(prev.1, pos.1, 550.0, 46.0),
+                        ));
+                    }
+                }
+            }
+        }
+        self.last_caret_pos = Some(pos);
+    }
+
+    fn animations_active(&self) -> bool {
+        if self.caret_anim.is_some()
+            || self.scroll_spring.is_some()
+            || !self.row_anims.is_empty()
+            || !self.departing_rows.is_empty()
+            || self
+                .left_sel_spring
+                .as_ref()
+                .is_some_and(|spring| !spring.settled(0.5))
+            || self
+                .right_sel_spring
+                .as_ref()
+                .is_some_and(|spring| !spring.settled(0.5))
+            || self.fade_anim.is_some()
+            || self.left_panel_anim.is_some()
+            || self.right_panel_anim.is_some()
+        {
+            return true;
+        }
+        let popup_active = |a: &Spring, y: &Spring| !a.settled(0.001) || !y.settled(0.05);
+        self.switcher
+            .as_ref()
+            .is_some_and(|sw| popup_active(&sw.alpha_spring, &sw.y_spring))
+            || self
+                .slash_menu
+                .as_ref()
+                .is_some_and(|state| popup_active(&state.alpha_spring, &state.y_spring))
+            || self
+                .emoji_picker
+                .as_ref()
+                .is_some_and(|picker| popup_active(&picker.alpha_spring, &picker.y_spring))
+            || self
+                .font_dropdown
+                .as_ref()
+                .is_some_and(|dd| !dd.alpha_spring.settled(0.001) || !dd.grow_spring.settled(0.005))
+            || self.left_hover_anims.values().any(|s| !s.settled(0.001))
+            || self.right_hover_anims.values().any(|s| !s.settled(0.001))
+            || self.chevron_anims.values().any(|s| !s.settled(0.05))
+            || self
+                .settings_alpha_spring
+                .as_ref()
+                .is_some_and(|s| !s.settled(0.001))
+            || self
+                .settings_y_spring
+                .as_ref()
+                .is_some_and(|s| !s.settled(0.05))
+            || self
+                .switcher
+                .as_ref()
+                .is_some_and(|sw| !sw.sel_spring.settled(0.05))
+            || self
+                .slash_menu
+                .as_ref()
+                .is_some_and(|state| !state.sel_spring.settled(0.05))
+            || self
+                .emoji_picker
+                .as_ref()
+                .is_some_and(|picker| !picker.sel_spring.settled(0.05))
+            || self
+                .font_dropdown
+                .as_ref()
+                .is_some_and(|dd| !dd.sel_spring.settled(0.05))
+            || self
+                .settings_sel_spring
+                .as_ref()
+                .is_some_and(|spring| !spring.settled(0.05))
+            || self.sidebar_scroll_spring.is_some()
+            || self.right_scroll_spring.is_some()
+            || self.database.as_ref().is_some_and(|db| {
+                !db.sel_col_spring.settled(0.05)
+                    || !db.sel_row_spring.settled(0.05)
+                    || !db.editor_spring.settled(0.001)
+                    || db
+                        .row_birth
+                        .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(200))
+            })
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.insert_flash_active())
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
@@ -573,6 +1030,7 @@ impl ApplicationHandler for App {
         window.set_ime_allowed(true);
         let mut renderer = Renderer::new(window.clone(), event_loop.owned_display_handle());
         renderer.set_zoom(self.zoom);
+        renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
 
         // Open the workspace and load its default page (in-memory only if
         // storage is unavailable). A positional file argument may be a
@@ -767,6 +1225,7 @@ impl ApplicationHandler for App {
                 if let Some(grab) = self.dragging_scrollbar
                     && let Some(renderer) = &mut self.renderer
                 {
+                    self.scroll_spring = None;
                     renderer.scrollbar_drag_to(ly - grab);
                     self.request_redraw();
                     return;
@@ -792,6 +1251,10 @@ impl ApplicationHandler for App {
                     self.caret_after = false;
                     self.request_redraw();
                 }
+                // Panel row hover (icon swap) needs a redraw on move.
+                if self.left_panel.open || self.right_panel.open {
+                    self.request_redraw();
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -811,21 +1274,49 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.modifiers.control_key() {
+                if self
+                    .emoji_picker
+                    .as_ref()
+                    .is_some_and(|picker| !picker.closing)
+                {
+                    let down = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y < 0.0,
+                        MouseScrollDelta::PixelDelta(pos) => pos.y < 0.0,
+                    };
+                    if let Some(picker) = &mut self.emoji_picker {
+                        let max_row = picker
+                            .results
+                            .len()
+                            .div_ceil(EMOJI_COLS)
+                            .saturating_sub(EMOJI_VISIBLE_ROWS);
+                        if down {
+                            picker.scroll_row = (picker.scroll_row + 1).min(max_row);
+                        } else {
+                            picker.scroll_row = picker.scroll_row.saturating_sub(1);
+                        }
+                        picker.version += 1;
+                    }
+                } else if self.modifiers.control_key() {
                     // Ctrl+wheel zooms (scroll up = zoom in).
                     let up = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y > 0.0,
                         MouseScrollDelta::PixelDelta(pos) => pos.y > 0.0,
                     };
-                    let factor = if up { 1.15 } else { 1.0 / 1.15 };
-                    let zoom = self.zoom * factor;
+                    let zoom = if up { self.zoom_up() } else { self.zoom_down() };
                     self.apply_zoom(zoom);
-                } else if let Some(renderer) = &mut self.renderer {
+                } else if self.queue_panel_scroll_at_pointer(delta) {
+                    // Wheel was over a side panel: panel scrolled.
+                } else {
+                    // Positive wheel values mean "scroll up"; smooth
+                    // towards the queued target in update_animations.
                     match delta {
-                        // Positive wheel values mean "scroll up".
-                        MouseScrollDelta::LineDelta(_, y) => renderer.scroll_by_lines(-y),
+                        MouseScrollDelta::LineDelta(_, y) => self.queue_scroll(-y * 30.0),
                         MouseScrollDelta::PixelDelta(pos) => {
-                            renderer.scroll_by(-(pos.y as f32) / renderer.scale())
+                            let scale = self
+                                .renderer
+                                .as_ref()
+                                .map_or(1.0, |renderer| renderer.scale());
+                            self.queue_scroll(-(pos.y as f32) / scale)
                         }
                     }
                 }
@@ -846,6 +1337,7 @@ impl ApplicationHandler for App {
                     self.last_tree_rebuild = Some(Instant::now());
                     self.rebuild_library_tree();
                 }
+                self.update_animations();
                 let sidebar = self.sidebar_view();
                 let right_panel = self.right_panel_view();
                 let toolbar = self.toolbar_view();
@@ -853,6 +1345,8 @@ impl ApplicationHandler for App {
                 let slash = self.slash_view();
                 let database = self.database_view();
                 let status = self.status_view();
+                let settings = self.settings_view();
+                let emoji = self.emoji_view();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_after(self.caret_after);
                     renderer.render(
@@ -863,9 +1357,12 @@ impl ApplicationHandler for App {
                         switcher.as_ref(),
                         slash.as_ref(),
                         database.as_ref(),
+                        settings.as_ref(),
+                        emoji.as_ref(),
                         &status,
                     );
                 }
+                self.sample_caret_after_render();
                 if let (Some(window), Some(renderer)) = (&self.window, &self.renderer)
                     && let Some((cx, cy, ch)) = renderer.caret_screen_pos(self.doc.cursor())
                 {
@@ -935,6 +1432,14 @@ impl ApplicationHandler for App {
             wake = Some(match wake {
                 Some(existing) => existing.min(effective),
                 None => effective,
+            });
+        }
+        if self.animations_active() {
+            self.request_redraw();
+            let deadline = now + Duration::from_millis(16);
+            wake = Some(match wake {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
             });
         }
         match wake {
@@ -1011,6 +1516,7 @@ fn main() {
         library_dirty: false,
         sidebar_edit: None,
         switcher: None,
+        emoji_picker: None,
         slash_menu: None,
         slash_version_counter: 0,
         database: None,
@@ -1026,6 +1532,31 @@ fn main() {
         pending_window_size: None,
         size_save_deadline: None,
         zoom: persisted.zoom,
+        editor_font: persisted.editor_font,
+        ui_font: persisted.ui_font,
+        code_font: persisted.code_font,
+        font_dropdown: None,
+        settings_open: false,
+        settings_sel_spring: None,
+        settings_alpha_spring: None,
+        settings_y_spring: None,
+        caret_anim: None,
+        last_caret_pos: None,
+        scroll_spring: None,
+        sidebar_scroll_spring: None,
+        right_scroll_spring: None,
+        row_anims: HashMap::new(),
+        departing_rows: Vec::new(),
+        left_sel_spring: None,
+        right_sel_spring: None,
+        left_hover_anims: HashMap::new(),
+        right_hover_anims: HashMap::new(),
+        chevron_anims: HashMap::new(),
+        last_anim_instant: None,
+        fade_anim: None,
+        left_panel_anim: None,
+        right_panel_anim: None,
+        settings_selected: 0,
         ime_preedit: None,
         dragging_scrollbar: None,
         caret_after: false,
@@ -1033,4 +1564,52 @@ fn main() {
         status_counts: None,
     };
     event_loop.run_app(&mut app).unwrap();
+}
+
+#[cfg(test)]
+mod spring_tests {
+    use super::Spring;
+
+    #[test]
+    fn underdamped_spring_overshoots_then_settles() {
+        // Panel-like params (k=200, c=15): should overshoot the target.
+        let mut spring = Spring::new(0.0, 300.0, 200.0, 15.0);
+        let mut overshot = false;
+        for _ in 0..240 {
+            spring.step(1.0 / 60.0);
+            if spring.value > 300.0 {
+                overshot = true;
+            }
+        }
+        assert!(overshot, "underdamped spring should overshoot");
+        assert!(
+            spring.settled(0.5),
+            "spring should settle, value={}",
+            spring.value
+        );
+        assert!((spring.value - 300.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn critically_damped_spring_does_not_overshoot() {
+        // Caret-like params (k=280, c=33 ≈ critical): monotonic approach.
+        let mut spring = Spring::new(0.0, 100.0, 280.0, 33.0);
+        for _ in 0..240 {
+            spring.step(1.0 / 60.0);
+            assert!(spring.value <= 100.0 + 0.5, "overshot: {}", spring.value);
+        }
+        assert!(spring.settled(0.5));
+    }
+
+    #[test]
+    fn retarget_preserves_velocity() {
+        let mut spring = Spring::new(0.0, 100.0, 200.0, 15.0);
+        for _ in 0..10 {
+            spring.step(1.0 / 60.0);
+        }
+        let velocity_before = spring.velocity;
+        spring.retarget(0.0);
+        assert_eq!(spring.velocity, velocity_before);
+        assert_eq!(spring.target, 0.0);
+    }
 }

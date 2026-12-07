@@ -208,9 +208,24 @@ impl App {
     }
 
     pub(crate) fn toggle_panel(&mut self, side: PanelSide) {
+        let from = self.effective_panel_width(side);
         let panel = self.panel_mut(side);
         panel.open = !panel.open;
         let now_open = panel.open;
+        let to = if now_open {
+            self.panel_target_width(side)
+        } else {
+            0.0
+        };
+        let anim_slot = match side {
+            PanelSide::Left => &mut self.left_panel_anim,
+            PanelSide::Right => &mut self.right_panel_anim,
+        };
+        if anim_slot.is_some() {
+            anim_slot.as_mut().expect("checked").retarget(to);
+        } else {
+            *anim_slot = Some(Spring::new(from, to, 200.0, 15.0));
+        }
         if !now_open
             && self.panel_focus
                 == match side {
@@ -302,6 +317,13 @@ impl App {
                 depth: 0,
                 y: renderer::TOOLBAR_H + 8.0,
                 selected: false,
+                icon: None,
+                chevron_down: None,
+                chevron_p: 0.0,
+                hovered: false,
+                hover_p: 0.0,
+                alpha: 1.0,
+                y_offset: 0.0,
             }];
         }
         let start = (scroll / row_h).floor().max(0.0) as usize;
@@ -326,6 +348,13 @@ impl App {
                     label,
                     depth: (level - 1) + block.level as usize,
                     y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    icon: None,
+                    chevron_down: None,
+                    chevron_p: 0.0,
+                    hovered: false,
+                    hover_p: 0.0,
+                    alpha: 1.0,
+                    y_offset: 0.0,
                 }
             })
             .collect()
@@ -399,6 +428,10 @@ impl App {
     }
 
     pub(crate) fn resize_panel_to(&mut self, side: PanelSide, width: f32) {
+        match side {
+            PanelSide::Left => self.left_panel_anim = None,
+            PanelSide::Right => self.right_panel_anim = None,
+        }
         let window_width = self.logical_window_width();
         let other_width = match side {
             PanelSide::Left if self.right_panel.open => {
@@ -440,6 +473,24 @@ impl App {
 
     /// Applies a new user zoom level to the renderer and persists it.
     pub(crate) fn effective_panel_width(&self, side: PanelSide) -> f32 {
+        let anim = match side {
+            PanelSide::Left => self.left_panel_anim,
+            PanelSide::Right => self.right_panel_anim,
+        };
+        if let Some(spring) = anim {
+            return spring.value.clamp(0.0, 1200.0);
+        }
+        let open = match side {
+            PanelSide::Left => self.left_panel.open,
+            PanelSide::Right => self.right_panel.open,
+        };
+        if !open {
+            return 0.0;
+        }
+        self.panel_target_width(side)
+    }
+
+    fn panel_target_width(&self, side: PanelSide) -> f32 {
         let (state, min_w, max_w) = match side {
             PanelSide::Left => (&self.left_panel, 220.0, 360.0),
             PanelSide::Right => (&self.right_panel, 240.0, 380.0),

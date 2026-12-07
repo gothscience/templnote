@@ -292,6 +292,17 @@ impl App {
                     window.set_title(&format!("Mini GPU Editor — {title}"));
                 }
                 self.refresh_media_cache();
+                // Page crossfade-in (and cancel any smooth scroll).
+                self.scroll_spring = None;
+                self.caret_anim = None;
+                self.last_caret_pos = None;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_caret_offset((0.0, 0.0));
+                }
+                self.fade_anim = Some(Spring::new(0.0, 1.0, 200.0, 26.0));
+                if let Some(renderer) = &self.renderer {
+                    renderer.set_fade(0.0);
+                }
                 let prev = self.pending_history_prev.take().or(entry_prev);
                 if self.suppress_history {
                     self.suppress_history = false;
@@ -383,6 +394,9 @@ impl App {
                 left: self.left_panel.clone(),
                 right: self.right_panel.clone(),
                 zoom: self.zoom,
+                editor_font: self.editor_font.clone(),
+                ui_font: self.ui_font.clone(),
+                code_font: self.code_font.clone(),
             });
         }
     }
@@ -390,6 +404,43 @@ impl App {
     pub(crate) fn mark_settings_dirty(&mut self) {
         self.settings_dirty = true;
         self.size_save_deadline = Some(Instant::now() + SAVE_DEBOUNCE);
+    }
+
+    /// Queues a smooth-scroll delta (settled in `update_animations`).
+    /// Repeated notches only retarget the spring, preserving velocity.
+    pub(crate) fn queue_scroll(&mut self, delta: f32) {
+        if let Some(renderer) = &self.renderer {
+            let max = renderer.max_scroll();
+            match &mut self.scroll_spring {
+                Some(spring) => {
+                    spring.retarget((spring.target + delta).clamp(0.0, max));
+                }
+                None => {
+                    let start = renderer.scroll_offset();
+                    let target = (start + delta).clamp(0.0, max);
+                    self.scroll_spring = Some(Spring::new(start, target, 260.0, 30.0));
+                }
+            }
+        }
+    }
+
+    /// Next ladder zoom level above the current zoom.
+    pub(crate) fn zoom_up(&self) -> f32 {
+        ZOOM_LADDER
+            .iter()
+            .copied()
+            .find(|step| *step > self.zoom * 1.001)
+            .unwrap_or(3.0)
+    }
+
+    /// Next ladder zoom level below the current zoom.
+    pub(crate) fn zoom_down(&self) -> f32 {
+        ZOOM_LADDER
+            .iter()
+            .rev()
+            .copied()
+            .find(|step| *step < self.zoom * 0.999)
+            .unwrap_or(0.5)
     }
 
     pub(crate) fn apply_zoom(&mut self, zoom: f32) {
@@ -560,5 +611,77 @@ impl App {
             }
             Err(e) => eprintln!("Failed to autosave page: {e}"),
         }
+    }
+
+    /// Ctrl+Shift+D: open (creating if needed) today's daily note at
+    /// `Daily/<YYYY-MM-DD>.templ` in the library, titled by date.
+    /// The date is the current UTC date.
+    pub(crate) fn open_daily_note(&mut self) {
+        let Some(library_dir) = self.library_dir.clone() else {
+            return;
+        };
+        let date = today_date_string();
+        let daily_dir = library_dir.join("Daily");
+        if std::fs::create_dir_all(&daily_dir).is_err() {
+            return;
+        }
+        let path = daily_dir.join(format!("{date}.templ"));
+        if !path.exists() {
+            match templnote_storage::Workspace::open(&path) {
+                Ok(mut ws) => match ws.ensure_default_page() {
+                    Ok(page) => {
+                        let _ = ws.rename_page(&page.id, &date);
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to create daily note: {e}");
+                        return;
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Failed to create daily note file: {e}");
+                    return;
+                }
+            }
+        }
+        self.open_storage_at(path);
+        self.library_dirty = true;
+    }
+}
+
+/// Today's date (UTC) as `YYYY-MM-DD`, for daily-note filenames/titles.
+fn today_date_string() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Days since 1970-01-01 -> (year, month, day), proleptic Gregorian
+/// (Howard Hinnant's civil-from-days algorithm).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod daily_note_tests {
+    use super::civil_from_days;
+
+    #[test]
+    fn civil_from_days_known_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
+        assert_eq!(civil_from_days(18_321), (2020, 2, 29));
     }
 }

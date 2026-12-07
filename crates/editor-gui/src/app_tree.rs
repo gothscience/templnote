@@ -4,6 +4,7 @@ use super::*;
 
 impl App {
     pub(crate) fn rebuild_library_tree(&mut self) {
+        let before_nodes = self.tree_nodes.clone();
         self.tree_nodes.clear();
         let Some(dir) = self.library_dir.clone() else {
             self.sidebar_version += 1;
@@ -78,25 +79,23 @@ impl App {
                 } else {
                     page.title.as_str()
                 };
-                let icon = if is_db { "▦" } else { "•" };
+                let icon = if is_db {
+                    "database"
+                } else if is_row {
+                    "table"
+                } else {
+                    "file-text"
+                };
                 let has_children = pages
                     .iter()
                     .any(|p| p.parent_id.as_deref() == Some(page.page_id.as_str()));
-                let label = if has_children {
-                    let arrow = if expanded.contains(&node_id) {
-                        "▾"
-                    } else {
-                        "▸"
-                    };
-                    format!("{arrow} {icon} {title}")
-                } else {
-                    format!("{icon} {title}")
-                };
                 nodes.push(TreeNode {
                     node_id: node_id.clone(),
-                    label,
+                    label: title.to_owned(),
                     depth,
                     kind,
+                    icon: Some(icon),
+                    chevron_down: has_children.then_some(expanded.contains(&node_id)),
                     expandable: has_children,
                 });
                 if expanded.contains(&node_id) {
@@ -180,13 +179,11 @@ impl App {
                         })
                     });
                     nodes.push(TreeNode {
-                        label: if has_visible {
-                            format!("{} {name}", if is_open { "▾" } else { "▸" })
-                        } else {
-                            name.clone()
-                        },
+                        label: name.clone(),
                         depth,
                         kind: TreeKind::Folder(path.clone()),
+                        icon: Some("folder"),
+                        chevron_down: has_visible.then_some(is_open),
                         node_id: node_id.clone(),
                         expandable: has_visible,
                     });
@@ -211,13 +208,11 @@ impl App {
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| name.clone());
                     nodes.push(TreeNode {
-                        label: if has_children {
-                            format!("{} {}", if is_open { "▾" } else { "▸" }, stem)
-                        } else {
-                            stem
-                        },
+                        label: stem,
                         depth,
                         kind: TreeKind::File(path.clone()),
+                        icon: Some("file"),
+                        chevron_down: has_children.then_some(is_open),
                         node_id: node_id.clone(),
                         expandable: has_children,
                     });
@@ -256,7 +251,103 @@ impl App {
             self.selected_node = self.tree_nodes.first().map(|n| n.node_id.clone());
         }
         self.ensure_selected_visible();
+        self.register_tree_diff(&before_nodes);
         self.sidebar_version += 1;
+    }
+
+    /// Diffs the tree before/after a rebuild and registers accordion
+    /// animations: entering rows unfold (staggered) from their nearest
+    /// surviving predecessor, survivors whose index shifted slide to
+    /// their new slot, and vanished rows fold away briefly.
+    fn register_tree_diff(&mut self, before: &[TreeNode]) {
+        if before.is_empty() {
+            return;
+        }
+        let before_ids: HashSet<&str> = before.iter().map(|n| n.node_id.as_str()).collect();
+        let after_ids: HashSet<&str> = self.tree_nodes.iter().map(|n| n.node_id.as_str()).collect();
+        let before_index: HashMap<&str, usize> = before
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.node_id.as_str(), i))
+            .collect();
+        let mut stagger = 0u64;
+        for (idx, node) in self.tree_nodes.iter().enumerate() {
+            if !before_ids.contains(node.node_id.as_str()) {
+                let anchor = (0..idx)
+                    .rev()
+                    .find(|&j| before_ids.contains(self.tree_nodes[j].node_id.as_str()))
+                    .unwrap_or(0);
+                let from_offset = (anchor as f32 - idx as f32) * SIDEBAR_ROW_H;
+                self.row_anims.insert(
+                    node.node_id.clone(),
+                    RowAnim {
+                        at: Instant::now() + Duration::from_millis(stagger * 25),
+                        alpha: Spring::new(0.0, 1.0, 300.0, 30.0),
+                        y: Spring::new(from_offset, 0.0, 260.0, 30.0),
+                    },
+                );
+                stagger += 1;
+                self.departing_rows
+                    .retain(|dep| dep.node_id != node.node_id);
+            } else if let Some(&old_idx) = before_index.get(node.node_id.as_str())
+                && old_idx != idx
+            {
+                let from_offset = (old_idx as f32 - idx as f32) * SIDEBAR_ROW_H;
+                match self.row_anims.get_mut(&node.node_id) {
+                    Some(anim) => {
+                        anim.y.value += from_offset;
+                        anim.y.retarget(0.0);
+                        anim.alpha.retarget(1.0);
+                    }
+                    None => {
+                        self.row_anims.insert(
+                            node.node_id.clone(),
+                            RowAnim {
+                                at: Instant::now(),
+                                alpha: Spring::new(1.0, 1.0, 300.0, 30.0),
+                                y: Spring::new(from_offset, 0.0, 260.0, 30.0),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        for (old_idx, node) in before.iter().enumerate() {
+            if !after_ids.contains(node.node_id.as_str()) {
+                let (pred_old, pred_new) = (0..old_idx)
+                    .rev()
+                    .find_map(|j| {
+                        let id = before[j].node_id.as_str();
+                        self.tree_nodes
+                            .iter()
+                            .position(|n| n.node_id == id)
+                            .map(|ni| (j, ni))
+                    })
+                    .unwrap_or((0, 0));
+                // Start where the row was (its old slot relative to
+                // the surviving predecessor) and fold up into the
+                // parent while fading — the reverse of the unfold.
+                let start_frac = pred_new as f32 + (old_idx - pred_old) as f32;
+                self.departing_rows
+                    .retain(|dep| dep.node_id != node.node_id);
+                self.departing_rows.push(DepartingRow {
+                    frac: start_frac,
+                    node_id: node.node_id.clone(),
+                    label: node.label.clone(),
+                    depth: node.depth,
+                    icon: node.icon,
+                    chevron_down: node.chevron_down,
+                    selected: self.selected_node.as_ref() == Some(&node.node_id),
+                    alpha: Spring::new(1.0, 0.0, 300.0, 30.0),
+                    y: Spring::new(
+                        0.0,
+                        (pred_new as f32 - start_frac) * SIDEBAR_ROW_H,
+                        260.0,
+                        30.0,
+                    ),
+                });
+            }
+        }
     }
 
     pub(crate) fn ensure_selected_visible(&mut self) {
@@ -283,6 +374,79 @@ impl App {
         }
     }
 
+    /// Maximum panel scroll offset for the side's current item.
+    pub(crate) fn panel_max_scroll(&self, side: PanelSide) -> f32 {
+        let item = match side {
+            PanelSide::Left => self.left_panel.item,
+            PanelSide::Right => self.right_panel.item,
+        };
+        let rows = match item {
+            Some(PanelItem::Outline) => self.heading_block_indices().len(),
+            Some(PanelItem::FileExplorer) => self.tree_nodes.len(),
+            None => self.unassigned_items().len(),
+        };
+        let view_h = (self.logical_window_height() - renderer::TOOLBAR_H).max(100.0);
+        ((rows as f32 * SIDEBAR_ROW_H + 8.0) - view_h).max(0.0)
+    }
+
+    /// Smoothly scrolls a panel to `target` (spring-animated;
+    /// velocity-preserving retargets on repeated calls).
+    pub(crate) fn set_panel_scroll_target(&mut self, side: PanelSide, target: f32) {
+        let target = target.clamp(0.0, self.panel_max_scroll(side));
+        let (scroll, spring) = match side {
+            PanelSide::Left => (&mut self.sidebar_scroll, &mut self.sidebar_scroll_spring),
+            PanelSide::Right => (&mut self.right_scroll, &mut self.right_scroll_spring),
+        };
+        match spring {
+            Some(spring) => spring.retarget(target),
+            None => *spring = Some(Spring::new(*scroll, target, 260.0, 30.0)),
+        }
+    }
+
+    /// Current (target) scroll offset of a panel.
+    pub(crate) fn panel_scroll_target(&self, side: PanelSide) -> f32 {
+        match side {
+            PanelSide::Left => self
+                .sidebar_scroll_spring
+                .as_ref()
+                .map_or(self.sidebar_scroll, |spring| spring.target),
+            PanelSide::Right => self
+                .right_scroll_spring
+                .as_ref()
+                .map_or(self.right_scroll, |spring| spring.target),
+        }
+    }
+
+    /// Nudges a panel's scroll target by `delta` pixels.
+    pub(crate) fn queue_panel_scroll(&mut self, side: PanelSide, delta: f32) {
+        let target = self.panel_scroll_target(side) + delta;
+        self.set_panel_scroll_target(side, target);
+    }
+
+    /// Routes a wheel event to a side panel when the pointer is over
+    /// one. Returns true if the event was consumed by a panel.
+    pub(crate) fn queue_panel_scroll_at_pointer(&mut self, delta: MouseScrollDelta) -> bool {
+        let (mx, my) = self.logical_mouse_pos();
+        if my < renderer::TOOLBAR_H {
+            return false;
+        }
+        let scale = self.renderer.as_ref().map_or(1.0, |r| r.scale());
+        let delta_px = match delta {
+            MouseScrollDelta::LineDelta(_, y) => -y * 30.0,
+            MouseScrollDelta::PixelDelta(pos) => -(pos.y as f32) / scale,
+        };
+        if self.left_panel.open && mx < self.effective_panel_width(PanelSide::Left) {
+            self.queue_panel_scroll(PanelSide::Left, delta_px);
+            return true;
+        }
+        let right_w = self.effective_panel_width(PanelSide::Right);
+        if self.right_panel.open && right_w > 0.0 && mx >= self.logical_window_width() - right_w {
+            self.queue_panel_scroll(PanelSide::Right, delta_px);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn ensure_selected_visible_for(&mut self, side: PanelSide) {
         let Some(index) = self.selected_row_position(side) else {
             return;
@@ -291,17 +455,15 @@ impl App {
         // Rows live below the toolbar, starting 8px under it.
         let view_h = (self.logical_window_height() - renderer::TOOLBAR_H).max(100.0);
         let y = index as f32 * row_h + 8.0;
-        let scroll = match side {
-            PanelSide::Left => &mut self.sidebar_scroll,
-            PanelSide::Right => &mut self.right_scroll,
-        };
-        if y < *scroll + 2.0 {
-            *scroll = (y - 2.0).max(0.0);
-        } else if y + row_h > *scroll + view_h {
-            *scroll = y + row_h - view_h;
+        let scroll = self.panel_scroll_target(side);
+        let mut target = scroll;
+        if y < scroll + 2.0 {
+            target = (y - 2.0).max(0.0);
+        } else if y + row_h > scroll + view_h {
+            target = y + row_h - view_h;
         }
-        if *scroll < 0.0 {
-            *scroll = 0.0;
+        if (target - scroll).abs() > 0.01 {
+            self.set_panel_scroll_target(side, target);
         }
     }
 
@@ -312,22 +474,87 @@ impl App {
 
     pub(crate) fn visible_tree_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
         let row_h = SIDEBAR_ROW_H;
-        let start = (scroll / row_h).floor().max(0.0) as usize;
-        self.tree_nodes
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(80)
-            .map(|(i, node)| SidebarRowView {
-                node_id: node.node_id.clone(),
-                label: node.label.clone(),
-                depth: node.depth,
-                y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
-                selected: self.selected_node.as_ref() == Some(&node.node_id),
+        let mut merged: Vec<(f32, SidebarRowView)> = Vec::new();
+        for (i, node) in self.tree_nodes.iter().enumerate() {
+            let (alpha, y_offset) = self.row_anim_values(&node.node_id);
+            merged.push((
+                i as f32,
+                SidebarRowView {
+                    node_id: node.node_id.clone(),
+                    label: node.label.clone(),
+                    depth: node.depth,
+                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    selected: self.selected_node.as_ref() == Some(&node.node_id),
+                    icon: node.icon,
+                    chevron_down: node.chevron_down,
+                    chevron_p: self.chevron_p_for(&node.node_id, node.chevron_down),
+                    hovered: false,
+                    hover_p: 0.0,
+                    alpha,
+                    y_offset,
+                },
+            ));
+        }
+        for dep in &self.departing_rows {
+            let alpha = dep.alpha.value.clamp(0.0, 1.0);
+            if alpha <= 0.001 {
+                continue;
+            }
+            merged.push((
+                dep.frac,
+                SidebarRowView {
+                    node_id: dep.node_id.clone(),
+                    label: dep.label.clone(),
+                    depth: dep.depth,
+                    y: dep.frac * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    selected: dep.selected,
+                    icon: dep.icon,
+                    chevron_down: dep.chevron_down,
+                    chevron_p: self.chevron_p_for(&dep.node_id, dep.chevron_down),
+                    hovered: false,
+                    hover_p: 0.0,
+                    alpha,
+                    y_offset: dep.y.value,
+                },
+            ));
+        }
+        merged.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        merged
+            .into_iter()
+            .map(|(_, row)| row)
+            .filter(|row| {
+                row.y > renderer::TOOLBAR_H - 100.0 && row.y < renderer::TOOLBAR_H + 900.0
             })
+            .take(120)
             .collect()
     }
 
+    /// Chevron flip progress for a node (anim value if flipping,
+    /// else the settled state from `chevron_down`).
+    fn chevron_p_for(&self, node_id: &str, down: Option<bool>) -> f32 {
+        if let Some(spring) = self.chevron_anims.get(node_id) {
+            return spring.value.clamp(0.0, 1.0);
+        }
+        match down {
+            Some(true) => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Current (alpha, y_offset) for an entering row's animation.
+    fn row_anim_values(&self, node_id: &str) -> (f32, f32) {
+        match self.row_anims.get(node_id) {
+            Some(anim) if Instant::now() >= anim.at => {
+                (anim.alpha.value.clamp(0.0, 1.0), anim.y.value)
+            }
+            Some(anim) => (0.0, anim.y.value),
+            None => (1.0, 0.0),
+        }
+    }
+
+    /// Toggles expansion with accordion animation: newly revealed
+    /// rows unfold from the parent with a stagger; disappearing rows
+    /// are retained briefly as they fold back into the parent.
     pub(crate) fn assign_rows(&self, side: PanelSide) -> Vec<SidebarRowView> {
         let selected = match side {
             PanelSide::Left => self.left_empty_selected,
@@ -342,8 +569,33 @@ impl App {
                 depth: 0,
                 y: renderer::TOOLBAR_H + 8.0 + i as f32 * SIDEBAR_ROW_H,
                 selected: i == selected,
+                icon: None,
+                chevron_down: None,
+                chevron_p: 0.0,
+                hovered: false,
+                hover_p: 0.0,
+                alpha: 1.0,
+                y_offset: 0.0,
             })
             .collect()
+    }
+
+    pub(crate) fn toggle_expand(&mut self, node_id: &str) {
+        let was_expanded = self.expanded_nodes.contains(node_id);
+        if !self.expanded_nodes.insert(node_id.to_owned()) {
+            self.expanded_nodes.remove(node_id);
+        }
+        let target = if was_expanded { 0.0 } else { 1.0 };
+        match self.chevron_anims.get_mut(node_id) {
+            Some(spring) => spring.retarget(target),
+            None => {
+                self.chevron_anims.insert(
+                    node_id.to_owned(),
+                    Spring::new(if was_expanded { 1.0 } else { 0.0 }, target, 300.0, 28.0),
+                );
+            }
+        }
+        self.rebuild_library_tree();
     }
 
     pub(crate) fn activate_node(&mut self, node_id: &str) {
@@ -358,17 +610,16 @@ impl App {
         match node.kind {
             TreeKind::Folder(_) => {
                 if node.expandable {
-                    if !self.expanded_nodes.insert(node_id.to_owned()) {
-                        self.expanded_nodes.remove(node_id);
-                    }
-                    self.rebuild_library_tree();
+                    self.toggle_expand(node_id);
                 }
             }
             TreeKind::File(path) => {
-                if node.expandable && !self.expanded_nodes.insert(node_id.to_owned()) {
-                    self.expanded_nodes.remove(node_id);
-                    self.rebuild_library_tree();
+                if node.expandable && self.expanded_nodes.contains(node_id) {
+                    self.toggle_expand(node_id);
                     return;
+                }
+                if node.expandable {
+                    self.toggle_expand(node_id);
                 }
                 self.open_storage_at(path);
                 self.rebuild_library_tree();

@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 use wgpu::util::DeviceExt as _;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
@@ -17,8 +18,9 @@ mod views;
 
 use highlight::highlight_code_spans;
 pub use views::{
-    DatabaseView, PanelSide, RightPanelView, SidebarRowView, SidebarView, SlashView, StatusView,
-    SwitcherView, ToolbarAction, ToolbarView,
+    DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, PanelSide,
+    RightPanelView, SettingsView, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherView,
+    ToolbarAction, ToolbarView,
 };
 
 const MARGIN_LEFT: f32 = 40.0;
@@ -59,6 +61,16 @@ fn palette_rgb(color: NamedColor) -> (u8, u8, u8) {
     }
 }
 
+/// A colour with its alpha scaled (popup fade animations).
+fn faded(rgb: (u8, u8, u8), a: f32) -> Color {
+    Color::rgba(
+        rgb.0,
+        rgb.1,
+        rgb.2,
+        (255.0 * a.clamp(0.0, 1.0)).round() as u8,
+    )
+}
+
 fn span_rgb_f32(span: &InlineSpan) -> [f32; 4] {
     match span.color {
         Some(color) => {
@@ -94,11 +106,17 @@ fn placeholder_text(kind: BlockKind) -> &'static str {
     }
 }
 
-fn attrs_for_span(span: &InlineSpan, kind: BlockKind, default_color: Color) -> Attrs<'static> {
+fn attrs_for_span<'a>(
+    span: &InlineSpan,
+    kind: BlockKind,
+    default_color: Color,
+    editor_font: &'a str,
+    code_font: &'a str,
+) -> Attrs<'a> {
     let family = if span.code || kind == BlockKind::Code {
-        Family::Monospace
+        Family::Name(code_font)
     } else {
-        Family::SansSerif
+        Family::Name(editor_font)
     };
     let weight = if span.bold || kind.heading_level().is_some() {
         Weight::BOLD
@@ -257,6 +275,14 @@ struct SceneKey {
     switcher_version: u64,
     database_version: u64,
     slash_version: u64,
+    settings_version: u64,
+    emoji_version: u64,
+    /// Quantized popup spring state (alpha/y-offset of all popups).
+    /// Without this the cached-scene fast path would freeze the
+    /// first (nearly transparent) animation frame on screen until
+    /// some unrelated change busts the cache.
+    popup_anim_tick: u64,
+    flash_tick: u64,
     selection: Option<(Cursor, Cursor)>,
     scroll_bits: u32,
     width: u32,
@@ -275,6 +301,7 @@ struct MediaQuad {
     size: [f32; 2],
     uv_offset: [f32; 2],
     uv_scale: [f32; 2],
+    tint: [f32; 4],
 }
 
 struct MediaTexture {
@@ -348,6 +375,41 @@ fn hit_global_offset(buffer: &Buffer, x: f32, y: f32) -> Option<usize> {
     let cursor = buffer.hit(x, y)?;
     let starts = buffer_line_starts(buffer);
     Some(starts.get(cursor.line).copied().unwrap_or(0) + cursor.index)
+}
+
+/// Byte range in `new` that differs from `old` (common prefix/suffix
+/// diff). For deletions (empty new range) the flash covers the
+/// grapheme before the join point. `None` when unchanged.
+fn flash_range(old: &str, new: &str) -> Option<(usize, usize)> {
+    let ob = old.as_bytes();
+    let nb = new.as_bytes();
+    let mut p = 0usize;
+    while p < ob.len().min(nb.len()) && ob[p] == nb[p] {
+        p += 1;
+    }
+    let mut suf = 0usize;
+    while suf < (ob.len() - p).min(nb.len() - p) && ob[ob.len() - 1 - suf] == nb[nb.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    let (mut a, mut b) = (p, nb.len() - suf);
+    if a == b {
+        if p == 0 {
+            return None;
+        }
+        a = p - 1;
+        while a > 0 && !new.is_char_boundary(a) {
+            a -= 1;
+        }
+        b = p.min(new.len());
+        while b < new.len() && !new.is_char_boundary(b) {
+            b += 1;
+        }
+        if a == b {
+            return None;
+        }
+    }
+    Some((a, b))
 }
 
 /// Pixel position of the caret for `byte_offset` within a shaped block buffer.
@@ -478,7 +540,7 @@ fn create_quad_pipeline(
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -515,6 +577,16 @@ fn create_blit_pipeline(
                 binding: 1,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(16),
+                },
                 count: None,
             },
         ],
@@ -600,6 +672,11 @@ fn create_media_pipeline(
                 shader_location: 3,
                 format: wgpu::VertexFormat::Float32x2,
             },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x4,
+            },
         ],
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -619,7 +696,7 @@ fn create_media_pipeline(
             entry_point: Some("fs_main"),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -628,6 +705,14 @@ fn create_media_pipeline(
         cache: None,
     })
 }
+
+/// (slash, settings, emoji-picker, font-dropdown rects) from `draw_frame_quads`.
+type PopupRects = (
+    Option<(f32, f32, f32, f32)>,
+    Option<(f32, f32, f32, f32)>,
+    Option<(f32, f32, f32, f32)>,
+    Option<(f32, f32, f32, f32)>,
+);
 
 /// Inputs for `layout_document` (shared geometry computed by `render`).
 struct LayoutCtx {
@@ -644,9 +729,33 @@ struct LayoutOutput {
     code_labels: Vec<(Rc<Buffer>, f32, f32)>,
     caret_pos: (f32, f32),
     caret_height: f32,
+    /// Lucide icon per block (callout/todo prefixes), parallel to laid_out.
+    prefix_icons: Vec<Option<&'static str>>,
     scroll: f32,
     view_top: f32,
     view_bottom: f32,
+}
+
+/// Vendored Lucide icon SVGs (ISC — see assets/icons/LICENSE).
+fn icon_svg(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "panel-left" => include_str!("../assets/icons/panel-left.svg"),
+        "panel-right" => include_str!("../assets/icons/panel-right.svg"),
+        "chevron-left" => include_str!("../assets/icons/chevron-left.svg"),
+        "chevron-right" => include_str!("../assets/icons/chevron-right.svg"),
+        "chevron-down" => include_str!("../assets/icons/chevron-down.svg"),
+        "rotate-cw" => include_str!("../assets/icons/rotate-cw.svg"),
+        "settings" => include_str!("../assets/icons/settings.svg"),
+        "lightbulb" => include_str!("../assets/icons/lightbulb.svg"),
+        "square" => include_str!("../assets/icons/square.svg"),
+        "square-check-big" => include_str!("../assets/icons/square-check-big.svg"),
+        "folder" => include_str!("../assets/icons/folder.svg"),
+        "file" => include_str!("../assets/icons/file.svg"),
+        "file-text" => include_str!("../assets/icons/file-text.svg"),
+        "database" => include_str!("../assets/icons/database.svg"),
+        "table" => include_str!("../assets/icons/table.svg"),
+        _ => return None,
+    })
 }
 
 pub struct Renderer {
@@ -685,6 +794,13 @@ pub struct Renderer {
     last_table_hits: Vec<(f32, f32, f32, f32, usize, usize)>,
     last_switcher_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_slash_hits: Vec<(f32, f32, f32, f32, usize)>,
+    last_settings_hits: Vec<(f32, f32, f32, f32, usize)>,
+    last_font_dropdown_hits: Vec<(f32, f32, f32, f32, usize)>,
+    last_emoji_hits: Vec<(f32, f32, f32, f32, usize)>,
+    /// (x, y, w, h) of the status-bar settings gear button.
+    last_settings_button: Option<(f32, f32, f32, f32)>,
+    /// (x, y, w, h) of the settings page in the center panel.
+    last_settings_rect: Option<(f32, f32, f32, f32)>,
     last_right_hits: Vec<(f32, f32, f32, f32, String)>,
     last_toolbar_hits: Vec<(f32, f32, f32, f32, ToolbarAction)>,
     last_link_hits: Vec<(f32, f32, f32, f32, String)>,
@@ -703,6 +819,18 @@ pub struct Renderer {
     /// Last-access tick per media texture id (LRU eviction).
     media_last_used: HashMap<String, u64>,
     media_tick: u64,
+    /// Selected font families (editor document / UI chrome / code).
+    editor_font: String,
+    ui_font: String,
+    code_font: String,
+    /// Blit crossfade uniform (alpha in the first f32).
+    fade_uniform: wgpu::Buffer,
+    /// Transient caret-slide offset (logical px), (0,0) when idle.
+    caret_offset: (f32, f32),
+    /// Previous caret block's plain text, for insert-flash diffing.
+    prev_active_block: Option<(usize, String)>,
+    /// Recent-edit highlight: (block idx, byte start, byte end, at).
+    insert_flash: Option<(usize, usize, usize, Instant)>,
     scroll_offset: f32,
     content_height: f32,
     /// Display scale factor from the OS (1.0, 1.25, 2.0, ...).
@@ -769,6 +897,30 @@ impl Renderer {
         let media_pipeline =
             create_media_pipeline(&device, config.format, &blit_layout, &globals_layout);
 
+        // Bundled default fonts (also selectable in settings; system
+        // fonts are loaded by FontSystem::new as well).
+        let mut font_system = FontSystem::new();
+        for data in [
+            include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").to_vec(),
+            include_bytes!("../assets/fonts/IBMPlexSans-Italic.ttf").to_vec(),
+            include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf").to_vec(),
+            include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf").to_vec(),
+            include_bytes!("../assets/fonts/IBMPlexSans-BoldItalic.ttf").to_vec(),
+            include_bytes!("../assets/fonts/Lilex-Regular.ttf").to_vec(),
+            include_bytes!("../assets/fonts/Lilex-Italic.ttf").to_vec(),
+            include_bytes!("../assets/fonts/Lilex-Medium.ttf").to_vec(),
+            include_bytes!("../assets/fonts/Lilex-Bold.ttf").to_vec(),
+            include_bytes!("../assets/fonts/Lilex-BoldItalic.ttf").to_vec(),
+        ] {
+            font_system.db_mut().load_font_data(data);
+        }
+
+        let fade_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Fade Uniform"),
+            contents: bytemuck::bytes_of(&[1.0f32, 0.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         Self {
             device,
             queue,
@@ -776,7 +928,7 @@ impl Renderer {
             window,
             surface,
             config,
-            font_system: FontSystem::new(),
+            font_system,
             atlas,
             swash_cache: SwashCache::new(),
             text_renderer,
@@ -805,6 +957,11 @@ impl Renderer {
             last_table_hits: Vec::new(),
             last_switcher_hits: Vec::new(),
             last_slash_hits: Vec::new(),
+            last_settings_hits: Vec::new(),
+            last_font_dropdown_hits: Vec::new(),
+            last_emoji_hits: Vec::new(),
+            last_settings_button: None,
+            last_settings_rect: None,
             last_right_hits: Vec::new(),
             last_toolbar_hits: Vec::new(),
             last_link_hits: Vec::new(),
@@ -821,6 +978,13 @@ impl Renderer {
             frame_lines: Vec::new(),
             media_last_used: HashMap::new(),
             media_tick: 0,
+            fade_uniform,
+            caret_offset: (0.0, 0.0),
+            prev_active_block: None,
+            insert_flash: None,
+            editor_font: "Lilex".to_string(),
+            ui_font: "IBM Plex Sans".to_string(),
+            code_font: "Lilex".to_string(),
             scroll_offset: 0.0,
             content_height: 0.0,
             os_scale,
@@ -867,6 +1031,48 @@ impl Renderer {
         self.clamp_scroll();
     }
 
+    /// Applies the three font-category choices (editor/ui/code),
+    /// invalidating shaped-buffer caches so text re-shapes at once.
+    pub fn set_fonts(&mut self, editor: &str, ui: &str, code: &str) {
+        self.editor_font = editor.to_string();
+        self.ui_font = ui.to_string();
+        self.code_font = code.to_string();
+        self.buffer_cache.clear();
+        self.prefix_cache.clear();
+        self.scene_epoch += 1;
+    }
+
+    /// Sets the transient caret-slide offset (logical px).
+    pub fn set_caret_offset(&mut self, offset: (f32, f32)) {
+        self.caret_offset = offset;
+    }
+
+    /// Sets the page-crossfade alpha for the blit (1.0 = opaque).
+    pub fn insert_flash_active(&self) -> bool {
+        self.insert_flash
+            .is_some_and(|(_, _, _, t)| t.elapsed().as_secs_f32() < 0.3)
+    }
+
+    pub fn set_fade(&self, alpha: f32) {
+        self.queue.write_buffer(
+            &self.fade_uniform,
+            0,
+            bytemuck::bytes_of(&[alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0]),
+        );
+    }
+
+    /// All font family names known to the font DB (system + bundled),
+    /// deduplicated and sorted. Feeds the settings font dropdowns.
+    pub fn available_font_families(&mut self) -> Vec<String> {
+        let mut families = std::collections::BTreeSet::new();
+        for face in self.font_system.db_mut().faces() {
+            if let Some((name, _)) = face.families.first() {
+                families.insert(name.clone());
+            }
+        }
+        families.into_iter().collect()
+    }
+
     /// Sets the user zoom level (clamped to 0.5..=3.0), applied on top
     /// of the OS scale. Invalidates the cached scene.
     pub fn set_zoom(&mut self, zoom: f32) {
@@ -890,7 +1096,7 @@ impl Renderer {
         self.ime_preedit = preedit.filter(|s| !s.is_empty());
     }
 
-    fn max_scroll(&self) -> f32 {
+    pub fn max_scroll(&self) -> f32 {
         (self.content_height - self.view_height()).max(0.0)
     }
 
@@ -912,11 +1118,6 @@ impl Renderer {
     pub fn scroll_by(&mut self, delta: f32) {
         self.scroll_offset += delta;
         self.clamp_scroll();
-    }
-
-    /// Scrolls by whole lines (positive scrolls the content up).
-    pub fn scroll_by_lines(&mut self, lines: f32) {
-        self.scroll_by(lines * LINE_HEIGHT);
     }
 
     /// Number of visual lines in a page: the actual wrapped/heading
@@ -1205,6 +1406,8 @@ impl Renderer {
         switcher: Option<&SwitcherView>,
         slash: Option<&SlashView>,
         database: Option<&DatabaseView>,
+        settings: Option<&SettingsView>,
+        emoji: Option<&EmojiView>,
         status: &StatusView,
     ) -> SceneKey {
         SceneKey {
@@ -1222,6 +1425,37 @@ impl Renderer {
             switcher_version: switcher.map_or(0, |s| s.version),
             database_version: database.map_or(0, |d| d.version),
             slash_version: slash.map_or(0, |s| s.version),
+            settings_version: settings.map_or(0, |s| s.version),
+            emoji_version: emoji.map_or(0, |e| e.version),
+            popup_anim_tick: {
+                let mix = |acc: u64, alpha: f32, y_offset: f32| {
+                    acc.wrapping_mul(1_000_003)
+                        ^ ((alpha.clamp(0.0, 1.0) * 255.0).round() as u64)
+                        ^ (((y_offset * 4.0).round() as i64 as u64) << 16)
+                };
+                let mut tick = 0u64;
+                if let Some(sw) = switcher {
+                    tick = mix(tick, sw.alpha, sw.y_offset);
+                }
+                if let Some(sw) = slash {
+                    tick = mix(tick, sw.alpha, sw.y_offset);
+                }
+                if let Some(sv) = settings {
+                    tick = mix(tick, sv.alpha, sv.y_offset);
+                    if let Some(dd) = &sv.dropdown {
+                        tick = mix(tick, dd.alpha, dd.grow * 10.0);
+                    }
+                }
+                if let Some(ev) = emoji {
+                    tick = mix(tick, ev.alpha, ev.y_offset);
+                }
+                tick
+            },
+            // Changes every millisecond while a flash is live, forcing
+            // full renders so the fade updates; 0 when no flash.
+            flash_tick: self
+                .insert_flash
+                .map_or(0, |(_, _, _, t)| t.elapsed().as_millis() as u64 + 1),
             selection: doc.selection_range(),
             scroll_bits: self.scroll_offset.to_bits(),
             width: self.config.width,
@@ -1326,6 +1560,42 @@ impl Renderer {
             block.top + block.media_height + cy,
             block.line_height,
         ))
+    }
+
+    /// Window index of the emoji picker cell at a point, if any.
+    pub fn emoji_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        self.last_emoji_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, idx)| *idx)
+    }
+
+    /// Window index of the font dropdown option at a point, if any.
+    pub fn font_dropdown_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        self.last_font_dropdown_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, idx)| *idx)
+    }
+
+    /// Row index of the settings popup at a point, if any.
+    pub fn settings_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        self.last_settings_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, row)| *row)
+    }
+
+    /// Whether a point is inside the settings page (center panel).
+    pub fn settings_page_at_point(&self, x: f32, y: f32) -> bool {
+        self.last_settings_rect
+            .is_some_and(|(hx, hy, hw, hh)| x >= hx && x < hx + hw && y >= hy && y < hy + hh)
+    }
+
+    /// Whether a point is on the status-bar settings gear button.
+    pub fn settings_button_at_point(&self, x: f32, y: f32) -> bool {
+        self.last_settings_button
+            .is_some_and(|(hx, hy, hw, hh)| x >= hx && x < hx + hw && y >= hy && y < hy + hh)
     }
 
     pub fn sidebar_at_point(&self, x: f32, y: f32) -> Option<String> {
@@ -1442,6 +1712,10 @@ impl Renderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.fade_uniform.as_entire_binding(),
+                },
             ],
         });
         self.blit_bind_group = Some(bind_group.clone());
@@ -1477,7 +1751,10 @@ impl Renderer {
             .find(|b| b.block_index == cursor.block_index)?;
         let (cx, cy) = self.cursor_local_pos(cursor)?;
         Some(QuadInstance {
-            pos: [block.left + cx, block.top + cy + 2.0],
+            pos: [
+                block.left + cx + self.caret_offset.0,
+                block.top + cy + 2.0 + self.caret_offset.1,
+            ],
             size: [2.0, (block.line_height - 4.0).max(1.0)],
             color: [0.35, 0.65, 1.0, 1.0],
         })
@@ -1602,6 +1879,107 @@ impl Renderer {
         self.media_last_used.retain(|id, _| keep.contains(id));
     }
 
+    /// Rasterizes a vendored Lucide SVG (tinted) into a cached texture
+    /// stored alongside media textures; `None` for unknown names.
+    fn icon_texture(&mut self, name: &str, color: &str) -> Option<()> {
+        let key = format!("icon:{name}:{color}");
+        if self.media_textures.contains_key(&key) {
+            self.touch_media(&key);
+            return Some(());
+        }
+        let svg = icon_svg(name)?.replace("currentColor", color);
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
+        const PX: u32 = 48;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(PX, PX)?;
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_scale(PX as f32 / 24.0, PX as f32 / 24.0),
+            &mut pixmap.as_mut(),
+        );
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Icon"),
+            size: wgpu::Extent3d {
+                width: PX,
+                height: PX,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // tiny-skia stores premultiplied alpha; the media pipeline
+        // alpha-blends straight-alpha textures, so demultiply first.
+        let mut icon_data = pixmap.data().to_vec();
+        for px in icon_data.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let inv = 255.0 / a as f32;
+                px[0] = (px[0] as f32 * inv).min(255.0) as u8;
+                px[1] = (px[1] as f32 * inv).min(255.0) as u8;
+                px[2] = (px[2] as f32 * inv).min(255.0) as u8;
+            }
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &icon_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(PX * 4),
+                rows_per_image: Some(PX),
+            },
+            wgpu::Extent3d {
+                width: PX,
+                height: PX,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.media_textures.insert(
+            key.clone(),
+            MediaTexture {
+                texture,
+                width: PX,
+                height: PX,
+            },
+        );
+        self.touch_media(&key);
+        self.evict_media_over_budget(&key);
+        Some(())
+    }
+
+    /// Queues one icon instance (logical coords) for the media pass.
+    #[allow(clippy::too_many_arguments)]
+    fn push_icon(
+        &mut self,
+        name: &str,
+        color: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        alpha: f32,
+        media_instances: &mut Vec<MediaQuad>,
+        media_draws: &mut Vec<(String, usize)>,
+    ) {
+        if self.icon_texture(name, color).is_none() {
+            return;
+        }
+        media_instances.push(MediaQuad {
+            pos: [x, y],
+            size: [size, size],
+            uv_offset: [0.0, 0.0],
+            uv_scale: [1.0, 1.0],
+            tint: [1.0, 1.0, 1.0, alpha],
+        });
+        media_draws.push((format!("icon:{name}:{color}"), media_instances.len() - 1));
+    }
+
     fn image_texture(&mut self, id: &str) -> Option<(wgpu::Texture, u32, u32)> {
         if let Some(entry) = self.media_textures.get(id) {
             let result = (entry.texture.clone(), entry.width, entry.height);
@@ -1687,6 +2065,12 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&self.blit_sampler),
+                },
+                // Shared blit layout has a third (fade uniform) binding;
+                // media shaders don't use it but the layout requires it.
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.fade_uniform.as_entire_binding(),
                 },
             ],
         });
@@ -1779,6 +2163,7 @@ impl Renderer {
         let mut laid_out: Vec<LaidOutBlock> = Vec::with_capacity(doc.blocks().len());
         // (buffer, left, unscrolled top) for bullet/number/todo prefixes.
         let mut prefix_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
+        let mut prefix_icons: Vec<Option<&'static str>> = Vec::with_capacity(doc.blocks().len());
         let mut code_labels: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
         let mut caret_pos = (base_x, content_top);
         let mut caret_height = LINE_HEIGHT;
@@ -1794,19 +2179,9 @@ impl Renderer {
             // Indent + prefix geometry.
             let prefix_left = base_x + block.level as f32 * LEVEL_INDENT;
             let (prefix_text, prefix_width): (Option<String>, f32) = match block.kind {
-                BlockKind::Callout => (Some("\u{1f4a1}".to_owned()), 32.0),
-                BlockKind::BulletList => (Some("\u{2022}".to_owned()), 32.0),
-                BlockKind::Todo => (
-                    Some(
-                        if block.checked {
-                            "\u{2611}"
-                        } else {
-                            "\u{2610}"
-                        }
-                        .to_owned(),
-                    ),
-                    32.0,
-                ),
+                // Callout/todo/bullet prefixes are drawn as icons
+                // (see draw_frame_quads), not text.
+                BlockKind::Callout | BlockKind::BulletList | BlockKind::Todo => (None, 32.0),
                 BlockKind::NumberedList => {
                     numbered_counters.retain(|lvl, _| *lvl <= block.level);
                     let counter = numbered_counters.entry(block.level).or_insert(0);
@@ -1818,7 +2193,7 @@ impl Renderer {
                     buf.set_size(None, None);
                     buf.set_text(
                         &label,
-                        &Attrs::new().family(Family::SansSerif),
+                        &Attrs::new().family(Family::Name(&self.ui_font)),
                         Shaping::Advanced,
                         None,
                     );
@@ -1836,6 +2211,15 @@ impl Renderer {
             if block.kind != BlockKind::NumberedList {
                 numbered_counters.clear();
             }
+            prefix_icons.push(match block.kind {
+                BlockKind::Callout => Some("lightbulb"),
+                BlockKind::Todo => Some(if block.checked {
+                    "square-check-big"
+                } else {
+                    "square"
+                }),
+                _ => None,
+            });
             let text_left = prefix_left + prefix_width;
             let max_width = (base_x + column_width - text_left).max(100.0);
 
@@ -1947,8 +2331,13 @@ impl Renderer {
                 _ => {
                     let mut buf = Buffer::new(&mut self.font_system, metrics);
                     buf.set_size(Some(max_width), None);
-                    let default_attrs =
-                        attrs_for_span(&InlineSpan::new(""), block.kind, default_color);
+                    let default_attrs = attrs_for_span(
+                        &InlineSpan::new(""),
+                        block.kind,
+                        default_color,
+                        &self.editor_font,
+                        &self.code_font,
+                    );
                     let highlighted;
                     let effective_spans: &[InlineSpan] = if block.kind == BlockKind::Code
                         && !is_placeholder
@@ -1963,7 +2352,13 @@ impl Renderer {
                         effective_spans.iter().map(|span| {
                             (
                                 span.text.as_str(),
-                                attrs_for_span(span, block.kind, default_color),
+                                attrs_for_span(
+                                    span,
+                                    block.kind,
+                                    default_color,
+                                    &self.editor_font,
+                                    &self.code_font,
+                                ),
                             )
                         }),
                         &default_attrs,
@@ -1998,7 +2393,7 @@ impl Renderer {
                         buf.set_text(
                             prefix,
                             &Attrs::new()
-                                .family(Family::SansSerif)
+                                .family(Family::Name(&self.ui_font))
                                 .color(Color::rgb(200, 205, 215)),
                             Shaping::Advanced,
                             None,
@@ -2026,7 +2421,7 @@ impl Renderer {
                         buf.set_text(
                             lang,
                             &Attrs::new()
-                                .family(Family::SansSerif)
+                                .family(Family::Name(&self.ui_font))
                                 .color(Color::rgb(130, 140, 155)),
                             Shaping::Advanced,
                             None,
@@ -2047,6 +2442,21 @@ impl Renderer {
             }
 
             if is_active {
+                // Insert-flash: diff this block's text against the
+                // previous frame's to highlight the changed range.
+                let new_text: String = block
+                    .content
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                if let Some((prev_idx, prev_text)) = &self.prev_active_block
+                    && *prev_idx == idx
+                    && *prev_text != new_text
+                {
+                    self.insert_flash =
+                        flash_range(prev_text, &new_text).map(|(a, b)| (idx, a, b, Instant::now()));
+                }
+                self.prev_active_block = Some((idx, new_text));
                 let (cx, cy) = compute_cursor_pos(
                     &buffer,
                     cursor.byte_offset,
@@ -2145,6 +2555,7 @@ impl Renderer {
             code_labels,
             caret_pos,
             caret_height,
+            prefix_icons,
             scroll,
             view_top,
             view_bottom,
@@ -2166,6 +2577,9 @@ impl Renderer {
         toolbar: &ToolbarView,
         slash: Option<&SlashView>,
         database: Option<&DatabaseView>,
+        settings: Option<&SettingsView>,
+        emoji: Option<&EmojiView>,
+        prefix_icons: &[Option<&'static str>],
         base_x: f32,
         column_width: f32,
         content_top: f32,
@@ -2175,8 +2589,8 @@ impl Renderer {
         quads: &mut Vec<QuadInstance>,
         media_instances: &mut Vec<MediaQuad>,
         media_draws: &mut Vec<(String, usize)>,
-    ) -> Option<(f32, f32, f32, f32)> {
-        let show_doc = database.is_none();
+    ) -> PopupRects {
+        let show_doc = database.is_none() && settings.is_none();
         // Top toolbar (full width, above the panels).
         quads.push(QuadInstance {
             pos: [0.0, 0.0],
@@ -2188,11 +2602,16 @@ impl Renderer {
             size: [self.logical_width(), 1.0],
             color: [0.22, 0.24, 0.3, 1.0],
         });
+        self.last_toolbar_hits.clear();
         for (action, bx, bw, _) in toolbar_buttons(self.logical_width()) {
-            let active = match action {
-                ToolbarAction::ToggleLeft => toolbar.left_open,
-                ToolbarAction::ToggleRight => toolbar.right_open,
-                _ => false,
+            self.last_toolbar_hits
+                .push((bx, 6.0, bw, TOOLBAR_H - 12.0, action));
+            let (icon, enabled, active) = match action {
+                ToolbarAction::ToggleLeft => ("panel-left", true, toolbar.left_open),
+                ToolbarAction::ToggleRight => ("panel-right", true, toolbar.right_open),
+                ToolbarAction::Back => ("chevron-left", toolbar.can_back, false),
+                ToolbarAction::Forward => ("chevron-right", toolbar.can_forward, false),
+                ToolbarAction::Reload => ("rotate-cw", true, false),
             };
             if active {
                 quads.push(QuadInstance {
@@ -2201,6 +2620,17 @@ impl Renderer {
                     color: [0.2, 0.22, 0.28, 1.0],
                 });
             }
+            let color = if enabled { "#c8cdd4" } else { "#6a7078" };
+            self.push_icon(
+                icon,
+                color,
+                bx + (bw - 18.0) / 2.0,
+                (TOOLBAR_H - 18.0) / 2.0,
+                18.0,
+                1.0,
+                media_instances,
+                media_draws,
+            );
         }
         // Left panel background + selected row + divider.
         if sidebar.open {
@@ -2210,16 +2640,88 @@ impl Renderer {
                 color: [0.07, 0.08, 0.1, 1.0],
             });
             for row in &sidebar.rows {
+                let row_y = row.y + row.y_offset;
                 if row.selected {
                     quads.push(QuadInstance {
-                        pos: [0.0, row.y],
+                        pos: [0.0, sidebar.selected_y.unwrap_or(row_y)],
                         size: [sidebar.width, SIDEBAR_ROW_H],
                         color: if sidebar.focused {
-                            [0.16, 0.22, 0.32, 1.0]
+                            [0.16, 0.22, 0.32, row.alpha]
                         } else {
-                            [0.12, 0.15, 0.2, 1.0]
+                            [0.12, 0.15, 0.2, row.alpha]
                         },
                     });
+                } else if row.hover_p > 0.001 {
+                    quads.push(QuadInstance {
+                        pos: [0.0, row_y],
+                        size: [sidebar.width, SIDEBAR_ROW_H],
+                        color: [0.16, 0.17, 0.2, 0.35 * row.alpha * row.hover_p],
+                    });
+                }
+                let color = if row.selected || row.hover_p > 0.5 {
+                    "#f0f3f8"
+                } else {
+                    "#aab2be"
+                };
+                let x = 10.0 + row.depth as f32 * 16.0;
+                // Kind icon normally; hovering an expandable row
+                // crossfades it into the expand/collapse chevron.
+                // Clipped to the (possibly animating) panel width so
+                // icons reveal/hide progressively with the panel
+                // instead of floating over the document or popping.
+                if x + 16.0 <= sidebar.width {
+                    if row.hover_p > 0.001 && row.chevron_down.is_some() {
+                        if let Some(icon) = row.icon {
+                            self.push_icon(
+                                icon,
+                                color,
+                                x,
+                                row_y + 5.0,
+                                16.0,
+                                row.alpha * (1.0 - row.hover_p),
+                                media_instances,
+                                media_draws,
+                            );
+                        }
+                        // Chevron flips two-way: crossfade right ->
+                        // down (and back) with chevron_p.
+                        let cp = row.chevron_p.clamp(0.0, 1.0);
+                        if cp < 0.999 {
+                            self.push_icon(
+                                "chevron-right",
+                                color,
+                                x,
+                                row_y + 5.0,
+                                16.0,
+                                row.alpha * row.hover_p * (1.0 - cp),
+                                media_instances,
+                                media_draws,
+                            );
+                        }
+                        if cp > 0.001 {
+                            self.push_icon(
+                                "chevron-down",
+                                color,
+                                x,
+                                row_y + 5.0,
+                                16.0,
+                                row.alpha * row.hover_p * cp,
+                                media_instances,
+                                media_draws,
+                            );
+                        }
+                    } else if let Some(icon) = row.icon {
+                        self.push_icon(
+                            icon,
+                            color,
+                            x,
+                            row_y + 5.0,
+                            16.0,
+                            row.alpha,
+                            media_instances,
+                            media_draws,
+                        );
+                    }
                 }
             }
             quads.push(QuadInstance {
@@ -2237,16 +2739,79 @@ impl Renderer {
                 color: [0.07, 0.08, 0.1, 1.0],
             });
             for row in &right.rows {
+                let row_y = row.y + row.y_offset;
                 if row.selected {
                     quads.push(QuadInstance {
-                        pos: [panel_x, row.y],
+                        pos: [panel_x, right.selected_y.unwrap_or(row_y)],
                         size: [right.width, SIDEBAR_ROW_H],
                         color: if right.focused {
-                            [0.16, 0.22, 0.32, 1.0]
+                            [0.16, 0.22, 0.32, row.alpha]
                         } else {
-                            [0.12, 0.15, 0.2, 1.0]
+                            [0.12, 0.15, 0.2, row.alpha]
                         },
                     });
+                } else if row.hover_p > 0.001 {
+                    quads.push(QuadInstance {
+                        pos: [panel_x, row_y],
+                        size: [right.width, SIDEBAR_ROW_H],
+                        color: [0.16, 0.17, 0.2, 0.35 * row.alpha * row.hover_p],
+                    });
+                }
+                let color = if row.selected || row.hover_p > 0.5 {
+                    "#f0f3f8"
+                } else {
+                    "#aab2be"
+                };
+                let x = panel_x + 10.0 + row.depth as f32 * 16.0;
+                if row.hover_p > 0.001 && row.chevron_down.is_some() {
+                    if let Some(icon) = row.icon {
+                        self.push_icon(
+                            icon,
+                            color,
+                            x,
+                            row_y + 5.0,
+                            16.0,
+                            row.alpha * (1.0 - row.hover_p),
+                            media_instances,
+                            media_draws,
+                        );
+                    }
+                    let cp = row.chevron_p.clamp(0.0, 1.0);
+                    if cp < 0.999 {
+                        self.push_icon(
+                            "chevron-right",
+                            color,
+                            x,
+                            row_y + 5.0,
+                            16.0,
+                            row.alpha * row.hover_p * (1.0 - cp),
+                            media_instances,
+                            media_draws,
+                        );
+                    }
+                    if cp > 0.001 {
+                        self.push_icon(
+                            "chevron-down",
+                            color,
+                            x,
+                            row_y + 5.0,
+                            16.0,
+                            row.alpha * row.hover_p * cp,
+                            media_instances,
+                            media_draws,
+                        );
+                    }
+                } else if let Some(icon) = row.icon {
+                    self.push_icon(
+                        icon,
+                        color,
+                        x,
+                        row_y + 5.0,
+                        16.0,
+                        row.alpha,
+                        media_instances,
+                        media_draws,
+                    );
                 }
             }
             quads.push(QuadInstance {
@@ -2314,6 +2879,28 @@ impl Renderer {
                         color: [0.4, 0.52, 0.75, 1.0],
                     });
                 }
+                if laid_out.kind == BlockKind::BulletList {
+                    quads.push(QuadInstance {
+                        pos: [
+                            laid_out.prefix_left + 13.0,
+                            top_screen + (laid_out.line_height - 6.0) / 2.0,
+                        ],
+                        size: [6.0, 6.0],
+                        color: [0.784, 0.804, 0.843, 1.0],
+                    });
+                }
+                if let Some(icon) = prefix_icons.get(idx).copied().flatten() {
+                    self.push_icon(
+                        icon,
+                        "#c8cdd4",
+                        laid_out.prefix_left + 8.0,
+                        top_screen + (laid_out.line_height - 16.0) / 2.0,
+                        16.0,
+                        1.0,
+                        media_instances,
+                        media_draws,
+                    );
+                }
                 if laid_out.media_texture.is_some()
                     && let Some(att_id) = &laid_out.attachment_id
                 {
@@ -2322,6 +2909,7 @@ impl Renderer {
                         size: [laid_out.media_width, laid_out.media_height - 8.0],
                         uv_offset: [0.0, 0.0],
                         uv_scale: [1.0, 1.0],
+                        tint: [1.0, 1.0, 1.0, 1.0],
                     });
                     media_draws.push((att_id.clone(), media_instances.len() - 1));
                 }
@@ -2441,6 +3029,28 @@ impl Renderer {
                     }
                 }
             }
+            // Recent-edit flash highlight (fades over 300ms).
+            if let Some((fidx, fa, fb, fstart)) = self.insert_flash
+                && fidx < laid_out.len()
+            {
+                let elapsed = fstart.elapsed().as_secs_f32();
+                if elapsed < 0.3 {
+                    let block = &laid_out[fidx];
+                    if block.base_top + block.height >= view_top && block.base_top <= view_bottom {
+                        let alpha = (1.0 - elapsed / 0.3) * 0.3;
+                        let top_screen = block.buffer_top - scroll;
+                        for (x, y, w, h) in
+                            range_rects(&block.buffer, fa, fb, top_screen, block.left)
+                        {
+                            quads.push(QuadInstance {
+                                pos: [x, y + 1.0],
+                                size: [w, (h - 2.0).max(0.0)],
+                                color: [0.9, 0.72, 0.3, alpha],
+                            });
+                        }
+                    }
+                }
+            }
         } else if let Some(db) = database {
             // Database grid: header, separators, selected-cell border.
             let col_widths: Vec<f32> = db
@@ -2482,20 +3092,37 @@ impl Renderer {
                     color: [0.17, 0.18, 0.21, 1.0],
                 });
             }
-            // Selected-cell border.
-            let (sel_row, sel_col) = db.selected;
-            if sel_row < db.rows.len() && sel_col < col_widths.len() {
-                let cell_x = origin_x + col_widths[..sel_col].iter().sum::<f32>();
-                let cell_y = header_y + TABLE_HEADER_H + sel_row as f32 * TABLE_ROW_H;
+            // Selected-cell border (slides between cells via the
+            // fractional spring positions).
+            if !db.rows.is_empty() && !col_widths.is_empty() {
+                let max_row = (db.rows.len() - 1) as f32;
+                let max_col = (col_widths.len() - 1) as f32;
+                let row_f = db.sel_row_frac.clamp(0.0, max_row);
+                let col_f = db.sel_col_frac.clamp(0.0, max_col);
+                let col_i = col_f.floor() as usize;
+                let col_t = col_f - col_i as f32;
+                let w0 = col_widths[col_i];
+                let w1 = col_widths.get(col_i + 1).copied().unwrap_or(w0);
+                let cell_w = w0 + (w1 - w0) * col_t;
+                let cell_x = origin_x + col_widths[..col_i].iter().sum::<f32>() + w0 * col_t;
+                let cell_y = header_y + TABLE_HEADER_H + row_f * TABLE_ROW_H;
+                // Cell-editor fade-in/out wash behind the border.
+                if db.editor_alpha > 0.01 {
+                    quads.push(QuadInstance {
+                        pos: [cell_x, cell_y],
+                        size: [cell_w, TABLE_ROW_H],
+                        color: [0.25, 0.45, 0.8, 0.22 * db.editor_alpha],
+                    });
+                }
                 let border = [0.35, 0.6, 1.0, 1.0];
                 quads.push(QuadInstance {
                     pos: [cell_x, cell_y],
-                    size: [col_widths[sel_col], 3.0],
+                    size: [cell_w, 3.0],
                     color: border,
                 });
                 quads.push(QuadInstance {
                     pos: [cell_x, cell_y + TABLE_ROW_H - 3.0],
-                    size: [col_widths[sel_col], 3.0],
+                    size: [cell_w, 3.0],
                     color: border,
                 });
                 quads.push(QuadInstance {
@@ -2504,7 +3131,7 @@ impl Renderer {
                     color: border,
                 });
                 quads.push(QuadInstance {
-                    pos: [cell_x + col_widths[sel_col] - 3.0, cell_y],
+                    pos: [cell_x + cell_w - 3.0, cell_y],
                     size: [3.0, TABLE_ROW_H],
                     color: border,
                 });
@@ -2513,18 +3140,19 @@ impl Renderer {
         if let Some(sw) = switcher {
             let panel_w = 560.0f32.min(self.logical_width() - 16.0).max(200.0);
             let panel_x = ((self.logical_width() - panel_w) / 2.0).max(8.0);
-            let panel_y = 80.0;
+            let panel_y = 80.0 + sw.y_offset;
             let panel_h = 44.0 + sw.rows.len() as f32 * 28.0 + 12.0;
             quads.push(QuadInstance {
                 pos: [panel_x, panel_y],
                 size: [panel_w, panel_h],
-                color: [0.09, 0.11, 0.15, 1.0],
+                color: [0.09, 0.11, 0.15, sw.alpha],
             });
             if sw.selected < sw.rows.len() {
+                let sel_slide = sw.sel_y.clamp(0.0, (sw.rows.len() - 1) as f32);
                 quads.push(QuadInstance {
-                    pos: [panel_x, panel_y + 44.0 + sw.selected as f32 * 28.0],
+                    pos: [panel_x, panel_y + 44.0 + sel_slide * 28.0],
                     size: [panel_w, 28.0],
-                    color: [0.2, 0.28, 0.42, 1.0],
+                    color: [0.2, 0.28, 0.42, sw.alpha],
                 });
             }
         }
@@ -2537,7 +3165,7 @@ impl Renderer {
                 self.caret_screen_pos(doc.cursor())
                     .unwrap_or((base_x, content_top, LINE_HEIGHT));
             let x = caret_x.clamp(8.0, (self.logical_width() - panel_w - 8.0).max(8.0));
-            let mut y = caret_y + caret_h + 4.0;
+            let mut y = caret_y + caret_h + 4.0 + sw.y_offset;
             if y + panel_h > self.logical_height() - STATUS_H - 8.0 {
                 y = (caret_y - panel_h - 4.0).max(TOOLBAR_H + 4.0);
             }
@@ -2545,17 +3173,119 @@ impl Renderer {
             quads.push(QuadInstance {
                 pos: [x, y],
                 size: [panel_w, panel_h],
-                color: [0.09, 0.11, 0.15, 1.0],
+                color: [0.09, 0.11, 0.15, sw.alpha],
             });
             if sw.selected < sw.rows.len() {
+                let sel_slide = sw.sel_y.clamp(0.0, (sw.rows.len() - 1) as f32);
                 quads.push(QuadInstance {
-                    pos: [x, y + 40.0 + sw.selected as f32 * 28.0],
+                    pos: [x, y + 40.0 + sel_slide * 28.0],
                     size: [panel_w, 28.0],
-                    color: [0.2, 0.28, 0.42, 1.0],
+                    color: [0.2, 0.28, 0.42, sw.alpha],
                 });
             }
         }
-        slash_rect
+        // Settings page: fills the center panel (between the side
+        // panels, below the toolbar) whenever settings are open.
+        let mut settings_rect: Option<(f32, f32, f32, f32)> = None;
+        if let Some(sv) = settings {
+            let page_x = if sidebar.open { sidebar.width } else { 0.0 };
+            let page_right = self.logical_width() - if right.open { right.width } else { 0.0 };
+            let page_w = (page_right - page_x).max(0.0);
+            let page_h = self.logical_height() - STATUS_H - TOOLBAR_H;
+            quads.push(QuadInstance {
+                pos: [page_x, TOOLBAR_H],
+                size: [page_w, page_h],
+                color: [0.09, 0.1, 0.12, sv.alpha],
+            });
+            if sv.selected < sv.rows.len() {
+                let sel_slide = sv.sel_y.clamp(0.0, (sv.rows.len() - 1) as f32);
+                let y = content_top + 56.0 + sel_slide * 34.0 + sv.y_offset;
+                quads.push(QuadInstance {
+                    pos: [base_x, y],
+                    size: [column_width, 30.0],
+                    color: [0.2, 0.28, 0.42, sv.alpha],
+                });
+            }
+            settings_rect = Some((page_x, TOOLBAR_H, page_w, page_h));
+        }
+        self.last_settings_rect = settings_rect;
+        // Emoji picker popup (centered, like the switcher).
+        let mut emoji_rect: Option<(f32, f32, f32, f32)> = None;
+        if let Some(ev) = emoji {
+            let panel_w = (EMOJI_COLS as f32 * 40.0 + 24.0)
+                .min(self.logical_width() - 16.0)
+                .max(200.0);
+            let panel_h = 40.0 + EMOJI_VISIBLE_ROWS as f32 * 40.0 + 12.0;
+            let panel_x = ((self.logical_width() - panel_w) / 2.0).max(8.0);
+            let panel_y = 80.0 + ev.y_offset;
+            quads.push(QuadInstance {
+                pos: [panel_x, panel_y],
+                size: [panel_w, panel_h],
+                color: [0.09, 0.11, 0.15, ev.alpha],
+            });
+            if !ev.cells.is_empty() {
+                let cell_pos = |idx: usize| -> (f32, f32) {
+                    let col = (idx % EMOJI_COLS) as f32;
+                    let row = (idx / EMOJI_COLS) as f32;
+                    (
+                        panel_x + 12.0 + col * 40.0 + 2.0,
+                        panel_y + 40.0 + row * 40.0 + 2.0,
+                    )
+                };
+                let f = ev.sel_frac.clamp(0.0, (ev.cells.len() - 1) as f32);
+                let i0 = f.floor() as usize;
+                let i1 = (i0 + 1).min(ev.cells.len() - 1);
+                let t = f - i0 as f32;
+                let (x0, y0) = cell_pos(i0);
+                let (x1, y1) = cell_pos(i1);
+                quads.push(QuadInstance {
+                    pos: [x0 + (x1 - x0) * t, y0 + (y1 - y0) * t],
+                    size: [36.0, 36.0],
+                    color: [0.2, 0.28, 0.42, ev.alpha],
+                });
+            }
+            emoji_rect = Some((panel_x, panel_y, panel_w, panel_h));
+        }
+        // Font dropdown popup: right-aligned under its settings row's
+        // value, growing downward from the row (flipping above it
+        // when there is no room below).
+        let mut font_dropdown_rect: Option<(f32, f32, f32, f32)> = None;
+        if let Some(sv) = settings
+            && let Some(dd) = &sv.dropdown
+        {
+            let panel_w = column_width.min(420.0);
+            let full_h = dd.options.len() as f32 * 24.0 + 8.0;
+            let x = base_x + column_width - panel_w;
+            let row_top = content_top + 56.0 + dd.row_index as f32 * 34.0;
+            let row_bottom = row_top + 34.0;
+            let page_bottom = self.logical_height() - STATUS_H;
+            let drawn_h = full_h * dd.grow.clamp(0.0, 1.2);
+            let y = if row_bottom + 4.0 + full_h <= page_bottom - 8.0 {
+                row_bottom + 4.0
+            } else {
+                (row_top - 4.0 - drawn_h).max(TOOLBAR_H + 4.0)
+            };
+            let alpha = sv.alpha * dd.alpha.clamp(0.0, 1.0);
+            quads.push(QuadInstance {
+                pos: [x, y],
+                size: [panel_w, drawn_h],
+                color: [0.07, 0.08, 0.11, alpha],
+            });
+            if dd.selected_in_window < dd.options.len()
+                && 4.0 + dd.sel_y.clamp(0.0, (dd.options.len() - 1) as f32) * 24.0 + 24.0 <= drawn_h
+            {
+                quads.push(QuadInstance {
+                    pos: [
+                        x,
+                        y + 4.0 + dd.sel_y.clamp(0.0, (dd.options.len() - 1) as f32) * 24.0,
+                    ],
+                    size: [panel_w, 24.0],
+                    color: [0.2, 0.28, 0.42, alpha],
+                });
+            }
+            font_dropdown_rect = Some((x, y, panel_w, drawn_h));
+        }
+        (slash_rect, settings_rect, emoji_rect, font_dropdown_rect)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2568,16 +3298,18 @@ impl Renderer {
         switcher: Option<&SwitcherView>,
         slash: Option<&SlashView>,
         database: Option<&DatabaseView>,
+        settings: Option<&SettingsView>,
+        emoji: Option<&EmojiView>,
         status: &StatusView,
     ) {
-        let show_doc = database.is_none();
+        let show_doc = database.is_none() && settings.is_none();
         let sidebar_width = if sidebar.open { sidebar.width } else { 0.0 };
         let right_width = if right.open { right.width } else { 0.0 };
         // Fast path: the scene is unchanged since the last full render
         // (same revision/selection/scroll/size/views), so just blit the
         // cached scene texture and draw the caret where it is now.
         let key = self.scene_key(
-            doc, sidebar, right, toolbar, switcher, slash, database, status,
+            doc, sidebar, right, toolbar, switcher, slash, database, settings, emoji, status,
         );
         if self.scene_texture.is_some()
             && self.scene_key == Some(key.clone())
@@ -2626,6 +3358,7 @@ impl Renderer {
         let code_labels = layout.code_labels;
         let caret_pos = layout.caret_pos;
         let caret_height = layout.caret_height;
+        let prefix_icons = layout.prefix_icons;
         let scroll = layout.scroll;
         let view_top = layout.view_top;
         let view_bottom = layout.view_bottom;
@@ -2637,7 +3370,7 @@ impl Renderer {
         let mut media_instances: Vec<MediaQuad> = Vec::new();
         let mut media_draws: Vec<(String, usize)> = Vec::new();
         self.last_link_hits.clear();
-        let slash_rect = self.draw_frame_quads(
+        let (slash_rect, settings_rect, emoji_rect, font_dropdown_rect) = self.draw_frame_quads(
             doc,
             &laid_out,
             sidebar,
@@ -2646,6 +3379,9 @@ impl Renderer {
             toolbar,
             slash,
             database,
+            settings,
+            emoji,
+            &prefix_icons,
             base_x,
             column_width,
             content_top,
@@ -2698,6 +3434,28 @@ impl Renderer {
                 size: [self.logical_width(), 1.0],
                 color: [0.28, 0.31, 0.38, 1.0],
             });
+            // Settings gear button (far right, toolbar-style box).
+            let btn_x = self.logical_width() - 42.0;
+            quads.push(QuadInstance {
+                pos: [btn_x, bar_y + 3.0],
+                size: [32.0, STATUS_H - 6.0],
+                color: if status.settings_open {
+                    [0.2, 0.28, 0.42, 1.0]
+                } else {
+                    [0.16, 0.17, 0.2, 1.0]
+                },
+            });
+            self.last_settings_button = Some((btn_x, bar_y + 3.0, 32.0, STATUS_H - 6.0));
+            self.push_icon(
+                "settings",
+                "#c8cdd4",
+                btn_x + 8.0,
+                bar_y + 3.0 + (STATUS_H - 6.0 - 16.0) / 2.0,
+                16.0,
+                1.0,
+                &mut media_instances,
+                &mut media_draws,
+            );
         }
         // The caret is not baked into the cached scene; it's drawn fresh
         // in the present pass below.
@@ -2815,7 +3573,9 @@ impl Renderer {
         // rows): collect them (behind Rc) first, then build TextAreas.
         let mut extra_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
 
-        if let Some(db) = database {
+        if let Some(db) = database
+            && settings.is_none()
+        {
             self.last_table_hits.clear();
             let col_widths: Vec<f32> = db
                 .columns
@@ -2824,6 +3584,7 @@ impl Renderer {
                 .map(|(i, _)| if i == 0 { 280.0 } else { 170.0 })
                 .collect();
             let origin_x = base_x - db.scroll_x;
+            let ui_font_name = self.ui_font.clone();
             let make_cell = |font_system: &mut FontSystem,
                              text: &str,
                              bold: bool,
@@ -2832,7 +3593,9 @@ impl Renderer {
              -> Buffer {
                 let mut buf = Buffer::new(font_system, Metrics::new(16.0, 22.0));
                 buf.set_size(Some(width.max(10.0)), Some(TABLE_ROW_H));
-                let mut attrs = Attrs::new().family(Family::SansSerif).color(color);
+                let mut attrs = Attrs::new()
+                    .family(Family::Name(&ui_font_name))
+                    .color(color);
                 if bold {
                     attrs = attrs.weight(Weight::BOLD);
                 }
@@ -2866,7 +3629,12 @@ impl Renderer {
                 x += w;
             }
             for (r, row) in db.rows.iter().enumerate() {
-                let y = content_top + TABLE_HEADER_H + r as f32 * TABLE_ROW_H - db.scroll_y;
+                let (row_alpha, row_dy) = match db.new_row {
+                    Some((idx, a, dy)) if idx == r => (a.clamp(0.0, 1.0), dy),
+                    _ => (1.0, 0.0),
+                };
+                let y =
+                    content_top + TABLE_HEADER_H + r as f32 * TABLE_ROW_H - db.scroll_y + row_dy;
                 if y + TABLE_ROW_H < content_top + TABLE_HEADER_H || y > self.logical_height() {
                     continue;
                 }
@@ -2887,7 +3655,7 @@ impl Renderer {
                                 &mut self.font_system,
                                 &display,
                                 c == 0,
-                                Color::rgb(235, 238, 242),
+                                faded((235, 238, 242), row_alpha),
                                 w - 16.0,
                             )),
                             x + 8.0,
@@ -2898,7 +3666,7 @@ impl Renderer {
                                 right: (x + w) as i32,
                                 bottom: (y + TABLE_ROW_H) as i32,
                             },
-                            Color::rgb(235, 238, 242),
+                            faded((235, 238, 242), row_alpha),
                         ));
                     }
                     x += w;
@@ -2911,20 +3679,25 @@ impl Renderer {
             for row in &sidebar.rows {
                 self.last_sidebar_hits.push((
                     0.0,
-                    row.y,
+                    row.y + row.y_offset,
                     sidebar.width,
                     SIDEBAR_ROW_H,
                     row.node_id.clone(),
                 ));
                 let mut buf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
-                buf.set_size(None, None);
-                let mut attrs = Attrs::new()
-                    .family(Family::SansSerif)
-                    .color(if row.selected {
-                        Color::rgb(240, 243, 248)
-                    } else {
-                        Color::rgb(170, 178, 190)
-                    });
+                let text_x = 10.0 + row.depth as f32 * 16.0 + 18.0 + 2.0 * row.hover_p;
+                buf.set_size(Some((sidebar.width - text_x - 8.0).max(20.0)), None);
+                buf.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
+                    glyphon::cosmic_text::EllipsizeHeightLimit::Lines(1),
+                ));
+                let mut attrs =
+                    Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(if row.selected {
+                            faded((240, 243, 248), row.alpha)
+                        } else {
+                            faded((170, 178, 190), row.alpha)
+                        });
                 if row.selected {
                     attrs = attrs.weight(Weight::BOLD);
                 }
@@ -2932,15 +3705,15 @@ impl Renderer {
                 buf.shape_until_scroll(&mut self.font_system, false);
                 extra_specs.push((
                     Rc::new(buf),
-                    10.0 + row.depth as f32 * 16.0,
-                    row.y + 3.0,
+                    text_x,
+                    row.y + row.y_offset + 3.0,
                     TextBounds {
                         left: 0,
                         top: row.y as i32,
                         right: sidebar.width as i32,
                         bottom: (row.y + SIDEBAR_ROW_H) as i32,
                     },
-                    Color::rgb(200, 205, 215),
+                    faded((200, 205, 215), row.alpha),
                 ));
             }
         }
@@ -2949,7 +3722,7 @@ impl Renderer {
             self.last_switcher_hits.clear();
             let panel_w = 560.0f32.min(self.logical_width() - 16.0).max(200.0);
             let panel_x = ((self.logical_width() - panel_w) / 2.0).max(8.0);
-            let panel_y = 80.0;
+            let panel_y = 80.0 + sw.y_offset;
             let query_text = if sw.query.is_empty() {
                 "Type to search pages…".to_owned()
             } else {
@@ -2960,11 +3733,11 @@ impl Renderer {
             query_buf.set_text(
                 &query_text,
                 &Attrs::new()
-                    .family(Family::SansSerif)
+                    .family(Family::Name(&self.ui_font))
                     .color(if sw.query.is_empty() {
-                        Color::rgb(120, 130, 145)
+                        faded((120, 130, 145), sw.alpha)
                     } else {
-                        Color::rgb(240, 243, 248)
+                        faded((240, 243, 248), sw.alpha)
                     }),
                 Shaping::Advanced,
                 None,
@@ -2980,20 +3753,21 @@ impl Renderer {
                     right: (panel_x + panel_w) as i32,
                     bottom: (panel_y + 44.0) as i32,
                 },
-                Color::rgb(240, 243, 248),
+                faded((240, 243, 248), sw.alpha),
             ));
             for (i, label) in sw.rows.iter().enumerate() {
                 let y = panel_y + 44.0 + i as f32 * 28.0;
                 self.last_switcher_hits.push((panel_x, y, panel_w, 28.0, i));
                 let mut buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
                 buf.set_size(Some(panel_w - 32.0), None);
-                let mut attrs = Attrs::new()
-                    .family(Family::SansSerif)
-                    .color(if i == sw.selected {
-                        Color::rgb(240, 243, 248)
-                    } else {
-                        Color::rgb(175, 183, 195)
-                    });
+                let mut attrs =
+                    Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(if i == sw.selected {
+                            faded((240, 243, 248), sw.alpha)
+                        } else {
+                            faded((175, 183, 195), sw.alpha)
+                        });
                 if i == sw.selected {
                     attrs = attrs.weight(Weight::BOLD);
                 }
@@ -3009,7 +3783,7 @@ impl Renderer {
                         right: (panel_x + panel_w) as i32,
                         bottom: (y + 28.0) as i32,
                     },
-                    Color::rgb(200, 205, 215),
+                    faded((200, 205, 215), sw.alpha),
                 ));
             }
         }
@@ -3020,20 +3794,28 @@ impl Renderer {
             for row in &right.rows {
                 self.last_right_hits.push((
                     panel_x,
-                    row.y,
+                    row.y + row.y_offset,
                     right.width,
                     SIDEBAR_ROW_H,
                     row.node_id.clone(),
                 ));
                 let mut row_buf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
-                row_buf.set_size(None, None);
-                let mut attrs = Attrs::new()
-                    .family(Family::SansSerif)
-                    .color(if row.selected {
-                        Color::rgb(240, 243, 248)
-                    } else {
-                        Color::rgb(170, 178, 190)
-                    });
+                let text_x = panel_x + 10.0 + row.depth as f32 * 16.0 + 18.0 + 2.0 * row.hover_p;
+                row_buf.set_size(
+                    Some((right.width - (text_x - panel_x) - 8.0).max(20.0)),
+                    None,
+                );
+                row_buf.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
+                    glyphon::cosmic_text::EllipsizeHeightLimit::Lines(1),
+                ));
+                let mut attrs =
+                    Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(if row.selected {
+                            faded((240, 243, 248), row.alpha)
+                        } else {
+                            faded((170, 178, 190), row.alpha)
+                        });
                 if row.selected {
                     attrs = attrs.weight(Weight::BOLD);
                 }
@@ -3041,55 +3823,17 @@ impl Renderer {
                 row_buf.shape_until_scroll(&mut self.font_system, false);
                 extra_specs.push((
                     Rc::new(row_buf),
-                    panel_x + 10.0 + row.depth as f32 * 16.0,
-                    row.y + 3.0,
+                    text_x,
+                    row.y + row.y_offset + 3.0,
                     TextBounds {
                         left: panel_x as i32,
                         top: row.y as i32,
                         right: self.logical_width() as i32,
                         bottom: (row.y + SIDEBAR_ROW_H) as i32,
                     },
-                    Color::rgb(200, 205, 215),
+                    faded((200, 205, 215), row.alpha),
                 ));
             }
-        }
-
-        // Toolbar buttons.
-        self.last_toolbar_hits.clear();
-        for (action, bx, bw, label) in toolbar_buttons(self.logical_width()) {
-            self.last_toolbar_hits
-                .push((bx, 6.0, bw, TOOLBAR_H - 12.0, action));
-            let enabled = match action {
-                ToolbarAction::Back => toolbar.can_back,
-                ToolbarAction::Forward => toolbar.can_forward,
-                _ => true,
-            };
-            let color = if enabled {
-                Color::rgb(235, 238, 242)
-            } else {
-                Color::rgb(110, 115, 125)
-            };
-            let mut buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 22.0));
-            buf.set_size(Some(bw), None);
-            buf.set_text(
-                label,
-                &Attrs::new().family(Family::SansSerif).color(color),
-                Shaping::Advanced,
-                None,
-            );
-            buf.shape_until_scroll(&mut self.font_system, false);
-            extra_specs.push((
-                Rc::new(buf),
-                bx + 8.0,
-                9.0,
-                TextBounds {
-                    left: bx as i32,
-                    top: TOOLBAR_H as i32,
-                    right: (bx + bw) as i32,
-                    bottom: TOOLBAR_H as i32,
-                },
-                color,
-            ));
         }
 
         // Slash-command popup text.
@@ -3101,8 +3845,8 @@ impl Renderer {
             query_buf.set_text(
                 &query_text,
                 &Attrs::new()
-                    .family(Family::SansSerif)
-                    .color(Color::rgb(240, 243, 248)),
+                    .family(Family::Name(&self.ui_font))
+                    .color(faded((240, 243, 248), sw.alpha)),
                 Shaping::Advanced,
                 None,
             );
@@ -3117,20 +3861,21 @@ impl Renderer {
                     right: (px + pw) as i32,
                     bottom: (py + 40.0) as i32,
                 },
-                Color::rgb(240, 243, 248),
+                faded((240, 243, 248), sw.alpha),
             ));
             for (i, label) in sw.rows.iter().enumerate() {
                 let y = py + 40.0 + i as f32 * 28.0;
                 self.last_slash_hits.push((px, y, pw, 28.0, i));
                 let mut buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
                 buf.set_size(Some(pw - 24.0), None);
-                let mut attrs = Attrs::new()
-                    .family(Family::SansSerif)
-                    .color(if i == sw.selected {
-                        Color::rgb(240, 243, 248)
-                    } else {
-                        Color::rgb(175, 183, 195)
-                    });
+                let mut attrs =
+                    Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(if i == sw.selected {
+                            faded((240, 243, 248), sw.alpha)
+                        } else {
+                            faded((175, 183, 195), sw.alpha)
+                        });
                 if i == sw.selected {
                     attrs = attrs.weight(Weight::BOLD);
                 }
@@ -3146,7 +3891,220 @@ impl Renderer {
                         right: (px + pw) as i32,
                         bottom: (y + 28.0) as i32,
                     },
-                    Color::rgb(200, 205, 215),
+                    faded((200, 205, 215), sw.alpha),
+                ));
+            }
+        }
+
+        // Settings page texts (title + label/value rows in the
+        // document column of the center panel).
+        self.last_settings_hits.clear();
+        if let (Some(sv), Some((px, py, pw, ph))) = (settings, settings_rect) {
+            let page_bounds = TextBounds {
+                left: px as i32,
+                top: py as i32,
+                right: (px + pw) as i32,
+                bottom: (py + ph) as i32,
+            };
+            let mut title_buf = Buffer::new(&mut self.font_system, Metrics::new(26.0, 34.0));
+            title_buf.set_size(Some(column_width), None);
+            title_buf.set_text(
+                "Settings",
+                &Attrs::new()
+                    .family(Family::Name(&self.ui_font))
+                    .weight(Weight::BOLD)
+                    .color(faded((240, 243, 248), sv.alpha)),
+                Shaping::Advanced,
+                None,
+            );
+            title_buf.shape_until_scroll(&mut self.font_system, false);
+            extra_specs.push((
+                Rc::new(title_buf),
+                base_x + 12.0,
+                content_top + 8.0 + sv.y_offset,
+                page_bounds,
+                faded((240, 243, 248), sv.alpha),
+            ));
+            for (i, (label, value)) in sv.rows.iter().enumerate() {
+                let y = content_top + 56.0 + i as f32 * 34.0 + sv.y_offset;
+                // Rows covered by the open font dropdown still draw
+                // their label (left of the right-aligned panel, hence
+                // uncovered), but their value sits behind the panel
+                // and is suppressed, as is their hit rect.
+                let covered_by_dropdown =
+                    font_dropdown_rect.is_some_and(|(_, dy, _, dh)| y < dy + dh && y + 30.0 > dy);
+                if !covered_by_dropdown {
+                    self.last_settings_hits
+                        .push((base_x, y, column_width, 30.0, i));
+                }
+                let selected = i == sv.selected;
+                let color = if selected {
+                    faded((240, 243, 248), sv.alpha)
+                } else {
+                    faded((175, 183, 195), sv.alpha)
+                };
+                let mut attrs = Attrs::new()
+                    .family(Family::Name(&self.ui_font))
+                    .color(color);
+                if selected {
+                    attrs = attrs.weight(Weight::BOLD);
+                }
+                let mut label_buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
+                label_buf.set_size(Some(column_width), None);
+                label_buf.set_text(label, &attrs, Shaping::Advanced, None);
+                label_buf.shape_until_scroll(&mut self.font_system, false);
+                extra_specs.push((
+                    Rc::new(label_buf),
+                    base_x + 12.0,
+                    y + 4.0,
+                    page_bounds,
+                    color,
+                ));
+                if !covered_by_dropdown {
+                    let mut value_buf =
+                        Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
+                    value_buf.set_size(Some(column_width), None);
+                    value_buf.set_text(value, &attrs, Shaping::Advanced, None);
+                    value_buf.shape_until_scroll(&mut self.font_system, false);
+                    let value_w = value_buf
+                        .layout_runs()
+                        .next()
+                        .map(|run| run.line_w)
+                        .unwrap_or(0.0);
+                    extra_specs.push((
+                        Rc::new(value_buf),
+                        base_x + column_width - 12.0 - value_w,
+                        y + 4.0,
+                        page_bounds,
+                        color,
+                    ));
+                }
+            }
+        }
+
+        // Font dropdown texts (options under the selected settings row).
+        self.last_font_dropdown_hits.clear();
+        if let (Some(sv), Some((dd_x, dd_y, dd_w, _dd_h))) = (settings, font_dropdown_rect)
+            && let Some(dd) = &sv.dropdown
+        {
+            for (i, label) in dd.options.iter().enumerate() {
+                let y = dd_y + 4.0 + i as f32 * 24.0;
+                // Grow animation: options below the drawn edge aren't
+                // visible (or clickable) yet.
+                if y + 24.0 > dd_y + _dd_h {
+                    break;
+                }
+                self.last_font_dropdown_hits.push((dd_x, y, dd_w, 24.0, i));
+                let selected = i == dd.selected_in_window;
+                let mut buf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 21.0));
+                buf.set_size(Some(dd_w - 24.0), None);
+                let mut attrs =
+                    Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(if selected {
+                            faded((240, 243, 248), sv.alpha * dd.alpha)
+                        } else {
+                            faded((175, 183, 195), sv.alpha * dd.alpha)
+                        });
+                if selected {
+                    attrs = attrs.weight(Weight::BOLD);
+                }
+                buf.set_text(label, &attrs, Shaping::Advanced, None);
+                buf.shape_until_scroll(&mut self.font_system, false);
+                extra_specs.push((
+                    Rc::new(buf),
+                    dd_x + 12.0,
+                    y + 2.0,
+                    TextBounds {
+                        left: dd_x as i32,
+                        top: y as i32,
+                        right: (dd_x + dd_w) as i32,
+                        bottom: (y + 24.0) as i32,
+                    },
+                    faded((200, 205, 215), sv.alpha * dd.alpha),
+                ));
+            }
+        }
+
+        // Emoji picker texts (query line + grid cells). Cell glyphs
+        // come from the system colour-emoji font via text fallback.
+        self.last_emoji_hits.clear();
+        if let (Some(ev), Some((px, py, pw, _ph))) = (emoji, emoji_rect) {
+            let panel_bounds = TextBounds {
+                left: px as i32,
+                top: py as i32,
+                right: (px + pw) as i32,
+                bottom: (py + 40.0 + EMOJI_VISIBLE_ROWS as f32 * 40.0 + 12.0) as i32,
+            };
+            let query_text = if ev.query.is_empty() {
+                "Emoji".to_string()
+            } else {
+                format!("Emoji: {}", ev.query)
+            };
+            let mut query_buf = Buffer::new(&mut self.font_system, Metrics::new(17.0, 24.0));
+            query_buf.set_size(Some(pw - 24.0), None);
+            query_buf.set_text(
+                &query_text,
+                &Attrs::new()
+                    .family(Family::Name(&self.ui_font))
+                    .color(faded((240, 243, 248), ev.alpha)),
+                Shaping::Advanced,
+                None,
+            );
+            query_buf.shape_until_scroll(&mut self.font_system, false);
+            extra_specs.push((
+                Rc::new(query_buf),
+                px + 12.0,
+                py + 10.0,
+                panel_bounds,
+                faded((240, 243, 248), ev.alpha),
+            ));
+            if ev.cells.is_empty() {
+                let mut empty_buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
+                empty_buf.set_size(Some(pw - 24.0), None);
+                empty_buf.set_text(
+                    "No emojis match",
+                    &Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(faded((175, 183, 195), ev.alpha)),
+                    Shaping::Advanced,
+                    None,
+                );
+                empty_buf.shape_until_scroll(&mut self.font_system, false);
+                extra_specs.push((
+                    Rc::new(empty_buf),
+                    px + 12.0,
+                    py + 48.0,
+                    panel_bounds,
+                    faded((175, 183, 195), ev.alpha),
+                ));
+            }
+            for (i, ch) in ev.cells.iter().enumerate() {
+                let col = (i % EMOJI_COLS) as f32;
+                let row = (i / EMOJI_COLS) as f32;
+                let cell_x = px + 12.0 + col * 40.0;
+                let cell_y = py + 40.0 + row * 40.0;
+                self.last_emoji_hits.push((cell_x, cell_y, 40.0, 40.0, i));
+                let mut buf = Buffer::new(&mut self.font_system, Metrics::new(20.0, 28.0));
+                buf.set_size(Some(36.0), Some(36.0));
+                buf.set_text(
+                    ch,
+                    &Attrs::new().family(Family::SansSerif),
+                    Shaping::Advanced,
+                    None,
+                );
+                buf.shape_until_scroll(&mut self.font_system, false);
+                let w = buf
+                    .layout_runs()
+                    .next()
+                    .map(|run| run.line_w)
+                    .unwrap_or(0.0);
+                extra_specs.push((
+                    Rc::new(buf),
+                    cell_x + (40.0 - w) / 2.0,
+                    cell_y + 4.0,
+                    panel_bounds,
+                    faded((240, 243, 248), ev.alpha),
                 ));
             }
         }
@@ -3166,7 +4124,7 @@ impl Renderer {
             left_buf.set_text(
                 &status.left,
                 &Attrs::new()
-                    .family(Family::SansSerif)
+                    .family(Family::Name(&self.ui_font))
                     .color(Color::rgb(170, 178, 190)),
                 Shaping::Advanced,
                 None,
@@ -3184,7 +4142,7 @@ impl Renderer {
             right_buf.set_text(
                 &status.right,
                 &Attrs::new()
-                    .family(Family::SansSerif)
+                    .family(Family::Name(&self.ui_font))
                     .color(Color::rgb(170, 178, 190)),
                 Shaping::Advanced,
                 None,
@@ -3197,7 +4155,7 @@ impl Renderer {
                 .unwrap_or(0.0);
             extra_specs.push((
                 Rc::new(right_buf),
-                self.logical_width() - right_w - 10.0,
+                self.logical_width() - right_w - 52.0,
                 bar_top + 3.0,
                 status_bounds,
                 Color::rgb(170, 178, 190),
@@ -3212,7 +4170,7 @@ impl Renderer {
             buf.set_text(
                 preedit,
                 &Attrs::new()
-                    .family(Family::SansSerif)
+                    .family(Family::Name(&self.editor_font))
                     .color(Color::rgb(235, 238, 242))
                     .underline(glyphon::cosmic_text::UnderlineStyle::Single),
                 Shaping::Advanced,
@@ -3335,7 +4293,10 @@ impl Renderer {
         let blit_bind_group = self.blit_bind_group();
 
         let caret = QuadInstance {
-            pos: [caret_pos.0, caret_pos.1 - scroll + 2.0],
+            pos: [
+                caret_pos.0 + self.caret_offset.0,
+                caret_pos.1 - scroll + 2.0 + self.caret_offset.1,
+            ],
             size: [2.0, (caret_height - 4.0).max(1.0)],
             color: [0.35, 0.65, 1.0, 1.0],
         };
@@ -3373,7 +4334,7 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.scene_key = Some(self.scene_key(
-            doc, sidebar, right, toolbar, switcher, slash, database, status,
+            doc, sidebar, right, toolbar, switcher, slash, database, settings, emoji, status,
         ));
         self.note_frame(true);
         self.atlas.trim();
@@ -3424,6 +4385,41 @@ mod multiline_tests {
         assert!(off >= 3, "hit offset {off} should be on line 2");
         let off0 = hit_global_offset(&buf, 1.0, 5.0).expect("hit");
         assert!(off0 < 3, "hit offset {off0} should be on line 1");
+    }
+
+    #[test]
+    fn probe_all_icons_rasterize() {
+        for name in [
+            "panel-left",
+            "panel-right",
+            "chevron-left",
+            "chevron-right",
+            "chevron-down",
+            "rotate-cw",
+            "settings",
+            "lightbulb",
+            "square",
+            "square-check-big",
+            "folder",
+            "file",
+            "file-text",
+            "database",
+            "table",
+        ] {
+            let svg = icon_svg(name).expect("svg");
+            let tree = usvg::Tree::from_str(svg, &usvg::Options::default());
+            eprintln!("icon {name}: parse={tree:?}", tree = tree.is_ok());
+            let tree = tree.expect("parse");
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(48, 48).expect("pixmap");
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(2.0, 2.0),
+                &mut pixmap.as_mut(),
+            );
+            let non_empty = pixmap.data().iter().any(|b| *b != 0);
+            eprintln!("icon {name}: non_empty={non_empty}");
+            assert!(non_empty, "icon {name} rendered blank");
+        }
     }
 
     #[test]

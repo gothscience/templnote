@@ -11,11 +11,13 @@ struct MediaQuad {
     @location(1) size: vec2<f32>,
     @location(2) uv_offset: vec2<f32>,
     @location(3) uv_scale: vec2<f32>,
+    @location(4) tint: vec4<f32>,
 };
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+    @location(1) tint: vec4<f32>,
 };
 
 @vertex
@@ -30,10 +32,11 @@ fn vs_main(@builtin(vertex_index) vid: u32, quad: MediaQuad) -> VertexOut {
     var out: VertexOut;
     out.clip_pos = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out.uv = quad.uv_offset + corner * quad.uv_scale;
+    out.tint = quad.tint;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    return textureSample(media_tex, media_sampler, in.uv);
+    return textureSample(media_tex, media_sampler, in.uv) * in.tint;
 }

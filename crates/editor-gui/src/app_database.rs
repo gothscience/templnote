@@ -34,15 +34,35 @@ impl App {
             Some(storage) => storage.list_rows(&page_id).unwrap_or_default(),
             None => Vec::new(),
         };
-        let (mut selected, scroll_x, scroll_y, editing) = match &self.database {
-            Some(old) if old.page_id == page_id => (
-                old.selected,
-                old.scroll_x,
-                old.scroll_y,
-                old.editing.clone(),
-            ),
-            _ => ((0, 0), 0.0, 0.0, None),
-        };
+        let (mut selected, scroll_x, scroll_y, editing, prev_springs, prev_row_count) =
+            match &self.database {
+                Some(old) if old.page_id == page_id => (
+                    old.selected,
+                    old.scroll_x,
+                    old.scroll_y,
+                    old.editing.clone(),
+                    (
+                        old.sel_row_spring,
+                        old.sel_col_spring,
+                        old.editor_spring,
+                        old.row_birth,
+                    ),
+                    old.last_row_count,
+                ),
+                _ => (
+                    (0, 0),
+                    0.0,
+                    0.0,
+                    None,
+                    (
+                        Spring::new(0.0, 0.0, 300.0, 28.0),
+                        Spring::new(0.0, 0.0, 300.0, 28.0),
+                        Spring::new(0.0, 0.0, 340.0, 30.0),
+                        None,
+                    ),
+                    0,
+                ),
+            };
         let rows: Vec<DbRow> = rows_data
             .into_iter()
             .map(|row| DbRow {
@@ -60,6 +80,7 @@ impl App {
             selected.1 = selected.1.min(db.schema.len() - 1);
         }
         self.db_version_counter += 1;
+        let row_count = rows.len();
         self.database = Some(DatabaseState {
             database_id: db.id,
             page_id: db.page_id.clone(),
@@ -70,7 +91,18 @@ impl App {
             scroll_x,
             scroll_y,
             version: self.db_version_counter,
+            sel_row_spring: prev_springs.0,
+            sel_col_spring: prev_springs.1,
+            editor_spring: prev_springs.2,
+            last_row_count: row_count,
+            row_birth: prev_springs.3,
         });
+        if row_count > prev_row_count
+            && prev_row_count > 0
+            && let Some(db) = &mut self.database
+        {
+            db.row_birth = Some((Instant::now(), row_count - 1));
+        }
     }
 
     pub(crate) fn create_database_current(&mut self) {
@@ -158,6 +190,7 @@ impl App {
         };
         if let Some(db) = &mut self.database {
             db.editing = None;
+            db.editor_spring.retarget(0.0);
         }
         if let Some(storage) = &mut self.storage
             && let Err(e) = storage.set_property(&row_page, &database_id, &property_id, &value)
@@ -248,6 +281,8 @@ impl App {
                         db.selected = (db.rows.len() - 1, 0);
                     }
                     db.editing = Some(String::new());
+                    db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
+                    db.row_birth = Some((Instant::now(), db.rows.len() - 1));
                 }
                 self.database_focused = true;
                 self.db_touch();
@@ -307,6 +342,7 @@ impl App {
                 Key::Named(NamedKey::Escape) => {
                     if let Some(db) = &mut self.database {
                         db.editing = None;
+                        db.editor_spring.retarget(0.0);
                     }
                     self.db_touch();
                 }
@@ -395,6 +431,7 @@ impl App {
                         let current = self.db_cell_string(row, col);
                         if let Some(db) = &mut self.database {
                             db.editing = Some(current);
+                            db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
                         }
                         self.db_touch();
                     }
@@ -427,6 +464,9 @@ impl App {
                     }
                 } else if matches!(kind.as_str(), "title" | "text" | "number" | "date") {
                     if let Some(db) = &mut self.database {
+                        if db.editing.is_none() {
+                            db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
+                        }
                         db.editing = Some(s.chars().filter(|c| !c.is_control()).collect());
                     }
                     self.db_touch();
