@@ -971,3 +971,72 @@ fn markdown_export_whitespace_span_and_huge_level_are_safe() {
     assert!(out.len() < 256, "indent exploded: {} bytes", out.len());
     assert!(out.ends_with("- x"));
 }
+
+#[test]
+fn wiki_and_inline_math_markdown_roundtrip() {
+    let spans = parse_inline_markdown("see [[Quantum Computing]] and [[Head|the head]] $x^2$ end");
+    let wiki: Vec<&InlineSpan> = spans.iter().filter(|s| s.link.is_some()).collect();
+    assert_eq!(wiki.len(), 2);
+    assert_eq!(wiki[0].text, "Quantum Computing");
+    assert_eq!(
+        wiki[0].link_target(),
+        Some(LinkTarget::Wiki("Quantum Computing".into()))
+    );
+    assert_eq!(wiki[1].text, "the head");
+    let math: Vec<&InlineSpan> = spans.iter().filter(|s| s.math).collect();
+    assert_eq!(math.len(), 1);
+    assert_eq!(math[0].text, "x^2");
+
+    let mut p = Block::new(BlockKind::Paragraph, "");
+    p.content = spans;
+    let out = block_to_markdown(&p);
+    assert!(out.contains("[[Quantum Computing]]"), "{out}");
+    assert!(out.contains("[[Head|the head]]"), "{out}");
+    assert!(out.contains("$x^2$"), "{out}");
+}
+
+#[test]
+fn typed_inline_math_converts_and_currency_does_not() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "costs $5 and $10 then $x^2$ done");
+    assert!(doc.convert_inline_math_in_block(0));
+    let block = &doc.blocks()[0];
+    let math: Vec<&InlineSpan> = block.content.iter().filter(|s| s.math).collect();
+    assert_eq!(math.len(), 1);
+    assert_eq!(math[0].text, "x^2");
+    // Delimiters removed; surrounding currency text intact.
+    assert_eq!(block.plain_text(), "costs $5 and $10 then x^2 done");
+    assert_eq!(doc.cursor().byte_offset, block.byte_len());
+}
+
+#[test]
+fn replace_range_with_link_span() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "go to [[Quant");
+    let start = doc.cursor().byte_offset - "[[Quant".len();
+    let mut span = InlineSpan::new("Quantum");
+    span.link = Some(LinkTarget::Page("PAGE1".into()).href());
+    assert!(doc.replace_block_range_with_span(0, start, doc.cursor().byte_offset, span));
+    assert_eq!(doc.blocks()[0].plain_text(), "go to Quantum");
+    assert_eq!(
+        doc.blocks()[0].content[1].link_target(),
+        Some(LinkTarget::Page("PAGE1".into()))
+    );
+    assert_eq!(doc.cursor().byte_offset, "go to Quantum".len());
+}
+
+#[test]
+fn equation_numbers_and_labels() {
+    let mut m1 = Block::new(BlockKind::Math, "a+b");
+    m1.set_equation_label(Some("sum"));
+    let p = Block::new(BlockKind::Paragraph, "x");
+    let m2 = Block::new(BlockKind::Math, "c \\label{eq:prod}");
+    let doc = Document::from_blocks(vec![m1.clone(), p, m2.clone()]);
+    let numbers = doc.equation_numbers();
+    assert_eq!(numbers[&m1.id], 1);
+    assert_eq!(numbers[&m2.id], 2);
+    assert_eq!(doc.blocks()[0].equation_label().as_deref(), Some("sum"));
+    assert_eq!(doc.blocks()[2].equation_label().as_deref(), Some("eq:prod"));
+    // Export carries the label for label-only blocks.
+    assert!(block_to_markdown(&doc.blocks()[0]).contains("\\label{sum}"));
+}

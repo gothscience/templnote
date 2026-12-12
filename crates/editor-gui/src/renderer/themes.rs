@@ -1,0 +1,284 @@
+//! Data-driven theme presets.
+//!
+//! A preset is pure data: a palette (`Theme` fields) plus a
+//! native background (solid or gradient stops). Built-ins ship
+//! as embedded JSON (`themes.json`); user presets add/replace
+//! entries by dropping a JSON file with the same shape into
+//! `<config>/templnote/themes/<name>.json` (a file whose `id`
+//! matches a built-in replaces it; new ids are appended to the
+//! cycle). Invalid files are skipped with a log line.
+//!
+//! Exactly one Sepia preset exists: paper palette on the warm
+//! Dawn gradient (cream → apricot → gold).
+
+use super::Theme;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Native background of a preset.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum BgDef {
+    Solid,
+    Gradient {
+        stops: [[f32; 3]; 3],
+        #[serde(default)]
+        band_color: [f32; 3],
+        #[serde(default)]
+        band_strength: f32,
+    },
+}
+
+/// One theme preset: palette + native background.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThemeDef {
+    pub id: String,
+    pub name: String,
+    pub palette: Theme,
+    #[serde(default = "default_solid")]
+    pub background: BgDef,
+}
+
+fn default_solid() -> BgDef {
+    BgDef::Solid
+}
+
+#[derive(Deserialize)]
+struct BuiltinFile {
+    presets: Vec<ThemeDef>,
+}
+
+const BUILTIN_JSON: &str = include_str!("themes.json");
+
+/// Clamps every float in a (user-supplied) palette/background
+/// to a sane finite range so a crafted theme file cannot inject
+/// NaN/∞/wild values into the renderer.
+fn sanitize_def(def: &mut ThemeDef) {
+    fn clamp01(v: &mut [f32]) {
+        for x in v.iter_mut() {
+            *x = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+        }
+    }
+    let p = &mut def.palette;
+    clamp01(&mut p.canvas);
+    clamp01(&mut p.panel);
+    clamp01(&mut p.panel_dark);
+    clamp01(&mut p.raised);
+    clamp01(&mut p.border);
+    clamp01(&mut p.selection);
+    clamp01(&mut p.hover);
+    clamp01(&mut p.sel_soft);
+    clamp01(&mut p.sel_soft_dim);
+    clamp01(&mut p.caret);
+    clamp01(&mut p.accent);
+    clamp01(&mut p.scroll_track);
+    clamp01(&mut p.scroll_thumb);
+    for pair in [&mut p.code_panel, &mut p.math_panel, &mut p.diagram_panel] {
+        clamp01(&mut pair.0);
+        clamp01(&mut pair.1);
+    }
+    for c in &mut p.callout_bg {
+        clamp01(c);
+    }
+    for c in &mut p.callout_accent {
+        clamp01(c);
+    }
+    clamp01(&mut p.quote_bar);
+    clamp01(&mut p.divider);
+    clamp01(&mut p.bullet);
+    clamp01(&mut p.debug_plate);
+    clamp01(&mut p.code_span_bg);
+    if let BgDef::Gradient {
+        stops,
+        band_color,
+        band_strength,
+    } = &mut def.background
+    {
+        for s in stops.iter_mut() {
+            clamp01(s);
+        }
+        clamp01(band_color);
+        *band_strength = if band_strength.is_finite() {
+            band_strength.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+    }
+}
+
+fn load_user_themes() -> Vec<ThemeDef> {
+    let Some(dir) = crate::settings::settings_path()
+        .parent()
+        .map(|p| p.join("themes"))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        // Bounded read: a theme file is a few KB by construction;
+        // cap it so a stray huge file cannot allocate unboundedly.
+        const MAX_THEME_BYTES: u64 = 1024 * 1024;
+        let parsed = std::fs::File::open(&path).ok().and_then(|mut f| {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            f.by_ref()
+                .take(MAX_THEME_BYTES + 1)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() as u64 > MAX_THEME_BYTES {
+                return None;
+            }
+            serde_json::from_slice::<ThemeDef>(&buf).ok()
+        });
+        match parsed {
+            Some(mut def) if !def.id.is_empty() && !def.name.is_empty() => {
+                sanitize_def(&mut def);
+                out.push(def);
+            }
+            _ => eprintln!("themes: skipping invalid theme file {}", path.display()),
+        }
+    }
+    out
+}
+
+/// The full ordered preset registry: embedded built-ins merged
+/// with user themes (same-id user files replace built-ins in
+/// place; new ids append in filename order).
+pub fn registry() -> &'static [ThemeDef] {
+    static REGISTRY: OnceLock<Vec<ThemeDef>> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut defs: Vec<ThemeDef> =
+            match serde_json::from_str::<BuiltinFile>(BUILTIN_JSON) {
+                Ok(parsed) => parsed.presets,
+                Err(e) => {
+                    eprintln!("themes: embedded themes.json failed to parse ({e}); falling back to built-in dark");
+                    vec![ThemeDef {
+                        id: "dark".to_string(),
+                        name: "Dark".to_string(),
+                        palette: Theme::dark(),
+                        background: BgDef::Solid,
+                    }]
+                }
+            };
+        let mut index: HashMap<String, usize> = defs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.id.clone(), i))
+            .collect();
+        for def in load_user_themes() {
+            match index.get(&def.id) {
+                Some(&i) => defs[i] = def,
+                None => {
+                    index.insert(def.id.clone(), defs.len());
+                    defs.push(def);
+                }
+            }
+        }
+        defs
+    })
+}
+
+pub fn find_preset(id: &str) -> &'static ThemeDef {
+    let reg = registry();
+    reg.iter()
+        .find(|d| d.id == id)
+        .or_else(|| reg.iter().find(|d| d.id == "sepia"))
+        .unwrap_or(&reg[0])
+}
+
+pub fn preset_index(id: &str) -> usize {
+    registry().iter().position(|d| d.id == id).unwrap_or(0)
+}
+
+/// Maps any persisted/legacy theme value to a registry preset id:
+/// `"sepia-dawn"` → `"sepia"` (the one Sepia preset now ships
+/// with the Dawn gradient), `"gradient:N"` → the named gradient,
+/// unknown/absent → `"sepia"`. User theme ids pass through if
+/// they exist in the registry.
+pub fn normalize_preset_id(raw: Option<&str>) -> String {
+    let raw = raw.unwrap_or_default();
+    let mapped = match raw {
+        // The light Sepia and solid Dark presets were removed;
+        // both map onto the (dark) Sepia preset.
+        "sepia-dawn" | "dark" => "sepia",
+        "gradient:0" => "dusk",
+        "gradient:1" => "aurora",
+        "gradient:2" => "ocean",
+        "gradient:3" => "ember",
+        "gradient:4" => "sepia",
+        other => other,
+    };
+    if registry().iter().any(|d| d.id == mapped) {
+        mapped.to_string()
+    } else {
+        "sepia".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_registry_shape() {
+        let reg = registry();
+        let ids: Vec<&str> = reg.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["sepia", "dusk", "aurora", "ocean", "ember"]);
+        // Exactly one sepia preset (dark palette on a gradient):
+        // the light Sepia and solid Dark presets were removed.
+        let sepias: Vec<_> = reg.iter().filter(|d| d.palette.sepia).collect();
+        assert_eq!(sepias.len(), 1);
+        assert!(matches!(sepias[0].background, BgDef::Gradient { .. }));
+        assert_eq!(sepias[0].id, "sepia");
+        assert!(sepias[0].palette.text.0 > 200, "dark-sepia ink should be light");
+        for id in ["dusk", "aurora", "ocean", "ember"] {
+            assert!(
+                matches!(find_preset(id).background, BgDef::Gradient { .. }),
+                "{id} should have a gradient background"
+            );
+            assert!(!find_preset(id).palette.sepia);
+        }
+        // All palettes distinct.
+        for i in 0..reg.len() {
+            for j in (i + 1)..reg.len() {
+                assert_ne!(reg[i].palette, reg[j].palette, "{i} vs {j}");
+            }
+        }
+        // Aurora is the only banded gradient.
+        let banded: Vec<&str> = reg
+            .iter()
+            .filter(|d| match d.background {
+                BgDef::Gradient { band_strength, .. } => band_strength > 0.0,
+                BgDef::Solid => false,
+            })
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(banded, ["aurora"]);
+    }
+
+    #[test]
+    fn normalize_migrates_legacy_ids() {
+        assert_eq!(normalize_preset_id(None), "sepia");
+        assert_eq!(normalize_preset_id(Some("")), "sepia");
+        assert_eq!(normalize_preset_id(Some("sepia")), "sepia");
+        assert_eq!(normalize_preset_id(Some("sepia-dawn")), "sepia");
+        assert_eq!(normalize_preset_id(Some("dark")), "sepia");
+        assert_eq!(normalize_preset_id(Some("gradient:0")), "dusk");
+        assert_eq!(normalize_preset_id(Some("gradient:1")), "aurora");
+        assert_eq!(normalize_preset_id(Some("gradient:2")), "ocean");
+        assert_eq!(normalize_preset_id(Some("gradient:3")), "ember");
+        assert_eq!(normalize_preset_id(Some("gradient:4")), "sepia");
+        assert_eq!(normalize_preset_id(Some("bogus")), "sepia");
+        assert_eq!(normalize_preset_id(Some("dusk")), "dusk");
+    }
+}

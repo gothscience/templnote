@@ -18,15 +18,16 @@ use winit::window::Window;
 mod backdrop;
 mod highlight;
 mod snow3d;
+pub mod themes;
 mod views;
 
 use highlight::highlight_code_spans;
 pub use views::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, PanelSide, RightPanelView, SettingsView, SidebarRowView, SidebarView,
-    SlashView, StatusView, SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction,
-    ToolbarView,
+    FontDropdownView, LinkPopupView, LinkPreviewView, PanelSide, RightPanelView, SettingsView,
+    SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView, SwitcherView,
+    TableFocusView, ToolbarAction, ToolbarView,
 };
 
 /// Bundled font faces as static slices (zero-copy fontdb sources).
@@ -49,7 +50,6 @@ const BUNDLED_FONTS: &[&[u8]] = &[
 
 const MARGIN_LEFT: f32 = 40.0;
 const MARGIN_TOP: f32 = 40.0;
-const BLOCK_GAP: f32 = 12.0;
 const LEVEL_INDENT: f32 = 28.0;
 const DIVIDER_HEIGHT: f32 = 28.0;
 pub const SIDEBAR_ROW_H: f32 = 26.0;
@@ -71,17 +71,239 @@ fn toolbar_buttons(width: f32) -> Vec<(ToolbarAction, f32, f32, &'static str)> {
 const TABLE_ROW_H: f32 = DB_ROW_H;
 const TABLE_HEADER_H: f32 = 36.0;
 
-fn palette_rgb(color: NamedColor) -> (u8, u8, u8) {
-    match color {
-        NamedColor::Gray => (140, 148, 160),
-        NamedColor::Brown => (175, 120, 85),
-        NamedColor::Orange => (235, 140, 60),
-        NamedColor::Yellow => (240, 200, 60),
-        NamedColor::Green => (90, 200, 120),
-        NamedColor::Blue => (95, 155, 250),
-        NamedColor::Purple => (180, 125, 250),
-        NamedColor::Pink => (245, 130, 180),
-        NamedColor::Red => (240, 95, 95),
+/// Color palette for the whole chrome/document. Two themes:
+/// `Dark` (the original look) and `Sepia` (warm paper light
+/// theme, the default since the theme setting landed). Every
+/// hard-coded color in the renderer goes through here so both
+/// themes stay complete.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct Theme {
+    pub sepia: bool,
+    pub canvas: [f32; 3],
+    pub panel: [f32; 3],
+    pub panel_dark: [f32; 3],
+    pub raised: [f32; 3],
+    pub border: [f32; 3],
+    pub text: (u8, u8, u8),
+    pub text_bright: (u8, u8, u8),
+    pub text_muted: (u8, u8, u8),
+    pub text_faint: (u8, u8, u8),
+    pub link: (u8, u8, u8),
+    pub accent_rgb: (u8, u8, u8),
+    pub danger: (u8, u8, u8),
+    pub debug_text: (u8, u8, u8),
+    pub icon: String,
+    pub icon_disabled: String,
+    pub icon_selected: String,
+    pub danger_icon: String,
+    pub selection: [f32; 3],
+    pub hover: [f32; 3],
+    pub sel_soft: [f32; 3],
+    pub sel_soft_dim: [f32; 3],
+    pub caret: [f32; 4],
+    pub accent: [f32; 3],
+    pub scroll_track: [f32; 3],
+    pub scroll_thumb: [f32; 3],
+    pub code_panel: ([f32; 4], [f32; 4]),
+    pub math_panel: ([f32; 4], [f32; 4]),
+    pub diagram_panel: ([f32; 4], [f32; 4]),
+    /// Indexed by CalloutKind order: Note, Tip, Important, Warning, Caution.
+    pub callout_bg: [[f32; 4]; 5],
+    pub callout_accent: [[f32; 4]; 5],
+    pub quote_bar: [f32; 4],
+    pub divider: [f32; 4],
+    pub bullet: [f32; 4],
+    pub debug_plate: [f32; 4],
+    pub code_span_bg: [f32; 4],
+    /// Named-color palette (index by NamedColor::ALL order:
+    /// Gray, Brown, Orange, Yellow, Green, Blue, Purple, Pink, Red),
+    /// retuned per theme/gradient preset.
+    pub named: [(u8, u8, u8); 9],
+}
+
+impl Theme {
+    pub fn dark() -> Self {
+        Self {
+            sepia: false,
+            canvas: [0.098, 0.098, 0.098],
+            panel: [0.07, 0.08, 0.1],
+            panel_dark: [0.1, 0.11, 0.13],
+            raised: [0.04, 0.05, 0.08],
+            border: [0.22, 0.24, 0.3],
+            text: (235, 238, 242),
+            text_bright: (240, 243, 248),
+            text_muted: (212, 220, 230),
+            text_faint: (176, 186, 204),
+            link: (95, 155, 250),
+            accent_rgb: (89, 166, 255),
+            danger: (255, 139, 139),
+            debug_text: (255, 180, 120),
+            icon: "#E8EDF4".to_string(),
+            icon_disabled: "#9AA3B1".to_string(),
+            icon_selected: "#F0F3F8".to_string(),
+            danger_icon: "#FF8B8B".to_string(),
+            selection: [0.2, 0.28, 0.42],
+            hover: [0.16, 0.17, 0.2],
+            sel_soft: [0.16, 0.22, 0.32],
+            sel_soft_dim: [0.12, 0.15, 0.2],
+            caret: [0.35, 0.65, 1.0, 1.0],
+            accent: [0.35, 0.6, 1.0],
+            scroll_track: [0.16, 0.17, 0.19],
+            scroll_thumb: [0.45, 0.48, 0.55],
+            code_panel: ([0.20, 0.23, 0.30, 1.0], [0.115, 0.135, 0.185, 1.0]),
+            math_panel: ([0.16, 0.12, 0.26, 1.0], [0.09, 0.07, 0.17, 1.0]),
+            diagram_panel: ([0.07, 0.18, 0.19, 1.0], [0.04, 0.11, 0.12, 1.0]),
+            callout_bg: [
+                [0.10, 0.14, 0.20, 1.0],
+                [0.06, 0.16, 0.11, 1.0],
+                [0.16, 0.10, 0.24, 1.0],
+                [0.20, 0.16, 0.06, 1.0],
+                [0.20, 0.08, 0.09, 1.0],
+            ],
+            callout_accent: [
+                [0.30, 0.50, 0.85, 1.0],
+                [0.25, 0.75, 0.45, 1.0],
+                [0.62, 0.42, 0.95, 1.0],
+                [0.90, 0.68, 0.20, 1.0],
+                [0.92, 0.35, 0.35, 1.0],
+            ],
+            quote_bar: [0.4, 0.52, 0.75, 1.0],
+            divider: [0.45, 0.5, 0.6, 1.0],
+            bullet: [0.784, 0.804, 0.843, 1.0],
+            debug_plate: [0.07, 0.07, 0.09, 0.88],
+            code_span_bg: [0.16, 0.19, 0.24, 1.0],
+            named: [
+                (140, 148, 160),
+                (175, 120, 85),
+                (235, 140, 60),
+                (240, 200, 60),
+                (90, 200, 120),
+                (95, 155, 250),
+                (180, 125, 250),
+                (245, 130, 180),
+                (240, 95, 95),
+            ],
+        }
+    }
+
+    pub fn named_rgb(&self, color: NamedColor) -> (u8, u8, u8) {
+        let index = match color {
+            NamedColor::Gray => 0,
+            NamedColor::Brown => 1,
+            NamedColor::Orange => 2,
+            NamedColor::Yellow => 3,
+            NamedColor::Green => 4,
+            NamedColor::Blue => 5,
+            NamedColor::Purple => 6,
+            NamedColor::Pink => 7,
+            NamedColor::Red => 8,
+        };
+        self.named[index]
+    }
+
+    pub fn panel4(&self, a: f32) -> [f32; 4] {
+        [self.panel[0], self.panel[1], self.panel[2], a]
+    }
+    pub fn panel_dark4(&self, a: f32) -> [f32; 4] {
+        [self.panel_dark[0], self.panel_dark[1], self.panel_dark[2], a]
+    }
+    pub fn raised4(&self, a: f32) -> [f32; 4] {
+        [self.raised[0], self.raised[1], self.raised[2], a]
+    }
+    pub fn border4(&self, a: f32) -> [f32; 4] {
+        [self.border[0], self.border[1], self.border[2], a]
+    }
+    pub fn border_soft4(&self, a: f32) -> [f32; 4] {
+        [self.border[0], self.border[1], self.border[2], 0.75 * a]
+    }
+    pub fn accent4(&self, a: f32) -> [f32; 4] {
+        [self.accent[0], self.accent[1], self.accent[2], a]
+    }
+    pub fn danger4(&self, a: f32) -> [f32; 4] {
+        [
+            self.danger.0 as f32 / 255.0,
+            self.danger.1 as f32 / 255.0,
+            self.danger.2 as f32 / 255.0,
+            a,
+        ]
+    }
+    pub fn sel_soft4(&self, a: f32) -> [f32; 4] {
+        [self.sel_soft[0], self.sel_soft[1], self.sel_soft[2], a]
+    }
+    pub fn sel_soft_dim4(&self, a: f32) -> [f32; 4] {
+        [
+            self.sel_soft_dim[0],
+            self.sel_soft_dim[1],
+            self.sel_soft_dim[2],
+            a,
+        ]
+    }
+    pub fn scroll_track4(&self, a: f32) -> [f32; 4] {
+        [
+            self.scroll_track[0],
+            self.scroll_track[1],
+            self.scroll_track[2],
+            a,
+        ]
+    }
+    pub fn scroll_thumb4(&self, a: f32) -> [f32; 4] {
+        [
+            self.scroll_thumb[0],
+            self.scroll_thumb[1],
+            self.scroll_thumb[2],
+            a,
+        ]
+    }
+    pub fn hover_color(&self, alpha: f32) -> [f32; 4] {
+        [self.hover[0], self.hover[1], self.hover[2], 0.35 * alpha]
+    }
+    pub fn sel_color(&self, alpha: f32) -> [f32; 4] {
+        [
+            self.selection[0],
+            self.selection[1],
+            self.selection[2],
+            alpha,
+        ]
+    }
+    pub fn text_color(&self) -> Color {
+        Color::rgb(self.text.0, self.text.1, self.text.2)
+    }
+    pub fn muted_color(&self) -> Color {
+        Color::rgb(self.text_muted.0, self.text_muted.1, self.text_muted.2)
+    }
+    pub fn faint_color(&self) -> Color {
+        Color::rgb(self.text_faint.0, self.text_faint.1, self.text_faint.2)
+    }
+    pub fn link_color(&self) -> Color {
+        Color::rgb(self.link.0, self.link.1, self.link.2)
+    }
+    pub fn callout_colors(&self, kind: CalloutKind) -> ([f32; 4], [f32; 4]) {
+        let i = match kind {
+            CalloutKind::Note => 0,
+            CalloutKind::Tip => 1,
+            CalloutKind::Important => 2,
+            CalloutKind::Warning => 3,
+            CalloutKind::Caution => 4,
+        };
+        (self.callout_bg[i], self.callout_accent[i])
+    }
+    /// Maps the legacy dark-UI text tuples passed by popup text
+    /// call sites onto this theme's roles (identity under Dark).
+    pub fn remap(&self, rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+        if !self.sepia {
+            return rgb;
+        }
+        match rgb {
+            (240, 243, 248) => self.text_bright,
+            (233, 239, 247) | (235, 240, 248) | (235, 238, 242) => self.text,
+            (212, 220, 230) | (200, 210, 226) => self.text_muted,
+            (176, 186, 204) => self.text_faint,
+            (255, 139, 139) | (255, 150, 150) => self.danger,
+            (255, 180, 120) => self.debug_text,
+            (140, 205, 255) => self.link,
+            (220, 225, 235) => self.text,
+            _ => rgb,
+        }
     }
 }
 
@@ -121,19 +343,6 @@ fn hit_string(hits: &[(f32, f32, f32, f32, String)], x: f32, y: f32) -> Option<S
         .map(|h| h.4.clone())
 }
 
-/// Shared hover-wash / selection colors: every panel and popup
-/// draws the same grey-blue hover wash and selection blue.
-const HOVER_RGB: [f32; 3] = [0.16, 0.17, 0.2];
-const SEL_RGB: [f32; 3] = [0.2, 0.28, 0.42];
-
-fn hover_color(alpha: f32) -> [f32; 4] {
-    [HOVER_RGB[0], HOVER_RGB[1], HOVER_RGB[2], 0.35 * alpha]
-}
-
-fn sel_color(alpha: f32) -> [f32; 4] {
-    [SEL_RGB[0], SEL_RGB[1], SEL_RGB[2], alpha]
-}
-
 fn faded(rgb: (u8, u8, u8), a: f32) -> Color {
     Color::rgba(
         rgb.0,
@@ -143,13 +352,16 @@ fn faded(rgb: (u8, u8, u8), a: f32) -> Color {
     )
 }
 
-fn span_rgb_f32(span: &InlineSpan) -> [f32; 4] {
+fn span_rgb_f32(span: &InlineSpan, theme: &Theme) -> [f32; 4] {
     match span.color {
         Some(color) => {
-            let (r, g, b) = palette_rgb(color);
+            let (r, g, b) = theme.named_rgb(color);
             [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
         }
-        None => [0.92, 0.93, 0.95, 1.0],
+        None => {
+            let t = theme.text;
+            [t.0 as f32 / 255.0, t.1 as f32 / 255.0, t.2 as f32 / 255.0, 1.0]
+        }
     }
 }
 
@@ -179,6 +391,81 @@ fn metrics_for(kind: BlockKind, body_px: f32, code_px: f32) -> Metrics {
     }
 }
 
+/// Per-kind vertical margins `(before, after)` in logical px at
+/// the default editor size — Notion-like rhythm: headings own
+/// large space on BOTH sides (section breaks), list items sit
+/// nearly touching (see the same-kind override in
+/// `gap_between`), and code/math/diagram/table/media blocks are
+/// distinct objects with clear air on both sides; dividers are
+/// full section breaks. Every kind is symmetric
+/// (`before == after`), so the gap between two blocks depends
+/// only on their kinds, never on direction:
+/// `gap(A, B) == gap(B, A)`.
+fn block_margins(kind: BlockKind) -> (f32, f32) {
+    match kind {
+        BlockKind::Heading1 => (34.0, 34.0),
+        BlockKind::Heading2 => (26.0, 26.0),
+        BlockKind::Heading3 => (20.0, 20.0),
+        BlockKind::Heading4 | BlockKind::Heading5 | BlockKind::Heading6 => (16.0, 16.0),
+        BlockKind::BulletList | BlockKind::NumberedList | BlockKind::Todo => (4.0, 4.0),
+        BlockKind::Toggle => (6.0, 6.0),
+        BlockKind::Quote => (8.0, 8.0),
+        BlockKind::Callout => (14.0, 14.0),
+        BlockKind::Code
+        | BlockKind::Math
+        | BlockKind::Diagram
+        | BlockKind::Table
+        | BlockKind::Image
+        | BlockKind::Audio
+        | BlockKind::Video
+        | BlockKind::File => (16.0, 16.0),
+        BlockKind::Divider => (26.0, 26.0),
+        BlockKind::Footnote => (4.0, 4.0),
+        BlockKind::Paragraph => (6.0, 6.0),
+    }
+}
+
+/// Vertical gap between two adjacent visible blocks: the larger
+/// of the previous block's after-margin and the next block's
+/// before-margin, tightened when the blocks belong together —
+/// consecutive items of the same list/todo/footnote run sit
+/// nearly touching (one visual unit), and a more-indented child
+/// hugs its parent. `scale` tracks the editor font size
+/// (`body_px / 22` at layout time).
+fn gap_between(
+    prev_kind: BlockKind,
+    prev_level: u32,
+    next_kind: BlockKind,
+    next_level: u32,
+    scale: f32,
+) -> f32 {
+    let (_, prev_after) = block_margins(prev_kind);
+    let (next_before, _) = block_margins(next_kind);
+    let mut gap = prev_after.max(next_before);
+    if prev_kind == next_kind {
+        // Same-kind runs read as one unit: lists/todos/footnotes
+        // tighten hard; quotes a little less so lines still read
+        // as separate utterances.
+        gap = match prev_kind {
+            BlockKind::BulletList
+            | BlockKind::NumberedList
+            | BlockKind::Todo
+            | BlockKind::Footnote => gap.min(2.0),
+            BlockKind::Quote => gap.min(4.0),
+            _ => gap,
+        };
+    }
+    if next_level > prev_level {
+        // Subordinate content (toggle/list children) hugs its parent.
+        gap = gap.min(3.0);
+    }
+    gap * scale
+}
+
+fn kind_display_name(kind: BlockKind) -> &'static str {
+    kind.display_name()
+}
+
 fn placeholder_text(kind: BlockKind) -> &'static str {
     match kind {
         BlockKind::Heading1 => "Heading 1",
@@ -204,31 +491,43 @@ fn attrs_for_span<'a>(
     default_color: Color,
     editor_font: &'a str,
     code_font: &'a str,
+    theme: &Theme,
 ) -> Attrs<'a> {
-    let family =
-        if span.code || matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram) {
-            Family::Name(code_font)
-        } else {
-            Family::Name(editor_font)
-        };
+    // Inline math sets in the serif editor face, italic — like
+    // textbook math, even in a code block's neighbourhood.
+    let family = if span.math {
+        Family::Name(editor_font)
+    } else if span.code
+        || matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram)
+    {
+        Family::Name(code_font)
+    } else {
+        Family::Name(editor_font)
+    };
     let weight = if span.bold || kind.heading_level().is_some() || kind == BlockKind::Toggle {
         Weight::BOLD
     } else {
         Weight::NORMAL
     };
-    let style = if span.italic {
+    let style = if span.italic || span.math {
         Style::Italic
     } else {
         Style::Normal
     };
     let color = match span.color {
         Some(named) => {
-            let (r, g, b) = palette_rgb(named);
+            let (r, g, b) = theme.named_rgb(named);
             Color::rgb(r, g, b)
         }
-        None if span.subscript => Color::rgb(150, 160, 175),
-        None if span.superscript => Color::rgb(120, 180, 255),
-        None if span.link.is_some() || span.footnote.is_some() => Color::rgb(95, 155, 250),
+        None if span.subscript => {
+            let m = theme.text_muted;
+            Color::rgb(m.0, m.1, m.2)
+        }
+        None if span.superscript => {
+            let a = theme.accent_rgb;
+            Color::rgb(a.0, a.1, a.2)
+        }
+        None if span.link.is_some() || span.footnote.is_some() => theme.link_color(),
         None => default_color,
     };
     let mut attrs = Attrs::new()
@@ -377,6 +676,10 @@ struct SceneKey {
     block_menu_version: u64,
     database_version: u64,
     slash_version: u64,
+    link_popup_version: u64,
+    link_preview_version: u64,
+    source_tick: u64,
+    broken_tick: u64,
     settings_version: u64,
     emoji_version: u64,
     /// Quantized popup spring state (alpha/y-offset of all popups).
@@ -886,9 +1189,11 @@ fn create_media_pipeline_with_shader(
     })
 }
 
-/// (slash, settings, emoji-picker, font-dropdown, switcher rects)
-/// from `draw_frame_quads`.
+/// (slash, settings, emoji-picker, font-dropdown, switcher,
+/// link-popup, link-preview rects) from `draw_frame_quads`.
 type PopupRects = (
+    Option<(f32, f32, f32, f32)>,
+    Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
@@ -1049,6 +1354,16 @@ pub struct Renderer {
     last_table_hits: Vec<(f32, f32, f32, f32, usize, usize)>,
     last_switcher_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_slash_hits: Vec<(f32, f32, f32, f32, usize)>,
+    last_link_popup_hits: Vec<(f32, f32, f32, f32, usize)>,
+    /// Debug block borders overlay (Settings row).
+    debug_borders: bool,
+    /// (x, y, label) debug labels collected during the last
+    /// frame's quad pass, drawn in the text pass.
+    last_debug_labels: Vec<(f32, f32, String)>,
+    /// Blocks forced to source view (Math/Diagram preview toggle).
+    source_blocks: HashSet<String>,
+    /// Hrefs known broken (red link styling); set by the app.
+    broken_hrefs: HashSet<String>,
     last_settings_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_font_dropdown_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_emoji_hits: Vec<(f32, f32, f32, f32, usize)>,
@@ -1083,6 +1398,8 @@ pub struct Renderer {
     /// Last-access tick per media texture id (LRU eviction).
     media_last_used: HashMap<String, u64>,
     media_tick: u64,
+    /// Active color palette (Dark or Sepia paper).
+    theme: Theme,
     /// Selected font families (editor document / UI chrome / code).
     editor_font: String,
     /// Editor body size in points (drives all block metrics).
@@ -1419,6 +1736,11 @@ impl Renderer {
             last_table_hits: Vec::new(),
             last_switcher_hits: Vec::new(),
             last_slash_hits: Vec::new(),
+            last_link_popup_hits: Vec::new(),
+            debug_borders: false,
+            last_debug_labels: Vec::new(),
+            source_blocks: HashSet::new(),
+            broken_hrefs: HashSet::new(),
             last_settings_hits: Vec::new(),
             last_font_dropdown_hits: Vec::new(),
             last_emoji_hits: Vec::new(),
@@ -1449,6 +1771,7 @@ impl Renderer {
             caret_offset: (0.0, 0.0),
             prev_active_block: None,
             insert_flash: None,
+            theme: Theme::dark(),
             editor_font: "Charter".to_string(),
             editor_size_pt: 11.0,
             frame_interval,
@@ -1616,15 +1939,48 @@ impl Renderer {
     }
 
     pub fn backdrop_on(&self) -> bool {
+        // Independent of theme: any active backdrop (gradient or
+        // wallpaper, in any preset incl. Sepia) frosts the panels.
         self.backdrop.enabled()
     }
 
     pub fn set_snow_theme(&mut self, on: bool) {
+        // Snow is a dark-canvas effect; ignored on light canvases
+        // (the dark Sepia preset keeps snow like other dark presets).
+        if on && self.theme.canvas[0] > 0.5 {
+            return;
+        }
         self.snow.set_enabled(on);
     }
 
     pub fn snow_active(&self) -> bool {
-        self.snow.active()
+        self.snow.active() && self.theme.canvas[0] <= 0.5
+    }
+
+    /// Switches the color palette to a preset's data-driven
+    /// palette (see `themes::registry`). Invalidates the cached
+    /// scene; Sepia presets also force the dark-only snow off.
+    pub fn set_theme_palette(&mut self, theme: Theme) {
+        if self.theme != theme {
+            if theme.canvas[0] > 0.5 {
+                self.snow.set_enabled(false);
+            }
+            self.theme = theme;
+            self.scene_epoch += 1;
+        }
+    }
+
+    /// Sets a data-driven gradient backdrop (stops + optional
+    /// banding tint). Independent of the wallpaper source: the
+    /// caller chooses gradient vs solid vs wallpaper.
+    pub fn set_backdrop_gradient(
+        &mut self,
+        stops: [[f32; 3]; 3],
+        band_color: [f32; 3],
+        band_strength: f32,
+    ) {
+        self.backdrop.set_gradient(stops, band_color, band_strength);
+        self.scene_epoch += 1;
     }
 
     fn ensure_depth_view(&mut self) -> Option<wgpu::TextureView> {
@@ -2291,6 +2647,8 @@ impl Renderer {
         toolbar: &ToolbarView,
         switcher: Option<&SwitcherView>,
         slash: Option<&SlashView>,
+        link_popup: Option<&LinkPopupView>,
+        link_preview: Option<&LinkPreviewView>,
         database: Option<&DatabaseView>,
         settings: Option<&SettingsView>,
         emoji: Option<&EmojiView>,
@@ -2313,6 +2671,10 @@ impl Renderer {
             block_menu_version: block_menu.map_or(0, |mb| mb.version),
             database_version: database.map_or(0, |d| d.version),
             slash_version: slash.map_or(0, |s| s.version),
+            link_popup_version: link_popup.map_or(0, |s| s.version),
+            link_preview_version: link_preview.map_or(0, |s| s.version),
+            source_tick: Self::set_tick(&self.source_blocks),
+            broken_tick: Self::set_tick(&self.broken_hrefs),
             settings_version: settings.map_or(0, |s| s.version),
             emoji_version: emoji.map_or(0, |e| e.version),
             popup_anim_tick: {
@@ -2336,6 +2698,12 @@ impl Renderer {
                 }
                 if let Some(ev) = emoji {
                     tick = mix(tick, ev.alpha, ev.y_offset);
+                }
+                if let Some(lp) = link_popup {
+                    tick = mix(tick, lp.alpha, lp.y_offset);
+                }
+                if let Some(lp) = link_preview {
+                    tick = mix(tick, lp.alpha, lp.y_offset);
                 }
                 if let Some(mb) = block_menu {
                     tick = mix(tick, mb.alpha, mb.y_offset);
@@ -2430,10 +2798,63 @@ impl Renderer {
     }
 
     pub fn link_at_point(&self, x: f32, y: f32) -> Option<String> {
+        self.link_rect_at_point(x, y).map(|(_, _, _, _, url)| url)
+    }
+
+    /// Like `link_at_point` but returns the full rect (for anchoring
+    /// the hover preview card).
+    pub fn link_rect_at_point(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, f32, f32, f32, String)> {
         self.last_link_hits
             .iter()
             .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
-            .map(|(_, _, _, _, url)| url.clone())
+            .cloned()
+    }
+
+    pub fn link_popup_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        hit_index(&self.last_link_popup_hits, x, y)
+    }
+
+    /// Sets the source-forced block set / broken-href set and
+    /// invalidates the cached scene when either changed (both are
+    /// baked into shaped buffers).
+    pub fn set_source_blocks(&mut self, blocks: &HashSet<String>) {
+        if self.source_blocks != *blocks {
+            self.source_blocks = blocks.clone();
+            self.scene_epoch += 1;
+        }
+    }
+
+    /// Toggles the debug block-borders overlay (invalidates the
+    /// cached scene when the flag actually changes).
+    pub fn set_debug_borders(&mut self, on: bool) {
+        if self.debug_borders != on {
+            self.debug_borders = on;
+            self.scene_epoch += 1;
+        }
+    }
+
+    pub fn set_broken_hrefs(&mut self, hrefs: &HashSet<String>) {
+        if self.broken_hrefs != *hrefs {
+            self.broken_hrefs = hrefs.clone();
+            self.scene_epoch += 1;
+        }
+    }
+
+    fn set_tick(set: &HashSet<String>) -> u64 {
+        let mut tick = 0u64;
+        for item in set {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for b in item.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            tick = tick.wrapping_add(h ^ 0x9e37_79b9_7f4a_7c15);
+        }
+        tick
     }
 
     /// Determines whether a point is on the document scrollbar track;
@@ -2729,7 +3150,7 @@ impl Renderer {
             return Some(QuadInstance {
                 pos: [x + self.caret_offset.0, y + 2.0 + self.caret_offset.1],
                 size: [2.0, (h - 4.0).max(1.0)],
-                color: [0.35, 0.65, 1.0, 1.0],
+                color: self.theme.caret,
             });
         }
         let (cx, cy) = self.cursor_local_pos(cursor)?;
@@ -2739,7 +3160,7 @@ impl Renderer {
                 block.top + cy + 2.0 + self.caret_offset.1,
             ],
             size: [2.0, (block.line_height - 4.0).max(1.0)],
-            color: [0.35, 0.65, 1.0, 1.0],
+            color: self.theme.caret,
         })
     }
 
@@ -3329,6 +3750,11 @@ impl Renderer {
         let mut y_cursor = content_top;
         let mut numbered_counters: HashMap<u32, usize> = HashMap::new();
         let mut skip_below_level: Option<u32> = None;
+        // Pairwise inter-block spacing (see `gap_between`): gaps
+        // are added BEFORE each visible block (never after the
+        // last one), scaled with the editor font size.
+        let gap_scale = (body_px / 22.0).clamp(0.7, 1.6);
+        let mut prev_visible: Option<(BlockKind, u32)> = None;
         let empty_buffer: Rc<Buffer> = {
             let mut buf = Buffer::new(&mut self.font_system, Metrics::new(body_px, body_line_px));
             buf.set_size(Some(column_width), None);
@@ -3340,12 +3766,25 @@ impl Renderer {
         let shape_top = self.scroll_offset - SHAPE_MARGIN_BEFORE;
         let shape_bottom = self.scroll_offset + self.view_height() + SHAPE_MARGIN_AFTER;
         let mut shaped_ids: HashSet<String> = HashSet::new();
+        // Equation numbers by block id for rendered Math labels.
+        let equation_numbers = doc.equation_numbers();
 
         // 1. Get a shaped Buffer per block (cached by id + signature +
         //    width) and stack them vertically at unscrolled positions.
         for (idx, block) in doc.blocks().iter().enumerate() {
             let is_active = idx == cursor.block_index;
-            let metrics = metrics_for(block.kind, body_px, code_px);
+            // Rendered preview (Math/Diagram) unless the block is
+            // being edited (source shows under the caret) or the
+            // user toggled this block back to source.
+            let preview_mode = matches!(block.kind, BlockKind::Math | BlockKind::Diagram)
+                && !is_active
+                && !block.is_text_empty()
+                && !self.source_blocks.contains(&block.id);
+            let metrics = if preview_mode && block.kind == BlockKind::Math {
+                Metrics::new(body_px * 1.12, body_px * 1.12 * 1.45)
+            } else {
+                metrics_for(block.kind, body_px, code_px)
+            };
             let glide = self
                 .block_glide_offsets
                 .get(&block.id)
@@ -3376,6 +3815,19 @@ impl Renderer {
                 continue;
             }
             skip_below_level = None;
+
+            // Space between this block and the previous visible
+            // one (hidden/collapsed blocks neither take a gap nor
+            // become the "previous" block).
+            if let Some((prev_kind, prev_level)) = prev_visible {
+                y_cursor += gap_between(
+                    prev_kind,
+                    prev_level,
+                    block.kind,
+                    block.level,
+                    gap_scale,
+                );
+            }
 
             if block.kind == BlockKind::Table {
                 numbered_counters.clear();
@@ -3417,7 +3869,8 @@ impl Renderer {
                         table_col_widths: vec![col_w; cols],
                         table_row_heights: vec![TABLE_ROW_H; table.rows.len()],
                     });
-                    y_cursor += est_table_h + BLOCK_GAP;
+                    y_cursor += est_table_h;
+                    prev_visible = Some((block.kind, block.level));
                     continue;
                 }
                 shaped_ids.insert(block.id.clone());
@@ -3497,9 +3950,10 @@ impl Renderer {
                                 let default_attrs = attrs_for_span(
                                     &InlineSpan::new(""),
                                     BlockKind::Paragraph,
-                                    Color::rgb(235, 238, 242),
+                                    self.theme.text_color(),
                                     &self.editor_font,
                                     &self.code_font,
+                                &self.theme,
                                 );
                                 let rich: Vec<(String, Attrs)> = spans
                                     .iter()
@@ -3507,9 +3961,10 @@ impl Renderer {
                                         let mut a = attrs_for_span(
                                             span,
                                             BlockKind::Paragraph,
-                                            Color::rgb(235, 238, 242),
+                                            self.theme.text_color(),
                                             &self.editor_font,
                                             &self.code_font,
+                                        &self.theme,
                                         );
                                         if r == 0 {
                                             a = a.weight(Weight::BOLD);
@@ -3627,7 +4082,8 @@ impl Renderer {
                     table_col_widths: vec![col_w; cols],
                     table_row_heights: row_heights,
                 });
-                y_cursor += height + BLOCK_GAP;
+                y_cursor += height;
+                prev_visible = Some((block.kind, block.level));
                 continue;
             }
 
@@ -3778,7 +4234,8 @@ impl Renderer {
                     table_col_widths: Vec::new(),
                     table_row_heights: Vec::new(),
                 });
-                y_cursor += est_total + BLOCK_GAP;
+                y_cursor += est_total;
+                prev_visible = Some((block.kind, block.level));
                 continue;
             }
             // Shaping this block: decode its image now if needed.
@@ -3807,13 +4264,14 @@ impl Renderer {
                 block.is_text_empty() && is_active && block.kind != BlockKind::Divider;
             let placeholder_span;
             let label_span;
+            let owned_spans: Vec<InlineSpan>;
             let (display_spans, default_color): (&[InlineSpan], Color) = if is_placeholder {
                 let mut span = InlineSpan::new(placeholder_text(block.kind));
                 span.color = Some(NamedColor::Gray);
                 placeholder_span = span;
                 (
                     std::slice::from_ref(&placeholder_span),
-                    Color::rgb(110, 115, 125),
+                    self.theme.faint_color(),
                 )
             } else if matches!(
                 block.kind,
@@ -3831,9 +4289,55 @@ impl Renderer {
                         _ => "File".to_owned(),
                     });
                 label_span = InlineSpan::new(label);
-                (std::slice::from_ref(&label_span), Color::rgb(235, 238, 242))
+                (std::slice::from_ref(&label_span), self.theme.text_color())
+            } else if preview_mode {
+                // View-only rendered preview; the stored source is
+                // untouched and returns when the block activates.
+                let plain = block.plain_text();
+                let mut span = if block.kind == BlockKind::Math {
+                    let mut s = InlineSpan::new(editor_core::render_math_preview(&plain));
+                    s.math = true;
+                    s
+                } else {
+                    InlineSpan::new(editor_core::render_diagram_preview(&plain))
+                };
+                if span.text.is_empty() {
+                    span.text = plain;
+                }
+                owned_spans = vec![span];
+                (&owned_spans, self.theme.text_color())
+            } else if !is_active
+                && block.content.iter().any(|span| {
+                    span.math
+                        || span
+                            .link
+                            .as_ref()
+                            .is_some_and(|h| self.broken_hrefs.contains(h))
+                })
+            {
+                // Inactive blocks: typeset inline math and paint
+                // broken internal links red. The active block keeps
+                // source spans so caret offsets stay exact.
+                owned_spans = block
+                    .content
+                    .iter()
+                    .map(|span| {
+                        let mut s = span.clone();
+                        if s.math {
+                            s.text = editor_core::render_math_preview(&s.text);
+                        }
+                        if s.link
+                            .as_ref()
+                            .is_some_and(|h| self.broken_hrefs.contains(h))
+                        {
+                            s.color = Some(NamedColor::Red);
+                        }
+                        s
+                    })
+                    .collect();
+                (&owned_spans, self.theme.text_color())
             } else {
-                (&block.content, Color::rgb(235, 238, 242))
+                (&block.content, self.theme.text_color())
             };
             // Cosmic-text emits no layout run for the empty line after a
             // trailing '\n' (Shift+Enter at a block's end), so the block
@@ -3867,6 +4371,7 @@ impl Renderer {
                         default_color,
                         &self.editor_font,
                         &self.code_font,
+                    &self.theme,
                     );
                     let highlighted;
                     let effective_spans: &[InlineSpan] = if block.kind == BlockKind::Code
@@ -3888,6 +4393,7 @@ impl Renderer {
                                     default_color,
                                     &self.editor_font,
                                     &self.code_font,
+                                &self.theme,
                                 ),
                             )
                         }),
@@ -3927,7 +4433,7 @@ impl Renderer {
                             prefix,
                             &Attrs::new()
                                 .family(Family::Name(&self.ui_font))
-                                .color(Color::rgb(235, 240, 248)),
+                                .color(self.theme.text_color()),
                             Shaping::Advanced,
                             None,
                         );
@@ -3947,16 +4453,31 @@ impl Renderer {
                     BlockKind::Code | BlockKind::Math | BlockKind::Diagram
                 )
             {
+                // Rendered Math shows its equation number (and
+                // label) instead of the bare "math" tag.
+                let eq_label_owned;
                 let lang_owned;
-                let lang: &str = match &block.language {
-                    Some(l) => l,
-                    None => {
-                        lang_owned = match block.kind {
-                            BlockKind::Math => "math",
-                            BlockKind::Diagram => "diagram",
-                            _ => "code",
-                        };
-                        lang_owned
+                let lang: &str = if preview_mode && block.kind == BlockKind::Math {
+                    eq_label_owned = match (
+                        equation_numbers.get(&block.id),
+                        block.equation_label(),
+                    ) {
+                        (Some(n), Some(label)) => format!("({n}) · {label}"),
+                        (Some(n), None) => format!("({n})"),
+                        _ => "math".to_owned(),
+                    };
+                    &eq_label_owned
+                } else {
+                    match &block.language {
+                        Some(l) if !(block.kind == BlockKind::Math && l.starts_with("eq:")) => l,
+                        _ => {
+                            lang_owned = match block.kind {
+                                BlockKind::Math => "math",
+                                BlockKind::Diagram => "diagram",
+                                _ => "code",
+                            };
+                            lang_owned
+                        }
                     }
                 };
                 // Language label at the code panel's top-right.
@@ -3970,7 +4491,7 @@ impl Renderer {
                             lang,
                             &Attrs::new()
                                 .family(Family::Name(&self.ui_font))
-                                .color(Color::rgb(212, 220, 230)),
+                                .color(self.theme.muted_color()),
                             Shaping::Advanced,
                             None,
                         );
@@ -4058,7 +4579,8 @@ impl Renderer {
                 table_col_widths: Vec::new(),
                 table_row_heights: Vec::new(),
             });
-            y_cursor += block_height + BLOCK_GAP;
+            y_cursor += block_height;
+            prev_visible = Some((block.kind, block.level));
             if block.kind == BlockKind::Toggle && block.collapsed {
                 skip_below_level = Some(block.level);
             }
@@ -4077,7 +4599,9 @@ impl Renderer {
         if self.prefix_cache.len() > 1024 {
             self.prefix_cache.clear();
         }
-        self.content_height = (y_cursor - BLOCK_GAP) + MARGIN_TOP;
+        // Gaps are added before blocks, so `y_cursor` already ends
+        // exactly at the last visible block's bottom.
+        self.content_height = y_cursor + MARGIN_TOP;
         self.ensure_caret_visible(caret_pos.1, caret_height);
         let scroll = self.scroll_offset;
 
@@ -4197,9 +4721,10 @@ impl Renderer {
         // (the spring is retained until settled) so the trash fades
         // out smoothly instead of popping away.
         if row.hover_p > 0.001 {
+            let tint = renderer.theme.danger_icon.clone();
             renderer.push_icon(
                 "trash-2",
-                "#ff8b8b",
+                &tint,
                 x,
                 y,
                 size,
@@ -4243,7 +4768,7 @@ impl Renderer {
         // text color only, never by bold.
         let attrs = Attrs::new()
             .family(Family::Name(&self.ui_font))
-            .color(faded(rgb, alpha));
+            .color(faded(self.theme.remap(rgb), alpha));
         buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
         let w = buf
@@ -4256,7 +4781,13 @@ impl Renderer {
         // 28px row), which pixel-measures at the row center. A
         // blanket +2px here (plus 16/24 metrics) seated glyphs
         // ~4px below center in the block menu vs the search rows.
-        specs.push((Rc::new(buf), x, y, bounds, faded(spec_rgb, alpha)));
+        specs.push((
+            Rc::new(buf),
+            x,
+            y,
+            bounds,
+            faded(self.theme.remap(spec_rgb), alpha),
+        ));
         w
     }
 
@@ -4277,9 +4808,9 @@ impl Renderer {
         self.pending_overlay_frost.push(QuadInstance {
             pos: [x, y],
             size: [w, h],
-            color: [0.04, 0.05, 0.08, alpha],
+            color: self.theme.raised4(alpha),
         });
-        Self::push_panel_border(overlay_quads, x, y, w, h, alpha);
+        Self::push_panel_border(overlay_quads, x, y, w, h, alpha, &self.theme);
     }
 
     fn push_panel_border(
@@ -4289,8 +4820,9 @@ impl Renderer {
         w: f32,
         h: f32,
         alpha: f32,
+        theme: &Theme,
     ) {
-        let border = [0.5, 0.57, 0.7, 0.9 * alpha];
+        let border = theme.border4(0.9 * alpha);
         for (pos, size) in [
             ([x, y], [w, 1.0]),
             ([x, y + h - 1.0], [w, 1.0]),
@@ -4315,6 +4847,8 @@ impl Renderer {
         switcher: Option<&SwitcherView>,
         toolbar: &ToolbarView,
         slash: Option<&SlashView>,
+        link_popup: Option<&LinkPopupView>,
+        link_preview: Option<&LinkPreviewView>,
         database: Option<&DatabaseView>,
         settings: Option<&SettingsView>,
         emoji: Option<&EmojiView>,
@@ -4340,6 +4874,7 @@ impl Renderer {
         self.last_sidebar_trash_hits.clear();
         self.last_right_trash_hits.clear();
         self.last_gutter_hits.clear();
+        self.last_debug_labels.clear();
         self.last_block_menu_panels = (None, None);
         self.last_blur_slider = None;
         self.last_toggle_hits.clear();
@@ -4349,19 +4884,19 @@ impl Renderer {
             self.pending_frost.push(QuadInstance {
                 pos: [0.0, 0.0],
                 size: [self.logical_width(), TOOLBAR_H],
-                color: [0.05, 0.06, 0.09, 1.0],
+                color: self.theme.panel_dark4(1.0),
             });
         } else {
             quads.push(QuadInstance {
                 pos: [0.0, 0.0],
                 size: [self.logical_width(), TOOLBAR_H],
-                color: [0.1, 0.11, 0.13, 1.0],
+                color: self.theme.panel_dark4(1.0),
             });
         }
         quads.push(QuadInstance {
             pos: [0.0, TOOLBAR_H - 1.0],
             size: [self.logical_width(), 1.0],
-            color: [0.22, 0.24, 0.3, 1.0],
+            color: self.theme.border4(1.0),
         });
         self.last_toolbar_hits.clear();
         for (action, bx, bw, _) in toolbar_buttons(self.logical_width()) {
@@ -4379,13 +4914,17 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [bx, 6.0],
                     size: [bw, TOOLBAR_H - 12.0],
-                    color: [0.2, 0.22, 0.28, 1.0],
+                    color: self.theme.raised4(1.0),
                 });
             }
-            let color = if enabled { "#eef1f6" } else { "#9aa3b1" };
+            let color: String = if enabled {
+                self.theme.icon.clone()
+            } else {
+                self.theme.icon_disabled.clone()
+            };
             self.push_icon(
                 icon,
-                color,
+                &color,
                 bx + (bw - 18.0) / 2.0,
                 (TOOLBAR_H - 18.0) / 2.0,
                 18.0,
@@ -4400,13 +4939,13 @@ impl Renderer {
                 self.pending_frost.push(QuadInstance {
                     pos: [0.0, TOOLBAR_H],
                     size: [sidebar.width, self.logical_height() - TOOLBAR_H],
-                    color: [0.05, 0.06, 0.08, 1.0],
+                    color: self.theme.panel4(1.0),
                 });
             } else {
                 quads.push(QuadInstance {
                     pos: [0.0, TOOLBAR_H],
                     size: [sidebar.width, self.logical_height() - TOOLBAR_H],
-                    color: [0.07, 0.08, 0.1, 1.0],
+                    color: self.theme.panel4(1.0),
                 });
             }
             for row in &sidebar.rows {
@@ -4416,22 +4955,22 @@ impl Renderer {
                         pos: [0.0, sidebar.selected_y.unwrap_or(row_y)],
                         size: [sidebar.width, SIDEBAR_ROW_H],
                         color: if sidebar.focused {
-                            [0.16, 0.22, 0.32, row.alpha]
+                            self.theme.sel_soft4(row.alpha)
                         } else {
-                            [0.12, 0.15, 0.2, row.alpha]
+                            self.theme.sel_soft_dim4(row.alpha)
                         },
                     });
                 } else if row.hover_p > 0.001 {
                     quads.push(QuadInstance {
                         pos: [0.0, row_y],
                         size: [sidebar.width, SIDEBAR_ROW_H],
-                        color: hover_color(row.alpha * row.hover_p),
+                        color: self.theme.hover_color(row.alpha * row.hover_p),
                     });
                 }
-                let color = if row.selected || row.hover_p > 0.5 {
-                    "#f0f3f8"
+                let color: String = if row.selected || row.hover_p > 0.5 {
+                    self.theme.icon_selected.clone()
                 } else {
-                    "#e8edf4"
+                    self.theme.icon.clone()
                 };
                 let x = 10.0 + row.depth as f32 * 16.0;
                 // Kind icon normally; hovering an expandable row
@@ -4460,7 +4999,7 @@ impl Renderer {
                         if let Some(icon) = row.icon {
                             self.push_icon(
                                 icon,
-                                color,
+                                &color,
                                 x,
                                 row_y + 5.0,
                                 16.0,
@@ -4475,7 +5014,7 @@ impl Renderer {
                         if cp < 0.999 {
                             self.push_icon(
                                 "chevron-right",
-                                color,
+                                &color,
                                 x,
                                 row_y + 5.0,
                                 16.0,
@@ -4487,7 +5026,7 @@ impl Renderer {
                         if cp > 0.001 {
                             self.push_icon(
                                 "chevron-down",
-                                color,
+                                &color,
                                 x,
                                 row_y + 5.0,
                                 16.0,
@@ -4499,7 +5038,7 @@ impl Renderer {
                     } else if let Some(icon) = row.icon {
                         self.push_icon(
                             icon,
-                            color,
+                            &color,
                             x,
                             row_y + 5.0,
                             16.0,
@@ -4513,7 +5052,7 @@ impl Renderer {
             quads.push(QuadInstance {
                 pos: [sidebar.width, TOOLBAR_H],
                 size: [1.0, self.logical_height() - TOOLBAR_H],
-                color: [0.3, 0.33, 0.38, 1.0],
+                color: self.theme.border4(1.0),
             });
         }
         // Right panel background + selected row + divider.
@@ -4523,13 +5062,13 @@ impl Renderer {
                 self.pending_frost.push(QuadInstance {
                     pos: [panel_x, TOOLBAR_H],
                     size: [right.width, self.logical_height() - TOOLBAR_H],
-                    color: [0.05, 0.06, 0.08, 1.0],
+                    color: self.theme.panel4(1.0),
                 });
             } else {
                 quads.push(QuadInstance {
                     pos: [panel_x, TOOLBAR_H],
                     size: [right.width, self.logical_height() - TOOLBAR_H],
-                    color: [0.07, 0.08, 0.1, 1.0],
+                    color: self.theme.panel4(1.0),
                 });
             }
             for row in &right.rows {
@@ -4539,22 +5078,22 @@ impl Renderer {
                         pos: [panel_x, right.selected_y.unwrap_or(row_y)],
                         size: [right.width, SIDEBAR_ROW_H],
                         color: if right.focused {
-                            [0.16, 0.22, 0.32, row.alpha]
+                            self.theme.sel_soft4(row.alpha)
                         } else {
-                            [0.12, 0.15, 0.2, row.alpha]
+                            self.theme.sel_soft_dim4(row.alpha)
                         },
                     });
                 } else if row.hover_p > 0.001 {
                     quads.push(QuadInstance {
                         pos: [panel_x, row_y],
                         size: [right.width, SIDEBAR_ROW_H],
-                        color: hover_color(row.alpha * row.hover_p),
+                        color: self.theme.hover_color(row.alpha * row.hover_p),
                     });
                 }
-                let color = if row.selected || row.hover_p > 0.5 {
-                    "#f0f3f8"
+                let color: String = if row.selected || row.hover_p > 0.5 {
+                    self.theme.icon_selected.clone()
                 } else {
-                    "#e8edf4"
+                    self.theme.icon.clone()
                 };
                 let x = panel_x + 10.0 + row.depth as f32 * 16.0;
                 // Same panel-width clip as the left panel: icons
@@ -4567,7 +5106,7 @@ impl Renderer {
                     if let Some(icon) = row.icon {
                         self.push_icon(
                             icon,
-                            color,
+                            &color,
                             x,
                             row_y + 5.0,
                             16.0,
@@ -4580,7 +5119,7 @@ impl Renderer {
                     if cp < 0.999 {
                         self.push_icon(
                             "chevron-right",
-                            color,
+                            &color,
                             x,
                             row_y + 5.0,
                             16.0,
@@ -4592,7 +5131,7 @@ impl Renderer {
                     if cp > 0.001 {
                         self.push_icon(
                             "chevron-down",
-                            color,
+                            &color,
                             x,
                             row_y + 5.0,
                             16.0,
@@ -4606,7 +5145,7 @@ impl Renderer {
                 {
                     self.push_icon(
                         icon,
-                        color,
+                        &color,
                         x,
                         row_y + 5.0,
                         16.0,
@@ -4635,7 +5174,7 @@ impl Renderer {
             quads.push(QuadInstance {
                 pos: [panel_x, TOOLBAR_H],
                 size: [1.0, self.logical_height() - TOOLBAR_H],
-                color: [0.3, 0.33, 0.38, 1.0],
+                color: self.theme.border4(1.0),
             });
         }
         if self.backdrop_on() {
@@ -4647,7 +5186,7 @@ impl Renderer {
                     (center_right - center_x).max(0.0),
                     (self.logical_height() - TOOLBAR_H - STATUS_H).max(0.0),
                 ],
-                color: [0.04, 0.05, 0.07, 1.0],
+                color: self.theme.raised4(1.0),
             });
         }
         if show_doc {
@@ -4657,7 +5196,12 @@ impl Renderer {
                 // a highlight wash behind the dragged block.
                 if laid_out.height > 0.0 {
                     let gutter_x = base_x - 28.0;
-                    let gutter_y = laid_out.base_top - scroll + 3.0;
+                    // Center the 16px icon on the FIRST LINE's line
+                    // box (per-block line height): headings, code
+                    // and paragraphs each align to their own first
+                    // text line instead of a fixed +3px at block top.
+                    let gutter_y = laid_out.base_top - scroll
+                        + ((laid_out.line_height - 16.0) / 2.0).max(0.0);
                     // Only viewport-band blocks need gutter hits:
                     // retaining one entry per block (100k+ on huge
                     // documents) made every mouse-move hit test a
@@ -4672,7 +5216,7 @@ impl Renderer {
                         quads.push(QuadInstance {
                             pos: [base_x - 32.0, laid_out.base_top - scroll],
                             size: [column_width + 32.0, laid_out.height],
-                            color: [0.35, 0.5, 0.9, 0.10],
+                            color: self.theme.accent4(0.10),
                         });
                     }
                     let gutter_alpha = if self.drag_gutter_block == Some(idx) {
@@ -4687,7 +5231,7 @@ impl Renderer {
                     if gutter_alpha > 0.001 && !self.is_drag_hidden(idx) {
                         self.push_icon(
                             "grip-vertical",
-                            "#e8edf4",
+                            &self.theme.icon.clone(),
                             gutter_x + 4.0,
                             gutter_y,
                             16.0,
@@ -4695,6 +5239,47 @@ impl Renderer {
                             media_instances,
                             media_draws,
                         );
+                    }
+                    // Debug borders: outline every visible block's
+                    // laid-out rect with an `[idx] Kind · W×H` label
+                    // (collected here, drawn in the text pass).
+                    if self.debug_borders
+                        && !self.is_drag_hidden(idx)
+                        && laid_out.base_top + laid_out.height >= view_top
+                        && laid_out.base_top <= view_bottom
+                    {
+                        let x = laid_out.prefix_left;
+                        let y = laid_out.base_top - scroll;
+                        let w = (base_x + column_width - x).max(0.0);
+                        let h = laid_out.height;
+                        let color = [0.95, 0.55, 0.25, 0.85];
+                        for (pos, size) in [
+                            ([x, y], [w, 1.0]),
+                            ([x, y + h - 1.0], [w, 1.0]),
+                            ([x, y], [1.0, h]),
+                            ([x + w - 1.0, y], [1.0, h]),
+                        ] {
+                            overlay_quads.push(QuadInstance { pos, size, color });
+                        }
+                        let label_y = (y - 15.0).max(TOOLBAR_H + 2.0);
+                        let label = format!(
+                            "[{}] {} · {}×{}",
+                            idx,
+                            kind_display_name(laid_out.kind),
+                            w.round() as i64,
+                            h.round() as i64
+                        );
+                        // Backing plate so labels stay readable
+                        // where the gap above a block is tighter
+                        // than the label height. (Must be queued
+                        // here: the overlay instance buffer is
+                        // snapshotted before the text pass.)
+                        overlay_quads.push(QuadInstance {
+                            pos: [x + 1.0, label_y - 1.0],
+                            size: [label.chars().count() as f32 * 6.3 + 10.0, 15.0],
+                            color: self.theme.debug_plate,
+                        });
+                        self.last_debug_labels.push((x, label_y, label));
                     }
                 }
                 if self.is_drag_hidden(idx) {
@@ -4716,10 +5301,10 @@ impl Renderer {
                         quads.push(QuadInstance {
                             pos: [grid_x, top],
                             size: [grid_w, *h0],
-                            color: [0.16, 0.18, 0.24, 0.95],
+                            color: self.theme.panel_dark4(0.95),
                         });
                     }
-                    let sep = [0.22, 0.24, 0.30, 1.0];
+                    let sep = self.theme.border4(1.0);
                     let mut cy = top;
                     for rh in &laid_out.table_row_heights {
                         quads.push(QuadInstance {
@@ -4791,9 +5376,9 @@ impl Renderer {
                     let bg_w = (base_x + column_width + 10.0 - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
                     let (panel_a, panel_b) = match laid_out.kind {
-                        BlockKind::Math => ([0.16, 0.12, 0.26, 1.0], [0.09, 0.07, 0.17, 1.0]),
-                        BlockKind::Diagram => ([0.07, 0.18, 0.19, 1.0], [0.04, 0.11, 0.12, 1.0]),
-                        _ => ([0.20, 0.23, 0.30, 1.0], [0.115, 0.135, 0.185, 1.0]),
+                        BlockKind::Math => self.theme.math_panel,
+                        BlockKind::Diagram => self.theme.diagram_panel,
+                        _ => self.theme.code_panel,
                     };
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
@@ -4812,15 +5397,8 @@ impl Renderer {
                     let bg_top = laid_out.base_top - scroll - 6.0;
                     let bg_w = (base_x + column_width + 8.0 - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
-                    let (callout_bg, callout_accent) = match doc.blocks()[idx].callout_kind {
-                        CalloutKind::Note => ([0.10, 0.14, 0.20, 1.0], [0.30, 0.50, 0.85, 1.0]),
-                        CalloutKind::Tip => ([0.06, 0.16, 0.11, 1.0], [0.25, 0.75, 0.45, 1.0]),
-                        CalloutKind::Important => {
-                            ([0.16, 0.10, 0.24, 1.0], [0.62, 0.42, 0.95, 1.0])
-                        }
-                        CalloutKind::Warning => ([0.20, 0.16, 0.06, 1.0], [0.90, 0.68, 0.20, 1.0]),
-                        CalloutKind::Caution => ([0.20, 0.08, 0.09, 1.0], [0.92, 0.35, 0.35, 1.0]),
-                    };
+                    let (callout_bg, callout_accent) =
+                        self.theme.callout_colors(doc.blocks()[idx].callout_kind);
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
                         size: [bg_w, bg_h],
@@ -4839,14 +5417,14 @@ impl Renderer {
                             top_screen + laid_out.height / 2.0 - 1.0,
                         ],
                         size: [(base_x + column_width - laid_out.prefix_left).max(0.0), 2.0],
-                        color: [0.45, 0.5, 0.6, 1.0],
+                        color: self.theme.divider,
                     });
                 }
                 if laid_out.kind == BlockKind::Quote {
                     quads.push(QuadInstance {
                         pos: [laid_out.prefix_left + 2.0, top_screen],
                         size: [3.0, laid_out.height],
-                        color: [0.4, 0.52, 0.75, 1.0],
+                        color: self.theme.quote_bar,
                     });
                 }
                 if laid_out.kind == BlockKind::BulletList {
@@ -4856,7 +5434,7 @@ impl Renderer {
                             top_screen + (laid_out.line_height - 6.0) / 2.0,
                         ],
                         size: [6.0, 6.0],
-                        color: [0.784, 0.804, 0.843, 1.0],
+                        color: self.theme.bullet,
                     });
                 }
                 if laid_out.kind == BlockKind::Toggle {
@@ -4871,7 +5449,7 @@ impl Renderer {
                 if let Some(icon) = prefix_icons.get(idx).copied().flatten() {
                     self.push_icon(
                         icon,
-                        "#eef1f6",
+                        &self.theme.icon.clone(),
                         laid_out.prefix_left + 8.0,
                         top_screen + (laid_out.line_height - 16.0) / 2.0,
                         16.0,
@@ -4900,10 +5478,10 @@ impl Renderer {
                     if needs_bg || span.underline || span.strikethrough || span.link.is_some() {
                         let bg_color = match span.highlight {
                             Some(named) => {
-                                let (r, g, b) = palette_rgb(named);
+                                let (r, g, b) = self.theme.named_rgb(named);
                                 Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
                             }
-                            None if span.code => Some([0.16, 0.19, 0.24, 1.0]),
+                            None if span.code => Some(self.theme.code_span_bg),
                             None => None,
                         };
                         for (x, y, w, h) in range_rects(
@@ -4931,7 +5509,7 @@ impl Renderer {
                                 quads.push(QuadInstance {
                                     pos: [x, y + h - 4.0],
                                     size: [w, 2.5],
-                                    color: span_rgb_f32(span),
+                                    color: span_rgb_f32(span, &self.theme),
                                 });
                             }
                             if let Some(url) = &span.link {
@@ -4945,7 +5523,7 @@ impl Renderer {
                                 quads.push(QuadInstance {
                                     pos: [x, y + h * 0.55],
                                     size: [w, 2.0],
-                                    color: span_rgb_f32(span),
+                                    color: span_rgb_f32(span, &self.theme),
                                 });
                             }
                         }
@@ -4984,7 +5562,7 @@ impl Renderer {
                         quads.push(QuadInstance {
                             pos: [x, y],
                             size: [w, h],
-                            color: [0.25, 0.45, 0.9, 1.0],
+                            color: self.theme.accent4(1.0),
                         });
                     }
                     // Bridge the inter-block gap when the selection
@@ -5005,7 +5583,7 @@ impl Renderer {
                                 quads.push(QuadInstance {
                                     pos: [laid_out.left, gap_top],
                                     size: [w, gap_h],
-                                    color: [0.25, 0.45, 0.9, 1.0],
+                                    color: self.theme.accent4(1.0),
                                 });
                             }
                         }
@@ -5028,7 +5606,7 @@ impl Renderer {
                             quads.push(QuadInstance {
                                 pos: [x, y + 1.0],
                                 size: [w, (h - 2.0).max(0.0)],
-                                color: [0.9, 0.72, 0.3, alpha],
+                                color: self.theme.accent4(alpha),
                             });
                         }
                     }
@@ -5048,12 +5626,12 @@ impl Renderer {
             quads.push(QuadInstance {
                 pos: [origin_x, header_y],
                 size: [total_w, TABLE_HEADER_H],
-                color: [0.13, 0.15, 0.19, 1.0],
+                color: self.theme.panel_dark4(1.0),
             });
             quads.push(QuadInstance {
                 pos: [origin_x, header_y + TABLE_HEADER_H - 1.0],
                 size: [total_w, 1.0],
-                color: [0.25, 0.27, 0.32, 1.0],
+                color: self.theme.border4(1.0),
             });
             let grid_bottom = header_y + TABLE_HEADER_H + db.rows.len() as f32 * TABLE_ROW_H;
             // Vertical column separators.
@@ -5063,7 +5641,7 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [sep_x, header_y],
                     size: [1.0, grid_bottom - header_y],
-                    color: [0.2, 0.21, 0.24, 1.0],
+                    color: self.theme.border_soft4(1.0),
                 });
             }
             // Horizontal row separators.
@@ -5072,7 +5650,7 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [origin_x, y],
                     size: [total_w, 1.0],
-                    color: [0.17, 0.18, 0.21, 1.0],
+                    color: self.theme.border_soft4(1.0),
                 });
             }
             // Selected-cell border, pinned exactly to the selected
@@ -5097,10 +5675,10 @@ impl Renderer {
                     quads.push(QuadInstance {
                         pos: [cell_x, cell_y],
                         size: [cell_w, TABLE_ROW_H],
-                        color: [0.25, 0.45, 0.8, 0.22 * db.editor_alpha],
+                        color: self.theme.accent4(0.22 * db.editor_alpha),
                     });
                 }
-                let border = [0.35, 0.6, 1.0, 1.0];
+                let border = self.theme.accent4(1.0);
                 quads.push(QuadInstance {
                     pos: [cell_x, cell_y],
                     size: [cell_w, 3.0],
@@ -5165,7 +5743,7 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [panel_x, y],
                         size: [panel_w, 28.0],
-                        color: hover_color(sw.alpha * hp),
+                        color: self.theme.hover_color(sw.alpha * hp),
                     });
                 }
             }
@@ -5180,7 +5758,7 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [panel_x, sy],
                         size: [panel_w, 28.0],
-                        color: sel_color(sw.alpha),
+                        color: self.theme.sel_color(sw.alpha),
                     });
                 }
             }
@@ -5194,7 +5772,7 @@ impl Renderer {
                 if let Some(icon) = row.icon {
                     self.push_icon(
                         icon,
-                        "#e8edf4",
+                        &self.theme.icon.clone(),
                         panel_x + 12.0,
                         y + 6.0,
                         16.0,
@@ -5240,7 +5818,7 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [x, y + 40.0 + i as f32 * 28.0],
                         size: [panel_w, 28.0],
-                        color: hover_color(sw.alpha * hp),
+                        color: self.theme.hover_color(sw.alpha * hp),
                     });
                 }
             }
@@ -5249,7 +5827,85 @@ impl Renderer {
                 overlay_quads.push(QuadInstance {
                     pos: [x, y + 40.0 + sel_slide * 28.0],
                     size: [panel_w, 28.0],
-                    color: sel_color(sw.alpha),
+                    color: self.theme.sel_color(sw.alpha),
+                });
+            }
+        }
+        // `[[` link-completion popup, anchored at the caret (same
+        // chrome/animation as slash, independently hit-tested).
+        let mut link_popup_rect: Option<(f32, f32, f32, f32)> = None;
+        if let Some(lp) = link_popup {
+            let panel_w = 300.0f32.min(self.logical_width() - 16.0).max(180.0);
+            let panel_h = 48.0 + lp.rows.len() as f32 * 28.0;
+            let (caret_x, caret_y, caret_h) = self.caret_screen_pos(doc.cursor()).unwrap_or((
+                base_x,
+                content_top,
+                self.body_line_px(),
+            ));
+            let x = caret_x.clamp(8.0, (self.logical_width() - panel_w - 8.0).max(8.0));
+            let mut y = caret_y + caret_h + 4.0 + lp.y_offset;
+            if y + panel_h > self.logical_height() - STATUS_H - 8.0 {
+                y = (caret_y - panel_h - 4.0).max(TOOLBAR_H + 4.0);
+            }
+            link_popup_rect = Some((x, y, panel_w, panel_h));
+            self.push_popup_panel(
+                shadow_quads,
+                overlay_quads,
+                x,
+                y,
+                panel_w,
+                panel_h,
+                lp.alpha,
+            );
+            for i in 0..lp.rows.len() {
+                if i == lp.selected {
+                    continue;
+                }
+                let hp = lp.hover_p.get(i).copied().unwrap_or(0.0);
+                if hp > 0.001 {
+                    overlay_quads.push(QuadInstance {
+                        pos: [x, y + 40.0 + i as f32 * 28.0],
+                        size: [panel_w, 28.0],
+                        color: self.theme.hover_color(lp.alpha * hp),
+                    });
+                }
+            }
+            if lp.selected < lp.rows.len() {
+                let sel_slide = clamped_sel_slide(lp.sel_y, lp.selected, lp.rows.len());
+                overlay_quads.push(QuadInstance {
+                    pos: [x, y + 40.0 + sel_slide * 28.0],
+                    size: [panel_w, 28.0],
+                    color: self.theme.sel_color(lp.alpha),
+                });
+            }
+        }
+        // Link hover preview card, anchored under the link rect.
+        let mut link_preview_rect: Option<(f32, f32, f32, f32)> = None;
+        if let Some(lp) = link_preview {
+            let panel_w = 340.0f32.min(self.logical_width() - 16.0).max(200.0);
+            let panel_h = 20.0 + lp.lines.len() as f32 * 20.0;
+            let x = lp
+                .x
+                .clamp(8.0, (self.logical_width() - panel_w - 8.0).max(8.0));
+            let mut y = lp.y + 6.0 + lp.y_offset;
+            if y + panel_h > self.logical_height() - STATUS_H - 8.0 {
+                y = (lp.y - panel_h - 6.0).max(TOOLBAR_H + 4.0);
+            }
+            link_preview_rect = Some((x, y, panel_w, panel_h));
+            self.push_popup_panel(
+                shadow_quads,
+                overlay_quads,
+                x,
+                y,
+                panel_w,
+                panel_h,
+                lp.alpha,
+            );
+            if lp.broken {
+                overlay_quads.push(QuadInstance {
+                    pos: [x, y],
+                    size: [panel_w, 2.0],
+                    color: self.theme.danger4(lp.alpha),
                 });
             }
         }
@@ -5265,13 +5921,13 @@ impl Renderer {
                 self.pending_frost.push(QuadInstance {
                     pos: [page_x, TOOLBAR_H],
                     size: [page_w, page_h],
-                    color: [0.04, 0.05, 0.08, sv.alpha],
+                    color: self.theme.raised4(sv.alpha),
                 });
             } else {
                 quads.push(QuadInstance {
                     pos: [page_x, TOOLBAR_H],
                     size: [page_w, page_h],
-                    color: [0.09, 0.1, 0.12, sv.alpha],
+                    color: self.theme.panel4(sv.alpha),
                 });
             }
             for (i, _) in sv.rows.iter().enumerate() {
@@ -5289,7 +5945,7 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [base_x, y],
                     size: [column_width, 30.0],
-                    color: hover_color(sv.alpha * hp),
+                    color: self.theme.hover_color(sv.alpha * hp),
                 });
             }
             if sv.selected < sv.rows.len() {
@@ -5298,7 +5954,7 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [base_x, y],
                     size: [column_width, 30.0],
-                    color: sel_color(sv.alpha),
+                    color: self.theme.sel_color(sv.alpha),
                 });
             }
             if let Some((brow, level)) = sv.blur
@@ -5313,20 +5969,20 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [track_x, track_y],
                     size: [track_w, 4.0],
-                    color: [0.22, 0.24, 0.30, sv.alpha],
+                    color: self.theme.border4(sv.alpha),
                 });
                 if frac > 0.0 {
                     quads.push(QuadInstance {
                         pos: [track_x, track_y],
                         size: [track_w * frac, 4.0],
-                        color: [0.35, 0.60, 1.0, sv.alpha],
+                        color: self.theme.accent4(sv.alpha),
                     });
                 }
                 let kx = track_x + track_w * frac;
                 quads.push(QuadInstance {
                     pos: [kx - 3.0, track_y - 5.0],
                     size: [6.0, 14.0],
-                    color: [0.85, 0.90, 1.0, sv.alpha],
+                    color: self.theme.raised4(sv.alpha),
                 });
             }
             settings_rect = Some((page_x, TOOLBAR_H, page_w, page_h));
@@ -5370,7 +6026,7 @@ impl Renderer {
                         overlay_quads.push(QuadInstance {
                             pos: [cx, cy],
                             size: [36.0, 36.0],
-                            color: hover_color(ev.alpha * hp),
+                            color: self.theme.hover_color(ev.alpha * hp),
                         });
                     }
                 }
@@ -5382,7 +6038,7 @@ impl Renderer {
                 overlay_quads.push(QuadInstance {
                     pos: [sx, sy],
                     size: [36.0, 36.0],
-                    color: sel_color(ev.alpha),
+                    color: self.theme.sel_color(ev.alpha),
                 });
             }
             emoji_rect = Some((panel_x, panel_y, panel_w, panel_h));
@@ -5418,7 +6074,7 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [x, y + 4.0 + i as f32 * row_h],
                         size: [panel_w, row_h],
-                        color: hover_color(menu.alpha * hp),
+                        color: self.theme.hover_color(menu.alpha * hp),
                     });
                 }
             }
@@ -5427,7 +6083,7 @@ impl Renderer {
                 overlay_quads.push(QuadInstance {
                     pos: [x, y + 4.0 + sel_slide * row_h],
                     size: [panel_w, row_h],
-                    color: sel_color(menu.alpha * if menu.submenu.is_some() { 0.35 } else { 1.0 }),
+                    color: self.theme.sel_color(menu.alpha * if menu.submenu.is_some() { 0.35 } else { 1.0 }),
                 });
             }
             for (i, item) in menu.items.iter().enumerate() {
@@ -5436,13 +6092,13 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [x + 10.0, ry],
                         size: [panel_w - 20.0, 1.0],
-                        color: [0.5, 0.57, 0.7, 0.35 * menu.alpha],
+                        color: self.theme.border4(0.35 * menu.alpha),
                     });
                 }
                 if item.has_submenu {
                     self.push_icon(
                         "chevron-right",
-                        "#e8edf4",
+                        &self.theme.icon.clone(),
                         x + panel_w - 26.0,
                         ry + 6.0,
                         16.0,
@@ -5484,7 +6140,7 @@ impl Renderer {
                         overlay_quads.push(QuadInstance {
                             pos: [sx, sy + 4.0 + (i - sub.start) as f32 * row_h],
                             size: [sub_w, row_h],
-                            color: hover_color(sub.alpha * hp),
+                            color: self.theme.hover_color(sub.alpha * hp),
                         });
                     }
                 }
@@ -5494,7 +6150,7 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [sx, sy + 4.0 + rel * row_h],
                         size: [sub_w, row_h],
-                        color: sel_color(sub.alpha),
+                        color: self.theme.sel_color(sub.alpha),
                     });
                 }
                 for (i, item) in sub
@@ -5507,7 +6163,7 @@ impl Renderer {
                     if item.checked {
                         self.push_icon(
                             "check",
-                            "#e8edf4",
+                            &self.theme.icon.clone(),
                             sx + 10.0,
                             sy + 4.0 + (i - sub.start) as f32 * row_h + 6.0,
                             16.0,
@@ -5557,7 +6213,7 @@ impl Renderer {
                     overlay_quads.push(QuadInstance {
                         pos: [x, oy],
                         size: [panel_w, 24.0],
-                        color: hover_color(alpha * hp),
+                        color: self.theme.hover_color(alpha * hp),
                     });
                 }
             }
@@ -5575,7 +6231,7 @@ impl Renderer {
                                 * 24.0,
                     ],
                     size: [panel_w, 24.0],
-                    color: sel_color(alpha),
+                    color: self.theme.sel_color(alpha),
                 });
             }
             font_dropdown_rect = Some((x, y, panel_w, drawn_h));
@@ -5586,6 +6242,8 @@ impl Renderer {
             emoji_rect,
             font_dropdown_rect,
             switcher_rect,
+            link_popup_rect,
+            link_preview_rect,
         )
     }
 
@@ -5598,6 +6256,8 @@ impl Renderer {
         toolbar: &ToolbarView,
         switcher: Option<&SwitcherView>,
         slash: Option<&SlashView>,
+        link_popup: Option<&LinkPopupView>,
+        link_preview: Option<&LinkPreviewView>,
         database: Option<&DatabaseView>,
         settings: Option<&SettingsView>,
         emoji: Option<&EmojiView>,
@@ -5621,7 +6281,18 @@ impl Renderer {
         // (same revision/selection/scroll/size/views), so just blit the
         // cached scene texture and draw the caret where it is now.
         let key = self.scene_key(
-            doc, sidebar, right, toolbar, switcher, slash, database, settings, emoji, block_menu,
+            doc,
+            sidebar,
+            right,
+            toolbar,
+            switcher,
+            slash,
+            link_popup,
+            link_preview,
+            database,
+            settings,
+            emoji,
+            block_menu,
             status,
         );
         if self.scene_texture.is_some()
@@ -5698,16 +6369,25 @@ impl Renderer {
         let mut shadow_quads: Vec<QuadInstance> = Vec::new();
         self.last_link_hits.clear();
         let table_focus_arg = self.last_table_focus.clone();
-        let (slash_rect, settings_rect, emoji_rect, font_dropdown_rect, switcher_rect) = self
-            .draw_frame_quads(
-                doc,
-                &laid_out,
-                sidebar,
-                right,
-                switcher,
-                toolbar,
-                slash,
-                database,
+        let (
+            slash_rect,
+            settings_rect,
+            emoji_rect,
+            font_dropdown_rect,
+            switcher_rect,
+            link_popup_rect,
+            link_preview_rect,
+        ) = self.draw_frame_quads(
+            doc,
+            &laid_out,
+            sidebar,
+            right,
+            switcher,
+            toolbar,
+            slash,
+            link_popup,
+            link_preview,
+            database,
                 settings,
                 emoji,
                 block_menu,
@@ -5743,12 +6423,12 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [track_x, track_top],
                     size: [track_w, track_h],
-                    color: [0.16, 0.17, 0.19, 1.0],
+                    color: self.theme.scroll_track4(1.0),
                 });
                 quads.push(QuadInstance {
                     pos: [track_x, thumb_y],
                     size: [track_w, thumb_h],
-                    color: [0.45, 0.48, 0.55, 1.0],
+                    color: self.theme.scroll_thumb4(1.0),
                 });
                 self.last_scrollbar =
                     Some((track_x, thumb_y, track_w, thumb_h, track_top, track_h));
@@ -5763,19 +6443,19 @@ impl Renderer {
                 self.pending_frost.push(QuadInstance {
                     pos: [0.0, bar_y],
                     size: [self.logical_width(), STATUS_H],
-                    color: [0.05, 0.06, 0.08, 1.0],
+                    color: self.theme.panel4(1.0),
                 });
             } else {
                 quads.push(QuadInstance {
                     pos: [0.0, bar_y],
                     size: [self.logical_width(), STATUS_H],
-                    color: [0.13, 0.14, 0.17, 1.0],
+                    color: self.theme.panel_dark4(1.0),
                 });
             }
             quads.push(QuadInstance {
                 pos: [0.0, bar_y],
                 size: [self.logical_width(), 1.0],
-                color: [0.28, 0.31, 0.38, 1.0],
+                color: self.theme.border4(1.0),
             });
             // Settings gear button (far right, toolbar-style box).
             let btn_x = self.logical_width() - 42.0;
@@ -5783,7 +6463,7 @@ impl Renderer {
                 pos: [btn_x, bar_y + 3.0],
                 size: [32.0, STATUS_H - 6.0],
                 color: if status.settings_open {
-                    sel_color(1.0)
+                    self.theme.sel_color(1.0)
                 } else {
                     [0.16, 0.17, 0.2, 1.0]
                 },
@@ -5791,7 +6471,7 @@ impl Renderer {
             self.last_settings_button = Some((btn_x, bar_y + 3.0, 32.0, STATUS_H - 6.0));
             self.push_icon(
                 "settings",
-                "#eef1f6",
+                &self.theme.icon.clone(),
                 btn_x + 8.0,
                 bar_y + 3.0 + (STATUS_H - 6.0 - 16.0) / 2.0,
                 16.0,
@@ -5944,7 +6624,7 @@ impl Renderer {
                     top: (block.buffer_top - scroll) * self.scale,
                     scale: self.scale,
                     bounds,
-                    default_color: Color::rgb(235, 238, 242),
+                    default_color: self.theme.text_color(),
                     custom_glyphs: &[],
                 })
                 .collect();
@@ -5960,7 +6640,7 @@ impl Renderer {
                         top: (base_top - scroll) * self.scale,
                         scale: self.scale,
                         bounds,
-                        default_color: Color::rgb(235, 240, 248),
+                        default_color: self.theme.text_color(),
                         custom_glyphs: &[],
                     }),
             );
@@ -5976,7 +6656,7 @@ impl Renderer {
                         top: (base_top - scroll) * self.scale,
                         scale: self.scale,
                         bounds,
-                        default_color: Color::rgb(235, 238, 242),
+                        default_color: self.theme.text_color(),
                         custom_glyphs: &[],
                     }),
             );
@@ -5990,7 +6670,7 @@ impl Renderer {
                         top: (*top - scroll) * self.scale,
                         scale: self.scale,
                         bounds,
-                        default_color: Color::rgb(212, 220, 230),
+                        default_color: self.theme.muted_color(),
                         custom_glyphs: &[],
                     }),
             );
@@ -6042,7 +6722,7 @@ impl Renderer {
                             &mut self.font_system,
                             label,
                             true,
-                            Color::rgb(220, 225, 235),
+                            self.theme.text_color(),
                             w - 16.0,
                         )),
                         x + 8.0,
@@ -6053,7 +6733,7 @@ impl Renderer {
                             right: (x + w) as i32,
                             bottom: (content_top + TABLE_HEADER_H) as i32,
                         },
-                        Color::rgb(220, 225, 235),
+                        self.theme.text_color(),
                     ));
                 }
                 x += w;
@@ -6085,7 +6765,7 @@ impl Renderer {
                                 &mut self.font_system,
                                 &display,
                                 c == 0,
-                                faded((235, 238, 242), row_alpha),
+                                faded(self.theme.text, row_alpha),
                                 w - 16.0,
                             )),
                             x + 8.0,
@@ -6096,7 +6776,7 @@ impl Renderer {
                                 right: (x + w) as i32,
                                 bottom: (y + TABLE_ROW_H) as i32,
                             },
-                            faded((235, 238, 242), row_alpha),
+                            faded(self.theme.text, row_alpha),
                         ));
                     }
                     x += w;
@@ -6125,9 +6805,9 @@ impl Renderer {
                     Attrs::new()
                         .family(Family::Name(&self.ui_font))
                         .color(if row.selected {
-                            faded((240, 243, 248), row.alpha)
+                            faded(self.theme.text_bright, row.alpha)
                         } else {
-                            faded((233, 239, 247), row.alpha)
+                            faded(self.theme.text, row.alpha)
                         });
                 buf.set_text(&row.label, &attrs, Shaping::Advanced, None);
                 buf.shape_until_scroll(&mut self.font_system, false);
@@ -6141,7 +6821,7 @@ impl Renderer {
                         right: sidebar.width as i32,
                         bottom: (row.y + SIDEBAR_ROW_H) as i32,
                     },
-                    faded((235, 240, 248), row.alpha),
+                    faded(self.theme.text, row.alpha),
                 ));
             }
         }
@@ -6248,7 +6928,7 @@ impl Renderer {
                         let mut hi = false;
                         let hi_attrs = attrs
                             .clone()
-                            .color(Color::rgb(140, 205, 255))
+                            .color(self.theme.link_color())
                             .weight(Weight::BOLD);
                         for ch in label.chars() {
                             match ch {
@@ -6291,7 +6971,7 @@ impl Renderer {
                             right: (panel_x + panel_w) as i32,
                             bottom: (y + 28.0) as i32,
                         },
-                        faded((235, 240, 248), sw.alpha),
+                        faded(self.theme.text, sw.alpha),
                     ));
                 }
             }
@@ -6322,9 +7002,9 @@ impl Renderer {
                     Attrs::new()
                         .family(Family::Name(&self.ui_font))
                         .color(if row.selected {
-                            faded((240, 243, 248), row.alpha)
+                            faded(self.theme.text_bright, row.alpha)
                         } else {
-                            faded((233, 239, 247), row.alpha)
+                            faded(self.theme.text, row.alpha)
                         });
                 row_buf.set_text(&row.label, &attrs, Shaping::Advanced, None);
                 row_buf.shape_until_scroll(&mut self.font_system, false);
@@ -6338,7 +7018,7 @@ impl Renderer {
                         right: self.logical_width() as i32,
                         bottom: (row.y + SIDEBAR_ROW_H) as i32,
                     },
-                    faded((235, 240, 248), row.alpha),
+                    faded(self.theme.text, row.alpha),
                 ));
             }
         }
@@ -6393,6 +7073,116 @@ impl Renderer {
             }
         }
 
+        // `[[` link-completion popup text.
+        self.last_link_popup_hits.clear();
+        if let (Some(lp), Some((px, py, pw, _ph))) = (link_popup, link_popup_rect) {
+            let query_text = format!("[[{}", lp.query);
+            self.push_overlay_text(
+                &mut overlay_specs,
+                &query_text,
+                px + 12.0,
+                py + 10.0,
+                TextBounds {
+                    left: px as i32,
+                    top: py as i32,
+                    right: (px + pw) as i32,
+                    bottom: (py + 40.0) as i32,
+                },
+                (240, 243, 248),
+                (240, 243, 248),
+                lp.alpha,
+                17.0,
+                24.0,
+                pw - 24.0,
+            );
+            for (i, label) in lp.rows.iter().enumerate() {
+                let y = py + 40.0 + i as f32 * 28.0;
+                self.last_link_popup_hits.push((px, y, pw, 28.0, i));
+                self.push_overlay_text(
+                    &mut overlay_specs,
+                    label,
+                    px + 12.0,
+                    y + 4.0,
+                    TextBounds {
+                        left: px as i32,
+                        top: y as i32,
+                        right: (px + pw) as i32,
+                        bottom: (y + 28.0) as i32,
+                    },
+                    if i == lp.selected || lp.hover_p.get(i).copied().unwrap_or(0.0) > 0.5 {
+                        (240, 243, 248)
+                    } else {
+                        (233, 239, 247)
+                    },
+                    (235, 240, 248),
+                    lp.alpha,
+                    15.0,
+                    20.0,
+                    pw - 24.0,
+                );
+            }
+        }
+
+        // Link hover preview card text.
+        if let (Some(lp), Some((px, py, pw, ph))) = (link_preview, link_preview_rect) {
+            for (i, line) in lp.lines.iter().enumerate() {
+                let y = py + 10.0 + i as f32 * 20.0;
+                let rgb = if i == 0 {
+                    if lp.broken {
+                        (255, 150, 150)
+                    } else {
+                        (240, 243, 248)
+                    }
+                } else {
+                    (200, 210, 226)
+                };
+                self.push_overlay_text(
+                    &mut overlay_specs,
+                    line,
+                    px + 12.0,
+                    y,
+                    TextBounds {
+                        left: px as i32,
+                        top: py as i32,
+                        right: (px + pw) as i32,
+                        bottom: (py + ph) as i32,
+                    },
+                    rgb,
+                    rgb,
+                    lp.alpha,
+                    14.0,
+                    19.0,
+                    pw - 24.0,
+                );
+            }
+        }
+
+        // Debug block labels (`[idx] Kind · W×H` above each
+        // visible block's border).
+        if self.debug_borders {
+            for i in 0..self.last_debug_labels.len() {
+                let (lx, ly, label) = self.last_debug_labels[i].clone();
+                self.push_overlay_text(
+                    &mut overlay_specs,
+                    &label,
+                    lx + 3.0,
+                    ly,
+                    TextBounds {
+                        left: (lx - 2.0) as i32,
+                        top: (ly - 2.0) as i32,
+                        right: (lx + 260.0) as i32,
+                        bottom: (ly + 16.0) as i32,
+                    },
+                    (255, 180, 120),
+                    (255, 180, 120),
+                    1.0,
+                    11.0,
+                    14.0,
+                    260.0,
+                );
+            }
+        }
+
         // Settings page texts (title + label/value rows in the
         // document column of the center panel).
         self.last_settings_hits.clear();
@@ -6410,7 +7200,7 @@ impl Renderer {
                 &Attrs::new()
                     .family(Family::Name(&self.ui_font))
                     .weight(Weight::BOLD)
-                    .color(faded((240, 243, 248), sv.alpha)),
+                    .color(faded(self.theme.text_bright, sv.alpha)),
                 Shaping::Advanced,
                 None,
             );
@@ -6420,7 +7210,7 @@ impl Renderer {
                 base_x + 12.0,
                 content_top + 8.0 + sv.y_offset,
                 page_bounds,
-                faded((240, 243, 248), sv.alpha),
+                faded(self.theme.text_bright, sv.alpha),
             ));
             for (i, (label, value)) in sv.rows.iter().enumerate() {
                 if i < sv.first_row {
@@ -6445,9 +7235,9 @@ impl Renderer {
                 }
                 let selected = i == sv.selected;
                 let color = if selected || sv.hover_p.get(i).copied().unwrap_or(0.0) > 0.5 {
-                    faded((240, 243, 248), sv.alpha)
+                    faded(self.theme.text_bright, sv.alpha)
                 } else {
-                    faded((233, 239, 247), sv.alpha)
+                    faded(self.theme.text, sv.alpha)
                 };
                 let attrs = Attrs::new()
                     .family(Family::Name(&self.ui_font))
@@ -6535,7 +7325,7 @@ impl Renderer {
                         shortcut,
                         &Attrs::new()
                             .family(Family::Name(&self.ui_font))
-                            .color(faded((176, 186, 204), menu.alpha)),
+                            .color(faded(self.theme.text_faint, menu.alpha)),
                         Shaping::Advanced,
                         None,
                     );
@@ -6550,7 +7340,7 @@ impl Renderer {
                         px + pw - 12.0 - swd,
                         ry + 4.0,
                         bounds,
-                        faded((176, 186, 204), menu.alpha),
+                        faded(self.theme.text_faint, menu.alpha),
                     ));
                 }
             }
@@ -6660,7 +7450,7 @@ impl Renderer {
                 &query_text,
                 &Attrs::new()
                     .family(Family::Name(&self.ui_font))
-                    .color(faded((240, 243, 248), ev.alpha)),
+                    .color(faded(self.theme.text_bright, ev.alpha)),
                 Shaping::Advanced,
                 None,
             );
@@ -6670,7 +7460,7 @@ impl Renderer {
                 px + 12.0,
                 py + 12.0,
                 panel_bounds,
-                faded((240, 243, 248), ev.alpha),
+                faded(self.theme.text_bright, ev.alpha),
             ));
             if ev.cells.is_empty() {
                 let mut empty_buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
@@ -6679,7 +7469,7 @@ impl Renderer {
                     "No emojis match",
                     &Attrs::new()
                         .family(Family::Name(&self.ui_font))
-                        .color(faded((233, 239, 247), ev.alpha)),
+                        .color(faded(self.theme.text, ev.alpha)),
                     Shaping::Advanced,
                     None,
                 );
@@ -6689,7 +7479,7 @@ impl Renderer {
                     px + 12.0,
                     py + 48.0,
                     panel_bounds,
-                    faded((233, 239, 247), ev.alpha),
+                    faded(self.theme.text, ev.alpha),
                 ));
             }
             for (i, ch) in ev.cells.iter().enumerate() {
@@ -6717,7 +7507,7 @@ impl Renderer {
                     cell_x + (40.0 - w) / 2.0,
                     cell_y + 4.0,
                     panel_bounds,
-                    faded((240, 243, 248), ev.alpha),
+                    faded(self.theme.text_bright, ev.alpha),
                 ));
             }
         }
@@ -6738,7 +7528,7 @@ impl Renderer {
                 &status.left,
                 &Attrs::new()
                     .family(Family::Name(&self.ui_font))
-                    .color(Color::rgb(233, 239, 247)),
+                    .color(self.theme.text_color()),
                 Shaping::Advanced,
                 None,
             );
@@ -6748,7 +7538,7 @@ impl Renderer {
                 10.0,
                 bar_top + 3.0,
                 status_bounds,
-                Color::rgb(233, 239, 247),
+                self.theme.text_color(),
             ));
             let mut right_buf = Buffer::new(&mut self.font_system, status_metrics);
             right_buf.set_size(None, None);
@@ -6756,7 +7546,7 @@ impl Renderer {
                 &status.right,
                 &Attrs::new()
                     .family(Family::Name(&self.ui_font))
-                    .color(Color::rgb(233, 239, 247)),
+                    .color(self.theme.text_color()),
                 Shaping::Advanced,
                 None,
             );
@@ -6771,7 +7561,7 @@ impl Renderer {
                 self.logical_width() - right_w - 52.0,
                 bar_top + 3.0,
                 status_bounds,
-                Color::rgb(233, 239, 247),
+                self.theme.text_color(),
             ));
         }
 
@@ -6785,7 +7575,7 @@ impl Renderer {
                 preedit,
                 &Attrs::new()
                     .family(Family::Name(&self.editor_font))
-                    .color(Color::rgb(235, 238, 242))
+                    .color(self.theme.text_color())
                     .underline(glyphon::cosmic_text::UnderlineStyle::Single),
                 Shaping::Advanced,
                 None,
@@ -6801,7 +7591,7 @@ impl Renderer {
                     right: self.logical_width() as i32,
                     bottom: self.logical_height() as i32,
                 },
-                Color::rgb(235, 238, 242),
+                self.theme.text_color(),
             ));
         }
 
@@ -6914,9 +7704,9 @@ impl Renderer {
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.098,
-                            g: 0.098,
-                            b: 0.098,
+                            r: self.theme.canvas[0] as f64,
+                            g: self.theme.canvas[1] as f64,
+                            b: self.theme.canvas[2] as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -7057,7 +7847,7 @@ impl Renderer {
                 caret_pos.1 - scroll + 2.0 + self.caret_offset.1,
             ],
             size: [2.0, (caret_height - 4.0).max(1.0)],
-            color: [0.35, 0.65, 1.0, 1.0],
+            color: self.theme.caret,
         };
         self.write_caret(&caret);
         {
@@ -7095,7 +7885,18 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.scene_key = Some(self.scene_key(
-            doc, sidebar, right, toolbar, switcher, slash, database, settings, emoji, block_menu,
+            doc,
+            sidebar,
+            right,
+            toolbar,
+            switcher,
+            slash,
+            link_popup,
+            link_preview,
+            database,
+            settings,
+            emoji,
+            block_menu,
             status,
         ));
         self.note_frame(true);
@@ -7238,5 +8039,105 @@ mod gutter_tests {
         assert_eq!(drag_insert_from_bands(&bands, 25.0), 5);
         assert_eq!(drag_insert_from_bands(&bands, 500.0), 6);
         assert_eq!(drag_insert_from_bands(&[], 10.0), 0);
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::themes::{find_preset, registry};
+    use super::Theme;
+    use editor_core::NamedColor;
+
+    #[test]
+    fn registry_palettes_are_distinct_and_familied() {
+        let reg = registry();
+        let palettes: Vec<&Theme> = reg.iter().map(|d| &d.palette).collect();
+        for i in 0..palettes.len() {
+            for j in (i + 1)..palettes.len() {
+                assert_ne!(palettes[i], palettes[j], "presets {i} and {j} identical");
+            }
+        }
+        for def in reg.iter() {
+            // Every remaining preset is a dark-canvas preset
+            // (light Sepia removed; the one Sepia is dark-sepia).
+            assert!(def.palette.text.0 > 200, "dark text too dark: {:?}", def.palette.text);
+            assert!(def.palette.canvas[0] <= 0.5, "canvas too light: {:?}", def.palette.canvas);
+        }
+        // Exactly one sepia-family palette.
+        assert_eq!(reg.iter().filter(|d| d.palette.sepia).count(), 1);
+        // Named colors retuned per gradient preset.
+        assert_ne!(
+            find_preset("dusk").palette.named_rgb(NamedColor::Blue),
+            find_preset("ocean").palette.named_rgb(NamedColor::Blue)
+        );
+        // Base dark palette (the pre-preset fallback constructor)
+        // preserved from the original literals.
+        let base_dark = Theme::dark();
+        assert_eq!(base_dark.named_rgb(NamedColor::Blue), (95, 155, 250));
+        assert_eq!(base_dark.named_rgb(NamedColor::Red), (240, 95, 95));
+        // Remap is identity under Dark-family palettes, maps under Sepia.
+        assert_eq!(base_dark.remap((240, 243, 248)), (240, 243, 248));
+        let sepia = &find_preset("sepia").palette;
+        assert_eq!(sepia.remap((240, 243, 248)), sepia.text_bright);
+        assert_eq!(sepia.remap((255, 139, 139)), sepia.danger);
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::gap_between;
+    use editor_core::BlockKind;
+
+    #[test]
+    fn notion_like_pairwise_gaps() {
+        let g = |a: BlockKind, al: u32, b: BlockKind, bl: u32| gap_between(a, al, b, bl, 1.0);
+        // Same-kind runs tighten (lists/todos/footnotes ≈ touching).
+        assert_eq!(g(BlockKind::BulletList, 0, BlockKind::BulletList, 0), 2.0);
+        assert_eq!(g(BlockKind::NumberedList, 0, BlockKind::NumberedList, 0), 2.0);
+        assert_eq!(g(BlockKind::Todo, 0, BlockKind::Todo, 0), 2.0);
+        assert_eq!(g(BlockKind::Footnote, 0, BlockKind::Footnote, 0), 2.0);
+        assert_eq!(g(BlockKind::Quote, 0, BlockKind::Quote, 0), 4.0);
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::Paragraph, 0), 6.0);
+        // Cross-kind: max(prev.after, next.before).
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::BulletList, 0), 6.0);
+        assert_eq!(g(BlockKind::BulletList, 0, BlockKind::Paragraph, 0), 6.0);
+        // Symmetric margins: direction never matters (every kind
+        // has before == after, so gap(A, B) == gap(B, A)).
+        for heading in [
+            BlockKind::Heading1,
+            BlockKind::Heading2,
+            BlockKind::Heading3,
+            BlockKind::Heading4,
+        ] {
+            assert_eq!(
+                g(BlockKind::Paragraph, 0, heading, 0),
+                g(heading, 0, BlockKind::Paragraph, 0),
+                "{heading:?} asymmetric"
+            );
+            assert_eq!(
+                g(BlockKind::Code, 0, heading, 0),
+                g(heading, 0, BlockKind::Code, 0),
+                "{heading:?} asymmetric vs code"
+            );
+        }
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::Heading1, 0), 34.0);
+        assert_eq!(g(BlockKind::Heading1, 0, BlockKind::Paragraph, 0), 34.0);
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::Heading2, 0), 26.0);
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::Heading3, 0), 20.0);
+        assert_eq!(g(BlockKind::Heading3, 0, BlockKind::Paragraph, 0), 20.0);
+        // Embedded objects float with air on both sides.
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::Code, 0), 16.0);
+        assert_eq!(g(BlockKind::Code, 0, BlockKind::Paragraph, 0), 16.0);
+        assert_eq!(g(BlockKind::Paragraph, 0, BlockKind::Divider, 0), 26.0);
+        assert_eq!(g(BlockKind::Math, 0, BlockKind::Table, 0), 16.0);
+        // Subordinate child hugs its parent.
+        assert_eq!(g(BlockKind::Toggle, 0, BlockKind::Paragraph, 1), 3.0);
+        assert_eq!(g(BlockKind::Heading2, 0, BlockKind::Paragraph, 1), 3.0);
+        assert_eq!(g(BlockKind::BulletList, 0, BlockKind::BulletList, 1), 2.0);
+        // Returning to top level restores the cross-kind gap.
+        assert_eq!(g(BlockKind::Paragraph, 1, BlockKind::Paragraph, 0), 6.0);
+        // Scale multiplies through (font-size tracking).
+        assert_eq!(gap_between(BlockKind::Paragraph, 0, BlockKind::Heading1, 0, 1.5), 51.0);
+        assert_eq!(gap_between(BlockKind::BulletList, 0, BlockKind::BulletList, 0, 2.0), 4.0);
     }
 }

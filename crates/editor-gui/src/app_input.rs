@@ -206,7 +206,7 @@ impl App {
         self.close_slash_menu();
         self.close_emoji_picker();
         self.close_font_dropdown();
-        let items = build_block_menu_items(&self.doc, idx);
+        let items = build_block_menu_items(&self.doc, idx, &self.source_blocks);
         if let Some(menu) = &mut self.block_menu
             && menu.block_index == idx
             && menu.closing
@@ -324,6 +324,19 @@ impl App {
             }
             BlockMenuAction::ToggleCollapse => {
                 self.doc.toggle_collapsed(idx);
+            }
+            BlockMenuAction::ToggleSourcePreview => {
+                if let Some(block) = self.doc.blocks().get(idx) {
+                    let id = block.id.clone();
+                    if !self.source_blocks.remove(&id) {
+                        self.source_blocks.insert(id);
+                    }
+                }
+                // Gentle crossfade into the other form.
+                self.fade_anim = Some(Spring::new(0.82, 1.0, 200.0, 26.0));
+                if let Some(renderer) = &self.renderer {
+                    renderer.set_fade(0.82);
+                }
             }
             BlockMenuAction::TurnIntoParent => {}
         }
@@ -1513,6 +1526,15 @@ impl App {
             self.handle_slash_key(logical_key);
             return;
         }
+        if self.meta_edit.is_some() {
+            self.handle_meta_edit_key(logical_key.clone());
+            return;
+        }
+        if self.link_popup.is_some()
+            && self.handle_link_popup_key(logical_key.clone())
+        {
+            return;
+        }
         if self.emoji_picker.is_some() {
             self.handle_emoji_picker_key(logical_key);
             return;
@@ -1737,9 +1759,13 @@ impl App {
             }
             Key::Named(NamedKey::Space) => {
                 self.caret_after = true;
-                self.doc.insert_char(' ')
+                self.doc.insert_char(' ');
+                self.after_text_insert();
             }
-            Key::Named(NamedKey::Backspace) => self.doc.backspace(),
+            Key::Named(NamedKey::Backspace) => {
+                self.doc.backspace();
+                self.after_text_insert();
+            }
             Key::Named(NamedKey::Delete) => self.doc.delete_forward(),
             Key::Named(NamedKey::ArrowLeft) => {
                 self.caret_after = false;
@@ -1798,6 +1824,7 @@ impl App {
                     for ch in chars {
                         self.doc.insert_char(ch);
                     }
+                    self.after_text_insert();
                 }
             }
             _ => {}
@@ -1938,6 +1965,22 @@ impl App {
             self.request_redraw();
             return;
         }
+        // `[[` link popup clicks (before slash: same corner).
+        if self.link_popup.as_ref().is_some_and(|state| !state.closing) {
+            if let Some(relative) = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.link_popup_at_point(lx, ly))
+            {
+                if let Some(state) = &mut self.link_popup {
+                    state.selected = state.start + relative;
+                }
+                self.activate_link_popup_selection();
+                self.request_redraw();
+                return;
+            }
+            self.close_link_popup();
+        }
         if self.slash_menu.as_ref().is_some_and(|state| !state.closing) {
             if let Some(relative) = self
                 .renderer
@@ -2037,7 +2080,7 @@ impl App {
                     .as_ref()
                     .and_then(|renderer| renderer.blur_slider_fraction_at(lx, ly))
                 {
-                    self.settings_selected = crate::app_views::SETTINGS_ROW_COUNT.saturating_sub(1);
+                    self.settings_selected = self.blur_settings_row();
                     self.apply_backdrop_blur(frac);
                     self.dragging_blur = true;
                     self.request_redraw();
@@ -2109,7 +2152,14 @@ impl App {
             self.selected_node = Some(node_id.clone());
             self.panel_focus = PanelFocus::Right;
             self.right_version += 1;
-            self.activate_node(&node_id);
+            if node_id.starts_with("meta:")
+                || node_id.starts_with("backlink:")
+                || node_id.starts_with("brokenlink:")
+            {
+                self.activate_inspector_row(&node_id);
+            } else {
+                self.activate_node(&node_id);
+            }
             self.request_redraw();
             return;
         }
@@ -2149,7 +2199,14 @@ impl App {
                 self.selected_node = Some(node_id.clone());
                 self.panel_focus = PanelFocus::Left;
                 self.sidebar_version += 1;
-                self.activate_node(&node_id);
+                if node_id.starts_with("meta:")
+                    || node_id.starts_with("backlink:")
+                    || node_id.starts_with("brokenlink:")
+                {
+                    self.activate_inspector_row(&node_id);
+                } else {
+                    self.activate_node(&node_id);
+                }
                 self.request_redraw();
             }
             return;
@@ -2233,16 +2290,30 @@ impl App {
             return;
         }
 
-        // Ctrl+click on a link opens it (plain click places the caret).
-        if (self.modifiers.control_key() || self.modifiers.super_key())
-            && let Some(url) = self
-                .renderer
-                .as_ref()
-                .and_then(|renderer| renderer.link_at_point(lx, ly))
+        // Plain click on an internal link navigates to its target
+        // (broken targets fall through to caret placement, which
+        // also surfaces the broken-link preview). Ctrl+click on an
+        // external link opens it in the browser.
+        if let Some(href) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.link_at_point(lx, ly))
         {
-            open_url(&url);
-            self.request_redraw();
-            return;
+            let target = editor_core::LinkTarget::parse(&href);
+            if target.is_internal()
+                && !matches!(target, editor_core::LinkTarget::Citation(_))
+                && self.navigate_to_link(&target)
+            {
+                self.request_redraw();
+                return;
+            }
+            if (self.modifiers.control_key() || self.modifiers.super_key())
+                && matches!(target, editor_core::LinkTarget::External(_))
+            {
+                open_url(&href);
+                self.request_redraw();
+                return;
+            }
         }
 
         if let Some(toggle_idx) = self
@@ -2328,19 +2399,19 @@ impl App {
                 self.close_settings();
             }
             Key::Named(NamedKey::ArrowUp) => {
-                let count = crate::app_views::SETTINGS_ROW_COUNT;
+                let count = self.settings_rows().len();
                 if count > 0 {
                     self.settings_selected = (self.settings_selected + count - 1) % count;
                 }
             }
             Key::Named(NamedKey::ArrowDown) => {
-                let count = crate::app_views::SETTINGS_ROW_COUNT;
+                let count = self.settings_rows().len();
                 if count > 0 {
                     self.settings_selected = (self.settings_selected + 1) % count;
                 }
             }
             Key::Named(NamedKey::Tab) => {
-                let count = crate::app_views::SETTINGS_ROW_COUNT.max(1);
+                let count = self.settings_rows().len().max(1);
                 if self.modifiers.shift_key() {
                     self.settings_selected = (self.settings_selected + count - 1) % count;
                 } else {
@@ -2351,7 +2422,7 @@ impl App {
                 self.settings_selected = 0;
             }
             Key::Named(NamedKey::End) => {
-                self.settings_selected = crate::app_views::SETTINGS_ROW_COUNT - 1;
+                self.settings_selected = self.settings_rows().len().saturating_sub(1);
             }
             Key::Named(NamedKey::ArrowRight)
             | Key::Named(NamedKey::Enter)
@@ -2374,42 +2445,61 @@ impl App {
         self.mark_settings_dirty();
     }
 
-    /// Cycles the Background row through Off + gradient presets
-    /// only. Picking a gradient disables any active wallpaper
-    /// (the Wallpaper row has its own picker).
-    pub(crate) fn cycle_background(&mut self, forward: bool) {
-        let options: Vec<String> = vec![
-            "none".to_string(),
-            "gradient:0".to_string(),
-            "gradient:1".to_string(),
-            "gradient:2".to_string(),
-            "gradient:3".to_string(),
-        ];
-        // A wallpaper spec has no gradient index: cycling from it
-        // lands on the first/last gradient, disabling the wallpaper.
-        let cur = options
-            .iter()
-            .position(|o| o == &self.background)
-            .unwrap_or(0);
-        let next = if forward {
-            options[(cur + 1) % options.len()].clone()
-        } else if cur == 0 {
-            options[options.len() - 1].clone()
-        } else {
-            options[cur - 1].clone()
-        };
-        self.apply_background(next);
+    /// Applies the current theme preset from the data-driven
+    /// registry: palette always follows the preset; the backdrop
+    /// follows it too UNLESS a wallpaper is active (wallpaper is
+    /// independent and survives preset switches in every theme).
+    pub(crate) fn apply_theme_preset(&mut self) {
+        let def = renderer::themes::find_preset(&self.theme_preset.clone());
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_theme_palette(def.palette.clone());
+            if !self.background.starts_with("wallpaper:") {
+                match &def.background {
+                    renderer::themes::BgDef::Gradient {
+                        stops,
+                        band_color,
+                        band_strength,
+                    } => {
+                        renderer.set_backdrop_gradient(*stops, *band_color, *band_strength)
+                    }
+                    renderer::themes::BgDef::Solid => renderer.set_background("none"),
+                }
+            }
+        }
+        if !self.background.starts_with("wallpaper:") {
+            self.background = "none".to_string();
+            self.background_version = self.background_version.wrapping_add(1);
+        }
+        self.mark_settings_dirty();
     }
 
-    /// Wallpaper row: Enter/Right opens the image picker (choosing
-    /// one disables any gradient); Left clears an active wallpaper.
+    /// Cycles the Theme row through all registry presets
+    /// (palette + native gradient bundled; wallpaper overrides
+    /// the backdrop in any preset, blur stays independent).
+    pub(crate) fn cycle_theme_preset(&mut self, forward: bool) {
+        let reg = renderer::themes::registry();
+        let cur = renderer::themes::preset_index(&self.theme_preset);
+        let len = reg.len();
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        self.theme_preset = reg[next].id.clone();
+        self.apply_theme_preset();
+    }
+
+    /// Wallpaper row: Enter/Right opens the image picker (the
+    /// image replaces the backdrop in any preset); Left clears
+    /// it, restoring the preset's native background.
     pub(crate) fn activate_wallpaper_row(&mut self, forward: bool) {
         if forward {
             if let Some(path) = pick_file_dialog("Choose wallpaper", None) {
                 self.apply_background(format!("wallpaper:{}", path.display()));
             }
         } else if self.background.starts_with("wallpaper:") {
-            self.apply_background("none".to_string());
+            self.background = "none".to_string();
+            self.apply_theme_preset();
         }
     }
 
@@ -2422,7 +2512,30 @@ impl App {
     }
 
     pub(crate) fn activate_settings_row(&mut self, forward: bool) {
-        match self.settings_selected {
+        // Clamp after dynamic row changes (e.g. Clear row removed
+        // when its own activation cleared the wallpaper).
+        let row_count = 13 + usize::from(self.settings_wallpaper_active());
+        if self.settings_selected >= row_count {
+            self.settings_selected = row_count.saturating_sub(1);
+        }
+        // The conditional Clear-wallpaper row (present only
+        // while a wallpaper is active) sits right below the
+        // Wallpaper row and shifts Blur/Debug/Theme down by one.
+        let wallpaper_active = self.settings_wallpaper_active();
+        if wallpaper_active
+            && self.settings_selected == crate::app_views::SETTINGS_WALLPAPER_ROW + 1
+        {
+            self.activate_wallpaper_row(false);
+            return;
+        }
+        let row = if wallpaper_active
+            && self.settings_selected > crate::app_views::SETTINGS_WALLPAPER_ROW + 1
+        {
+            self.settings_selected - 1
+        } else {
+            self.settings_selected
+        };
+        match row {
             0 => {
                 let zoom = if forward {
                     self.zoom_up()
@@ -2437,13 +2550,20 @@ impl App {
             4 => self.open_font_dropdown(FontCategory::Ui),
             5 => self.open_font_dropdown(FontCategory::Code),
             6 => self.open_font_dropdown(FontCategory::EditorSize),
-            9 => self.cycle_background(forward),
-            10 => self.activate_wallpaper_row(forward),
-            11 => {
+            9 => self.activate_wallpaper_row(forward),
+            10 => {
                 let delta = if forward { 0.1 } else { -0.1 };
                 let level = self.backdrop_blur + delta;
                 self.apply_backdrop_blur(level);
             }
+            11 => {
+                self.debug_borders = !self.debug_borders;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_debug_borders(self.debug_borders);
+                }
+                self.mark_settings_dirty();
+            }
+            12 => self.cycle_theme_preset(forward),
             8 => {
                 self.snow_theme = !self.snow_theme;
                 if let Some(renderer) = &mut self.renderer {

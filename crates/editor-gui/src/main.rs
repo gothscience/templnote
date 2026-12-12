@@ -2,6 +2,7 @@ mod renderer;
 
 mod app_database;
 mod app_input;
+mod app_links;
 mod app_media;
 mod app_panels;
 mod app_storage;
@@ -37,9 +38,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use templnote_storage::{
-    BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, PropertyDef, Workspace,
-    block_to_dto, default_library_dir, import_markdown_file, migrate_and_remove_legacy_workspace,
-    resolve_workspace_db, scan_templ_files,
+    BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, LinkRef, PropertyDef,
+    Workspace, block_to_dto, default_library_dir, import_markdown_file,
+    migrate_and_remove_legacy_workspace, resolve_workspace_db, scan_templ_files,
 };
 use winit::{
     application::ApplicationHandler,
@@ -61,6 +62,10 @@ const DEFAULT_WINDOW_HEIGHT: u32 = 600;
 enum PanelItem {
     FileExplorer,
     Outline,
+    /// Page properties & tags editor (the inspector).
+    Properties,
+    /// Pages/blocks linking to the current page, plus broken links.
+    Backlinks,
 }
 
 impl PanelItem {
@@ -68,6 +73,8 @@ impl PanelItem {
         match self {
             PanelItem::FileExplorer => "file_explorer",
             PanelItem::Outline => "outline",
+            PanelItem::Properties => "properties",
+            PanelItem::Backlinks => "backlinks",
         }
     }
 
@@ -75,6 +82,8 @@ impl PanelItem {
         match self {
             PanelItem::FileExplorer => "File Explorer",
             PanelItem::Outline => "Outline",
+            PanelItem::Properties => "Properties",
+            PanelItem::Backlinks => "Backlinks",
         }
     }
 
@@ -82,12 +91,17 @@ impl PanelItem {
         match name {
             "file_explorer" => Some(PanelItem::FileExplorer),
             "outline" => Some(PanelItem::Outline),
+            "properties" => Some(PanelItem::Properties),
+            "backlinks" => Some(PanelItem::Backlinks),
             _ => None,
         }
     }
 }
 
 type SavedBlocks = HashMap<String, (u64, BlockDto)>;
+
+// Theme presets are data-driven: see `renderer::themes`
+// (embedded built-ins + user JSON files in the config themes dir).
 
 #[derive(Debug, Clone)]
 struct PanelState {
@@ -573,6 +587,8 @@ enum BlockMenuAction {
     SelectBlock,
     ToggleDone,
     ToggleCollapse,
+    /// Math/Diagram blocks: switch between source and preview.
+    ToggleSourcePreview,
 }
 
 #[derive(Debug, Clone)]
@@ -617,6 +633,59 @@ struct GutterDrag {
     /// Mouse y minus the dragged block's screen top at drag start
     /// (float-follow anchor).
     grab_offset: f32,
+}
+
+/// A `[[…]]` page-link candidate (resolved page for insertion).
+#[derive(Debug, Clone)]
+struct WikiCandidate {
+    file_path: String,
+    page_id: String,
+    title: String,
+}
+
+/// `[[` completion popup: tracks the typed query inside the
+/// document text itself (the doc holds `[[query`, the popup mirrors
+/// results) so Enter replaces the range with a real link span.
+struct LinkPopupState {
+    /// Block the `[[` started in.
+    block_index: usize,
+    /// Byte offset of the first `[` in that block's plain text.
+    query_start: usize,
+    results: Vec<WikiCandidate>,
+    selected: usize,
+    start: usize,
+    version: u64,
+    alpha_spring: Spring,
+    y_spring: Spring,
+    sel_spring: Spring,
+    hover_anims: HashMap<usize, Spring>,
+    closing: bool,
+}
+
+/// Link hover preview card. Content is built once per href (page
+/// load on hover is too slow per frame); x/y follow the link rect.
+struct LinkPreviewState {
+    href: String,
+    x: f32,
+    y: f32,
+    lines: Vec<String>,
+    broken: bool,
+    version: u64,
+    alpha_spring: Spring,
+    y_spring: Spring,
+    closing: bool,
+}
+
+/// Inline value editing in the Properties panel. `key` is the
+/// property key ("" while adding a new one, when the buffer is
+/// `key=value`); buffers are plain text (tags are comma-separated).
+#[derive(Debug, Clone)]
+struct MetaEditState {
+    key: String,
+    buffer: String,
+    /// Editor spring (fade/slide in on open, out on commit — the
+    /// row's edited value crossfades via the panel version bump).
+    alpha_spring: Spring,
 }
 
 struct SlashState {
@@ -721,6 +790,29 @@ struct App {
     switcher: Option<SwitcherState>,
     emoji_picker: Option<EmojiPickerState>,
     slash_menu: Option<SlashState>,
+    link_popup: Option<LinkPopupState>,
+    link_preview: Option<LinkPreviewState>,
+    /// Bounded hover-preview content cache (href → lines/broken);
+    /// broken results are never cached. Cleared on inspector refresh.
+    preview_cache: HashMap<String, (Vec<String>, bool)>,
+    link_version_counter: u64,
+    /// Blocks forced to source view (Math/Diagram rendered-preview
+    /// toggle); the cursor block always shows source while editing.
+    source_blocks: HashSet<String>,
+    /// Standalone page properties of the current page (inspector).
+    page_meta: std::collections::BTreeMap<String, serde_json::Value>,
+    page_tags: Vec<String>,
+    /// (favorite, archived) of the current page.
+    page_flags: (bool, bool),
+    /// Backlinks to the current page from the library index.
+    page_backlinks: Vec<LinkRef>,
+    /// Broken internal links in the current page (hrefs, for the
+    /// renderer's red broken-link styling) — recomputed on save.
+    broken_link_hrefs: HashSet<String>,
+    /// Broken links library-wide (backlinks panel section).
+    broken_links_all: Vec<LinkRef>,
+    inspector_version: u64,
+    meta_edit: Option<MetaEditState>,
     block_menu: Option<BlockMenuState>,
     gutter_drag: Option<GutterDrag>,
     hover_gutter_block: Option<usize>,
@@ -762,6 +854,11 @@ struct App {
     settings_open: bool,
     /// Trial 3D snow theme on/off (Settings row).
     snow_theme: bool,
+    /// Debug block borders overlay on/off (Settings row, persisted).
+    debug_borders: bool,
+    /// Active theme preset id (see renderer::themes registry);
+    /// default "sepia".
+    theme_preset: String,
     /// App background spec (`none`/`gradient:N`/`wallpaper:/path`).
     background: String,
     background_version: u64,
@@ -882,13 +979,6 @@ fn startup_target_from_args() -> StartupTarget {
         }
     }
     StartupTarget::Library(default_library_dir())
-}
-
-fn chrono_like_now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
 }
 
 /// Native file picker via kdialog (KDE/Wayland), falling back to zenity.
@@ -1083,6 +1173,38 @@ impl App {
         }) {
             self.slash_menu = None;
         }
+        // Link completion popup + hover preview: same two-way
+        // spring lifecycle (fade/rise in on open, fade/sink back
+        // out on close, dropped only once settled).
+        if let Some(state) = &mut self.link_popup {
+            state.alpha_spring.step(dt);
+            state.y_spring.step(dt);
+            state.sel_spring.step(dt);
+            app_views::step_hover_anims(&mut state.hover_anims, dt);
+        }
+        if self.link_popup.as_ref().is_some_and(|state| {
+            state.closing && state.alpha_spring.settled(0.001) && state.y_spring.settled(0.05)
+        }) {
+            self.link_popup = None;
+        }
+        if let Some(state) = &mut self.link_preview {
+            state.alpha_spring.step(dt);
+            state.y_spring.step(dt);
+        }
+        if self.link_preview.as_ref().is_some_and(|state| {
+            state.closing && state.alpha_spring.settled(0.001) && state.y_spring.settled(0.05)
+        }) {
+            self.link_preview = None;
+        }
+        if let Some(edit) = &mut self.meta_edit {
+            edit.alpha_spring.step(dt);
+        }
+        // Meta edit finished fading out (commit or cancel).
+        if self.meta_edit.as_ref().is_some_and(|edit| {
+            edit.alpha_spring.target == 0.0 && edit.alpha_spring.settled(0.001)
+        }) {
+            self.meta_edit = None;
+        }
         if let Some(picker) = &mut self.emoji_picker {
             picker.alpha_spring.step(dt);
             picker.y_spring.step(dt);
@@ -1276,6 +1398,18 @@ impl App {
                 .as_ref()
                 .is_some_and(|state| popup_active(&state.alpha_spring, &state.y_spring))
             || self
+                .link_popup
+                .as_ref()
+                .is_some_and(|state| popup_active(&state.alpha_spring, &state.y_spring))
+            || self
+                .link_preview
+                .as_ref()
+                .is_some_and(|state| popup_active(&state.alpha_spring, &state.y_spring))
+            || self
+                .meta_edit
+                .as_ref()
+                .is_some_and(|edit| !edit.alpha_spring.settled(0.001))
+            || self
                 .emoji_picker
                 .as_ref()
                 .is_some_and(|picker| popup_active(&picker.alpha_spring, &picker.y_spring))
@@ -1300,6 +1434,10 @@ impl App {
                 .is_some_and(|sw| !sw.sel_spring.settled(0.05))
             || self
                 .slash_menu
+                .as_ref()
+                .is_some_and(|state| !state.sel_spring.settled(0.05))
+            || self
+                .link_popup
                 .as_ref()
                 .is_some_and(|state| !state.sel_spring.settled(0.05))
             || self
@@ -1333,6 +1471,10 @@ impl App {
                 .is_some_and(|sw| sw.hover_anims.values().any(|s| !s.settled(0.001)))
             || self
                 .slash_menu
+                .as_ref()
+                .is_some_and(|state| state.hover_anims.values().any(|s| !s.settled(0.001)))
+            || self
+                .link_popup
                 .as_ref()
                 .is_some_and(|state| state.hover_anims.values().any(|s| !s.settled(0.001)))
             || self
@@ -1400,7 +1542,30 @@ impl ApplicationHandler for App {
         renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
         renderer.set_editor_font_size(self.editor_font_size);
         renderer.set_snow_theme(self.snow_theme);
-        renderer.set_background(&self.background);
+        renderer.set_debug_borders(self.debug_borders);
+        // Data-driven preset: palette always follows the preset;
+        // backdrop follows it unless a wallpaper overrides.
+        {
+            let def = renderer::themes::find_preset(&self.theme_preset.clone());
+            renderer.set_theme_palette(def.palette.clone());
+            if self.background.starts_with("wallpaper:") {
+                renderer.set_background(&self.background.clone());
+            } else {
+                self.background = "none".to_string();
+                match &def.background {
+                    renderer::themes::BgDef::Gradient {
+                        stops,
+                        band_color,
+                        band_strength,
+                    } => {
+                        renderer.set_backdrop_gradient(*stops, *band_color, *band_strength)
+                    }
+                    renderer::themes::BgDef::Solid => {
+                        renderer.set_background("none")
+                    }
+                }
+            }
+        }
         renderer.set_backdrop_blur(self.backdrop_blur);
 
         // Open the workspace and load its default page (in-memory only if
@@ -1465,6 +1630,10 @@ impl ApplicationHandler for App {
                     }
                     self.page_id = Some(page_id);
                     self.storage = Some(storage);
+                    // Startup loads the page directly (no
+                    // switch_to_page): populate inspector data
+                    // (meta/tags/backlinks/broken links) here too.
+                    self.refresh_inspector();
                     self.start_storage_watcher(&workspace_path);
                 }
                 Err(e) => eprintln!("Failed to open default page: {e}"),
@@ -1549,6 +1718,7 @@ impl ApplicationHandler for App {
                             && !text.is_empty()
                         {
                             self.doc.insert_str(&text);
+                            self.after_text_insert();
                             self.desired_column = None;
                             self.caret_after = true;
                         }
@@ -1661,12 +1831,18 @@ impl ApplicationHandler for App {
                 if self.update_gutter_hover() {
                     self.request_redraw();
                 }
+                // Bool/link hover preview card follows the pointer.
+                if self.update_link_preview(lx, ly) {
+                    self.request_redraw();
+                }
                 // Panel row hover (icon swap) needs a redraw on move;
                 // so does popup hover (wash follows the mouse rows).
                 if self.left_panel.open
                     || self.right_panel.open
                     || self.switcher.is_some()
                     || self.slash_menu.is_some()
+                    || self.link_popup.is_some()
+                    || self.link_preview.is_some()
                     || self.emoji_picker.is_some()
                     || self.block_menu.is_some()
                     || self.font_dropdown.is_some()
@@ -1758,6 +1934,10 @@ impl ApplicationHandler for App {
                     self.library_dirty = false;
                     self.last_tree_rebuild = Some(Instant::now());
                     self.rebuild_library_tree();
+                    // The indexer may have just finished: backlinks
+                    // and broken-link state can change without a
+                    // page switch or save.
+                    self.refresh_inspector();
                 }
                 self.update_animations();
                 self.update_gutter_hover();
@@ -1766,6 +1946,8 @@ impl ApplicationHandler for App {
                 let toolbar = self.toolbar_view();
                 let switcher = self.switcher_view();
                 let slash = self.slash_view();
+                let link_popup = self.link_popup_view();
+                let link_preview = self.link_preview_view();
                 let database = self.database_view();
                 let status = self.status_view();
                 let settings = self.settings_view();
@@ -1774,6 +1956,8 @@ impl ApplicationHandler for App {
                 let table_focus = self.table_focus_view();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_after(self.caret_after);
+                    renderer.set_source_blocks(&self.source_blocks);
+                    renderer.set_broken_hrefs(&self.broken_link_hrefs);
                     renderer.render(
                         &self.doc,
                         &sidebar,
@@ -1781,6 +1965,8 @@ impl ApplicationHandler for App {
                         &toolbar,
                         switcher.as_ref(),
                         slash.as_ref(),
+                        link_popup.as_ref(),
+                        link_preview.as_ref(),
                         database.as_ref(),
                         settings.as_ref(),
                         emoji.as_ref(),
@@ -2005,6 +2191,19 @@ fn main() {
         switcher: None,
         emoji_picker: None,
         slash_menu: None,
+        link_popup: None,
+        link_preview: None,
+        preview_cache: HashMap::new(),
+        link_version_counter: 0,
+        source_blocks: HashSet::new(),
+        page_meta: std::collections::BTreeMap::new(),
+        page_tags: Vec::new(),
+        page_flags: (false, false),
+        page_backlinks: Vec::new(),
+        broken_link_hrefs: HashSet::new(),
+        broken_links_all: Vec::new(),
+        inspector_version: 0,
+        meta_edit: None,
         block_menu: None,
         gutter_drag: None,
         hover_gutter_block: None,
@@ -2035,6 +2234,8 @@ fn main() {
         font_dropdown: None,
         settings_open: false,
         snow_theme: persisted.snow_theme,
+        debug_borders: persisted.debug_borders,
+        theme_preset: persisted.theme_preset,
         background: persisted.background,
         background_version: 0,
         backdrop_blur: persisted.backdrop_blur,

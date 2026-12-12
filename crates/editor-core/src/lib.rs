@@ -10,10 +10,14 @@ use std::collections::VecDeque;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+mod links;
 mod markdown;
+mod render;
 mod spans;
 
+pub use links::LinkTarget;
 pub use markdown::{block_to_markdown, parse_inline_markdown};
+pub use render::{math_label, render_diagram_preview, render_math_preview, strip_math_label};
 use spans::*;
 pub use spans::{
     SpanAttrs, grapheme_floor, next_char_boundary, parse_span_attrs, prev_char_boundary,
@@ -92,6 +96,10 @@ pub struct InlineSpan {
     pub footnote: Option<String>,
     pub subscript: bool,
     pub superscript: bool,
+    /// Inline math (`$…$`): `text` holds the inner LaTeX-ish source
+    /// without the delimiters. Rendered previews typeset it; the
+    /// stored text stays the source.
+    pub math: bool,
 }
 
 impl InlineSpan {
@@ -114,6 +122,12 @@ impl InlineSpan {
             && self.footnote == other.footnote
             && self.subscript == other.subscript
             && self.superscript == other.superscript
+            && self.math == other.math
+    }
+
+    /// The typed target of this span's link, when it has one.
+    pub fn link_target(&self) -> Option<LinkTarget> {
+        self.link.as_deref().map(LinkTarget::parse)
     }
 }
 
@@ -171,6 +185,37 @@ impl BlockKind {
             BlockKind::Diagram => "diagram",
             BlockKind::Footnote => "footnote",
             BlockKind::Toggle => "toggle",
+        }
+    }
+
+    /// Friendly display name ("Heading 1", "Bullet", …) for UI
+    /// labels (status bar, debug borders). Single source of truth
+    /// shared by the GUI renderer and app views.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            BlockKind::Paragraph => "Paragraph",
+            BlockKind::Heading1 => "Heading 1",
+            BlockKind::Heading2 => "Heading 2",
+            BlockKind::Heading3 => "Heading 3",
+            BlockKind::Heading4 => "Heading 4",
+            BlockKind::Heading5 => "Heading 5",
+            BlockKind::Heading6 => "Heading 6",
+            BlockKind::BulletList => "Bulleted list",
+            BlockKind::NumberedList => "Numbered list",
+            BlockKind::Todo => "To-do",
+            BlockKind::Quote => "Quote",
+            BlockKind::Callout => "Callout",
+            BlockKind::Code => "Code",
+            BlockKind::Divider => "Divider",
+            BlockKind::Image => "Image",
+            BlockKind::Audio => "Audio",
+            BlockKind::Video => "Video",
+            BlockKind::File => "File",
+            BlockKind::Table => "Table",
+            BlockKind::Math => "Math",
+            BlockKind::Diagram => "Diagram",
+            BlockKind::Footnote => "Footnote",
+            BlockKind::Toggle => "Toggle",
         }
     }
 
@@ -402,6 +447,38 @@ impl Block {
             .and_then(|r| r.get(col))
             .map(|cell| cell.iter().map(|s| s.text.as_str()).collect())
             .unwrap_or_default()
+    }
+
+    /// Equation label for a Math block (`\label{…}` in source, or
+    /// the `eq:<label>` language convention used by import/MCP).
+    /// Numbering (`(1)`, `(2)`, …) is derived from document order
+    /// by `Document::equation_numbers`.
+    pub fn equation_label(&self) -> Option<String> {
+        if self.kind != BlockKind::Math {
+            return None;
+        }
+        if let Some(rest) = self
+            .language
+            .as_deref()
+            .and_then(|lang| lang.strip_prefix("eq:"))
+            && !rest.trim().is_empty()
+        {
+            return Some(rest.trim().to_owned());
+        }
+        math_label(&self.plain_text())
+    }
+
+    /// Sets (or clears, with `None`/empty) the equation label,
+    /// stored in the `eq:<label>` language slot so older files
+    /// keep round-tripping through the existing column.
+    pub fn set_equation_label(&mut self, label: Option<&str>) {
+        if self.kind != BlockKind::Math {
+            return;
+        }
+        self.language = label
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("eq:{l}"));
     }
 
     pub fn byte_len(&self) -> usize {
@@ -1835,6 +1912,139 @@ impl Document {
             }
         }
         true
+    }
+
+    /// Applies a typed link target to the current selection.
+    pub fn set_link_target_on_selection(&mut self, target: LinkTarget) -> bool {
+        self.set_link_on_selection(target.href())
+    }
+
+    /// Replaces the plain-text byte range `[start, end)` of one
+    /// block with a single span (used by the `[[` link completion:
+    /// the typed `[[query` becomes a linked title span). The caret
+    /// lands just after the inserted span. One undo step.
+    pub fn replace_block_range_with_span(
+        &mut self,
+        block_index: usize,
+        start: usize,
+        end: usize,
+        span: InlineSpan,
+    ) -> bool {
+        let Some(block) = self.blocks.get(block_index) else {
+            return false;
+        };
+        let len = block.byte_len();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        self.begin_edit(EditKind::Other);
+        delete_content_range(&mut self.blocks[block_index].content, start..end);
+        let inserted_len = span.text.len();
+        insert_spans_into_content(
+            &mut self.blocks[block_index].content,
+            start,
+            vec![span],
+        );
+        self.cursor = Cursor {
+            block_index,
+            byte_offset: start + inserted_len,
+        };
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Converts `$…$` pairs in one block to inline-math spans
+    /// (delimiters removed, inner range marked). Called after
+    /// typing/pasting so typed math becomes math while typing.
+    /// Guards against currency text (`$5 and $10`): the inner text
+    /// must not start/end with whitespace, must be single-line,
+    /// and must look math-ish (a command/script char, or a short
+    /// whitespace-free token). Returns whether anything converted.
+    pub fn convert_inline_math_in_block(&mut self, block_index: usize) -> bool {
+        let Some(block) = self.blocks.get(block_index) else {
+            return false;
+        };
+        if matches!(
+            block.kind,
+            BlockKind::Code | BlockKind::Math | BlockKind::Diagram | BlockKind::Divider
+        ) {
+            return false;
+        }
+        let text = block.plain_text();
+        if !text.contains('$') {
+            return false;
+        }
+        // Ranges already math/code: a `$` inside them is literal.
+        let mut guarded: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut pos = 0usize;
+            for span in &block.content {
+                if span.math || span.code {
+                    guarded.push((pos, pos + span.text.len()));
+                }
+                pos += span.text.len();
+            }
+        }
+        let bytes = text.as_bytes();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$'
+                && !guarded.iter().any(|&(s, e)| i >= s && i < e)
+                && let Some(rel_close) = text[i + 1..].find('$')
+            {
+                let close = i + 1 + rel_close;
+                let inner = &text[i + 1..close];
+                let mathish = inner.contains(['\\', '^', '_', '{', '}'])
+                    || (!inner.contains(char::is_whitespace)
+                        && inner.chars().count() <= 24
+                        && inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '\\'));
+                if !inner.is_empty()
+                    && !inner.contains('\n')
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                    && mathish
+                    && !guarded.iter().any(|&(s, e)| close >= s && close < e)
+                {
+                    pairs.push((i, close));
+                    i = close + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if pairs.is_empty() {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        // Right-to-left so earlier offsets stay valid.
+        for &(open, close) in pairs.iter().rev() {
+            let content = &mut self.blocks[block_index].content;
+            delete_content_range(content, close..close + 1);
+            delete_content_range(content, open..open + 1);
+            apply_mark_to_range(content, open..close - 1, InlineMark::Math);
+            if self.cursor.block_index == block_index {
+                if self.cursor.byte_offset > close {
+                    self.cursor.byte_offset -= 2;
+                } else if self.cursor.byte_offset > open {
+                    self.cursor.byte_offset -= 1;
+                }
+            }
+        }
+        true
+    }
+
+    /// Equation numbers by block id, in document order (Math
+    /// blocks only): the first Math block is `(1)`, and so on.
+    pub fn equation_numbers(&self) -> std::collections::HashMap<String, usize> {
+        let mut out = std::collections::HashMap::new();
+        let mut next = 0usize;
+        for block in &self.blocks {
+            if block.kind == BlockKind::Math {
+                next += 1;
+                out.insert(block.id.clone(), next);
+            }
+        }
+        out
     }
 
     /// Executes a slash command on the current block: consumes the

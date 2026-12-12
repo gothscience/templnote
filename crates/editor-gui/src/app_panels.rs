@@ -84,6 +84,10 @@ impl App {
             self.handle_outline_key(side, logical_key);
             return;
         }
+        if matches!(item, Some(PanelItem::Properties | PanelItem::Backlinks)) {
+            self.handle_inspector_key(side, logical_key);
+            return;
+        }
         match logical_key {
             Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
             Key::Named(NamedKey::Tab) | Key::Named(NamedKey::Escape) => {
@@ -263,6 +267,14 @@ impl App {
     }
 
     pub(crate) fn assign_item_to(&mut self, side: PanelSide, item: PanelItem) {
+        // Animate the panel sliding open when it was closed (the
+        // same spring toggle_panel uses), so assigning an inspector
+        // panel feels like opening it, not teleporting.
+        let was_open = match side {
+            PanelSide::Left => self.left_panel.open,
+            PanelSide::Right => self.right_panel.open,
+        };
+        let from_width = self.effective_panel_width(side);
         match side {
             PanelSide::Left => {
                 self.left_panel.item = Some(item);
@@ -281,13 +293,34 @@ impl App {
                 self.panel_focus = PanelFocus::Right;
             }
         }
+        if !was_open {
+            let to = self.panel_target_width(side);
+            let slot = match side {
+                PanelSide::Left => &mut self.left_panel_anim,
+                PanelSide::Right => &mut self.right_panel_anim,
+            };
+            match slot {
+                Some(spring) => spring.retarget(to),
+                None => *slot = Some(Spring::new(from_width, to, 200.0, 15.0)),
+            }
+        }
+        if matches!(item, PanelItem::Properties | PanelItem::Backlinks)
+            && self.selected_node.is_none()
+            && let Some(first) = self.inspector_row_ids(item).first().cloned() {
+                self.selected_node = Some(first);
+            }
         self.sidebar_version += 1;
         self.right_version += 1;
         self.mark_settings_dirty();
     }
 
     pub(crate) fn unassigned_items(&self) -> Vec<PanelItem> {
-        [PanelItem::FileExplorer, PanelItem::Outline]
+        [
+            PanelItem::FileExplorer,
+            PanelItem::Outline,
+            PanelItem::Properties,
+            PanelItem::Backlinks,
+        ]
             .into_iter()
             .filter(|item| {
                 self.left_panel.item != Some(*item) && self.right_panel.item != Some(*item)

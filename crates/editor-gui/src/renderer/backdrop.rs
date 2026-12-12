@@ -12,10 +12,10 @@ const BG_SHADER: &str = r#"
 struct BgU {
     src_size: vec2<f32>,
     dst_size: vec2<f32>,
-    preset: f32,
+    stops: array<vec4<f32>, 3>,
+    band: vec4<f32>,
     use_image: f32,
-    _p0: f32,
-    _p1: f32,
+    _p0: vec3<f32>,
 }
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -38,40 +38,6 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
     out.uv = uvs[vid];
     return out;
 }
-fn preset_color(p: f32, t: f32) -> vec3<f32> {
-    var a: vec3<f32>;
-    var b: vec3<f32>;
-    var c: vec3<f32>;
-    if (p < 0.5) {
-        // Dusk: deep violet -> rose -> amber
-        a = vec3<f32>(0.05, 0.03, 0.12);
-        b = vec3<f32>(0.45, 0.12, 0.30);
-        c = vec3<f32>(0.85, 0.42, 0.20);
-    } else if (p < 1.5) {
-        // Aurora: deep teal -> green -> violet
-        a = vec3<f32>(0.01, 0.10, 0.14);
-        b = vec3<f32>(0.05, 0.45, 0.35);
-        c = vec3<f32>(0.35, 0.20, 0.55);
-    } else if (p < 2.5) {
-        // Ocean: navy -> teal -> aqua
-        a = vec3<f32>(0.01, 0.06, 0.16);
-        b = vec3<f32>(0.03, 0.30, 0.42);
-        c = vec3<f32>(0.25, 0.62, 0.66);
-    } else if (p < 3.5) {
-        // Ember: dark brown -> burnt orange -> gold
-        a = vec3<f32>(0.08, 0.04, 0.02);
-        b = vec3<f32>(0.45, 0.18, 0.05);
-        c = vec3<f32>(0.85, 0.50, 0.15);
-    } else {
-        // Loading placeholder: neutral dark (never a gradient).
-        a = vec3<f32>(0.02, 0.02, 0.03);
-        b = vec3<f32>(0.02, 0.02, 0.03);
-        c = vec3<f32>(0.02, 0.02, 0.03);
-    }
-    var col = mix(a, b, smoothstep(0.0, 0.55, t));
-    col = mix(col, c, smoothstep(0.5, 1.0, t));
-    return col;
-}
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (u.use_image > 0.5) {
@@ -87,13 +53,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(textureSample(tex, samp, uv).rgb, 1.0);
     }
     let t = clamp(in.uv.y * 0.75 + in.uv.x * 0.25, 0.0, 1.0);
-    var col = preset_color(u.preset, t);
+    var col = mix(u.stops[0].rgb, u.stops[1].rgb, smoothstep(0.0, 0.55, t));
+    col = mix(col, u.stops[2].rgb, smoothstep(0.5, 1.0, t));
     // Soft diagonal banding so gradients feel photographic.
     col *= 1.0 + 0.05 * sin(in.uv.x * 12.56 + in.uv.y * 4.0 + t * 9.0);
-    if (u.preset > 0.5 && u.preset < 1.5) {
-        // Aurora curtains.
+    if (u.band.a > 0.001) {
+        // Optional curtain banding (e.g. Aurora), tinted by data.
         let band = pow(max(sin(in.uv.x * 18.0 + t * 10.0), 0.0), 3.0);
-        col += vec3<f32>(0.0, 0.25, 0.12) * band * 0.6;
+        col += u.band.rgb * band * u.band.a;
     }
     return vec4<f32>(col, 1.0);
 }
@@ -195,10 +162,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 struct BgUniforms {
     src_size: [f32; 2],
     dst_size: [f32; 2],
-    preset: f32,
+    stops: [[f32; 4]; 3],
+    band: [f32; 4],
     use_image: f32,
-    _p0: f32,
-    _p1: f32,
+    // WGSL pads the trailing vec3 to a 16-byte boundary
+    // (struct size 112); mirror it exactly.
+    _pad: [f32; 3],
+    _p0: [f32; 3],
+    _pad2: f32,
 }
 
 #[repr(C)]
@@ -223,10 +194,14 @@ const SLOT_STRIDE: u64 = 256;
 
 type DecodedWallpaper = Option<(Vec<u8>, u32, u32)>;
 
+/// Gradient shown while a wallpaper decodes (never a wrong preset).
+const NEUTRAL_LOADING_STOPS: [[f32; 4]; 3] = [[0.02, 0.02, 0.03, 1.0]; 3];
+
 pub struct Backdrop {
     format: wgpu::TextureFormat,
     enabled: bool,
-    preset: u32,
+    stops: [[f32; 4]; 3],
+    band: [f32; 4],
     image_tex: Option<wgpu::Texture>,
     image_size: (u32, u32),
     /// Path of the currently decoded/cached wallpaper, if any.
@@ -315,7 +290,7 @@ impl Backdrop {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(32),
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
                     },
                     count: None,
                 },
@@ -520,7 +495,8 @@ impl Backdrop {
         Self {
             format,
             enabled: false,
-            preset: 0,
+            stops: [[0.02, 0.02, 0.03, 1.0]; 3],
+            band: [0.0, 0.0, 0.0, 0.0],
             image_tex: None,
             image_size: (1, 1),
             image_path: None,
@@ -656,7 +632,7 @@ impl Backdrop {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.uniform_buffer,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(32),
+                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
                         }),
                     },
                 ],
@@ -706,6 +682,23 @@ impl Backdrop {
     }
 
     /// Parses `none` / `gradient:N` / `wallpaper:/path`.
+    /// Sets a data-driven gradient as the active backdrop
+    /// (stops + optional banding tint/strength from theme data).
+    /// Any decoded wallpaper stays cached for instant re-use.
+    pub fn set_gradient(
+        &mut self,
+        stops: [[f32; 3]; 3],
+        band_color: [f32; 3],
+        band_strength: f32,
+    ) {
+        self.stops = stops.map(|s| [s[0], s[1], s[2], 1.0]);
+        self.band = [band_color[0], band_color[1], band_color[2], band_strength];
+        self.active_image = false;
+        self.enabled = true;
+        self.source_dirty = true;
+        self.dirty = true;
+    }
+
     /// Wallpaper decoding is asynchronous: this returns instantly
     /// (a gradient shows meanwhile) and `poll` uploads the image
     /// when the decode thread finishes.
@@ -716,16 +709,6 @@ impl Backdrop {
             self.source_dirty = true;
             self.pending_rx = None;
             self.pending_path = None;
-            self.dirty = true;
-            return;
-        }
-        if let Some(rest) = spec.strip_prefix("gradient:") {
-            self.preset = rest.parse::<u32>().unwrap_or(0).min(3);
-            // Keep any decoded wallpaper cached for instant re-use;
-            // the gradient simply becomes the active source.
-            self.active_image = false;
-            self.enabled = true;
-            self.source_dirty = true;
             self.dirty = true;
             return;
         }
@@ -759,7 +742,6 @@ impl Backdrop {
                 self.pending_rx = None;
                 self.pending_path = None;
                 self.active_image = false;
-                self.preset = 0;
             }
             return;
         }
@@ -812,7 +794,6 @@ impl Backdrop {
                 self.pending_rx = None;
                 self.pending_path = None;
                 self.active_image = false;
-                self.preset = 4;
                 self.source_dirty = true;
                 self.dirty = true;
                 true
@@ -822,7 +803,6 @@ impl Backdrop {
                 self.pending_rx = None;
                 self.pending_path = None;
                 self.active_image = false;
-                self.preset = 4;
                 self.dirty = true;
                 true
             }
@@ -941,10 +921,12 @@ impl Backdrop {
                 bytemuck::bytes_of(&BgUniforms {
                     src_size: [qw as f32, qh as f32],
                     dst_size: [qw as f32, qh as f32],
-                    preset: 0.0,
+                    stops: self.stops,
+                    band: self.band,
                     use_image: 1.0,
-                    _p0: 0.0,
-                    _p1: 0.0,
+                    _pad: [0.0; 3],
+                    _p0: [0.0; 3],
+                    _pad2: 0.0,
                 }),
             );
             let copy_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -964,7 +946,7 @@ impl Backdrop {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.uniform_buffer,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(32),
+                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
                         }),
                     },
                 ],
@@ -1010,20 +992,26 @@ impl Backdrop {
                 bytemuck::bytes_of(&BgUniforms {
                     src_size: [self.image_size.0 as f32, self.image_size.1 as f32],
                     dst_size: [qw as f32, qh as f32],
-                    preset: if self.active_image && self.image_tex.is_none() {
-                        // Wallpaper selected but not decoded yet:
-                        // show neutral dark, never a wrong gradient.
-                        4.0
+                    // Wallpaper selected but not decoded yet: show
+                    // neutral dark, never a wrong gradient.
+                    stops: if self.active_image && self.image_tex.is_none() {
+                        NEUTRAL_LOADING_STOPS
                     } else {
-                        self.preset as f32
+                        self.stops
+                    },
+                    band: if self.active_image && self.image_tex.is_none() {
+                        [0.0, 0.0, 0.0, 0.0]
+                    } else {
+                        self.band
                     },
                     use_image: if self.active_image && self.image_tex.is_some() {
                         1.0
                     } else {
                         0.0
                     },
-                    _p0: 0.0,
-                    _p1: 0.0,
+                    _pad: [0.0; 3],
+                    _p0: [0.0; 3],
+                    _pad2: 0.0,
                 }),
             );
             let tex_view = match &self.image_tex {
@@ -1047,7 +1035,7 @@ impl Backdrop {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.uniform_buffer,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(32),
+                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
                         }),
                     },
                 ],
@@ -1102,7 +1090,7 @@ impl Backdrop {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.uniform_buffer,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(32),
+                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
                         }),
                     },
                 ],

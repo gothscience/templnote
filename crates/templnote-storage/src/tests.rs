@@ -486,3 +486,334 @@ fn table_align_amplification_is_truncated() {
     assert_eq!(table.rows[0].len(), 2);
     assert_eq!(table.align.len(), 2);
 }
+
+#[test]
+fn page_meta_tags_and_flags_roundtrip() {
+    let (mut ws, dir) = temp_workspace();
+    let page = ws.create_page("Paper").unwrap();
+    ws.set_page_meta(&page.id, "status", &serde_json::json!("draft"))
+        .unwrap();
+    ws.set_page_meta(&page.id, "goal", &serde_json::json!(2000))
+        .unwrap();
+    let meta = ws.get_page_meta(&page.id).unwrap();
+    assert_eq!(meta["status"], serde_json::json!("draft"));
+    assert_eq!(meta["goal"], serde_json::json!(2000));
+    ws.delete_page_meta(&page.id, "goal").unwrap();
+    assert!(!ws.get_page_meta(&page.id).unwrap().contains_key("goal"));
+
+    let tags = ws
+        .set_page_tags(
+            &page.id,
+            &[
+                "Quantum".into(),
+                " quantum ".into(),
+                "#Qubits".into(),
+                "".into(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(tags, vec!["Quantum".to_string(), "Qubits".to_string()]);
+    assert_eq!(ws.list_page_tags(&page.id).unwrap(), tags);
+    assert_eq!(ws.all_page_tags().unwrap().len(), 2);
+
+    assert_eq!(ws.page_flags(&page.id).unwrap(), Some((false, false)));
+    ws.set_page_favorite(&page.id, true).unwrap();
+    ws.set_page_archived(&page.id, true).unwrap();
+    assert_eq!(ws.page_flags(&page.id).unwrap(), Some((true, true)));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn math_label_and_inline_math_roundtrip_through_storage() {
+    let (mut ws, dir) = temp_workspace();
+    let page = ws.create_page("Notes").unwrap();
+    let dtos = vec![BlockDto {
+        id: generate_id(),
+        kind: "math".into(),
+        level: 0,
+        checked: false,
+        language: Some("eq:schrodinger".into()),
+        attachment_id: None,
+        table: None,
+        callout: None,
+        collapsed: false,
+        content: vec![SegmentDto {
+            text: "i\\hbar x".into(),
+            math: true,
+            ..Default::default()
+        }],
+    }];
+    ws.save_blocks(&page.id, &dtos, Some(1)).unwrap();
+    let (_, doc, _) = ws.load_document(&page.id).unwrap().unwrap();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Math);
+    assert_eq!(
+        doc.blocks()[0].equation_label().as_deref(),
+        Some("schrodinger")
+    );
+    assert!(doc.blocks()[0].content[0].math);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn import_parses_display_math_and_mermaid() {
+    let text = "# T\n\n$$\nE=mc^2 \\label{eq:e}\n$$\n\n```mermaid\ngraph TD\n A --> B\n```\n\n```rust\nfn main() {}\n```\n";
+    let blocks = parse_markdown_document(text);
+    let kinds: Vec<&str> = blocks.iter().map(|b| b.kind.as_str()).collect();
+    assert!(kinds.contains(&"math"), "{kinds:?}");
+    assert!(kinds.contains(&"diagram"), "{kinds:?}");
+    assert!(kinds.contains(&"code"), "{kinds:?}");
+    let math = blocks.iter().find(|b| b.kind == "math").unwrap();
+    assert_eq!(math.language.as_deref(), Some("eq:eq:e"));
+}
+
+#[test]
+fn library_index_tracks_links_backlinks_and_broken() {
+    let dir = std::env::temp_dir().join(format!("templnote-test-{}", generate_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut ws = Workspace::open(&dir.join("a.templ")).unwrap();
+    let target = ws.create_page("Quantum Computing").unwrap();
+    let source = ws.create_page("Notes").unwrap();
+    let seg = |text: &str, link: &str| {
+        let mut s = SegmentDto {
+            text: text.into(),
+            ..Default::default()
+        };
+        s.link = Some(link.into());
+        s
+    };
+    let blocks = vec![BlockDto {
+        id: generate_id(),
+        kind: "paragraph".into(),
+        level: 0,
+        checked: false,
+        language: None,
+        attachment_id: None,
+        table: None,
+        callout: None,
+        collapsed: false,
+        content: vec![
+            seg("target page", &format!("page:{}", target.id)),
+            seg("wiki works", "wiki:Quantum Computing"),
+            seg("missing wiki", "wiki:No Such Page"),
+            seg("missing page", "page:01MISSING000000000000000"),
+            seg("external", "https://example.com"),
+        ],
+    }];
+    ws.save_blocks(&source.id, &blocks, Some(1)).unwrap();
+    drop(ws);
+
+    let mut index = LibraryIndex::open(&dir).unwrap();
+    index.reindex_all(&dir).unwrap();
+    let backlinks = index.backlinks_to(&target.id).unwrap();
+    assert_eq!(backlinks.len(), 2, "{backlinks:?}");
+    assert!(backlinks.iter().all(|l| l.source_page_id == source.id));
+    assert!(backlinks.iter().any(|l| l.href.starts_with("page:")));
+    assert!(backlinks.iter().any(|l| l.href.starts_with("wiki:")));
+
+    let outgoing = index.outgoing_from(&source.id).unwrap();
+    assert_eq!(outgoing.len(), 4, "{outgoing:?}"); // external excluded
+
+    let broken = index.broken_links().unwrap();
+    assert_eq!(broken.len(), 2, "{broken:?}");
+    assert!(broken.iter().any(|l| l.target_ref == "No Such Page"));
+    assert!(broken
+        .iter()
+        .any(|l| l.target_ref.contains("MISSING")));
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn schema_v4_file_migrates_to_v5_page_meta() {
+    use rusqlite::Connection;
+    let dir = std::env::temp_dir().join(format!("templnote-test-{}", generate_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.templ");
+    // A v4 file: the pre-v5 schema (no page_meta/page_tags),
+    // user_version=4, one page row.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pages (
+                 id TEXT PRIMARY KEY, parent_id TEXT, title TEXT NOT NULL DEFAULT '',
+                 icon TEXT, archived INTEGER NOT NULL DEFAULT 0,
+                 favorite INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE blocks (
+                 id TEXT PRIMARY KEY, page_id TEXT NOT NULL, parent_block_id TEXT,
+                 pos REAL NOT NULL, kind TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 0,
+                 checked INTEGER NOT NULL DEFAULT 0, language TEXT, attachment_id TEXT,
+                 table_data TEXT, callout_kind TEXT NOT NULL DEFAULT 'note',
+                 collapsed INTEGER NOT NULL DEFAULT 0, content_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE attachments (
+                 id TEXT PRIMARY KEY, filename TEXT NOT NULL, mime TEXT NOT NULL,
+                 size INTEGER NOT NULL, sha256 TEXT NOT NULL, data BLOB NOT NULL,
+                 created_at INTEGER NOT NULL);
+             CREATE TABLE databases (
+                 id TEXT PRIMARY KEY, page_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL DEFAULT '',
+                 schema_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             CREATE TABLE page_properties (
+                 page_id TEXT NOT NULL, database_id TEXT NOT NULL, property_id TEXT NOT NULL,
+                 value_json TEXT NOT NULL, PRIMARY KEY (page_id, database_id, property_id));
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version=4;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pages (id, title, created_at, updated_at) VALUES ('P1', 'Old', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let mut ws = Workspace::open(&path).unwrap();
+    let version: i64 = ws
+        .conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 5);
+    ws.set_page_tags("P1", &["legacy".to_string()]).unwrap();
+    assert_eq!(ws.list_page_tags("P1").unwrap(), vec!["legacy".to_string()]);
+    ws.set_page_meta("P1", "status", &serde_json::json!("draft"))
+        .unwrap();
+    assert_eq!(
+        ws.get_page_meta("P1").unwrap()["status"],
+        serde_json::json!("draft")
+    );
+    // Existing data survived; reopening is a no-op migration.
+    assert_eq!(ws.list_pages().unwrap().len(), 1);
+    drop(ws);
+    let ws2 = Workspace::open(&path).unwrap();
+    assert_eq!(ws2.list_page_tags("P1").unwrap(), vec!["legacy".to_string()]);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn civil_from_unix_known_dates() {
+    assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+    assert_eq!(civil_from_unix(946_684_800), (2000, 1, 1, 0, 0, 0));
+    assert_eq!(civil_from_unix(1_582_934_400), (2020, 2, 29, 0, 0, 0));
+    assert_eq!(civil_from_unix(1_582_934_400 + 3661), (2020, 2, 29, 1, 1, 1));
+    // Pre-epoch handled by euclid division.
+    assert_eq!(civil_from_unix(-1), (1969, 12, 31, 23, 59, 59));
+}
+
+#[test]
+fn move_to_system_trash_at_moves_and_infoses() {
+    let dir = std::env::temp_dir().join(format!("templnote-test-{}", generate_id()));
+    let src_dir = dir.join("lib");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let file = src_dir.join("Notes.templ");
+    std::fs::write(&file, b"hello").unwrap();
+    let trash_dir = dir.join("Trash");
+    let dest = move_to_system_trash_at(&file, &trash_dir).unwrap();
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    assert!(dest.starts_with(trash_dir.join("files")));
+    let info = std::fs::read_to_string(
+        trash_dir.join("info").join(format!(
+            "{}.trashinfo",
+            dest.file_name().unwrap().to_string_lossy()
+        )),
+    )
+    .unwrap();
+    assert!(info.contains("[Trash Info]"), "{info}");
+    assert!(info.contains("Path=") && info.contains("Notes.templ"), "{info}");
+    assert!(info.contains("DeletionDate="), "{info}");
+
+    // Same-name collision gets a distinct destination.
+    std::fs::write(&file, b"second").unwrap();
+    let dest2 = move_to_system_trash_at(&file, &trash_dir).unwrap();
+    assert_ne!(dest, dest2);
+    assert_eq!(std::fs::read(&dest2).unwrap(), b"second");
+    assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+
+    // Directories move recursively.
+    let folder = src_dir.join("sub");
+    std::fs::create_dir_all(folder.join("inner")).unwrap();
+    std::fs::write(folder.join("inner").join("x.txt"), b"x").unwrap();
+    let dest3 = move_to_system_trash_at(&folder, &trash_dir).unwrap();
+    assert!(!folder.exists());
+    assert_eq!(
+        std::fs::read(dest3.join("inner").join("x.txt")).unwrap(),
+        b"x"
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn index_never_resurrects_deleted_items() {
+    let dir = std::env::temp_dir().join(format!("templnote-test-{}", generate_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Notes.templ");
+    let mut ws = Workspace::open(&file).unwrap();
+    let page = ws.create_page("Zebra").unwrap();
+    drop(ws);
+
+    let mut index = LibraryIndex::open(&dir).unwrap();
+    index.reindex_all(&dir).unwrap();
+    assert_eq!(index.list_pages().unwrap().len(), 1);
+
+    // Simulate the old app-trash: move the file into a hidden
+    // `.trash` folder inside the library. Watcher-style per-file
+    // reindex of the new location must NOT resurrect the page.
+    let trash_file = dir.join(".trash").join("Notes.templ");
+    std::fs::create_dir_all(trash_file.parent().unwrap()).unwrap();
+    std::fs::rename(&file, &trash_file).unwrap();
+    index.reindex_file(&trash_file).unwrap();
+    index.reindex_file(&file).unwrap();
+    assert!(
+        index.list_pages().unwrap().is_empty(),
+        "hidden-path file was indexed: {:?}",
+        index.list_pages().unwrap()
+    );
+    assert!(index.search_global("", 10).unwrap().is_empty());
+
+    // Moving it back and reindexing restores it (explicit user
+    // action), then a page delete with a WAL-resident change
+    // (connection still open, main file untouched) must vanish
+    // from the index on the next plain reindex.
+    std::fs::rename(&trash_file, &file).unwrap();
+    let mut ws = Workspace::open(&file).unwrap();
+    let other = ws.create_page("Other").unwrap();
+    index.reindex_file(&file).unwrap();
+    assert_eq!(index.list_pages().unwrap().len(), 2);
+    ws.delete_page(&page.id).unwrap();
+    index.reindex_file(&file).unwrap();
+    let remaining = index.list_pages().unwrap();
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0].page_id, other.id);
+    let recent = index.search_global("", 10).unwrap();
+    assert!(recent.iter().all(|h| h.title != "Zebra"), "{recent:?}");
+    drop(ws);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn index_remove_tree_and_file_purge_search() {
+    let dir = std::env::temp_dir().join(format!("templnote-test-{}", generate_id()));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    for (path, title) in [(dir.join("root.templ"), "Root"), (sub.join("leaf.templ"), "Leaf")] {
+        let mut ws = Workspace::open(&path).unwrap();
+        ws.create_page(title).unwrap();
+    }
+    let mut index = LibraryIndex::open(&dir).unwrap();
+    index.reindex_all(&dir).unwrap();
+    assert_eq!(index.list_pages().unwrap().len(), 2);
+
+    index.remove_tree(&sub).unwrap();
+    let titles: Vec<String> = index
+        .list_pages()
+        .unwrap()
+        .into_iter()
+        .map(|p| p.title)
+        .collect();
+    assert_eq!(titles, vec!["Root".to_string()]);
+    let hits = index.search_global("Leaf", 10).unwrap();
+    assert!(hits.is_empty(), "{hits:?}");
+
+    index.remove_file(&dir.join("root.templ")).unwrap();
+    assert!(index.list_pages().unwrap().is_empty());
+    assert!(index.search_global("", 10).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}

@@ -19,7 +19,7 @@ pub use dto::{
 };
 pub use import::{import_markdown_file, parse_markdown_document};
 pub use index::{
-    GlobalHit, GlobalHitKind, IndexedPage, LibraryIndex, SearchHit, scan_all_files,
+    GlobalHit, GlobalHitKind, IndexedPage, LibraryIndex, LinkRef, SearchHit, scan_all_files,
     scan_templ_files,
 };
 
@@ -85,6 +85,166 @@ impl From<std::io::Error> for StorageError {
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
+
+/// The user's system trash directory (`$XDG_DATA_HOME/Trash` or
+/// `~/.local/share/Trash`), per the freedesktop trash spec.
+pub fn system_trash_dir() -> Option<PathBuf> {
+    if let Ok(data) = std::env::var("XDG_DATA_HOME")
+        && !data.trim().is_empty()
+    {
+        return Some(PathBuf::from(data).join("Trash"));
+    }
+    if let Ok(home) = std::env::var("HOME") && !home.trim().is_empty() {
+        return Some(PathBuf::from(home).join(".local/share/Trash"));
+    }
+    None
+}
+
+/// Moves `path` (file or directory) into the system trash and
+/// returns the destination. This is the ONLY deletion mechanism
+/// for filesystem items: there is no app-private trash folder.
+pub fn move_to_system_trash(path: &Path) -> Result<PathBuf> {
+    let trash_dir = system_trash_dir().ok_or_else(|| {
+        StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no XDG_DATA_HOME or HOME to locate the system trash",
+        ))
+    })?;
+    move_to_system_trash_at(path, &trash_dir)
+}
+
+/// `move_to_system_trash` with an explicit trash directory
+/// (`<trash_dir>/files` + `<trash_dir>/info`, created as needed).
+pub fn move_to_system_trash_at(path: &Path, trash_dir: &Path) -> Result<PathBuf> {
+    let files_dir = trash_dir.join("files");
+    let info_dir = trash_dir.join("info");
+    std::fs::create_dir_all(&files_dir)?;
+    std::fs::create_dir_all(&info_dir)?;
+    let absolute: PathBuf = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "item".to_owned());
+    // First free slot: name, name.1, name.2, ...
+    let mut dest_name = name.clone();
+    let mut counter = 0u32;
+    while files_dir.join(&dest_name).exists() || info_dir.join(format!("{dest_name}.trashinfo")).exists() {
+        counter += 1;
+        dest_name = format!("{name}.{counter}");
+    }
+    let dest = files_dir.join(&dest_name);
+    let info_path = info_dir.join(format!("{dest_name}.trashinfo"));
+    let info_text = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        percent_encode_path(&absolute),
+        deletion_date_now()
+    );
+    std::fs::write(&info_path, info_text)?;
+    match move_path(path, &dest) {
+        Ok(()) => Ok(dest),
+        Err(e) => {
+            let _ = std::fs::remove_file(&info_path);
+            Err(e)
+        }
+    }
+}
+
+/// Freedesktop-spec percent-encoding for `.trashinfo` paths:
+/// unreserved bytes and `/` pass through, everything else `%XX`.
+fn percent_encode_path(path: &Path) -> String {
+    let mut out = String::with_capacity(path.as_os_str().len() * 2);
+    for byte in path.as_os_str().as_encoded_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'~' | b'-' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Rename, falling back to copy+delete across filesystems.
+fn move_path(src: &Path, dest: &Path) -> Result<()> {
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_recursive(src, dest)?;
+            if src.is_dir() {
+                std::fs::remove_dir_all(src)?;
+            } else {
+                std::fs::remove_file(src)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+fn copy_recursive(src: &Path, dest: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(src)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dest)?;
+        #[cfg(not(unix))]
+        let _ = target;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dest)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(src, dest)?;
+    Ok(())
+}
+
+/// Unix seconds → (year, month, day, hour, minute, second) UTC,
+/// proleptic Gregorian (Howard Hinnant's civil-from-days
+/// algorithm). Single implementation shared by `.trashinfo`
+/// timestamps here and the GUI's daily-note dates.
+pub fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (
+        year,
+        month,
+        day,
+        (tod / 3600) as u32,
+        ((tod % 3600) / 60) as u32,
+        (tod % 60) as u32,
+    )
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` in UTC now (the `.trashinfo` date is
+/// display metadata for trash/restore tools).
+fn deletion_date_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, mo, d, h, mi, s) = civil_from_unix(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
+}
 
 pub fn resolve_workspace_db(path: &Path) -> PathBuf {
     if path
@@ -202,6 +362,18 @@ CREATE TABLE page_properties (
     value_json TEXT NOT NULL,
     PRIMARY KEY (page_id, database_id, property_id)
 );
+CREATE TABLE page_meta (
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    property_id TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (page_id, property_id)
+);
+CREATE TABLE page_tags (
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (page_id, tag)
+);
+CREATE INDEX idx_page_tags_tag ON page_tags(tag);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
@@ -228,6 +400,21 @@ const MIGRATION_V3_TO_V4: &str = "
 ALTER TABLE blocks ADD COLUMN table_data TEXT;
 ALTER TABLE blocks ADD COLUMN callout_kind TEXT NOT NULL DEFAULT 'note';
 ALTER TABLE blocks ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;
+";
+
+const MIGRATION_V4_TO_V5: &str = "
+CREATE TABLE IF NOT EXISTS page_meta (
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    property_id TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    PRIMARY KEY (page_id, property_id)
+);
+CREATE TABLE IF NOT EXISTS page_tags (
+    page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (page_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_page_tags_tag ON page_tags(tag);
 ";
 
 const MIGRATION_V1_TO_V2: &str = "
@@ -272,7 +459,7 @@ impl Workspace {
             0 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(SCHEMA_V3)?;
-                tx.pragma_update(None, "user_version", 4)?;
+                tx.pragma_update(None, "user_version", 5)?;
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('created_at', ?1)",
                     params![now_ms().to_string()],
@@ -285,7 +472,8 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V1_TO_V2)?;
                 tx.execute_batch(MIGRATION_V2_TO_V3)?;
                 tx.execute_batch(MIGRATION_V3_TO_V4)?;
-                tx.pragma_update(None, "user_version", 4)?;
+                tx.execute_batch(MIGRATION_V4_TO_V5)?;
+                tx.pragma_update(None, "user_version", 5)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -293,18 +481,27 @@ impl Workspace {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V2_TO_V3)?;
                 tx.execute_batch(MIGRATION_V3_TO_V4)?;
-                tx.pragma_update(None, "user_version", 4)?;
+                tx.execute_batch(MIGRATION_V4_TO_V5)?;
+                tx.pragma_update(None, "user_version", 5)?;
                 tx.commit()?;
                 Ok(())
             }
             3 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V3_TO_V4)?;
-                tx.pragma_update(None, "user_version", 4)?;
+                tx.execute_batch(MIGRATION_V4_TO_V5)?;
+                tx.pragma_update(None, "user_version", 5)?;
                 tx.commit()?;
                 Ok(())
             }
-            4 => Ok(()),
+            4 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(MIGRATION_V4_TO_V5)?;
+                tx.pragma_update(None, "user_version", 5)?;
+                tx.commit()?;
+                Ok(())
+            }
+            5 => Ok(()),
             other => Err(StorageError::UnsupportedSchema(other)),
         }
     }
@@ -905,6 +1102,149 @@ impl Workspace {
             ],
         )?;
         Ok(())
+    }
+
+    // ----- Standalone page properties & tags (schema v5) -----
+    //
+    // Unlike `page_properties` (database-row values keyed by a
+    // database), `page_meta` attaches free-form properties to ANY
+    // page: status, aliases, source URL, word-goal, … Tags live in
+    // their own table so the library index can facet by them.
+
+    pub fn get_page_meta(
+        &self,
+        page_id: &str,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT property_id, value_json FROM page_meta WHERE page_id = ?1 ORDER BY property_id",
+        )?;
+        let rows = stmt.query_map(params![page_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = std::collections::BTreeMap::new();
+        for row in rows {
+            let (key, json) = row?;
+            if let Ok(value) = serde_json::from_str(&json) {
+                out.insert(key, value);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_page_meta(
+        &mut self,
+        page_id: &str,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<()> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO page_meta (page_id, property_id, value_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(page_id, property_id)
+             DO UPDATE SET value_json = excluded.value_json",
+            params![page_id, key, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_page_meta(&mut self, page_id: &str, key: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM page_meta WHERE page_id = ?1 AND property_id = ?2",
+            params![page_id, key],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_page_tags(&self, page_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tag FROM page_tags WHERE page_id = ?1 ORDER BY tag COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map(params![page_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Replaces a page's tag set (normalized: trimmed, de-duplicated
+    /// case-insensitively, empties dropped, capped).
+    pub fn set_page_tags(&mut self, page_id: &str, tags: &[String]) -> Result<Vec<String>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut normalized: Vec<String> = Vec::new();
+        for tag in tags {
+            let tag = tag.trim().trim_start_matches('#');
+            if tag.is_empty() || tag.chars().count() > 128 {
+                continue;
+            }
+            if seen.insert(tag.to_ascii_lowercase()) {
+                normalized.push(tag.to_owned());
+            }
+            if normalized.len() >= 64 {
+                break;
+            }
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM page_tags WHERE page_id = ?1", params![page_id])?;
+        for tag in &normalized {
+            tx.execute(
+                "INSERT OR IGNORE INTO page_tags (page_id, tag) VALUES (?1, ?2)",
+                params![page_id, tag],
+            )?;
+        }
+        tx.commit()?;
+        Ok(normalized)
+    }
+
+    /// Every tag in this file, most-used first (autocomplete source).
+    pub fn all_page_tags(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tag FROM page_tags GROUP BY tag ORDER BY COUNT(*) DESC, tag COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_page_favorite(&mut self, page_id: &str, favorite: bool) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE pages SET favorite = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(favorite), now_ms(), page_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_page_archived(&mut self, page_id: &str, archived: bool) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE pages SET archived = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(archived), now_ms(), page_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// (favorite, archived) for one page, when it exists.
+    pub fn page_flags(&self, page_id: &str) -> Result<Option<(bool, bool)>> {
+        let flags = self
+            .conn
+            .query_row(
+                "SELECT favorite, archived FROM pages WHERE id = ?1",
+                params![page_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? != 0,
+                        row.get::<_, i64>(1)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(flags)
     }
 
     /// Renames a page without bumping its content revision.

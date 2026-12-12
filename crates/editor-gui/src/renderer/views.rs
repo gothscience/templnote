@@ -216,6 +216,36 @@ pub struct SlashView {
     pub hover_p: Vec<f32>,
 }
 
+/// `[[` page-link completion popup (slash-menu chrome).
+pub struct LinkPopupView {
+    pub query: String,
+    /// Visible page titles.
+    pub rows: Vec<String>,
+    /// Selected row within the visible window.
+    pub selected: usize,
+    pub version: u64,
+    /// Fractional selected row within the window (slides).
+    pub sel_y: f32,
+    pub alpha: f32,
+    pub y_offset: f32,
+    /// Per-row mouse-hover progress, parallel to `rows`.
+    pub hover_p: Vec<f32>,
+}
+
+/// Hover preview card for a link (internal targets preview their
+/// page; broken targets are flagged).
+pub struct LinkPreviewView {
+    /// Anchor (link rect bottom-left), clamped by the renderer.
+    pub x: f32,
+    pub y: f32,
+    /// Card lines: title first, then snippet lines.
+    pub lines: Vec<String>,
+    pub broken: bool,
+    pub alpha: f32,
+    pub y_offset: f32,
+    pub version: u64,
+}
+
 /// Table-block cell focus/edit state for the renderer.
 #[derive(Debug, Clone)]
 pub struct TableFocusView {

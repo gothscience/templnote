@@ -44,6 +44,11 @@ struct WindowSettings {
     background: Option<String>,
     #[serde(default)]
     backdrop_blur: Option<f32>,
+    #[serde(default)]
+    debug_borders: Option<bool>,
+    /// `"sepia"` (paper light, the default) or `"dark"`.
+    #[serde(default)]
+    theme: Option<String>,
 }
 
 /// Default font families (bundled in `assets/fonts/`).
@@ -88,6 +93,12 @@ pub struct PersistedSettings {
     pub background: String,
     /// Backdrop blur strength 0..=1.
     pub backdrop_blur: f32,
+    /// Debug block borders overlay (Settings row, persisted).
+    pub debug_borders: bool,
+    /// Theme preset id (see renderer::themes registry): bundles
+    /// a palette with its native background. Absent in older
+    /// configs → "sepia" (paper is the default for everyone).
+    pub theme_preset: String,
 }
 
 /// Opens a link URL with the system opener (http/https/mailto only).
@@ -175,6 +186,8 @@ fn default_settings() -> PersistedSettings {
         snow_theme: false,
         background: "none".to_string(),
         backdrop_blur: 0.6,
+        debug_borders: false,
+        theme_preset: "sepia".to_string(),
         size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         left: PanelState {
             open: false,
@@ -257,6 +270,10 @@ pub(crate) fn load_settings() -> PersistedSettings {
             .clone()
             .unwrap_or_else(|| "none".to_string()),
         backdrop_blur: settings.backdrop_blur.unwrap_or(0.6).clamp(0.0, 1.0),
+        debug_borders: settings.debug_borders.unwrap_or(false),
+        // Legacy/absent theme values migrate via the registry
+        // normalizer (absent/unknown → "sepia", the default).
+        theme_preset: crate::renderer::themes::normalize_preset_id(settings.theme.as_deref()),
         size: (
             settings.width.max(MIN_WINDOW_WIDTH),
             settings.height.max(MIN_WINDOW_HEIGHT),
@@ -295,6 +312,8 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
         snow_theme: Some(settings.snow_theme),
         background: Some(settings.background.clone()),
         backdrop_blur: Some(settings.backdrop_blur),
+        debug_borders: Some(settings.debug_borders),
+        theme: Some(settings.theme_preset.clone()),
     };
     match serde_json::to_string_pretty(&serialized) {
         Ok(text) => {

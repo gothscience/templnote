@@ -2,10 +2,12 @@
 //! views the renderer draws each frame.
 use super::*;
 
-/// Fixed number of rows in `settings_rows()` (Zoom … Blur).
-/// Keyboard navigation uses this instead of allocating the
-/// rows vec just to learn its length.
-pub(crate) const SETTINGS_ROW_COUNT: usize = 12;
+/// Row indices in `settings_rows()` when no wallpaper is active
+/// (a "Clear wallpaper" row appears after Wallpaper while one
+/// is, shifting everything below it by one — see
+/// `App::blur_settings_row` / `activate_settings_row`).
+pub(crate) const SETTINGS_WALLPAPER_ROW: usize = 9;
+pub(crate) const SETTINGS_BLUR_ROW_BASE: usize = 10;
 
 /// Kinds offered by the gutter menu's "Turn into" submenu, with
 /// display labels. (Divider/Table/Math/Diagram/Footnote are
@@ -170,7 +172,11 @@ pub(crate) fn center_window_start(selected: usize, len: usize, visible: usize) -
 
 /// Builds the gutter context-menu items for the block at `idx`
 /// (kind-specific rows appear/disappear; boundary moves disable).
-pub(crate) fn build_block_menu_items(doc: &Document, idx: usize) -> Vec<BlockMenuItem> {
+pub(crate) fn build_block_menu_items(
+    doc: &Document,
+    idx: usize,
+    source_blocks: &std::collections::HashSet<String>,
+) -> Vec<BlockMenuItem> {
     let Some(block) = doc.blocks().get(idx) else {
         return Vec::new();
     };
@@ -265,6 +271,20 @@ pub(crate) fn build_block_menu_items(doc: &Document, idx: usize) -> Vec<BlockMen
             false,
         ));
     }
+    if matches!(block.kind, BlockKind::Math | BlockKind::Diagram) {
+        items.push(item(
+            if source_blocks.contains(&block.id) {
+                "Show rendered preview"
+            } else {
+                "Show source"
+            },
+            None,
+            BlockMenuAction::ToggleSourcePreview,
+            false,
+            false,
+            false,
+        ));
+    }
     items.push(item(
         "Delete",
         Some("Ctrl+Alt+Backspace"),
@@ -291,6 +311,8 @@ impl App {
         let mut rows = match self.left_panel.item {
             Some(PanelItem::FileExplorer) => self.visible_tree_rows(self.sidebar_scroll),
             Some(PanelItem::Outline) => self.outline_rows(self.sidebar_scroll),
+            Some(PanelItem::Properties) => self.properties_rows(self.sidebar_scroll),
+            Some(PanelItem::Backlinks) => self.backlinks_rows(self.sidebar_scroll),
             None => self.assign_rows(PanelSide::Left),
         };
         let width = self.effective_panel_width(PanelSide::Left);
@@ -329,6 +351,8 @@ impl App {
         let mut rows = match self.right_panel.item {
             Some(PanelItem::FileExplorer) => self.visible_tree_rows(self.right_scroll),
             Some(PanelItem::Outline) => self.outline_rows(self.right_scroll),
+            Some(PanelItem::Properties) => self.properties_rows(self.right_scroll),
+            Some(PanelItem::Backlinks) => self.backlinks_rows(self.right_scroll),
             None => self.assign_rows(PanelSide::Right),
         };
         let width = self.effective_panel_width(PanelSide::Right);
@@ -707,33 +731,13 @@ impl App {
         };
         let cursor = self.doc.cursor();
         let block = &self.doc.blocks()[cursor.block_index];
-        let kind_label = match block.kind {
-            BlockKind::Paragraph => "Paragraph".to_string(),
-            BlockKind::Heading1 => "Heading 1".to_string(),
-            BlockKind::Heading2 => "Heading 2".to_string(),
-            BlockKind::Heading3 => "Heading 3".to_string(),
-            BlockKind::Heading4 => "Heading 4".to_string(),
-            BlockKind::Heading5 => "Heading 5".to_string(),
-            BlockKind::Heading6 => "Heading 6".to_string(),
-            BlockKind::BulletList => "Bulleted list".to_string(),
-            BlockKind::NumberedList => "Numbered list".to_string(),
-            BlockKind::Todo => "To-do".to_string(),
-            BlockKind::Quote => "Quote".to_string(),
-            BlockKind::Callout => "Callout".to_string(),
-            BlockKind::Code => match &block.language {
+        let kind_label = if block.kind == BlockKind::Code {
+            match &block.language {
                 Some(lang) => format!("Code · {lang}"),
                 None => "Code".to_string(),
-            },
-            BlockKind::Divider => "Divider".to_string(),
-            BlockKind::Image => "Image".to_string(),
-            BlockKind::Audio => "Audio".to_string(),
-            BlockKind::Video => "Video".to_string(),
-            BlockKind::File => "File".to_string(),
-            BlockKind::Table => "Table".to_string(),
-            BlockKind::Math => "Math".to_string(),
-            BlockKind::Diagram => "Diagram".to_string(),
-            BlockKind::Footnote => "Footnote".to_string(),
-            BlockKind::Toggle => "Toggle".to_string(),
+            }
+        } else {
+            block.kind.display_name().to_string()
         };
         StatusView {
             left: format!("{words} words · {chars} characters · {kind_label}"),
@@ -748,13 +752,13 @@ impl App {
 
     /// Settings popup rows: (label, current value).
     pub(crate) fn settings_rows(&self) -> Vec<(String, String)> {
-        let (background_value, wallpaper_value) =
+        let wallpaper_value =
             if let Some(path) = self.background.strip_prefix("wallpaper:") {
                 let raw_name = std::path::Path::new(path)
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "Custom".to_string());
-                let name = if raw_name.chars().count() > 26 {
+                if raw_name.chars().count() > 26 {
                     let skip = raw_name.chars().count() - 25;
                     format!(
                         "\u{2026}{}",
@@ -762,19 +766,12 @@ impl App {
                     )
                 } else {
                     raw_name
-                };
-                ("Wallpaper active".to_string(), name)
+                }
             } else {
-                let value = match self.background.as_str() {
-                    "gradient:0" => "Gradient · Dusk".to_string(),
-                    "gradient:1" => "Gradient · Aurora".to_string(),
-                    "gradient:2" => "Gradient · Ocean".to_string(),
-                    "gradient:3" => "Gradient · Ember".to_string(),
-                    _ => "None".to_string(),
-                };
-                (value, "None".to_string())
+                "None".to_string()
             };
-        vec![
+        let theme_value = renderer::themes::find_preset(&self.theme_preset).name.clone();
+        let mut rows = vec![
             (
                 "Zoom".to_string(),
                 format!("{}%", (self.zoom * 100.0).round() as i32),
@@ -811,13 +808,45 @@ impl App {
                     "Off".to_string()
                 },
             ),
-            ("Background".to_string(), background_value),
             ("Wallpaper".to_string(), wallpaper_value),
             (
                 "Blur".to_string(),
                 format!("{}%", (self.backdrop_blur * 100.0).round() as i32),
             ),
-        ]
+            (
+                "Debug block borders".to_string(),
+                if self.debug_borders {
+                    "On".to_string()
+                } else {
+                    "Off".to_string()
+                },
+            ),
+            ("Theme".to_string(), theme_value),
+        ];
+        // While a wallpaper is active, a dedicated Clear row
+        // appears right below Wallpaper (shifting Blur/Debug/
+        // Theme down by one — indices handled in
+        // `activate_settings_row` / `blur_settings_row`).
+        if self.background.starts_with("wallpaper:") {
+            rows.insert(
+                SETTINGS_WALLPAPER_ROW + 1,
+                (
+                    "Clear wallpaper".to_string(),
+                    "Restore preset".to_string(),
+                ),
+            );
+        }
+        rows
+    }
+
+    pub(crate) fn settings_wallpaper_active(&self) -> bool {
+        self.background.starts_with("wallpaper:")
+    }
+
+    /// Row index of the Blur slider, accounting for the
+    /// conditional Clear-wallpaper row above it.
+    pub(crate) fn blur_settings_row(&self) -> usize {
+        SETTINGS_BLUR_ROW_BASE + usize::from(self.settings_wallpaper_active())
     }
 
     pub(crate) fn settings_view(&mut self) -> Option<SettingsView> {
@@ -839,6 +868,8 @@ impl App {
             ^ ((self.right_panel.open as u64) << 33)
             ^ ((selected as u64) << 40);
         version ^= (self.snow_theme as u64) << 36;
+        version ^= (self.debug_borders as u64) << 37;
+        version ^= (renderer::themes::preset_index(&self.theme_preset) as u64) << 38;
         version ^= self.background_version.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         version ^= ((self.backdrop_blur * 100.0).round() as u64) << 24;
         version ^=
@@ -902,7 +933,7 @@ impl App {
                 .map_or(1.0, |s| s.value.clamp(0.0, 1.0)),
             self.settings_y_spring.as_ref().map_or(0.0, |s| s.value),
         );
-        let blur = Some((rows.len() - 1, self.backdrop_blur));
+        let blur = Some((self.blur_settings_row(), self.backdrop_blur));
         // Keep the selected settings row centered when the page is
         // too short to show every row.
         let visible_rows =
@@ -1085,6 +1116,255 @@ impl App {
         })
     }
 
+    /// Properties panel rows: favorite/archived toggles, tags,
+    /// free-form page properties, and an "add" row. Editing shows
+    /// the live buffer with a caret block; fading-out edits fade
+    /// their label with the edit spring's alpha.
+    pub(crate) fn properties_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
+        let row_h = SIDEBAR_ROW_H;
+        let mut all: Vec<(String, String, Option<&'static str>, usize)> = Vec::new();
+        let fav = if self.page_flags.0 { "★ on" } else { "○ off" };
+        all.push((
+            "meta:favorite".to_owned(),
+            format!("Favorite · {fav}"),
+            Some("flag"),
+            0,
+        ));
+        let arc = if self.page_flags.1 { "on" } else { "off" };
+        all.push((
+            "meta:archived".to_owned(),
+            format!("Archived · {arc}"),
+            None,
+            0,
+        ));
+        let tags_label = if self.page_tags.is_empty() {
+            "Tags · (none)".to_owned()
+        } else {
+            format!("Tags · {}", self.page_tags.join(", "))
+        };
+        all.push(("meta:tags".to_owned(), tags_label, None, 0));
+        for (key, value) in &self.page_meta {
+            let shown = match value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            all.push((
+                format!("meta:prop:{key}"),
+                format!("{key}: {shown}"),
+                None,
+                0,
+            ));
+        }
+        all.push((
+            "meta:add".to_owned(),
+            "+ Add property…".to_owned(),
+            None,
+            0,
+        ));
+        // Live edit buffer replaces its row's label; only that
+        // row fades with the edit spring (in on open, out on
+        // commit/cancel).
+        let mut edit_id: Option<String> = None;
+        let mut edit_alpha = 1.0f32;
+        if let Some(edit) = &self.meta_edit {
+            edit_alpha = edit.alpha_spring.value.clamp(0.0, 1.0);
+            edit_id = Some(if edit.key.is_empty() {
+                "meta:add".to_owned()
+            } else if edit.key == "tags" {
+                "meta:tags".to_owned()
+            } else {
+                format!("meta:prop:{}", edit.key)
+            });
+            if let Some(id) = &edit_id {
+                for row in all.iter_mut() {
+                    if &row.0 == id {
+                        row.1 = format!("{}▍", edit.buffer);
+                    }
+                }
+            }
+        }
+        let start = (scroll / row_h).floor().max(0.0) as usize;
+        all.into_iter()
+            .enumerate()
+            .skip(start)
+            .take(80)
+            .map(|(i, (node_id, label, icon, depth))| {
+                let alpha = if edit_id.as_ref() == Some(&node_id) {
+                    edit_alpha
+                } else {
+                    1.0
+                };
+                SidebarRowView {
+                    selected: self.selected_node.as_ref() == Some(&node_id),
+                    node_id,
+                    label,
+                    depth,
+                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    icon,
+                    chevron_down: None,
+                    chevron_p: 0.0,
+                    hovered: false,
+                    hover_p: 0.0,
+                    alpha,
+                    y_offset: 0.0,
+                    deletable: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Backlinks panel rows: pages linking here, then broken
+    /// links library-wide (click either to jump to its source).
+    pub(crate) fn backlinks_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
+        let row_h = SIDEBAR_ROW_H;
+        let mut all: Vec<(String, String, Option<&'static str>)> = Vec::new();
+        all.push((
+            "meta:section:backlinks".to_owned(),
+            format!("Linked from ({})", self.page_backlinks.len()),
+            None,
+        ));
+        if self.page_backlinks.is_empty() {
+            all.push((
+                "meta:none".to_owned(),
+                "(No backlinks yet)".to_owned(),
+                None,
+            ));
+        }
+        for (i, link) in self.page_backlinks.iter().enumerate() {
+            let title = if link.source_page_title.trim().is_empty() {
+                "Untitled"
+            } else {
+                link.source_page_title.as_str()
+            };
+            all.push((
+                format!("backlink:{i}"),
+                format!("{title} · {}", link.link_text),
+                Some("file-text"),
+            ));
+        }
+        all.push((
+            "meta:section:broken".to_owned(),
+            format!("Broken links ({})", self.broken_links_all.len()),
+            None,
+        ));
+        for (i, link) in self.broken_links_all.iter().enumerate() {
+            let title = if link.source_page_title.trim().is_empty() {
+                "Untitled"
+            } else {
+                link.source_page_title.as_str()
+            };
+            all.push((
+                format!("brokenlink:{i}"),
+                format!("⚠ {} → {} ({})", link.link_text, link.target_ref, title),
+                Some("triangle-alert"),
+            ));
+        }
+        let start = (scroll / row_h).floor().max(0.0) as usize;
+        all.into_iter()
+            .enumerate()
+            .skip(start)
+            .take(80)
+            .map(|(i, (node_id, label, icon))| SidebarRowView {
+                selected: self.selected_node.as_ref() == Some(&node_id),
+                node_id,
+                label,
+                depth: 0,
+                y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                icon,
+                chevron_down: None,
+                chevron_p: 0.0,
+                hovered: false,
+                hover_p: 0.0,
+                alpha: 1.0,
+                y_offset: 0.0,
+                deletable: false,
+            })
+            .collect()
+    }
+
+    /// `[[` completion popup view (slash-pattern springs).
+    pub(crate) fn link_popup_view(&mut self) -> Option<renderer::LinkPopupView> {
+        let state = self.link_popup.as_ref()?;
+        let start = state.start.min(state.results.len());
+        let end = (start + 8).min(state.results.len());
+        let rows: Vec<String> = if state.results.is_empty() {
+            vec!["No matching pages".to_owned()]
+        } else {
+            state.results[start..end]
+                .iter()
+                .map(|c| {
+                    if c.title.trim().is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        c.title.clone()
+                    }
+                })
+                .collect()
+        };
+        let (alpha, y_offset) = (
+            state.alpha_spring.value.clamp(0.0, 1.0),
+            state.y_spring.value,
+        );
+        let query_start = state.query_start + 2;
+        let cursor = self.doc.cursor();
+        let query = if cursor.block_index == state.block_index {
+            let text = self.doc.blocks()[cursor.block_index].plain_text();
+            text.get(query_start..cursor.byte_offset.min(text.len()))
+                .unwrap_or("")
+                .trim_end_matches(']')
+                .to_owned()
+        } else {
+            String::new()
+        };
+        let selected = state.selected.saturating_sub(state.start);
+        let base_version = state.version;
+        let start0 = state.start;
+        let (sel_y, version, hover_p) = {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hovered = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.link_popup_at_point(lx, ly))
+                .map(|relative| start0 + relative);
+            let state = self.link_popup.as_mut()?;
+            state.sel_spring.retarget_sel(state.selected as f32);
+            let sel_y = state.sel_spring.value - state.start as f32;
+            let keys: Vec<usize> = (state.start..state.start + rows.len()).collect();
+            let hover_p = apply_index_hover_springs(&mut state.hover_anims, hovered, &keys);
+            let version = base_version
+                ^ (((state.sel_spring.value * 100.0).round() as i64 as u64) << 32)
+                ^ hover_version(&state.hover_anims)
+                ^ (((state.alpha_spring.value.clamp(0.0, 1.0) * 2048.0).round() as u64) << 8);
+            (sel_y, version, hover_p)
+        };
+        Some(renderer::LinkPopupView {
+            alpha,
+            y_offset,
+            query,
+            rows,
+            selected,
+            sel_y,
+            version,
+            hover_p,
+        })
+    }
+
+    /// Link hover preview card view.
+    pub(crate) fn link_preview_view(&mut self) -> Option<renderer::LinkPreviewView> {
+        let state = self.link_preview.as_ref()?;
+        Some(renderer::LinkPreviewView {
+            x: state.x,
+            y: state.y,
+            lines: state.lines.clone(),
+            broken: state.broken,
+            alpha: state.alpha_spring.value.clamp(0.0, 1.0),
+            y_offset: state.y_spring.value,
+            version: state.version
+                ^ (((state.alpha_spring.value.clamp(0.0, 1.0) * 2048.0).round() as u64) << 8)
+                ^ ((state.y_spring.value * 32.0).round() as i64 as u64),
+        })
+    }
+
     pub(crate) fn slash_view(&mut self) -> Option<renderer::SlashView> {
         if let Some(state) = &mut self.slash_menu {
             refresh_slash_filter(state);
@@ -1176,33 +1456,33 @@ mod block_menu_tests {
     #[test]
     fn menu_items_kind_specific_rows() {
         let doc = test_doc();
-        let para = build_block_menu_items(&doc, 0);
+        let para = build_block_menu_items(&doc, 0, &std::collections::HashSet::new());
         assert!(para.iter().all(|i| i.label != "Mark complete"));
         assert!(para.iter().all(|i| i.label != "Collapse"));
 
-        let todo = build_block_menu_items(&doc, 1);
+        let todo = build_block_menu_items(&doc, 1, &std::collections::HashSet::new());
         assert!(todo.iter().any(|i| i.label == "Mark complete"));
 
-        let toggle = build_block_menu_items(&doc, 2);
+        let toggle = build_block_menu_items(&doc, 2, &std::collections::HashSet::new());
         assert!(toggle.iter().any(|i| i.label == "Expand"));
     }
 
     #[test]
     fn menu_items_boundary_disables_and_danger_delete() {
         let doc = test_doc();
-        let first = build_block_menu_items(&doc, 0);
+        let first = build_block_menu_items(&doc, 0, &std::collections::HashSet::new());
         let up = first.iter().find(|i| i.label == "Move up").unwrap();
         assert!(up.disabled);
         let down = first.iter().find(|i| i.label == "Move down").unwrap();
         assert!(!down.disabled);
 
-        let last = build_block_menu_items(&doc, 4);
+        let last = build_block_menu_items(&doc, 4, &std::collections::HashSet::new());
         let down = last.iter().find(|i| i.label == "Move down").unwrap();
         assert!(down.disabled);
 
         // Toggle at 2 has subtree ending at 4 (child at 3): still
         // movable down (past "last"), so not disabled.
-        let toggle = build_block_menu_items(&doc, 2);
+        let toggle = build_block_menu_items(&doc, 2, &std::collections::HashSet::new());
         let down = toggle.iter().find(|i| i.label == "Move down").unwrap();
         assert!(!down.disabled);
 

@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone)]
 pub struct IndexedPage {
     pub file_path: String,
     pub page_id: String,
@@ -50,6 +51,52 @@ pub struct GlobalHit {
     pub match_end: usize,
 }
 
+/// One internal link found in a page: where it lives and what it
+/// points at. `target_page_id`/`target_block_id` are set for
+/// `page:`/`page_block` targets; `wiki:` targets carry the title
+/// in `target_ref` and resolve against `indexed_pages` at query
+/// time (titles can appear/disappear in other files).
+#[derive(Debug, Clone, Serialize)]
+pub struct LinkRef {
+    pub file_path: String,
+    pub source_page_id: String,
+    pub source_block_id: String,
+    pub source_page_title: String,
+    pub link_text: String,
+    pub target_kind: String,
+    pub target_ref: String,
+    pub target_page_id: Option<String>,
+    pub target_block_id: Option<String>,
+    pub href: String,
+}
+
+fn link_ref_href(
+    kind: &str,
+    target_ref: &str,
+    target_page_id: &Option<String>,
+    target_block_id: &Option<String>,
+) -> String {
+    use editor_core::LinkTarget;
+    let target = match kind {
+        "page" => LinkTarget::Page(
+            target_page_id
+                .clone()
+                .unwrap_or_else(|| target_ref.to_owned()),
+        ),
+        "page_block" => LinkTarget::PageBlock {
+            page: target_page_id
+                .clone()
+                .unwrap_or_else(|| target_ref.to_owned()),
+            block: target_block_id.clone().unwrap_or_default(),
+        },
+        "wiki" => LinkTarget::Wiki(target_ref.to_owned()),
+        "attachment" => LinkTarget::Attachment(target_ref.to_owned()),
+        "citation" => LinkTarget::Citation(target_ref.to_owned()),
+        _ => return target_ref.to_owned(),
+    };
+    target.href()
+}
+
 fn escape_like(term: &str) -> String {
     term.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -57,7 +104,9 @@ fn escape_like(term: &str) -> String {
 }
 
 /// Scratch row gathered while reindexing one file:
-/// (page_id, parent_id, title, updated_at, revision, favorite, body, blocks).
+/// (page_id, parent_id, title, updated_at, revision, favorite,
+///  body, blocks, links) where a link is
+/// (source_block_id, link_text, editor_core::LinkTarget).
 type IndexedPageRow = (
     String,
     Option<String>,
@@ -67,6 +116,7 @@ type IndexedPageRow = (
     bool,
     String,
     Vec<(String, String)>,
+    Vec<(String, String, editor_core::LinkTarget)>,
 );
 
 /// Whether any query term prefix-matches a word in the title
@@ -186,13 +236,52 @@ fn file_signature(path: &Path) -> Option<(i64, u64)> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)?;
-    Some((modified, metadata.len()))
+    // SQLite WAL mode writes content changes to the `-wal`
+    // sidecar, leaving the main file's mtime/size untouched until
+    // the next checkpoint — a signature over the main file alone
+    // compares EQUAL after edits (including page deletions) with
+    // a connection still open, and reindexing silently kept stale
+    // rows (deleted pages resurfaced in search). Fold the `-wal`
+    // size/mtime in so uncheckpointed writes change the signature.
+    let (mut sig_mtime, mut sig_size) = (modified, metadata.len());
+    let wal_path = PathBuf::from(format!("{}-wal", path.display()));
+    if let Ok(wal_meta) = std::fs::metadata(&wal_path) {
+        if let Some(wal_modified) = wal_meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+        {
+            sig_mtime = sig_mtime
+                .wrapping_mul(31)
+                .wrapping_add(wal_modified);
+        }
+        sig_size = sig_size.saturating_add(wal_meta.len());
+    }
+    Some((sig_mtime, sig_size))
+}
+
+/// Whether any component of `path` relative to the library
+/// `root` is hidden (dot-prefixed). Library scans skip hidden
+/// entries; the per-file indexer must apply the same rule or
+/// files moved into a hidden folder (the old app-private
+/// `.trash`, external reorganizations) would be re-indexed from
+/// their new location and resurface in search.
+fn is_hidden_path(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if name.to_string_lossy().starts_with('.') && name.len() > 1)
+    })
 }
 
 /// Generated full-text index over a library folder's `.templ` files.
 /// Safe to delete; it regenerates by scanning.
 pub struct LibraryIndex {
     conn: Connection,
+    /// Library root the index was opened for (hidden-path guard
+    /// in `reindex_file` is relative to it).
+    root: PathBuf,
 }
 
 impl LibraryIndex {
@@ -229,14 +318,24 @@ impl LibraryIndex {
              CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts
                  USING fts5(page_id UNINDEXED, block_id UNINDEXED,
                             file_path UNINDEXED, title, body);
+             CREATE TABLE IF NOT EXISTS indexed_links (
+                 file_path TEXT NOT NULL, source_page_id TEXT NOT NULL,
+                 source_block_id TEXT NOT NULL, link_text TEXT NOT NULL,
+                 target_kind TEXT NOT NULL, target_ref TEXT NOT NULL,
+                 target_page_id TEXT, target_block_id TEXT);
+             CREATE INDEX IF NOT EXISTS idx_indexed_links_target
+                 ON indexed_links(target_page_id);
+             CREATE INDEX IF NOT EXISTS idx_indexed_links_source
+                 ON indexed_links(file_path, source_page_id);
              CREATE TABLE IF NOT EXISTS library_files (
                  path TEXT PRIMARY KEY, name TEXT NOT NULL, dir TEXT NOT NULL,
                  size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS index_meta (
                  key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
-        // Schema v2 adds blocks_fts/library_files/favorite; force a
-        // full reindex once (the index is regenerable by design).
+        // Schema v3 adds indexed_links (and v2's
+        // blocks_fts/library_files/favorite); force a full reindex
+        // once (the index is regenerable by design).
         let version: Option<String> = conn
             .query_row(
                 "SELECT value FROM index_meta WHERE key = 'schema_version'",
@@ -244,18 +343,21 @@ impl LibraryIndex {
                 |row| row.get(0),
             )
             .optional()?;
-        if version.as_deref() != Some("2") {
+        if version.as_deref() != Some("3") {
             let _ = conn.execute(
                 "ALTER TABLE indexed_pages ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
                 [],
             );
             conn.execute("DELETE FROM indexed_files", [])?;
             conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', '2')",
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', '3')",
                 [],
             )?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            root: dir.to_path_buf(),
+        })
     }
 
     fn delete_file_rows(tx: &rusqlite::Transaction, path_str: &str) -> Result<()> {
@@ -276,6 +378,10 @@ impl LibraryIndex {
             params![path_str],
         )?;
         tx.execute(
+            "DELETE FROM indexed_links WHERE file_path = ?1",
+            params![path_str],
+        )?;
+        tx.execute(
             "DELETE FROM blocks_fts WHERE file_path = ?1",
             params![path_str],
         )?;
@@ -286,24 +392,101 @@ impl LibraryIndex {
         Ok(())
     }
 
-    pub fn reindex_file(&mut self, path: &Path) -> Result<()> {
+    /// Purges every index row for one file (used synchronously
+    /// after the file is moved to the system trash, so search
+    /// stops showing it immediately instead of waiting for a
+    /// watcher-driven reindex).
+    pub fn remove_file(&mut self, path: &Path) -> Result<()> {
         let path_str = path.to_string_lossy().into_owned();
+        let tx = self.conn.transaction()?;
+        Self::delete_file_rows(&tx, &path_str)?;
+        tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Purges index rows for `path` and everything under it
+    /// (folder trashing). Matches on indexed path strings.
+    pub fn remove_tree(&mut self, path: &Path) -> Result<()> {
+        let root_str = path.to_string_lossy().trim_end_matches('/').to_owned();
+        let prefix = format!("{root_str}/");
+        let mut paths: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT path FROM indexed_files")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let p = row?;
+                if p == root_str || p.starts_with(&prefix) {
+                    paths.push(p);
+                }
+            }
+        }
+        let mut lib_paths: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT path FROM library_files")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let p = row?;
+                if p == root_str || p.starts_with(&prefix) {
+                    lib_paths.push(p);
+                }
+            }
+        }
+        let tx = self.conn.transaction()?;
+        for p in &paths {
+            Self::delete_file_rows(&tx, p)?;
+        }
+        for p in &lib_paths {
+            tx.execute("DELETE FROM library_files WHERE path = ?1", params![p])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reindexes one file unconditionally (skips the signature
+    /// fast-path). Use after in-file deletions (page/row deletes)
+    /// whose WAL-resident changes a signature comparison could
+    /// still miss in exotic cases.
+    pub fn refresh_file(&mut self, path: &Path) -> Result<()> {
+        self.reindex_file_inner(path, true)
+    }
+
+    pub fn reindex_file(&mut self, path: &Path) -> Result<()> {
+        self.reindex_file_inner(path, false)
+    }
+
+    fn reindex_file_inner(&mut self, path: &Path, force: bool) -> Result<()> {
+        let path_str = path.to_string_lossy().into_owned();
+        // Hidden locations (e.g. the legacy app `.trash` folder)
+        // are never indexed — purge any rows and stop. This is
+        // what keeps watcher events for moved-away files from
+        // resurrecting them in search.
+        if is_hidden_path(&self.root, path) {
+            let tx = self.conn.transaction()?;
+            Self::delete_file_rows(&tx, &path_str)?;
+            tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+            tx.commit()?;
+            return Ok(());
+        }
         let Some((mtime_ms, size)) = file_signature(path) else {
             let tx = self.conn.transaction()?;
             Self::delete_file_rows(&tx, &path_str)?;
+            tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
             tx.commit()?;
             return Ok(());
         };
-        let existing: Option<(i64, i64)> = self
-            .conn
-            .query_row(
-                "SELECT mtime_ms, size FROM indexed_files WHERE path = ?1",
-                params![path_str],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if existing == Some((mtime_ms, size as i64)) {
-            return Ok(());
+        if !force {
+            let existing: Option<(i64, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT mtime_ms, size FROM indexed_files WHERE path = ?1",
+                    params![path_str],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if existing == Some((mtime_ms, size as i64)) {
+                return Ok(());
+            }
         }
 
         // Read the document (read-only) outside the index transaction.
@@ -333,6 +516,36 @@ impl LibraryIndex {
                     props_by_page.entry(row.0).or_default().push(text);
                 }
             }
+            // Standalone page properties (page_meta, schema v5) and
+            // tags are searchable text too.
+            for (sql, prefix) in [
+                (
+                    "SELECT page_id, value_json FROM page_meta",
+                    "",
+                ),
+                ("SELECT page_id, tag FROM page_tags", "#"),
+            ] {
+                if let Ok(mut stmt) = conn.prepare(sql)
+                    && let Ok(rows) = stmt.query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                {
+                    for row in rows.flatten() {
+                        let text = if prefix.is_empty() {
+                            match serde_json::from_str::<serde_json::Value>(&row.1) {
+                                Ok(serde_json::Value::String(v)) => v,
+                                Ok(serde_json::Value::Number(n)) => n.to_string(),
+                                Ok(serde_json::Value::Bool(b)) => b.to_string(),
+                                Ok(other) => other.to_string(),
+                                Err(_) => continue,
+                            }
+                        } else {
+                            format!("#{0}", row.1)
+                        };
+                        props_by_page.entry(row.0).or_default().push(text);
+                    }
+                }
+            }
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT id, parent_id, title, updated_at, revision, favorite
                  FROM pages ORDER BY created_at ASC",
@@ -352,6 +565,11 @@ impl LibraryIndex {
                         let (page_id, parent_id, title, updated_at, revision, favorite) = row;
                         let mut body = String::new();
                         let mut block_rows: Vec<(String, String)> = Vec::new();
+                        let mut page_links: Vec<(
+                            String,
+                            String,
+                            editor_core::LinkTarget,
+                        )> = Vec::new();
                         if let Ok(mut block_stmt) = conn.prepare(
                             "SELECT id, content_json, table_data FROM blocks
                              WHERE page_id = ?1 ORDER BY pos ASC",
@@ -372,6 +590,17 @@ impl LibraryIndex {
                                 {
                                     for segment in &segments {
                                         text.push_str(&segment.text);
+                                        if let Some(href) = &segment.link {
+                                            let target =
+                                                editor_core::LinkTarget::parse(href);
+                                            if target.is_internal() {
+                                                page_links.push((
+                                                    block_id.clone(),
+                                                    segment.text.clone(),
+                                                    target,
+                                                ));
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(json) = &table_data
@@ -380,6 +609,19 @@ impl LibraryIndex {
                                 {
                                     for row in &dto.rows {
                                         for cell in row {
+                                            for seg in cell {
+                                                if let Some(href) = &seg.link {
+                                                    let target =
+                                                        editor_core::LinkTarget::parse(href);
+                                                    if target.is_internal() {
+                                                        page_links.push((
+                                                            block_id.clone(),
+                                                            seg.text.clone(),
+                                                            target,
+                                                        ));
+                                                    }
+                                                }
+                                            }
                                             let cell_text: String =
                                                 cell.iter().map(|s| s.text.as_str()).collect();
                                             if !text.is_empty() {
@@ -406,8 +648,15 @@ impl LibraryIndex {
                             block_rows.push((String::new(), joined));
                         }
                         pages.push((
-                            page_id, parent_id, title, updated_at, revision, favorite, body,
+                            page_id,
+                            parent_id,
+                            title,
+                            updated_at,
+                            revision,
+                            favorite,
+                            body,
                             block_rows,
+                            page_links,
                         ));
                     }
                 }
@@ -429,7 +678,17 @@ impl LibraryIndex {
             "INSERT INTO indexed_files (path, mtime_ms, size, indexed_at) VALUES (?1, ?2, ?3, ?4)",
             params![path_str, mtime_ms, size as i64, now_ms()],
         )?;
-        for (page_id, parent_id, title, updated_at, revision, favorite, body, block_rows) in &pages
+        for (
+            page_id,
+            parent_id,
+            title,
+            updated_at,
+            revision,
+            favorite,
+            body,
+            block_rows,
+            page_links,
+        ) in &pages
         {
             tx.execute(
                 "INSERT INTO indexed_pages (file_path, page_id, parent_id, title, updated_at, revision, favorite)
@@ -453,6 +712,24 @@ impl LibraryIndex {
                     "INSERT INTO blocks_fts (page_id, block_id, file_path, title, body)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![page_id, block_id, path_str, title, text],
+                )?;
+            }
+            for (block_id, link_text, target) in page_links {
+                tx.execute(
+                    "INSERT INTO indexed_links (file_path, source_page_id,
+                         source_block_id, link_text, target_kind, target_ref,
+                         target_page_id, target_block_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        path_str,
+                        page_id,
+                        block_id,
+                        link_text,
+                        target.kind_name(),
+                        target.target_ref(),
+                        target.page_id(),
+                        target.block_id(),
+                    ],
                 )?;
             }
         }
@@ -562,6 +839,115 @@ impl LibraryIndex {
             out.insert(row?);
         }
         Ok(out)
+    }
+
+    fn query_links(&self, sql: &str) -> Result<Vec<LinkRef>> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                file_path,
+                source_page_id,
+                source_block_id,
+                source_page_title,
+                link_text,
+                target_kind,
+                target_ref,
+                target_page_id,
+                target_block_id,
+            ) = row?;
+            let href =
+                link_ref_href(&target_kind, &target_ref, &target_page_id, &target_block_id);
+            out.push(LinkRef {
+                file_path,
+                source_page_id,
+                source_block_id,
+                source_page_title,
+                link_text,
+                target_kind,
+                target_ref,
+                target_page_id,
+                target_block_id,
+                href,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Every internal link in the library pointing at `page_id`
+    /// (direct `page:` links plus `wiki:` titles matching the
+    /// page's current title).
+    pub fn backlinks_to(&self, page_id: &str) -> Result<Vec<LinkRef>> {
+        let page_id = page_id.replace('\'', "''");
+        self.query_links(&format!(
+            "SELECT l.file_path, l.source_page_id, l.source_block_id,
+                    COALESCE(p.title, ''), l.link_text, l.target_kind,
+                    l.target_ref, l.target_page_id, l.target_block_id
+             FROM indexed_links l
+             LEFT JOIN indexed_pages p
+               ON p.file_path = l.file_path AND p.page_id = l.source_page_id
+             WHERE l.target_page_id = '{page_id}'
+                OR (l.target_kind = 'wiki'
+                    AND l.target_ref IN
+                        (SELECT title FROM indexed_pages WHERE page_id = '{page_id}'))
+             ORDER BY p.title, l.source_page_id, l.source_block_id"
+        ))
+    }
+
+    /// Every internal link leaving `page_id`.
+    pub fn outgoing_from(&self, page_id: &str) -> Result<Vec<LinkRef>> {
+        let page_id = page_id.replace('\'', "''");
+        self.query_links(&format!(
+            "SELECT l.file_path, l.source_page_id, l.source_block_id,
+                    COALESCE(p.title, ''), l.link_text, l.target_kind,
+                    l.target_ref, l.target_page_id, l.target_block_id
+             FROM indexed_links l
+             LEFT JOIN indexed_pages p
+               ON p.file_path = l.file_path AND p.page_id = l.source_page_id
+             WHERE l.source_page_id = '{page_id}'
+             ORDER BY l.target_kind, l.target_ref"
+        ))
+    }
+
+    /// Internal links whose target cannot be resolved: wiki titles
+    /// with no matching page, `page:` ids with no page, and
+    /// `#block:` anchors whose block is gone. Attachment/citation
+    /// targets are not verifiable across files and never report
+    /// as broken here.
+    pub fn broken_links(&self) -> Result<Vec<LinkRef>> {
+        self.query_links(
+            "SELECT l.file_path, l.source_page_id, l.source_block_id,
+                    COALESCE(p.title, ''), l.link_text, l.target_kind,
+                    l.target_ref, l.target_page_id, l.target_block_id
+             FROM indexed_links l
+             LEFT JOIN indexed_pages p
+               ON p.file_path = l.file_path AND p.page_id = l.source_page_id
+             WHERE (l.target_kind = 'wiki'
+                    AND NOT EXISTS (SELECT 1 FROM indexed_pages t
+                                    WHERE t.title = l.target_ref))
+                OR (l.target_kind IN ('page', 'page_block')
+                    AND NOT EXISTS (SELECT 1 FROM indexed_pages t
+                                    WHERE t.page_id = l.target_page_id))
+                OR (l.target_kind = 'page_block'
+                    AND EXISTS (SELECT 1 FROM indexed_pages t
+                                WHERE t.page_id = l.target_page_id)
+                    AND NOT EXISTS (SELECT 1 FROM blocks_fts b
+                                    WHERE b.block_id = l.target_block_id))
+             ORDER BY p.title, l.source_page_id",
+        )
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {

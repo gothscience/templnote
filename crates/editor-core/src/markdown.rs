@@ -3,7 +3,7 @@
 //! canonical inline spans.
 
 use super::spans::*;
-use super::{Block, BlockKind, CellAlign, InlineSpan, NamedColor, TableData};
+use super::{Block, BlockKind, CellAlign, InlineSpan, LinkTarget, NamedColor, TableData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MarkKind {
@@ -99,6 +99,62 @@ fn parse_into_depth(
                     None => {
                         dead.insert(closing);
                     }
+                }
+            }
+        }
+        // [[target]] / [[target|label]] wiki link. Targets with an
+        // explicit scheme (page:/attachment:/cite:) keep it; a bare
+        // target is a page *title* resolved later (LinkTarget::Wiki).
+        if text[i..].starts_with("[[") && !dead.contains("]]") {
+            match text[i + 2..].find("]]") {
+                Some(rel_end) => {
+                    let inner = &text[i + 2..i + 2 + rel_end];
+                    let (target, label) = match inner.split_once('|') {
+                        Some((t, l)) => (t.trim(), l),
+                        None => (inner.trim(), inner.trim()),
+                    };
+                    if !target.is_empty() && !label.is_empty() {
+                        let href = if target.starts_with("page:")
+                            || target.starts_with("attachment:")
+                            || target.starts_with("cite:")
+                        {
+                            target.to_owned()
+                        } else {
+                            LinkTarget::Wiki(target.to_owned()).href()
+                        };
+                        let mut inner_base = base.clone();
+                        inner_base.link = Some(href);
+                        parse_into_depth(label, &inner_base, out, depth + 1);
+                        i += 2 + rel_end + 2;
+                        continue;
+                    }
+                }
+                None => {
+                    dead.insert("]]");
+                }
+            }
+        }
+        // $…$ inline math (single-line, non-empty, no edge spaces).
+        if text[i..].starts_with('$') && !text[i..].starts_with("$$") && !dead.contains("$") {
+            match text[i + 1..].find('$') {
+                Some(rel_close) => {
+                    let inner = &text[i + 1..i + 1 + rel_close];
+                    if !inner.is_empty()
+                        && !inner.contains('\n')
+                        && !inner.starts_with(char::is_whitespace)
+                        && !inner.ends_with(char::is_whitespace)
+                    {
+                        let mut span = base.clone();
+                        span.text = inner.to_owned();
+                        span.math = true;
+                        span.code = false;
+                        push_span(out, span);
+                        i += 1 + rel_close + 1;
+                        continue;
+                    }
+                }
+                None => {
+                    dead.insert("$");
                 }
             }
         }
@@ -317,7 +373,15 @@ pub fn block_to_markdown(block: &Block) -> String {
             let lang = block.language.as_deref().unwrap_or("");
             format!("```{lang}\n{}\n```", block.plain_text())
         }
-        BlockKind::Math => format!("$$\n{}\n$$", block.plain_text()),
+        BlockKind::Math => {
+            let body = block.plain_text();
+            match block.equation_label() {
+                Some(label) if !body.contains("\\label{") => {
+                    format!("$$\n{}\\label{{{label}}}\n$$", body.trim_end())
+                }
+                _ => format!("$$\n{}\n$$", body),
+            }
+        }
         BlockKind::Diagram => format!("```mermaid\n{}\n```", block.plain_text()),
         BlockKind::Footnote => {
             let label = block.language.as_deref().unwrap_or("?");
@@ -414,8 +478,10 @@ fn span_to_markdown(span: &InlineSpan, escape_pipes: bool) -> String {
     if span.text.trim().is_empty() {
         return span.text.clone();
     }
-    // Code spans render verbatim (only the fence adapts).
-    let mut core = if span.code {
+    // Inline math renders verbatim between $ delimiters.
+    let mut core = if span.math {
+        format!("${}$", span.text)
+    } else if span.code {
         if span.text.contains('`') {
             format!("`` {} ``", span.text)
         } else {
@@ -456,6 +522,13 @@ fn span_to_markdown(span: &InlineSpan, escape_pipes: bool) -> String {
         core = core.replace(&format!("^{label}"), &format!("[^{label}]"));
     }
     if let Some(url) = &span.link {
+        if let LinkTarget::Wiki(title) = LinkTarget::parse(url) {
+            return if core.trim() == title {
+                format!("[[{title}]]")
+            } else {
+                format!("[[{title}|{core}]]")
+            };
+        }
         let text = if core.trim().is_empty() {
             url.clone()
         } else {

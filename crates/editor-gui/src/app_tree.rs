@@ -411,6 +411,12 @@ impl App {
             self.heading_block_indices()
                 .iter()
                 .position(|&b| b == block_idx)
+        } else if matches!(item, Some(PanelItem::Properties | PanelItem::Backlinks)) {
+            let item = item.unwrap();
+            let selected = self.selected_node.as_ref()?;
+            self.inspector_row_ids(item)
+                .iter()
+                .position(|id| id == selected)
         } else {
             self.selected_index()
         }
@@ -425,6 +431,9 @@ impl App {
         let rows = match item {
             Some(PanelItem::Outline) => self.heading_block_indices().len(),
             Some(PanelItem::FileExplorer) => self.tree_nodes.len(),
+            Some(p @ (PanelItem::Properties | PanelItem::Backlinks)) => {
+                self.inspector_row_ids(p).len()
+            }
             None => self.unassigned_items().len(),
         };
         let view_h = (self.logical_window_height() - renderer::TOOLBAR_H).max(100.0);
@@ -743,6 +752,45 @@ impl App {
         self.expanded_nodes = remapped;
     }
 
+    /// Removes every in-memory trace of deleted pages/files:
+    /// saved per-page views, back/forward history, dangling
+    /// selections. Validity is read from the (already purged)
+    /// index, so anything deleted stops existing everywhere.
+    pub(crate) fn purge_deleted_traces(&mut self) {
+        let valid: HashSet<(PathBuf, String)> = match &self.index {
+            Some(index) => match index.list_pages() {
+                Ok(pages) => pages
+                    .into_iter()
+                    .map(|p| (PathBuf::from(p.file_path), p.page_id))
+                    .collect(),
+                Err(_) => return,
+            },
+            None => return,
+        };
+        self.page_views.retain(|key, _| valid.contains(key));
+        self.page_view_order.retain(|key| valid.contains(key));
+        let keep = |entry: &HistoryEntry| {
+            valid.contains(&(entry.file.clone(), entry.page_id.clone()))
+        };
+        self.history_back.retain(keep);
+        self.history_forward.retain(keep);
+        if self
+            .selected_node
+            .as_ref()
+            .is_some_and(|sel| !self.tree_nodes.iter().any(|n| &n.node_id == sel))
+        {
+            self.selected_node = None;
+        }
+        if let Some(page_id) = self.page_id.clone()
+            && let Some(storage) = &self.storage
+        {
+            let key = (storage.db_path().to_path_buf(), page_id);
+            if !valid.contains(&key) {
+                self.page_id = None;
+            }
+        }
+    }
+
     pub(crate) fn delete_node(&mut self, node_id: &str) {
         let Some(node) = self
             .tree_nodes
@@ -756,42 +804,93 @@ impl App {
             TreeKind::Folder(p) | TreeKind::File(p) => Some(p.clone()),
             _ => None,
         };
-        // File whose index rows need refreshing after a page delete.
-        let reindex_file = match &node.kind {
+        // File whose index rows need a forced refresh after an
+        // in-file page delete.
+        let refresh_file = match &node.kind {
             TreeKind::Page { file, .. }
             | TreeKind::DatabasePage { file, .. }
             | TreeKind::RowPage { file, .. } => Some(file.clone()),
             _ => None,
         };
-        match node.kind {
+        // Whether anything was actually deleted (drives trace
+        // purging; a failed trash move changes nothing).
+        let mut purged = false;
+        match node.kind.clone() {
             TreeKind::Folder(path) | TreeKind::File(path) => {
                 let Some(library) = self.library_dir.clone() else {
                     return;
                 };
+                let is_folder = path.is_dir();
                 // Deleting the open file (or a folder containing it)
                 // closes the document and reopens another page.
+                // Drop the storage connection FIRST so SQLite
+                // checkpoints/closes cleanly before the move.
                 let closes_doc = self
                     .storage
                     .as_ref()
                     .is_some_and(|s| s.db_path().starts_with(&path));
-                let trash = library.join(".trash");
-                if std::fs::create_dir_all(&trash).is_ok() {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "item".to_owned());
-                    let dest = trash.join(format!("{}-{}", chrono_like_now_ms(), name));
-                    let result = std::fs::rename(&path, &dest);
-                    if let Err(e) = result {
-                        eprintln!("rename failed: {e}");
-                    }
-                }
                 if closes_doc {
                     self.storage = None;
                     self.page_id = None;
                     self.save_deadline = None;
-                    let fallback = initial_from_library(&library);
-                    self.open_storage_at(fallback);
+                }
+                // Move to the SYSTEM trash (freedesktop): the main
+                // item plus any SQLite `-wal`/`-shm` sidecars, so
+                // no content of the deleted file lingers beside
+                // whatever later reuses the path. There is no
+                // app-private trash folder.
+                let mut targets = vec![path.clone()];
+                for suffix in ["-wal", "-shm"] {
+                    let sidecar =
+                        PathBuf::from(format!("{}{suffix}", path.display()));
+                    if sidecar.exists() {
+                        targets.push(sidecar);
+                    }
+                }
+                let mut main_moved = false;
+                for (i, target) in targets.iter().enumerate() {
+                    match templnote_storage::move_to_system_trash(target) {
+                        Ok(_) => {
+                            if i == 0 {
+                                main_moved = true;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "move_to_system_trash({}): {e}",
+                                target.display()
+                            );
+                            if i == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if main_moved {
+                    purged = true;
+                    // Synchronous index purge: search/recent must
+                    // stop showing the item NOW, not whenever a
+                    // watcher event happens to land.
+                    if let Some(index) = &mut self.index {
+                        let result = if is_folder {
+                            index.remove_tree(&path)
+                        } else {
+                            index.remove_file(&path)
+                        };
+                        if let Err(e) = result {
+                            eprintln!("index purge failed: {e}");
+                        }
+                    }
+                    if closes_doc {
+                        let fallback = initial_from_library(&library);
+                        self.open_storage_at(fallback);
+                    }
+                } else if closes_doc {
+                    // The move failed: reopen the untouched file
+                    // so the session is exactly as it was.
+                    self.open_storage_at(path.clone());
+                } else {
+                    return;
                 }
             }
             TreeKind::Page { file, page_id }
@@ -804,9 +903,10 @@ impl App {
                 if is_current_file {
                     let is_current_page = self.page_id.as_deref() == Some(page_id.as_str());
                     if let Some(storage) = &mut self.storage {
-                        let result = storage.delete_page(&page_id);
-                        if let Err(e) = result {
-                            eprintln!("delete_page failed: {e}");
+                        match storage.delete_page(&page_id) {
+                            Ok(true) => purged = true,
+                            Ok(false) => {}
+                            Err(e) => eprintln!("delete_page failed: {e}"),
                         }
                     }
                     if is_current_page
@@ -815,10 +915,12 @@ impl App {
                     {
                         self.switch_to_page(&page.id.clone());
                     }
-                } else if let Ok(mut ws) = Workspace::open(&file)
-                    && let Err(e) = ws.delete_page(&page_id)
-                {
-                    eprintln!("Failed to delete page {page_id}: {e}");
+                } else if let Ok(mut ws) = Workspace::open(&file) {
+                    match ws.delete_page(&page_id) {
+                        Ok(true) => purged = true,
+                        Ok(false) => {}
+                        Err(e) => eprintln!("Failed to delete page {page_id}: {e}"),
+                    }
                 }
             }
         }
@@ -834,28 +936,22 @@ impl App {
                     || id.starts_with(&format!("page:{ps}:")))
             });
         }
-        // Refresh the index for the affected file(s) before
-        // rebuilding, so the deleted entry disappears immediately
+        // Forced index refresh for the file a page was deleted
+        // from (filesystem deletions were already purged above),
+        // before rebuilding so the entry disappears immediately
         // instead of reappearing from stale index rows.
-        if let Some(index) = &mut self.index {
-            match &reindex_file {
-                Some(file) => {
-                    let result = index.reindex_file(file);
-                    if let Err(e) = result {
-                        eprintln!("reindex_file failed: {e}");
-                    }
-                }
-                None => {
-                    if let Some(dir) = self.library_dir.clone() {
-                        let result = index.reindex_all(&dir);
-                        if let Err(e) = result {
-                            eprintln!("reindex_all failed: {e}");
-                        }
-                    }
-                }
-            }
+        if purged
+            && let Some(file) = &refresh_file
+            && let Some(index) = &mut self.index
+            && let Err(e) = index.refresh_file(file)
+        {
+            eprintln!("refresh_file failed: {e}");
         }
         self.rebuild_library_tree();
+        if purged {
+            self.purge_deleted_traces();
+            self.refresh_inspector();
+        }
     }
 
     pub(crate) fn commit_sidebar_rename(&mut self) {

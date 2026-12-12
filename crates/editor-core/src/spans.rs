@@ -44,6 +44,7 @@ pub(crate) enum InlineMark {
     Strike,
     Highlight,
     Code,
+    Math,
 }
 
 // Link marks need owned data, handled separately from the delimiter marks:
@@ -289,6 +290,7 @@ pub(crate) fn apply_op_to_range(
                 InlineMark::Strike => span.strikethrough = true,
                 InlineMark::Highlight => span.highlight = Some(NamedColor::Yellow),
                 InlineMark::Code => span.code = true,
+                InlineMark::Math => span.math = true,
             },
             MarkOp::Link(url) => span.link = Some(url.clone()),
             MarkOp::Attrs(attrs) => {

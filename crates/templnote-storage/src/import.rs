@@ -32,18 +32,54 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
         }
     }
 
+    fn math_block(body: Vec<String>) -> BlockDto {
+        let text = body.join("\n");
+        let language =
+            editor_core::math_label(&text).map(|label| format!("eq:{label}"));
+        BlockDto {
+            id: generate_id(),
+            kind: "math".into(),
+            level: 0,
+            checked: false,
+            language,
+            attachment_id: None,
+            table: None,
+            callout: None,
+            collapsed: false,
+            content: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![SegmentDto {
+                    text,
+                    ..Default::default()
+                }]
+            },
+        }
+    }
+
     let mut blocks = Vec::new();
     let mut code: Option<(Option<String>, Vec<String>)> = None;
+    let mut math: Option<Vec<String>> = None;
     let mut toggle_depth: u32 = 0;
     let mut lines_iter = text.lines().peekable();
     while let Some(line) = lines_iter.next() {
+        if let Some(lines) = &mut math {
+            if line.trim() == "$$" {
+                blocks.push(math_block(std::mem::take(lines)));
+                math = None;
+            } else {
+                lines.push(line.to_owned());
+            }
+            continue;
+        }
         if let Some((language, lines)) = &mut code {
             if line.trim_start().starts_with("```") {
                 let language = language.take();
                 let body = std::mem::take(lines);
+                let is_mermaid = language.as_deref() == Some("mermaid");
                 blocks.push(BlockDto {
                     id: generate_id(),
-                    kind: "code".into(),
+                    kind: if is_mermaid { "diagram".into() } else { "code".into() },
                     level: 0,
                     checked: false,
                     language,
@@ -82,6 +118,18 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
         {
             blocks.push(make("toggle", level, false, None, Some(title.trim())));
             toggle_depth = 1;
+            continue;
+        }
+        if content.trim() == "$$" {
+            math = Some(Vec::new());
+            continue;
+        }
+        if content.trim().starts_with("$$")
+            && content.trim().ends_with("$$")
+            && content.trim().len() > 4
+        {
+            let inner = content.trim()[2..content.trim().len() - 2].trim();
+            blocks.push(math_block(vec![inner.to_owned()]));
             continue;
         }
         if let Some(rest) = content.strip_prefix("```") {
@@ -193,10 +241,14 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
             blocks.push(make("paragraph", level, false, None, Some(content)));
         }
     }
+    if let Some(lines) = math {
+        blocks.push(math_block(lines));
+    }
     if let Some((language, lines)) = code {
+        let is_mermaid = language.as_deref() == Some("mermaid");
         blocks.push(BlockDto {
             id: generate_id(),
-            kind: "code".into(),
+            kind: if is_mermaid { "diagram".into() } else { "code".into() },
             level: 0,
             checked: false,
             language,

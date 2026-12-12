@@ -36,6 +36,9 @@ pub struct SegmentDto {
     pub subscript: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub superscript: bool,
+    /// Inline math (`$…$`); text holds the inner source.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub math: bool,
 }
 
 impl SegmentDto {
@@ -65,6 +68,7 @@ impl SegmentDto {
             footnote: self.footnote.clone(),
             subscript: self.subscript,
             superscript: self.superscript,
+            math: self.math,
         })
     }
 }
@@ -84,6 +88,7 @@ impl From<&InlineSpan> for SegmentDto {
             footnote: span.footnote.clone(),
             subscript: span.subscript,
             superscript: span.superscript,
+            math: span.math,
         }
     }
 }
@@ -185,7 +190,10 @@ impl BlockDto {
                 self.checked && kind == BlockKind::Todo,
                 if matches!(
                     kind,
-                    BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote
+                    BlockKind::Code
+                        | BlockKind::Diagram
+                        | BlockKind::Footnote
+                        | BlockKind::Math
                 ) {
                     self.language.clone()
                 } else {
@@ -261,7 +269,7 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
         checked: block.kind == BlockKind::Todo && block.checked,
         language: if matches!(
             block.kind,
-            BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote
+            BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote | BlockKind::Math
         ) {
             block.language.clone()
         } else {

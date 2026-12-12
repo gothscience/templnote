@@ -308,13 +308,28 @@ impl App {
             return;
         };
         let row_page = row.page_id.clone();
+        let mut deleted = false;
         if let Some(storage) = &mut self.storage {
-            let result = storage.delete_page(&row_page);
-            if let Err(e) = result {
-                eprintln!("delete_page failed: {e}");
+            match storage.delete_page(&row_page) {
+                Ok(true) => deleted = true,
+                Ok(false) => {}
+                Err(e) => eprintln!("delete_page failed: {e}"),
             }
         }
         self.refresh_database_state();
+        if deleted {
+            // No sign anywhere: forced index refresh (the row
+            // page must vanish from search/recent immediately),
+            // tree rebuild, and trace purge.
+            let db_file = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
+            if let (Some(index), Some(file)) = (&mut self.index, db_file)
+                && let Err(e) = index.refresh_file(&file) {
+                    eprintln!("refresh_file failed: {e}");
+                }
+            self.rebuild_library_tree();
+            self.purge_deleted_traces();
+            self.refresh_inspector();
+        }
     }
 
     pub(crate) fn ensure_cell_visible(&mut self) {
