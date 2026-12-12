@@ -10,5 +10,6 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.23.1"
 editor-core = { path = "../editor-core" }
+serde = "1.0"
 serde_json = "1.0"
 templnote-storage = { path = "../templnote-storage" }

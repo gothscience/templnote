@@ -168,6 +168,28 @@ fn undo_history_is_capped() {
 }
 
 #[test]
+fn undo_byte_cap_counts_table_cells() {
+    // Regression: snapshot byte accounting ignored table cell
+    // contents (table blocks have empty `content`), so a
+    // megabyte-table document retained 200 full snapshots while
+    // reporting ~96 bytes each. The byte cap must now engage
+    // well below the 200-step cap.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "x")]);
+    assert!(doc.set_block_kind_at(0, BlockKind::Table));
+    doc.blocks[0].table.as_mut().unwrap().rows[0][0] =
+        vec![InlineSpan::new("y".repeat(1024 * 1024))];
+    for _ in 0..250 {
+        doc.press_enter();
+    }
+    let mut undone = 0;
+    while doc.undo() {
+        undone += 1;
+    }
+    assert!(undone < 100, "byte cap should engage, got {undone}");
+    assert!(undone > 10, "expected some undo history, got {undone}");
+}
+
+#[test]
 fn undo_split_and_paste_multiline() {
     let mut doc = Document::new();
     type_str(&mut doc, "ab");
@@ -775,4 +797,177 @@ fn typing_inherits_marks() {
     assert_eq!(texts(&doc), ["abc"]);
     assert_eq!(doc.blocks()[0].content.len(), 1);
     assert!(doc.blocks()[0].content[0].bold);
+}
+
+#[test]
+fn move_block_to_reorders_and_follows_caret() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "a"),
+        Block::new(BlockKind::Paragraph, "b"),
+        Block::new(BlockKind::Paragraph, "c"),
+        Block::new(BlockKind::Paragraph, "d"),
+    ]);
+    // caret on "c"; move it to the top
+    doc.place_cursor(
+        Cursor {
+            block_index: 2,
+            byte_offset: 1,
+        },
+        false,
+    );
+    assert!(doc.move_block_to(2, 0));
+    assert_eq!(texts(&doc), ["c", "a", "b", "d"]);
+    assert_eq!(doc.cursor().block_index, 0);
+    // move "c" (now first) to the end
+    assert!(doc.move_block_to(0, 4));
+    assert_eq!(texts(&doc), ["a", "b", "d", "c"]);
+    assert_eq!(doc.cursor().block_index, 3);
+    // no-op: drop onto itself
+    assert!(!doc.move_block_to(3, 3));
+    assert!(!doc.move_block_to(3, 4));
+    assert_eq!(texts(&doc), ["a", "b", "d", "c"]);
+    // caret on another block shifts correctly
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+        },
+        false,
+    );
+    assert!(doc.move_block_to(3, 0));
+    assert_eq!(texts(&doc), ["c", "a", "b", "d"]);
+    assert_eq!(doc.cursor().block_index, 1);
+}
+
+#[test]
+fn move_block_to_moves_toggle_subtree_and_coalesces_undo() {
+    let mut t = Block::new(BlockKind::Toggle, "parent");
+    t.level = 0;
+    let mut c1 = Block::new(BlockKind::Paragraph, "child1");
+    c1.level = 1;
+    let mut c2 = Block::new(BlockKind::Paragraph, "child2");
+    c2.level = 1;
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "top"),
+        t,
+        c1,
+        c2,
+        Block::new(BlockKind::Paragraph, "bottom"),
+    ]);
+    assert_eq!(doc.block_subtree_end(1), 4);
+    assert!(doc.move_block_to(1, 0));
+    assert_eq!(texts(&doc), ["parent", "child1", "child2", "top", "bottom"]);
+    // second live-drag step back down coalesces into the same undo unit
+    assert!(doc.move_block_to(0, 5));
+    assert_eq!(texts(&doc), ["top", "bottom", "parent", "child1", "child2"]);
+    assert!(doc.undo());
+    assert_eq!(
+        texts(&doc),
+        ["top", "parent", "child1", "child2", "bottom"],
+        "one undo reverts the whole drag"
+    );
+}
+
+#[test]
+fn restore_block_order_reverts_drag() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "a"),
+        Block::new(BlockKind::Paragraph, "b"),
+        Block::new(BlockKind::Paragraph, "c"),
+    ]);
+    let ids: Vec<String> = doc.blocks().iter().map(|b| b.id.clone()).collect();
+    assert!(doc.move_block_to(0, 3));
+    assert_eq!(texts(&doc), ["b", "c", "a"]);
+    doc.restore_block_order(&ids);
+    assert_eq!(texts(&doc), ["a", "b", "c"]);
+}
+
+#[test]
+fn duplicate_and_delete_at() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Todo, "task"),
+        Block::new(BlockKind::Paragraph, "other"),
+    ]);
+    doc.blocks[0].checked = true;
+    assert!(doc.duplicate_at(0));
+    assert_eq!(texts(&doc), ["task", "task", "other"]);
+    assert!(!doc.blocks[1].checked, "todos copy unchecked");
+    assert_eq!(doc.cursor().block_index, 1);
+    assert!(doc.delete_at(0));
+    assert_eq!(texts(&doc), ["task", "other"]);
+}
+
+#[test]
+fn set_block_kind_at_converts_and_divider_adds_paragraph() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "hello"),
+        Block::new(BlockKind::Paragraph, "world"),
+    ]);
+    assert!(doc.set_block_kind_at(0, BlockKind::Heading1));
+    assert_eq!(doc.blocks[0].kind, BlockKind::Heading1);
+    assert_eq!(texts(&doc), ["hello", "world"]);
+    assert!(doc.set_block_kind_at(1, BlockKind::Divider));
+    assert_eq!(doc.blocks[1].kind, BlockKind::Divider);
+    assert_eq!(doc.blocks[2].kind, BlockKind::Paragraph);
+    assert!(doc.set_block_kind_at(0, BlockKind::Table));
+    assert!(doc.blocks[0].table.is_some());
+    assert!(doc.blocks[0].content.is_empty());
+}
+
+#[test]
+fn select_block_at_selects_whole_block() {
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "hello"),
+        Block::new(BlockKind::Paragraph, "world!"),
+    ]);
+    doc.select_block_at(1);
+    assert_eq!(doc.selected_text(), "world!");
+}
+
+#[test]
+fn block_to_markdown_serializes_kinds() {
+    use super::markdown::block_to_markdown;
+    let mut h = Block::new(BlockKind::Heading2, "Title");
+    h.content = vec![InlineSpan::new("Title")];
+    assert_eq!(block_to_markdown(&h), "## Title");
+
+    let mut todo = Block::new(BlockKind::Todo, "done thing");
+    todo.checked = true;
+    assert_eq!(block_to_markdown(&todo), "- [x] done thing");
+
+    let mut code = Block::new(BlockKind::Code, "let x = 1;");
+    code.language = Some("rust".to_string());
+    assert_eq!(block_to_markdown(&code), "```rust\nlet x = 1;\n```");
+
+    let mut p = Block::new(BlockKind::Paragraph, "");
+    let mut bold = InlineSpan::new("bold");
+    bold.bold = true;
+    let mut coded = InlineSpan::new("x=1");
+    coded.code = true;
+    p.content = vec![InlineSpan::new("a "), bold, InlineSpan::new(" and "), coded];
+    assert_eq!(block_to_markdown(&p), "a **bold** and `x=1`");
+
+    let mut callout = Block::new(BlockKind::Callout, "watch out");
+    callout.callout_kind = CalloutKind::Warning;
+    assert_eq!(block_to_markdown(&callout), "> [!WARNING]\n> watch out");
+}
+
+#[test]
+fn markdown_export_whitespace_span_and_huge_level_are_safe() {
+    use super::markdown::block_to_markdown;
+    // Whitespace-only bold span: lead/trail split must not
+    // underflow (regression: panic on crafted segment).
+    let mut bold_space = InlineSpan::new("   ");
+    bold_space.bold = true;
+    let mut p = Block::new(BlockKind::Paragraph, "");
+    p.content = vec![InlineSpan::new("a"), bold_space, InlineSpan::new("b")];
+    assert_eq!(block_to_markdown(&p), "a   b");
+
+    // Crafted level = u32::MAX must not allocate gigabytes of
+    // indent on export.
+    let mut deep = Block::new(BlockKind::BulletList, "x");
+    deep.level = u32::MAX;
+    let out = block_to_markdown(&deep);
+    assert!(out.len() < 256, "indent exploded: {} bytes", out.len());
+    assert!(out.ends_with("- x"));
 }

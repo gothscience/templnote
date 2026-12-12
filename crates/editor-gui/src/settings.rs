@@ -37,6 +37,8 @@ struct WindowSettings {
     #[serde(default)]
     code_font: Option<String>,
     #[serde(default)]
+    editor_font_size: Option<f32>,
+    #[serde(default)]
     snow_theme: Option<bool>,
     #[serde(default)]
     background: Option<String>,
@@ -45,7 +47,28 @@ struct WindowSettings {
 }
 
 /// Default font families (bundled in `assets/fonts/`).
-pub const DEFAULT_EDITOR_FONT: &str = "Lilex";
+pub const DEFAULT_EDITOR_FONT: &str = "Charter";
+
+/// Word-style editor size ladder (points); persisted sizes snap to it.
+pub const EDITOR_SIZE_LADDER: [f32; 12] = [
+    9.0, 10.0, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0,
+];
+/// Default editor body size in points.
+pub const DEFAULT_EDITOR_SIZE_PT: f32 = 11.0;
+
+/// Snaps a point size to the nearest ladder step (clamped to the ends).
+pub fn snap_editor_size(pt: f32) -> f32 {
+    EDITOR_SIZE_LADDER
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            (a - pt)
+                .abs()
+                .partial_cmp(&(b - pt).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(DEFAULT_EDITOR_SIZE_PT)
+}
 pub const DEFAULT_UI_FONT: &str = "IBM Plex Sans";
 pub const DEFAULT_CODE_FONT: &str = "Lilex";
 
@@ -57,6 +80,8 @@ pub struct PersistedSettings {
     pub editor_font: String,
     pub ui_font: String,
     pub code_font: String,
+    /// Editor body font size in points (Word-style ladder).
+    pub editor_font_size: f32,
     /// Trial 3D snow theme (default on for evaluation).
     pub snow_theme: bool,
     /// App background spec: `none` / `gradient:N` / `wallpaper:/path`.
@@ -67,8 +92,24 @@ pub struct PersistedSettings {
 
 /// Opens a link URL with the system opener (http/https/mailto only).
 pub(crate) fn open_url(url: &str) {
-    if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    // Scheme allowlist (case-sensitive: fails closed) plus
+    // rejection of control/whitespace/quote/backslash/backtick
+    // characters and absurd lengths, so arbitrary strings from
+    // document link fields cannot smuggle surprises into
+    // downstream desktop handlers. Passed as a single argv (no
+    // shell) — these checks are defense in depth.
+    let scheme_ok = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("mailto:");
+    let clean = url.len() <= 4096
+        && !url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\'));
+    if scheme_ok
+        && clean
+        && let Err(e) = std::process::Command::new("xdg-open").arg(url).spawn()
+    {
+        eprintln!("Failed to open URL: {e}");
     }
 }
 
@@ -124,62 +165,80 @@ pub(crate) fn clamp_panel_width(width: f32, fallback: f32) -> f32 {
     }
 }
 
+fn default_settings() -> PersistedSettings {
+    PersistedSettings {
+        zoom: 1.0,
+        editor_font: DEFAULT_EDITOR_FONT.to_string(),
+        ui_font: DEFAULT_UI_FONT.to_string(),
+        code_font: DEFAULT_CODE_FONT.to_string(),
+        editor_font_size: DEFAULT_EDITOR_SIZE_PT,
+        snow_theme: false,
+        background: "none".to_string(),
+        backdrop_blur: 0.6,
+        size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+        left: PanelState {
+            open: false,
+            item: Some(PanelItem::FileExplorer),
+            user_width: None,
+        },
+        right: PanelState {
+            open: false,
+            item: None,
+            user_width: None,
+        },
+    }
+}
+
 pub(crate) fn load_settings() -> PersistedSettings {
     let parse_panel = |open: bool, item: Option<String>, width: Option<f32>| PanelState {
         open,
         item: item.and_then(|name| PanelItem::from_name(&name)),
         user_width: width.map(|w| clamp_panel_width(w, 280.0)),
     };
-    let Ok(text) = std::fs::read_to_string(settings_path()) else {
-        return PersistedSettings {
-            zoom: 1.0,
-            editor_font: DEFAULT_EDITOR_FONT.to_string(),
-            ui_font: DEFAULT_UI_FONT.to_string(),
-            code_font: DEFAULT_CODE_FONT.to_string(),
-            snow_theme: false,
-            background: "none".to_string(),
-            backdrop_blur: 0.6,
-            size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
-            left: PanelState {
-                open: false,
-                item: Some(PanelItem::FileExplorer),
-                user_width: None,
-            },
-            right: PanelState {
-                open: false,
-                item: None,
-                user_width: None,
-            },
-        };
+    // Bounded read (settings file is tiny; a corrupt/huge file
+    // must not allocate unboundedly here).
+    let text = {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        match std::fs::File::open(settings_path()) {
+            Ok(mut f) => {
+                let _ = f.by_ref().take(1024 * 1024 + 1).read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+            Err(_) => return default_settings(),
+        }
     };
     let Ok(settings) = serde_json::from_str::<WindowSettings>(&text) else {
-        return PersistedSettings {
-            zoom: 1.0,
-            editor_font: DEFAULT_EDITOR_FONT.to_string(),
-            ui_font: DEFAULT_UI_FONT.to_string(),
-            code_font: DEFAULT_CODE_FONT.to_string(),
-            snow_theme: false,
-            background: "none".to_string(),
-            backdrop_blur: 0.6,
-            size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
-            left: PanelState {
-                open: false,
-                item: Some(PanelItem::FileExplorer),
-                user_width: None,
-            },
-            right: PanelState {
-                open: false,
-                item: None,
-                user_width: None,
-            },
-        };
+        eprintln!(
+            "Settings file {} is corrupt or oversized; using defaults (file left untouched until next save)",
+            settings_path().display()
+        );
+        return default_settings();
+    };
+    // One-time migration: installs predating the size setting that
+    // still carry the old Lilex editor default move to the serif
+    // reading default (Lilex remains the code font).
+    let editor_font = settings
+        .editor_font
+        .clone()
+        .unwrap_or_else(|| DEFAULT_EDITOR_FONT.to_string());
+    let editor_font = if editor_font == "Source Serif 4"
+        && settings
+            .editor_font_size
+            .is_none_or(|pt| snap_editor_size(pt) == DEFAULT_EDITOR_SIZE_PT)
+    {
+        // Source Serif 4 was the editor default only briefly; the
+        // default is now Charter (an explicit Source Serif choice at
+        // a non-default size is preserved).
+        DEFAULT_EDITOR_FONT.to_string()
+    } else if settings.editor_font_size.is_none() && editor_font == "Lilex" {
+        DEFAULT_EDITOR_FONT.to_string()
+    } else {
+        editor_font
     };
     PersistedSettings {
         zoom: snap_zoom(settings.zoom.unwrap_or(1.0)),
-        editor_font: settings
-            .editor_font
-            .clone()
-            .unwrap_or_else(|| DEFAULT_EDITOR_FONT.to_string()),
+        editor_font,
         ui_font: settings
             .ui_font
             .clone()
@@ -188,6 +247,10 @@ pub(crate) fn load_settings() -> PersistedSettings {
             .code_font
             .clone()
             .unwrap_or_else(|| DEFAULT_CODE_FONT.to_string()),
+        editor_font_size: settings
+            .editor_font_size
+            .map(snap_editor_size)
+            .unwrap_or(DEFAULT_EDITOR_SIZE_PT),
         snow_theme: settings.snow_theme.unwrap_or(false),
         background: settings
             .background
@@ -210,8 +273,9 @@ pub(crate) fn load_settings() -> PersistedSettings {
 pub(crate) fn save_settings(settings: &PersistedSettings) {
     let path = settings_path();
     if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
+        && let Err(e) = std::fs::create_dir_all(parent)
     {
+        eprintln!("Failed to create settings dir {}: {e}", parent.display());
         return;
     }
     let serialized = WindowSettings {
@@ -227,12 +291,33 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
         editor_font: Some(settings.editor_font.clone()),
         ui_font: Some(settings.ui_font.clone()),
         code_font: Some(settings.code_font.clone()),
+        editor_font_size: Some(settings.editor_font_size),
         snow_theme: Some(settings.snow_theme),
         background: Some(settings.background.clone()),
         backdrop_blur: Some(settings.backdrop_blur),
     };
-    if let Ok(text) = serde_json::to_string_pretty(&serialized) {
-        let _ = std::fs::write(&path, text);
+    match serde_json::to_string_pretty(&serialized) {
+        Ok(text) => {
+            if let Err(e) = std::fs::write(&path, text) {
+                eprintln!("Failed to save settings {}: {e}", path.display());
+            }
+        }
+        Err(e) => eprintln!("Failed to serialize settings: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{EDITOR_SIZE_LADDER, snap_editor_size};
+
+    #[test]
+    fn snap_editor_size_picks_nearest_ladder_step() {
+        assert_eq!(snap_editor_size(11.0), 11.0);
+        assert_eq!(snap_editor_size(11.4), 11.0);
+        assert_eq!(snap_editor_size(13.2), 14.0);
+        assert_eq!(snap_editor_size(4.0), 9.0);
+        assert_eq!(snap_editor_size(99.0), 36.0);
+        assert!(EDITOR_SIZE_LADDER.contains(&11.0));
     }
 }
 

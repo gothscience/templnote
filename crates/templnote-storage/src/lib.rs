@@ -15,10 +15,13 @@ mod index;
 
 pub use dto::{
     AttachmentData, AttachmentSummary, BlockDto, BlockUpsert, DatabaseDto, PageData, PageSummary,
-    PropertyDef, RowDto, SegmentDto, TableDataDto, block_to_dto, document_to_block_dtos,
+    PropertyDef, RowDto, SegmentDto, TableDataDto, block_to_dto,
 };
 pub use import::{import_markdown_file, parse_markdown_document};
-pub use index::{IndexedPage, LibraryIndex, SearchHit, scan_templ_files};
+pub use index::{
+    GlobalHit, GlobalHitKind, IndexedPage, LibraryIndex, SearchHit, scan_all_files,
+    scan_templ_files,
+};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -261,10 +264,6 @@ impl Workspace {
         Ok(workspace)
     }
 
-    pub fn open_default() -> Result<Self> {
-        open_library_default(&default_library_dir())
-    }
-
     fn migrate(&mut self) -> Result<()> {
         let version: i64 = self
             .conn
@@ -413,7 +412,10 @@ impl Workspace {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)? as u32,
+                // Clamp untrusted level: a crafted -1 would become
+                // u32::MAX via the cast and explode downstream
+                // indent allocations.
+                row.get::<_, i64>(2)?.clamp(0, 64) as u32,
                 row.get::<_, i64>(3)? != 0,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, String>(5)?,
@@ -425,6 +427,8 @@ impl Workspace {
         })?;
         let mut blocks = Vec::new();
         for row in rows {
+            // Per-block recovery: one corrupt row must not brick
+            // the whole page. Skip (and log) unparseable rows.
             let (
                 id,
                 kind,
@@ -436,10 +440,28 @@ impl Workspace {
                 table_data,
                 callout_kind,
                 collapsed,
-            ) = row?;
-            let content: Vec<SegmentDto> = serde_json::from_str(&content_json)?;
+            ) = match row {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("Skipping corrupt block row: {e}");
+                    continue;
+                }
+            };
+            let content: Vec<SegmentDto> = match serde_json::from_str(&content_json) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("Skipping block {id} with corrupt content_json: {e}");
+                    continue;
+                }
+            };
             let table: Option<TableDataDto> = match &table_data {
-                Some(json) => Some(serde_json::from_str(json)?),
+                Some(json) => match serde_json::from_str(json) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        eprintln!("Skipping corrupt table_data on block {id}: {e}");
+                        None
+                    }
+                },
                 None => None,
             };
             blocks.push(BlockDto {
@@ -663,16 +685,6 @@ impl Workspace {
         Ok(new_revision)
     }
 
-    pub fn save_document(
-        &mut self,
-        page_id: &str,
-        doc: &Document,
-        expected_revision: Option<u64>,
-    ) -> Result<u64> {
-        let dtos = document_to_block_dtos(doc);
-        self.save_blocks(page_id, &dtos, expected_revision)
-    }
-
     /// Loads a page as `(title, Document, revision)`.
     pub fn load_document(&self, page_id: &str) -> Result<Option<(String, Document, u64)>> {
         let Some(page) = self.get_page(page_id)? else {
@@ -680,7 +692,12 @@ impl Workspace {
         };
         let mut blocks = Vec::with_capacity(page.blocks.len());
         for dto in &page.blocks {
-            blocks.push(dto.to_block()?);
+            // Per-block recovery (see get_blocks): an invalid
+            // kind/color on one block must not brick the page.
+            match dto.to_block() {
+                Ok(block) => blocks.push(block),
+                Err(e) => eprintln!("Skipping invalid block {}: {e}", dto.id),
+            }
         }
         let doc = Document::from_blocks_with_revision(blocks, page.revision);
         Ok(Some((page.title, doc, page.revision)))
@@ -771,6 +788,35 @@ impl Workspace {
             pages.push(row?);
         }
         drop(stmt);
+        // Batch-load all rows' properties in one query (was one
+        // prepared statement per row: O(N) prepares on refresh).
+        let mut props_by_page: std::collections::HashMap<
+            String,
+            std::collections::BTreeMap<String, serde_json::Value>,
+        > = std::collections::HashMap::new();
+        if !pages.is_empty() {
+            let mut pstmt = self.conn.prepare(
+                "SELECT page_id, property_id, value_json FROM page_properties
+                 WHERE database_id = ?1
+                   AND page_id IN (SELECT id FROM pages WHERE parent_id = ?2)",
+            )?;
+            let prows = pstmt.query_map(params![database.id, database_page_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for prow in prows {
+                let (pid, property_id, value_json) = prow?;
+                if let Ok(value) = serde_json::from_str(&value_json) {
+                    props_by_page
+                        .entry(pid)
+                        .or_default()
+                        .insert(property_id, value);
+                }
+            }
+        }
         let title_property_id = database
             .schema
             .iter()
@@ -778,7 +824,7 @@ impl Workspace {
             .map(|p| p.id.clone());
         let mut out = Vec::with_capacity(pages.len());
         for (page_id, title) in pages {
-            let mut properties = self.get_properties(&page_id, &database.id)?;
+            let mut properties = props_by_page.remove(&page_id).unwrap_or_default();
             if let Some(title_id) = &title_property_id {
                 properties.insert(title_id.clone(), serde_json::Value::String(title.clone()));
             }
@@ -946,7 +992,7 @@ impl Workspace {
         let attachment = self
             .conn
             .query_row(
-                "SELECT id, filename, mime, size, sha256, data FROM attachments WHERE id = ?1",
+                "SELECT id, filename, mime, size, data FROM attachments WHERE id = ?1",
                 params![id],
                 |row| {
                     Ok(AttachmentData {
@@ -954,8 +1000,7 @@ impl Workspace {
                         filename: row.get(1)?,
                         mime: row.get(2)?,
                         size: row.get(3)?,
-                        sha256: row.get(4)?,
-                        data: row.get(5)?,
+                        data: row.get(4)?,
                     })
                 },
             )
@@ -1073,6 +1118,16 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
         })
         .map(|page| page.id.clone())
         .collect();
+    // Children adjacency built once: the BFS below used a full
+    // scan per popped node plus Vec::remove(0) queue shifts,
+    // making legacy migration O(P^2) on large workspaces.
+    let mut children_of: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for page in all_pages.values() {
+        if let Some(parent) = &page.parent_id {
+            children_of.entry(parent.clone()).or_default().push(page.id.clone());
+        }
+    }
     let mut created = 0usize;
     for root_id in &roots {
         let root = &all_pages[root_id];
@@ -1091,16 +1146,14 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
             std::collections::HashMap::new();
         let mut db_map: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        let mut queue: Vec<String> = vec![root_id.clone()];
+        let mut queue: std::collections::VecDeque<String> =
+            std::collections::VecDeque::from([root_id.clone()]);
         let mut order: Vec<String> = Vec::new();
-        while let Some(old_id) = queue.first().cloned() {
-            queue.remove(0);
-            order.push(old_id.clone());
-            for child in all_pages.values() {
-                if child.parent_id.as_deref() == Some(old_id.as_str()) {
-                    queue.push(child.id.clone());
-                }
+        while let Some(old_id) = queue.pop_front() {
+            if let Some(children) = children_of.get(&old_id) {
+                queue.extend(children.iter().cloned());
             }
+            order.push(old_id);
         }
         for old_id in &order {
             let old_page = &all_pages[old_id];

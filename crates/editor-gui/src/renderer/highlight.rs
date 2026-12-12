@@ -140,24 +140,31 @@ pub(super) fn highlight_code_spans(text: &str, language: Option<&str>) -> Vec<In
     }
 
     fn walk(
-        node: tree_sitter::Node,
+        root: tree_sitter::Node,
         segments: &mut Vec<(usize, usize, Option<NamedColor>)>,
         cursor: &mut usize,
     ) {
-        if node.child_count() == 0 {
-            let (start, end) = (node.start_byte(), node.end_byte());
-            if start > *cursor {
-                segments.push((*cursor, start, None));
+        // Iterative DFS with an explicit stack (children pushed
+        // in reverse to preserve leaf order): deeply nested code
+        // (e.g. 200k nested brackets in a crafted JSON block)
+        // would otherwise overflow the call stack and abort.
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if node.child_count() == 0 {
+                let (start, end) = (node.start_byte(), node.end_byte());
+                if start > *cursor {
+                    segments.push((*cursor, start, None));
+                }
+                if end > start {
+                    segments.push((start, end, classify(node)));
+                }
+                *cursor = end.max(*cursor);
+                continue;
             }
-            if end > start {
-                segments.push((start, end, classify(node)));
-            }
-            *cursor = end.max(*cursor);
-            return;
-        }
-        for i in 0..node.child_count() {
-            if let Some(child) = node.child(i) {
-                walk(child, segments, cursor);
+            for i in (0..node.child_count()).rev() {
+                if let Some(child) = node.child(i) {
+                    stack.push(child);
+                }
             }
         }
     }

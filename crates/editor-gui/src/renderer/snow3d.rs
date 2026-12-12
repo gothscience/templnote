@@ -2110,13 +2110,11 @@ fn push_octahedron(
         [0.0, 0.0, s],
         [0.0, 0.0, -s],
     ];
-    let verts: Vec<[f32; 3]> = base
-        .iter()
-        .map(|v| {
-            let r = rot(*v);
-            [pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]
-        })
-        .collect();
+    // Fixed array (no per-flake allocation in the frame loop).
+    let verts: [[f32; 3]; 6] = std::array::from_fn(|i| {
+        let r = rot(base[i]);
+        [pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]
+    });
     let faces: [(usize, usize, usize); 8] = [
         (2, 0, 4),
         (2, 4, 1),

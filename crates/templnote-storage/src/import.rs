@@ -1,6 +1,6 @@
 //! Markdown (.md/.txt) import into canonical `.templ` documents.
 
-use super::{BlockDto, Result, SegmentDto, TableDataDto, Workspace};
+use super::{BlockDto, Result, SegmentDto, StorageError, TableDataDto, Workspace};
 use editor_core::generate_id;
 use std::path::{Path, PathBuf};
 
@@ -310,7 +310,23 @@ fn numbered_rest(content: &str) -> Option<&str> {
 /// document (SQLite workspace with one page) in `dest_dir`, leaving the
 /// source file untouched. Returns the `.templ` path.
 pub fn import_markdown_file(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
-    let bytes = std::fs::read(src)?;
+    // Bounded read: an unbounded fs::read on a FIFO/device or a
+    // multi-GB file would allocate until OOM.
+    const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open(src)?;
+        file.by_ref()
+            .take(MAX_IMPORT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+    }
+    if bytes.len() as u64 > MAX_IMPORT_BYTES {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "markdown import exceeds 64 MiB limit",
+        )));
+    }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let blocks = parse_markdown_document(&text);
     let stem = src

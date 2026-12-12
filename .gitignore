@@ -9,8 +9,10 @@ incremental/
 # opened inside the repo (real libraries live in ~/Documents/Templnote)
 *.templ-wal
 *.templ-shm
+*.templ-journal
 *.db-wal
 *.db-shm
+*.db-journal
 .templnote-index.db
 .templnote-index.db-*
 .trash/
@@ -47,3 +49,9 @@ Desktop.ini
 snow-shot*.png
 bg-*.png
 *-shot*.png
+# Root-level captures/raw dumps from smoke tests (real assets
+# live under crates/*/assets/, which stays tracked/untracked
+# independently of these root-only patterns)
+/*.png
+/*.raw
+__pycache__/

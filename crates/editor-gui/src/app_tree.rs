@@ -31,7 +31,6 @@ impl App {
 
         fn add_page_forest(
             pages: &[templnote_storage::IndexedPage],
-            file: &Path,
             depth: usize,
             expanded: &HashSet<String>,
             db_page_ids: &HashSet<String>,
@@ -40,10 +39,22 @@ impl App {
         ) {
             let by_id: HashMap<&str, &templnote_storage::IndexedPage> =
                 pages.iter().map(|p| (p.page_id.as_str(), p)).collect();
+            // Children indexed once (sorted once): per-node scans
+            // of the full page list made tree rebuilds O(P^2).
+            let mut children_map: HashMap<&str, Vec<&templnote_storage::IndexedPage>> =
+                HashMap::new();
+            for p in pages {
+                if let Some(parent) = &p.parent_id {
+                    children_map.entry(parent.as_str()).or_default().push(p);
+                }
+            }
+            for children in children_map.values_mut() {
+                children.sort_by_cached_key(|p| p.title.to_lowercase());
+            }
             fn push_page(
                 page: &templnote_storage::IndexedPage,
                 depth: usize,
-                pages: &[templnote_storage::IndexedPage],
+                children_map: &HashMap<&str, Vec<&templnote_storage::IndexedPage>>,
                 expanded: &HashSet<String>,
                 db_page_ids: &HashSet<String>,
                 nodes: &mut Vec<TreeNode>,
@@ -86,9 +97,7 @@ impl App {
                 } else {
                     "file-text"
                 };
-                let has_children = pages
-                    .iter()
-                    .any(|p| p.parent_id.as_deref() == Some(page.page_id.as_str()));
+                let has_children = children_map.contains_key(page.page_id.as_str());
                 nodes.push(TreeNode {
                     node_id: node_id.clone(),
                     label: title.to_owned(),
@@ -98,17 +107,14 @@ impl App {
                     chevron_down: has_children.then_some(expanded.contains(&node_id)),
                     expandable: has_children,
                 });
-                if expanded.contains(&node_id) {
-                    let mut children: Vec<&templnote_storage::IndexedPage> = pages
-                        .iter()
-                        .filter(|p| p.parent_id.as_deref() == Some(page.page_id.as_str()))
-                        .collect();
-                    children.sort_by_key(|p| p.title.to_lowercase());
+                if expanded.contains(&node_id)
+                    && let Some(children) = children_map.get(page.page_id.as_str())
+                {
                     for child in children {
                         push_page(
                             child,
                             depth + 1,
-                            pages,
+                            children_map,
                             expanded,
                             db_page_ids,
                             nodes,
@@ -125,11 +131,10 @@ impl App {
                         .is_none_or(|parent| !by_id.contains_key(parent.as_str()))
                 })
                 .collect();
-            roots.sort_by_key(|p| p.title.to_lowercase());
+            roots.sort_by_cached_key(|p| p.title.to_lowercase());
             for root in roots {
-                push_page(root, depth, pages, expanded, db_page_ids, nodes, visited);
+                push_page(root, depth, &children_map, expanded, db_page_ids, nodes, visited);
             }
-            let _ = file;
         }
 
         fn walk_fs(
@@ -139,7 +144,18 @@ impl App {
             pages_by_file: &HashMap<String, Vec<templnote_storage::IndexedPage>>,
             db_page_ids: &HashSet<String>,
             nodes: &mut Vec<TreeNode>,
+            visited_dirs: &mut HashSet<PathBuf>,
         ) {
+            // Cycle + depth guard: a symlinked directory loop
+            // under an expanded folder would otherwise recurse
+            // until the path exceeds PATH_MAX (hundreds of frames).
+            if depth > 32 {
+                return;
+            }
+            let canonical = current.canonicalize().unwrap_or_else(|_| current.to_path_buf());
+            if !visited_dirs.insert(canonical) {
+                return;
+            }
             let Ok(read_dir) = std::fs::read_dir(current) else {
                 return;
             };
@@ -158,6 +174,18 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 if name.starts_with('.') {
+                    continue;
+                }
+                // Never descend into symlinked directories: a
+                // planted link would pull folders from outside
+                // the library into the tree (canonical visited
+                // tracking only prevents cycles, not escapes).
+                let is_symlink_dir = path
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && path.is_dir();
+                if is_symlink_dir {
                     continue;
                 }
                 if path.is_dir() {
@@ -195,6 +223,7 @@ impl App {
                             pages_by_file,
                             db_page_ids,
                             nodes,
+                            visited_dirs,
                         );
                     }
                 } else if path.extension().is_some_and(|ext| ext == "templ") {
@@ -223,7 +252,6 @@ impl App {
                         let mut visited = HashSet::new();
                         add_page_forest(
                             pages,
-                            &path,
                             depth + 1,
                             expanded,
                             db_page_ids,
@@ -242,7 +270,14 @@ impl App {
             &pages_by_file,
             &db_page_ids,
             &mut self.tree_nodes,
+            &mut HashSet::new(),
         );
+        // Safety bound: expansion state for nodes deleted outside
+        // the UI (external rm/mv) is pruned on delete/rename
+        // paths; this cap keeps even those leaks finite.
+        if self.expanded_nodes.len() > 8192 {
+            self.expanded_nodes.clear();
+        }
         if self
             .selected_node
             .as_ref()
@@ -271,12 +306,13 @@ impl App {
             .map(|(i, n)| (n.node_id.as_str(), i))
             .collect();
         let mut stagger = 0u64;
+        // Nearest surviving predecessor tracked incrementally
+        // (was a backward linear scan per entering row: O(N^2)
+        // on large folder expansions).
+        let mut last_survivor = 0usize;
         for (idx, node) in self.tree_nodes.iter().enumerate() {
             if !before_ids.contains(node.node_id.as_str()) {
-                let anchor = (0..idx)
-                    .rev()
-                    .find(|&j| before_ids.contains(self.tree_nodes[j].node_id.as_str()))
-                    .unwrap_or(0);
+                let anchor = last_survivor;
                 let from_offset = (anchor as f32 - idx as f32) * SIDEBAR_ROW_H;
                 self.row_anims.insert(
                     node.node_id.clone(),
@@ -289,7 +325,11 @@ impl App {
                 stagger += 1;
                 self.departing_rows
                     .retain(|dep| dep.node_id != node.node_id);
-            } else if let Some(&old_idx) = before_index.get(node.node_id.as_str())
+            }
+            if before_ids.contains(node.node_id.as_str()) {
+                last_survivor = idx;
+            }
+            if let Some(&old_idx) = before_index.get(node.node_id.as_str())
                 && old_idx != idx
             {
                 let from_offset = (old_idx as f32 - idx as f32) * SIDEBAR_ROW_H;
@@ -312,18 +352,20 @@ impl App {
                 }
             }
         }
+        let after_index: HashMap<&str, usize> = self
+            .tree_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.node_id.as_str(), i))
+            .collect();
+        let mut last_survivor = (0usize, 0usize);
         for (old_idx, node) in before.iter().enumerate() {
+            if let Some(&new_idx) = after_index.get(node.node_id.as_str()) {
+                last_survivor = (old_idx, new_idx);
+                continue;
+            }
             if !after_ids.contains(node.node_id.as_str()) {
-                let (pred_old, pred_new) = (0..old_idx)
-                    .rev()
-                    .find_map(|j| {
-                        let id = before[j].node_id.as_str();
-                        self.tree_nodes
-                            .iter()
-                            .position(|n| n.node_id == id)
-                            .map(|ni| (j, ni))
-                    })
-                    .unwrap_or((0, 0));
+                let (pred_old, pred_new) = last_survivor;
                 // Start where the row was (its old slot relative to
                 // the surviving predecessor) and fold up into the
                 // parent while fading — the reverse of the unfold.
@@ -456,12 +498,8 @@ impl App {
         let view_h = (self.logical_window_height() - renderer::TOOLBAR_H).max(100.0);
         let y = index as f32 * row_h + 8.0;
         let scroll = self.panel_scroll_target(side);
-        let mut target = scroll;
-        if y < scroll + 2.0 {
-            target = (y - 2.0).max(0.0);
-        } else if y + row_h > scroll + view_h {
-            target = y + row_h - view_h;
-        }
+        // Always center the selected row in the viewport.
+        let target = (y + row_h * 0.5 - view_h * 0.5).clamp(0.0, self.panel_max_scroll(side));
         if (target - scroll).abs() > 0.01 {
             self.set_panel_scroll_target(side, target);
         }
@@ -492,6 +530,7 @@ impl App {
                     hover_p: 0.0,
                     alpha,
                     y_offset,
+                    deletable: true,
                 },
             ));
         }
@@ -515,6 +554,7 @@ impl App {
                     hover_p: 0.0,
                     alpha,
                     y_offset: dep.y.value,
+                    deletable: false,
                 },
             ));
         }
@@ -576,6 +616,7 @@ impl App {
                 hover_p: 0.0,
                 alpha: 1.0,
                 y_offset: 0.0,
+                deletable: false,
             })
             .collect()
     }
@@ -671,6 +712,37 @@ impl App {
         }
     }
 
+    /// Remaps expansion-state node ids after a folder/file rename
+    /// so the renamed subtree keeps its expanded/collapsed state
+    /// (and stale old-path ids don't linger in the set).
+    fn remap_expanded_prefix(&mut self, old: &Path, new: &Path) {
+        let old_s = old.display().to_string();
+        let new_s = new.display().to_string();
+        let remapped: HashSet<String> = self
+            .expanded_nodes
+            .iter()
+            .map(|id| {
+                for pfx in ["dir:", "file:"] {
+                    if let Some(rest) = id.strip_prefix(pfx) {
+                        if rest == old_s {
+                            return format!("{pfx}{new_s}");
+                        }
+                        if let Some(suf) = rest.strip_prefix(&format!("{old_s}/")) {
+                            return format!("{pfx}{new_s}/{suf}");
+                        }
+                    }
+                }
+                if let Some(rest) = id.strip_prefix("page:")
+                    && let Some(suf) = rest.strip_prefix(&format!("{old_s}:"))
+                {
+                    return format!("page:{new_s}:{suf}");
+                }
+                id.clone()
+            })
+            .collect();
+        self.expanded_nodes = remapped;
+    }
+
     pub(crate) fn delete_node(&mut self, node_id: &str) {
         let Some(node) = self
             .tree_nodes
@@ -680,19 +752,28 @@ impl App {
         else {
             return;
         };
+        let prune_path: Option<PathBuf> = match &node.kind {
+            TreeKind::Folder(p) | TreeKind::File(p) => Some(p.clone()),
+            _ => None,
+        };
+        // File whose index rows need refreshing after a page delete.
+        let reindex_file = match &node.kind {
+            TreeKind::Page { file, .. }
+            | TreeKind::DatabasePage { file, .. }
+            | TreeKind::RowPage { file, .. } => Some(file.clone()),
+            _ => None,
+        };
         match node.kind {
             TreeKind::Folder(path) | TreeKind::File(path) => {
                 let Some(library) = self.library_dir.clone() else {
                     return;
                 };
-                if self
+                // Deleting the open file (or a folder containing it)
+                // closes the document and reopens another page.
+                let closes_doc = self
                     .storage
                     .as_ref()
-                    .is_some_and(|s| s.db_path() == path.as_path())
-                {
-                    eprintln!("Refusing to delete the currently open file");
-                    return;
-                }
+                    .is_some_and(|s| s.db_path().starts_with(&path));
                 let trash = library.join(".trash");
                 if std::fs::create_dir_all(&trash).is_ok() {
                     let name = path
@@ -700,7 +781,17 @@ impl App {
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "item".to_owned());
                     let dest = trash.join(format!("{}-{}", chrono_like_now_ms(), name));
-                    let _ = std::fs::rename(&path, &dest);
+                    let result = std::fs::rename(&path, &dest);
+                    if let Err(e) = result {
+                        eprintln!("rename failed: {e}");
+                    }
+                }
+                if closes_doc {
+                    self.storage = None;
+                    self.page_id = None;
+                    self.save_deadline = None;
+                    let fallback = initial_from_library(&library);
+                    self.open_storage_at(fallback);
                 }
             }
             TreeKind::Page { file, page_id }
@@ -713,7 +804,10 @@ impl App {
                 if is_current_file {
                     let is_current_page = self.page_id.as_deref() == Some(page_id.as_str());
                     if let Some(storage) = &mut self.storage {
-                        let _ = storage.delete_page(&page_id);
+                        let result = storage.delete_page(&page_id);
+                        if let Err(e) = result {
+                            eprintln!("delete_page failed: {e}");
+                        }
                     }
                     if is_current_page
                         && let Some(storage) = &mut self.storage
@@ -721,8 +815,43 @@ impl App {
                     {
                         self.switch_to_page(&page.id.clone());
                     }
-                } else if let Ok(mut ws) = Workspace::open(&file) {
-                    let _ = ws.delete_page(&page_id);
+                } else if let Ok(mut ws) = Workspace::open(&file)
+                    && let Err(e) = ws.delete_page(&page_id)
+                {
+                    eprintln!("Failed to delete page {page_id}: {e}");
+                }
+            }
+        }
+        // Prune expansion state for the deleted subtree so
+        // `expanded_nodes` cannot grow without bound over a
+        // long session of expand/delete cycles.
+        self.expanded_nodes.retain(|id| id != node_id);
+        if let Some(p) = &prune_path {
+            let ps = p.display().to_string();
+            self.expanded_nodes.retain(|id| {
+                !(id.starts_with(&format!("dir:{ps}"))
+                    || id.starts_with(&format!("file:{ps}"))
+                    || id.starts_with(&format!("page:{ps}:")))
+            });
+        }
+        // Refresh the index for the affected file(s) before
+        // rebuilding, so the deleted entry disappears immediately
+        // instead of reappearing from stale index rows.
+        if let Some(index) = &mut self.index {
+            match &reindex_file {
+                Some(file) => {
+                    let result = index.reindex_file(file);
+                    if let Err(e) = result {
+                        eprintln!("reindex_file failed: {e}");
+                    }
+                }
+                None => {
+                    if let Some(dir) = self.library_dir.clone() {
+                        let result = index.reindex_all(&dir);
+                        if let Err(e) = result {
+                            eprintln!("reindex_all failed: {e}");
+                        }
+                    }
                 }
             }
         }
@@ -737,6 +866,19 @@ impl App {
         if name.is_empty() {
             return;
         }
+        // The rename target must be a single path component:
+        // separators, "..", or absolute names would move the
+        // item out of its parent (and fs::rename would silently
+        // replace an existing destination).
+        let is_single_component = {
+            let p = std::path::Path::new(&name);
+            p.components().count() == 1
+                && matches!(p.components().next(), Some(std::path::Component::Normal(_)))
+        };
+        if !is_single_component {
+            eprintln!("Refusing rename with non-simple name: {name:?}");
+            return;
+        }
         let Some(node) = self
             .tree_nodes
             .iter()
@@ -748,7 +890,11 @@ impl App {
         match node.kind {
             TreeKind::Folder(path) => {
                 if let Some(parent) = path.parent() {
-                    let _ = std::fs::rename(&path, parent.join(&name));
+                    let new_path = parent.join(&name);
+                    match std::fs::rename(&path, &new_path) {
+                        Ok(()) => self.remap_expanded_prefix(&path, &new_path),
+                        Err(e) => eprintln!("Failed to rename folder {}: {e}", path.display()),
+                    }
                 }
             }
             TreeKind::File(path) => {
@@ -758,7 +904,11 @@ impl App {
                     } else {
                         format!("{name}.templ")
                     };
-                    let _ = std::fs::rename(&path, parent.join(new_name));
+                    let new_path = parent.join(new_name);
+                    match std::fs::rename(&path, &new_path) {
+                        Ok(()) => self.remap_expanded_prefix(&path, &new_path),
+                        Err(e) => eprintln!("Failed to rename file {}: {e}", path.display()),
+                    }
                 }
             }
             TreeKind::Page { file, page_id }
@@ -770,7 +920,10 @@ impl App {
                     .is_some_and(|s| s.db_path() == file.as_path());
                 if is_current_file {
                     if let Some(storage) = &mut self.storage {
-                        let _ = storage.rename_page(&page_id, &name);
+                        let result = storage.rename_page(&page_id, &name);
+                        if let Err(e) = result {
+                            eprintln!("rename_page failed: {e}");
+                        }
                     }
                     if self.page_id.as_deref() == Some(page_id.as_str()) {
                         self.page_title = name.clone();
@@ -778,20 +931,30 @@ impl App {
                             window.set_title(&format!("Mini GPU Editor — {name}"));
                         }
                     }
-                } else if let Ok(mut ws) = Workspace::open(&file) {
-                    let _ = ws.rename_page(&page_id, &name);
+                } else if let Ok(mut ws) = Workspace::open(&file)
+                    && let Err(e) = ws.rename_page(&page_id, &name)
+                {
+                    eprintln!("Failed to rename page {page_id}: {e}");
                 }
             }
         }
         self.rebuild_library_tree();
     }
 
-    pub(crate) fn search_library_pages(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+    pub(crate) fn search_global_library(
+        &self,
+        query: &str,
+        filter: Option<GlobalHitKind>,
+    ) -> Vec<GlobalHit> {
         if let Some(index) = &self.index
-            && let Ok(hits) = index.search(query, limit)
+            && let Ok(hits) = index.search_global(query, 30)
         {
-            return hits;
+            return hits
+                .into_iter()
+                .filter(|h| filter.is_none_or(|f| f == h.kind))
+                .collect();
         }
+        // Fallback without an index: title search over the open file.
         match &self.storage {
             Some(storage) => match storage.list_pages() {
                 Ok(pages) => pages
@@ -799,12 +962,19 @@ impl App {
                     .filter(|p| {
                         query.is_empty() || p.title.to_lowercase().contains(&query.to_lowercase())
                     })
-                    .take(limit)
-                    .map(|p| SearchHit {
+                    .take(50)
+                    .filter(|_| filter.is_none_or(|f| f == GlobalHitKind::Page))
+                    .map(|p| GlobalHit {
+                        kind: GlobalHitKind::Page,
+                        title: p.title,
+                        context: String::new(),
+                        snippet: String::new(),
                         file_path: storage.db_path().to_string_lossy().into_owned(),
                         page_id: p.id,
-                        title: p.title,
-                        snippet: String::new(),
+                        block_id: String::new(),
+                        favorite: p.favorite,
+                        match_start: 0,
+                        match_end: 0,
                     })
                     .collect(),
                 Err(_) => Vec::new(),

@@ -8,7 +8,8 @@ impl App {
             return;
         }
         let current = self.selected_index().unwrap_or(0) as i32;
-        let next = (current + delta).clamp(0, self.tree_nodes.len() as i32 - 1) as usize;
+        let len = self.tree_nodes.len() as i32;
+        let next = (current + delta).rem_euclid(len) as usize;
         self.selected_node = Some(self.tree_nodes[next].node_id.clone());
         self.ensure_selected_visible_for(side);
         self.bump_panel_version(side);
@@ -58,11 +59,16 @@ impl App {
                     }
                 }
                 Key::Named(NamedKey::ArrowDown) => {
-                    *selected_field = (*selected_field + 1).min(unassigned.len().saturating_sub(1));
+                    if !unassigned.is_empty() {
+                        *selected_field = (*selected_field + 1) % unassigned.len();
+                    }
                     self.bump_panel_version(side);
                 }
                 Key::Named(NamedKey::ArrowUp) => {
-                    *selected_field = selected_field.saturating_sub(1);
+                    if !unassigned.is_empty() {
+                        let n = unassigned.len();
+                        *selected_field = (*selected_field + n - 1) % n;
+                    }
                     self.bump_panel_version(side);
                 }
                 Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
@@ -324,6 +330,7 @@ impl App {
                 hover_p: 0.0,
                 alpha: 1.0,
                 y_offset: 0.0,
+                deletable: false,
             }];
         }
         let start = (scroll / row_h).floor().max(0.0) as usize;
@@ -355,6 +362,7 @@ impl App {
                     hover_p: 0.0,
                     alpha: 1.0,
                     y_offset: 0.0,
+                    deletable: false,
                 }
             })
             .collect()
@@ -389,7 +397,8 @@ impl App {
             }
             Key::Named(NamedKey::ArrowUp) => {
                 if !headings.is_empty() {
-                    let pos = current_pos.unwrap_or(0).saturating_sub(1);
+                    let n = headings.len();
+                    let pos = (current_pos.unwrap_or(0) + n - 1) % n;
                     self.selected_node = Some(format!("outline:{}", headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
@@ -397,7 +406,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowDown) => {
                 if !headings.is_empty() {
-                    let pos = (current_pos.unwrap_or(0) + 1).min(headings.len() - 1);
+                    let pos = (current_pos.unwrap_or(0) + 1) % headings.len();
                     self.selected_node = Some(format!("outline:{}", headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
@@ -413,6 +422,25 @@ impl App {
             Key::Named(NamedKey::End) => {
                 if let Some(&last) = headings.last() {
                     self.selected_node = Some(format!("outline:{last}"));
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::PageUp) => {
+                if !headings.is_empty() {
+                    let pos = current_pos
+                        .unwrap_or(0)
+                        .saturating_sub(10)
+                        .min(headings.len() - 1);
+                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.ensure_selected_visible_for(side);
+                    self.bump_panel_version(side);
+                }
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if !headings.is_empty() {
+                    let pos = (current_pos.unwrap_or(0) + 10).min(headings.len() - 1);
+                    self.selected_node = Some(format!("outline:{}", headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }

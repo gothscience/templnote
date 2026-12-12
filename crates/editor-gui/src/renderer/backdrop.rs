@@ -181,9 +181,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bg = textureSample(tex, samp, in.uv).rgb;
     // Frosted glass: the blurred backdrop as-is (no dark tint),
     // crossfading from the previous background during transitions.
+    // The quad alpha is the output alpha (blended by the pipeline):
+    // static chrome quads push 1.0, popup windows push their current
+    // fade alpha so closing animations melt into the scene instead
+    // of leaving an opaque rectangle that snaps away at removal.
     let prev = textureSample(prev_tex, samp, in.uv).rgb;
-    _ = in.color;
-    return vec4<f32>(mix(prev, bg, globals.transition), 1.0);
+    return vec4<f32>(mix(prev, bg, globals.transition), in.color.a);
 }
 "#;
 
@@ -253,6 +256,12 @@ pub struct Backdrop {
     uniform_buffer: wgpu::Buffer,
     frost_globals: wgpu::Buffer,
     frost_bind_group: Option<wgpu::BindGroup>,
+    /// Quarter-res blurred copy of the rendered scene, for popup
+    /// windows that frost over actual document content.
+    scene_blur_a: Option<wgpu::Texture>,
+    scene_blur_b: Option<wgpu::Texture>,
+    scene_blur_dims: (u32, u32),
+    scene_frost_globals: wgpu::Buffer,
 }
 
 fn texture(
@@ -442,7 +451,7 @@ impl Backdrop {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -498,6 +507,15 @@ impl Backdrop {
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let scene_frost_globals = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Scene Frost Globals"),
+            contents: bytemuck::bytes_of(&FrostGlobals {
+                screen_size: [1.0, 1.0],
+                transition: 1.0,
+                _pad: 0.0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
 
         Self {
             format,
@@ -528,6 +546,10 @@ impl Backdrop {
             uniform_buffer,
             frost_globals,
             frost_bind_group: None,
+            scene_blur_a: None,
+            scene_blur_b: None,
+            scene_blur_dims: (0, 0),
+            scene_frost_globals,
         }
     }
 
@@ -550,6 +572,137 @@ impl Backdrop {
 
     pub fn frost_bind_group(&self) -> Option<&wgpu::BindGroup> {
         self.frost_bind_group.as_ref()
+    }
+
+    /// Blurs a rendered source texture (the cached scene) at a
+    /// resolution/tap spacing driven by the Settings blur level
+    /// (0 = sharp full-res copy, 1 = quarter-res heavy frost) and
+    /// returns a frost bind group sampling it, so popup windows
+    /// show the actual content behind them blurred. Uses uniform
+    /// slots 7..=12 (the wallpaper blur chain uses 1..=6).
+    pub fn blur_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::Texture,
+        phys_w: u32,
+        phys_h: u32,
+    ) -> Option<wgpu::BindGroup> {
+        if phys_w == 0 || phys_h == 0 {
+            return None;
+        }
+        let level = self.blur_level.clamp(0.0, 1.0);
+        // The Settings blur slider drives both the working
+        // resolution (full-res at 0, quarter-res at 1) and the tap
+        // spacing, so 0 is a sharp copy and 1 is the heavy frost.
+        let frac = 1.0 - 0.75 * level;
+        let qw = ((phys_w as f32 * frac) as u32).max(1);
+        let qh = ((phys_h as f32 * frac) as u32).max(1);
+        if self.scene_blur_dims != (qw, qh)
+            || self.scene_blur_a.is_none()
+            || self.scene_blur_b.is_none()
+        {
+            let usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+            self.scene_blur_a = Some(texture(device, "Scene BlurA", qw, qh, self.format, usage));
+            self.scene_blur_b = Some(texture(device, "Scene BlurB", qw, qh, self.format, usage));
+            self.scene_blur_dims = (qw, qh);
+        }
+        queue.write_buffer(
+            &self.scene_frost_globals,
+            0,
+            bytemuck::bytes_of(&FrostGlobals {
+                screen_size: [phys_w as f32, phys_h as f32],
+                transition: 1.0,
+                _pad: 0.0,
+            }),
+        );
+        let (a, b) = (self.scene_blur_a.clone()?, self.scene_blur_b.clone()?);
+        let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let bs = level * 9.0 * frac;
+        let hops: [(&wgpu::Texture, &wgpu::Texture, [f32; 2]); 6] = [
+            (&b, source, [bs / qw as f32, 0.0]),
+            (&a, &b, [0.0, bs / qh as f32]),
+            (&b, &a, [bs / qw as f32, 0.0]),
+            (&a, &b, [0.0, bs / qh as f32]),
+            (&b, &a, [bs / qw as f32, 0.0]),
+            (&a, &b, [0.0, bs / qh as f32]),
+        ];
+        for (i, (target, src, dir)) in hops.iter().enumerate() {
+            let slot = 7 + i as u64;
+            queue.write_buffer(
+                &self.uniform_buffer,
+                slot * SLOT_STRIDE,
+                bytemuck::bytes_of(&BlurUniforms {
+                    dir: *dir,
+                    _p: [0.0; 6],
+                }),
+            );
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Scene Blur Bind Group"),
+                layout: &self.source_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view_of(src)),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.uniform_buffer,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(32),
+                        }),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Scene Blur Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view_of(target),
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.blur_pipeline);
+            pass.set_bind_group(0, &bind_group, &[(slot * SLOT_STRIDE) as u32]);
+            pass.draw(0..3, 0..1);
+        }
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Scene Frost Bind Group"),
+            layout: &self.frost_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view_of(&a)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.scene_frost_globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&view_of(&a)),
+                },
+            ],
+        }))
     }
 
     /// Parses `none` / `gradient:N` / `wallpaper:/path`.
@@ -873,11 +1026,10 @@ impl Backdrop {
                     _p1: 0.0,
                 }),
             );
-            let (tex, tex_view) = match &self.image_tex {
-                Some(t) => (t, view_of(t)),
-                None => (&self.dummy_tex, view_of(&self.dummy_tex)),
+            let tex_view = match &self.image_tex {
+                Some(t) => view_of(t),
+                None => view_of(&self.dummy_tex),
             };
-            let _ = tex;
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Backdrop BG Bind Group"),
                 layout: &self.source_layout,
@@ -1076,7 +1228,30 @@ fn write_wallpaper_cache(path: &PathBuf, decoded: &(Vec<u8>, u32, u32)) {
         .encode_image(&image::DynamicImage::ImageRgba8(img))
         .is_ok()
     {
-        let _ = std::fs::write(cp, &buf);
+        let _ = std::fs::write(&cp, &buf);
+        prune_wallpaper_cache(parent);
+    }
+}
+
+/// Bounds the on-disk wallpaper cache to the 32 most recently
+/// written entries (each ≤1024px JPEG); without this, cycling
+/// wallpapers accumulates files forever.
+fn prune_wallpaper_cache(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let mtime = std::fs::metadata(&p).ok()?.modified().ok()?;
+            Some((mtime, p))
+        })
+        .collect();
+    files.sort_by_key(|(t, _)| *t);
+    let excess = files.len().saturating_sub(32);
+    for (_, p) in files.into_iter().take(excess) {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -1090,6 +1265,25 @@ fn decode_wallpaper_file(path: &PathBuf) -> Option<(Vec<u8>, u32, u32)> {
     {
         return Some(decoded);
     }
-    let bytes = std::fs::read(path).ok()?;
+    // Bounded read: dimension guards in decode_rgba run only
+    // after the whole file is in memory, so cap the read itself
+    // (a FIFO/device or multi-GB file would otherwise allocate
+    // unboundedly on the decode thread).
+    const MAX_WALLPAPER_BYTES: u64 = 128 * 1024 * 1024;
+    if meta.as_ref().map(|m| m.len()).unwrap_or(0) > MAX_WALLPAPER_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).ok()?;
+        file.by_ref()
+            .take(MAX_WALLPAPER_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+    }
+    if bytes.len() as u64 > MAX_WALLPAPER_BYTES {
+        return None;
+    }
     decode_rgba(&bytes)
 }

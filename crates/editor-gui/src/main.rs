@@ -11,15 +11,20 @@ mod app_views;
 mod settings;
 
 use settings::{
-    PersistedSettings, ZOOM_LADDER, clamp_panel_width, clamp_zoom, load_settings, open_url,
-    save_settings,
+    EDITOR_SIZE_LADDER, PersistedSettings, ZOOM_LADDER, clamp_panel_width, clamp_zoom,
+    load_settings, open_url, save_settings, snap_editor_size,
 };
 
-use editor_core::{Block, BlockKind, CalloutKind, Cursor, Document};
+use editor_core::{
+    Block, BlockKind, CalloutKind, Cursor, Document, grapheme_floor, next_char_boundary,
+    prev_char_boundary,
+};
 use renderer::{
-    DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, PanelSide, Renderer,
-    RightPanelView, SIDEBAR_ROW_H, SettingsView, SidebarRowView, SidebarView, StatusView,
-    SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
+    BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
+    DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
+    FontDropdownView, PanelSide, Renderer, RightPanelView, SIDEBAR_ROW_H, SettingsView,
+    SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView, TableFocusView,
+    ToolbarAction, ToolbarView,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -32,8 +37,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use templnote_storage::{
-    BlockDto, BlockUpsert, LibraryIndex, PropertyDef, SearchHit, Workspace, block_to_dto,
-    default_library_dir, import_markdown_file, migrate_and_remove_legacy_workspace,
+    BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, PropertyDef, Workspace,
+    block_to_dto, default_library_dir, import_markdown_file, migrate_and_remove_legacy_workspace,
     resolve_workspace_db, scan_templ_files,
 };
 use winit::{
@@ -124,6 +129,8 @@ enum FontCategory {
     Editor,
     Ui,
     Code,
+    /// Editor point-size dropdown (same popup chrome, pt ladder items).
+    EditorSize,
 }
 
 struct FontDropdownState {
@@ -134,6 +141,8 @@ struct FontDropdownState {
     alpha_spring: Spring,
     grow_spring: Spring,
     sel_spring: Spring,
+    /// Per-option mouse-hover springs (keyed by absolute option index).
+    hover_anims: HashMap<usize, Spring>,
     /// Playing the two-way close animation (fade/grow back out).
     closing: bool,
 }
@@ -152,6 +161,29 @@ struct Spring {
 }
 
 impl Spring {
+    /// Standard popup fade-in (0 -> 1) used by every popup window:
+    /// slow, critically damped (settles in ~300ms, no overshoot),
+    /// matching the selection-slide feel.
+    fn popup_in() -> Self {
+        Self::new(0.0, 1.0, 350.0, 37.0)
+    }
+
+    /// Standard popup slide-in (10px -> 0), same gentle tuning.
+    fn popup_y() -> Self {
+        Self::new(10.0, 0.0, 350.0, 37.0)
+    }
+
+    /// Selection-slide spring settled at `value` (k350/c37) —
+    /// the one tuning every popup/panel/database selection uses.
+    fn sel(value: f32) -> Self {
+        Self::new(value, value, 350.0, 37.0)
+    }
+
+    /// Mouse-hover fade spring (300/30), starts at 0.
+    fn hover() -> Self {
+        Self::new(0.0, 0.0, 300.0, 30.0)
+    }
+
     fn new(value: f32, target: f32, stiffness: f32, damping: f32) -> Self {
         Self {
             value,
@@ -177,6 +209,30 @@ impl Spring {
 
     fn retarget(&mut self, target: f32) {
         self.target = target;
+    }
+
+    /// Retargets a selection-slide spring (row units) with a
+    /// full-travel glide: the highlight physically travels the
+    /// whole distance to the new row (velocity preserved across
+    /// retargets, so repeated steps chase smoothly) and the plain
+    /// critically-damped k350/c37 spring settles it in ~250ms.
+    /// Only large jumps (wrap-around, Home/End, query resets —
+    /// more than 2 rows away) catch up: the value is pulled to
+    /// within 0.5 rows of the target with a moderate approach
+    /// velocity, so long lists never sweep and rapid stepping
+    /// trails at most ~2 rows. The renderer clamps the drawn
+    /// quad pinned exactly to the selected row, so the bar
+    /// stays centered on the text at every instant.
+    /// Called every frame from the view builders; the catch-up
+    /// only fires while the spring is still far behind the target.
+    fn retarget_sel(&mut self, target: f32) {
+        let delta = target - self.value;
+        if delta.abs() > 2.0 {
+            let dir = delta.signum();
+            self.value = target - dir * 0.5;
+            self.velocity = dir * 4.0;
+        }
+        self.retarget(target);
     }
 
     fn settled(&self, eps: f32) -> bool {
@@ -218,6 +274,8 @@ struct EmojiPickerState {
     alpha_spring: Spring,
     y_spring: Spring,
     sel_spring: Spring,
+    /// Per-cell mouse-hover springs (keyed by absolute result index).
+    hover_anims: HashMap<usize, Spring>,
     closing: bool,
     query: String,
     /// Filtered emoji characters (all, when the query is empty).
@@ -229,14 +287,18 @@ struct EmojiPickerState {
 
 struct SwitcherState {
     query: String,
-    results: Vec<SearchHit>,
+    results: Vec<GlobalHit>,
     selected: usize,
     start: usize,
     version: u64,
     alpha_spring: Spring,
     y_spring: Spring,
     sel_spring: Spring,
+    grow_spring: Spring,
+    /// Per-row mouse-hover springs (keyed by absolute result index).
+    hover_anims: HashMap<usize, Spring>,
     closing: bool,
+    filter: Option<GlobalHitKind>,
 }
 
 struct DbRow {
@@ -457,8 +519,8 @@ fn fuzzy_score(text: &str, query: &str) -> Option<i32> {
         }
         positions.push(found?);
     }
-    let first = positions[0] as i32;
-    let last = *positions.last().unwrap() as i32;
+    let first = positions.first().copied().unwrap_or(0) as i32;
+    let last = positions.last().copied().unwrap_or(0) as i32;
     let contiguous = positions.windows(2).all(|w| w[1] == w[0] + 1);
     let mut score = 1000
         - (last - first) * 2
@@ -488,14 +550,90 @@ fn slash_filtered_commands(query: &str) -> Vec<usize> {
     scored.into_iter().map(|(_, i)| i).collect()
 }
 
+/// Refreshes a slash state's cached filter if its query changed
+/// (called from the view builder and key handler; the fuzzy
+/// filter itself allocates per candidate, so it must not run
+/// per frame).
+fn refresh_slash_filter(state: &mut SlashState) {
+    if state.filtered_query != state.query {
+        state.filtered = slash_filtered_commands(&state.query);
+        state.filtered_query = state.query.clone();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockMenuAction {
+    /// "Turn into" parent row: opens the kind submenu.
+    TurnIntoParent,
+    Duplicate,
+    Delete,
+    MoveUp,
+    MoveDown,
+    CopyMarkdown,
+    SelectBlock,
+    ToggleDone,
+    ToggleCollapse,
+}
+
+#[derive(Debug, Clone)]
+struct BlockMenuItem {
+    label: String,
+    shortcut: Option<&'static str>,
+    action: BlockMenuAction,
+    danger: bool,
+    disabled: bool,
+    separator_before: bool,
+}
+
+struct BlockMenuState {
+    block_index: usize,
+    items: Vec<BlockMenuItem>,
+    selected: usize,
+    alpha_spring: Spring,
+    y_spring: Spring,
+    sel_spring: Spring,
+    sub_open: bool,
+    sub_selected: usize,
+    sub_alpha_spring: Spring,
+    sub_sel_spring: Spring,
+    /// Per-item mouse-hover springs (main items / submenu items).
+    hover_anims: HashMap<usize, Spring>,
+    sub_hover_anims: HashMap<usize, Spring>,
+    closing: bool,
+}
+
+/// In-progress gutter drag (press captured on a block's gutter icon;
+/// becomes a drag past a small movement threshold, else a click
+/// that opens the context menu on release).
+struct GutterDrag {
+    block_index: usize,
+    start_y: f32,
+    dragging: bool,
+    /// Block id order at drag start (Esc cancel restores it).
+    snapshot_ids: Vec<String>,
+    /// (id, screen top) for every block at drag start (cancel
+    /// glide-back deltas).
+    snapshot_tops: Vec<(String, f32)>,
+    /// Mouse y minus the dragged block's screen top at drag start
+    /// (float-follow anchor).
+    grab_offset: f32,
+}
+
 struct SlashState {
     query: String,
+    /// Cached filtered command indices for `filtered_query`
+    /// (refreshed on query change instead of recomputing the
+    /// fuzzy filter every frame/keypress).
+    filtered: Vec<usize>,
+    filtered_query: String,
     selected: usize,
     start: usize,
     version: u64,
     alpha_spring: Spring,
     y_spring: Spring,
     sel_spring: Spring,
+    /// Per-row mouse-hover springs (keyed by absolute row index).
+    hover_anims: HashMap<usize, Spring>,
     closing: bool,
 }
 
@@ -519,6 +657,17 @@ struct App {
     page_revision: u64,
     saved_doc_revision: u64,
     event_proxy: Option<EventLoopProxy<()>>,
+    /// File the storage watcher thread currently watches;
+    /// respawned only when the open file changes (each switch
+    /// otherwise leaks a parked watcher thread + inotify instance.
+    watched_db_path: Option<PathBuf>,
+    /// Storage watcher ownership: setting the stop flag and
+    /// dropping the handle (detaching) lets the old watcher
+    /// thread exit within ~50ms and drop its inotify watcher
+    /// instead of leaking one parked thread + fd per file opened
+    /// over the session.
+    watcher_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    watcher_thread: Option<std::thread::JoinHandle<()>>,
     /// DTO snapshot of what is currently in the database, for diffing.
     /// Last-saved DTOs keyed by block id, with the fingerprint of the
     /// block content/position at save time (incremental autosave).
@@ -529,9 +678,25 @@ struct App {
     /// Last library-tree rebuild (debounces watcher-triggered rebuilds).
     last_tree_rebuild: Option<Instant>,
     last_seen_doc_revision: u64,
+    /// Caret rect last sent via `set_ime_cursor_area`. Sending it
+    /// unconditionally every frame makes KWin reply with a
+    /// text-input `done` event per call; winit surfaces that as an
+    /// IME event, whose handler requests a redraw — a
+    /// self-sustaining ~8000 fps spin at idle. Only send on change.
+    last_ime_rect: Option<(f32, f32, f32)>,
+    /// Instant of the last rendered frame; paces animation
+    /// redraws (see `about_to_wait`).
+    last_frame_instant: Option<Instant>,
+    /// Last attempt to learn the display refresh rate (monitor
+    /// modes arrive asynchronously after window creation).
+    last_refresh_probe: Option<Instant>,
     save_deadline: Option<Instant>,
     videos: HashMap<String, VideoPlayer>,
     video_deadline: Option<Instant>,
+    /// Most recently staged externally-opened attachment temp
+    /// file (removed when the next one is staged, bounding
+    /// temp accumulation to one file).
+    last_external_temp: Option<PathBuf>,
     audio_handle: Option<rodio::MixerDeviceSink>,
     audio_player: Option<rodio::Player>,
     audio_playing: Option<String>,
@@ -556,6 +721,18 @@ struct App {
     switcher: Option<SwitcherState>,
     emoji_picker: Option<EmojiPickerState>,
     slash_menu: Option<SlashState>,
+    block_menu: Option<BlockMenuState>,
+    gutter_drag: Option<GutterDrag>,
+    hover_gutter_block: Option<usize>,
+    /// Whether the pointer is currently over the window (cleared
+    /// on leave/blur so no stale gutter icon lingers).
+    pointer_inside: bool,
+    /// Per-block gutter icon fade springs (hover in/out).
+    gutter_hover_anims: std::collections::HashMap<usize, Spring>,
+    /// Live-reorder glide springs by block id (FLIP offsets).
+    block_glides: std::collections::HashMap<String, Spring>,
+    /// Spring tracking the dragged block's floating top edge.
+    drag_float: Option<Spring>,
     slash_version_counter: u64,
     database: Option<DatabaseState>,
     table_focus: Option<(usize, usize, usize)>,
@@ -577,6 +754,8 @@ struct App {
     editor_font: String,
     ui_font: String,
     code_font: String,
+    /// Editor body size in points (persisted; Word-style ladder).
+    editor_font_size: f32,
     /// Open font dropdown in the settings page, if any.
     font_dropdown: Option<FontDropdownState>,
     /// Whether the settings popup (from the status-bar gear) is open.
@@ -590,6 +769,8 @@ struct App {
     settings_sel_spring: Option<Spring>,
     settings_alpha_spring: Option<Spring>,
     settings_y_spring: Option<Spring>,
+    /// Per-row mouse-hover springs for the settings page rows.
+    settings_hover_anims: HashMap<usize, Spring>,
     /// Caret-slide animation: (start, from-position).
     caret_anim: Option<(Spring, Spring)>,
     last_caret_pos: Option<(f32, f32)>,
@@ -626,6 +807,10 @@ struct App {
     caret_after: bool,
     /// Saved (cursor, scroll) per (file, page) for view restoration.
     page_views: HashMap<(PathBuf, String), (Cursor, f32)>,
+    /// Insertion order of `page_views` keys for bounded LRU
+    /// eviction (the map itself is unbounded over a long
+    /// session browsing a large library).
+    page_view_order: std::collections::VecDeque<(PathBuf, String)>,
     /// Cached (revision, word count, char count) for the status bar.
     status_counts: Option<(u64, usize, usize, Instant)>,
 }
@@ -751,8 +936,21 @@ struct VideoPlayer {
     receiver: Receiver<VideoFrame>,
     frame: Option<Arc<VideoFrame>>,
     playing: bool,
-    #[allow(dead_code)]
+    /// When playback was last paused (None while playing);
+    /// paused players are evicted after a grace period so their
+    /// decoder thread/process/temp file don't live for the
+    /// whole page session.
+    paused_since: Option<Instant>,
     temp_path: PathBuf,
+}
+
+impl Drop for VideoPlayer {
+    fn drop(&mut self) {
+        // The staged decode source in the temp dir is ours alone;
+        // remove it when the player is replaced/cleared instead of
+        // leaking one file per played video.
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
 }
 
 fn probe_video_dimensions(path: &Path) -> (u32, u32) {
@@ -788,13 +986,22 @@ fn probe_video_dimensions(path: &Path) -> (u32, u32) {
     if width == 0 || height == 0 {
         return fallback;
     }
-    // Cap the decode size to keep frame buffers small.
-    if width > 640 {
-        let height = (height * 640 / width).max(2);
-        (640, height & !1)
-    } else {
-        (width & !1, height & !1)
+    // Cap both dimensions (in u64, so crafted metadata with
+    // extreme aspect ratios cannot overflow): the decoder thread
+    // allocates width*height*4 bytes per frame, so an uncapped
+    // height from container metadata is a memory bomb.
+    let (mut w, mut h) = (width as u64, height as u64);
+    if w > 640 {
+        h = h * 640 / w;
+        w = 640;
     }
+    if h > 720 {
+        w = w * 720 / h.max(1);
+        h = 720;
+    }
+    let w = (w.max(2) as u32) & !1;
+    let h = (h.max(2) as u32) & !1;
+    (w.max(2), h.max(2))
 }
 
 impl App {
@@ -854,9 +1061,14 @@ impl App {
             sw.alpha_spring.step(dt);
             sw.y_spring.step(dt);
             sw.sel_spring.step(dt);
+            sw.grow_spring.step(dt);
+            app_views::step_hover_anims(&mut sw.hover_anims, dt);
         }
         if self.switcher.as_ref().is_some_and(|sw| {
-            sw.closing && sw.alpha_spring.settled(0.001) && sw.y_spring.settled(0.05)
+            sw.closing
+                && sw.alpha_spring.settled(0.001)
+                && sw.y_spring.settled(0.05)
+                && sw.grow_spring.settled(0.001)
         }) {
             self.switcher = None;
         }
@@ -864,6 +1076,7 @@ impl App {
             state.alpha_spring.step(dt);
             state.y_spring.step(dt);
             state.sel_spring.step(dt);
+            app_views::step_hover_anims(&mut state.hover_anims, dt);
         }
         if self.slash_menu.as_ref().is_some_and(|state| {
             state.closing && state.alpha_spring.settled(0.001) && state.y_spring.settled(0.05)
@@ -874,6 +1087,7 @@ impl App {
             picker.alpha_spring.step(dt);
             picker.y_spring.step(dt);
             picker.sel_spring.step(dt);
+            app_views::step_hover_anims(&mut picker.hover_anims, dt);
         }
         if self.emoji_picker.as_ref().is_some_and(|picker| {
             picker.closing && picker.alpha_spring.settled(0.001) && picker.y_spring.settled(0.05)
@@ -884,15 +1098,43 @@ impl App {
             dd.alpha_spring.step(dt);
             dd.grow_spring.step(dt);
             dd.sel_spring.step(dt);
+            app_views::step_hover_anims(&mut dd.hover_anims, dt);
         }
         if self.font_dropdown.as_ref().is_some_and(|dd| {
             dd.closing && dd.alpha_spring.settled(0.001) && dd.grow_spring.settled(0.005)
         }) {
             self.font_dropdown = None;
         }
+        if let Some(mb) = &mut self.block_menu {
+            mb.alpha_spring.step(dt);
+            mb.y_spring.step(dt);
+            mb.sel_spring.step(dt);
+            mb.sub_alpha_spring.step(dt);
+            mb.sub_sel_spring.step(dt);
+            app_views::step_hover_anims(&mut mb.hover_anims, dt);
+            app_views::step_hover_anims(&mut mb.sub_hover_anims, dt);
+        }
+        if self.block_menu.as_ref().is_some_and(|mb| {
+            mb.closing && mb.alpha_spring.settled(0.001) && mb.y_spring.settled(0.05)
+        }) {
+            self.block_menu = None;
+        }
+        for spring in self.gutter_hover_anims.values_mut() {
+            spring.step(dt);
+        }
+        self.gutter_hover_anims
+            .retain(|_, sp| sp.target > 0.5 || !sp.settled(0.001));
+        self.block_glides.retain(|_, sp| {
+            sp.step(dt);
+            !sp.settled(0.5)
+        });
+        if let Some(f) = &mut self.drag_float {
+            f.step(dt);
+        }
         if let Some(spring) = &mut self.settings_sel_spring {
             spring.step(dt);
         }
+        app_views::step_hover_anims(&mut self.settings_hover_anims, dt);
         if let Some(db) = &mut self.database {
             db.sel_col_spring.step(dt);
             db.sel_row_spring.step(dt);
@@ -1068,10 +1310,47 @@ impl App {
                 .font_dropdown
                 .as_ref()
                 .is_some_and(|dd| !dd.sel_spring.settled(0.05))
+            || self.block_menu.as_ref().is_some_and(|mb| {
+                !mb.alpha_spring.settled(0.001)
+                    || !mb.y_spring.settled(0.05)
+                    || !mb.sel_spring.settled(0.05)
+                    || !mb.sub_alpha_spring.settled(0.001)
+                    || !mb.sub_sel_spring.settled(0.05)
+            })
+            || self.gutter_hover_anims.values().any(|s| !s.settled(0.001))
+            || !self.block_glides.is_empty()
+            || self.drag_float.is_some_and(|f| !f.settled(0.5))
+            // Held gutter drags keep frames flowing for edge
+            // autoscroll even when every spring has settled.
+            || self.gutter_drag.as_ref().is_some_and(|d| d.dragging)
             || self
                 .settings_sel_spring
                 .as_ref()
                 .is_some_and(|spring| !spring.settled(0.05))
+            || self
+                .switcher
+                .as_ref()
+                .is_some_and(|sw| sw.hover_anims.values().any(|s| !s.settled(0.001)))
+            || self
+                .slash_menu
+                .as_ref()
+                .is_some_and(|state| state.hover_anims.values().any(|s| !s.settled(0.001)))
+            || self
+                .emoji_picker
+                .as_ref()
+                .is_some_and(|picker| picker.hover_anims.values().any(|s| !s.settled(0.001)))
+            || self
+                .font_dropdown
+                .as_ref()
+                .is_some_and(|dd| dd.hover_anims.values().any(|s| !s.settled(0.001)))
+            || self.block_menu.as_ref().is_some_and(|mb| {
+                mb.hover_anims.values().any(|s| !s.settled(0.001))
+                    || mb.sub_hover_anims.values().any(|s| !s.settled(0.001))
+            })
+            || self
+                .settings_hover_anims
+                .values()
+                .any(|s| !s.settled(0.001))
             || self.sidebar_scroll_spring.is_some()
             || self.right_scroll_spring.is_some()
             || self.database.as_ref().is_some_and(|db| {
@@ -1116,9 +1395,10 @@ impl ApplicationHandler for App {
 
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
-        let mut renderer = Renderer::new(window.clone(), event_loop.owned_display_handle());
+        let mut renderer = Renderer::new(window.clone(), &|| event_loop.owned_display_handle());
         renderer.set_zoom(self.zoom);
         renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
+        renderer.set_editor_font_size(self.editor_font_size);
         renderer.set_snow_theme(self.snow_theme);
         renderer.set_background(&self.background);
         renderer.set_backdrop_blur(self.backdrop_blur);
@@ -1237,8 +1517,9 @@ impl ApplicationHandler for App {
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if let Some(renderer) = &mut self.renderer {
+                if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
                     renderer.set_os_scale(scale_factor);
+                    renderer.update_frame_interval(window);
                 }
                 self.request_redraw();
             }
@@ -1282,6 +1563,18 @@ impl ApplicationHandler for App {
                 if !focused {
                     // Avoid stuck modifiers if focus was lost mid-chord.
                     self.modifiers = ModifiersState::empty();
+                    // Pointer may be over another window now: drop
+                    // the gutter hover instead of leaving a stale
+                    // icon on the last-hovered block.
+                    self.pointer_inside = false;
+                    self.update_gutter_hover();
+                    self.request_redraw();
+                } else {
+                    // The pointer may still be over the window from
+                    // before the blur (cursor_pos keeps its spot).
+                    self.pointer_inside = self.cursor_pos.x >= 0.0;
+                    self.update_gutter_hover();
+                    self.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput {
@@ -1310,7 +1603,14 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                self.pointer_inside = false;
+                self.cursor_pos = winit::dpi::PhysicalPosition::new(-10000.0, -10000.0);
+                self.update_gutter_hover();
+                self.request_redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                self.pointer_inside = true;
                 self.cursor_pos = position;
                 let (lx, ly) = self.logical_mouse_pos();
                 if let Some(grab) = self.dragging_scrollbar
@@ -1341,6 +1641,11 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                     return;
                 }
+                if self.gutter_drag.is_some() {
+                    self.handle_gutter_motion(ly);
+                    self.request_redraw();
+                    return;
+                }
                 if self.dragging
                     && let Some(cursor) = self
                         .renderer
@@ -1352,8 +1657,21 @@ impl ApplicationHandler for App {
                     self.caret_after = false;
                     self.request_redraw();
                 }
-                // Panel row hover (icon swap) needs a redraw on move.
-                if self.left_panel.open || self.right_panel.open {
+                // Gutter hover follows the mouse anywhere on a block.
+                if self.update_gutter_hover() {
+                    self.request_redraw();
+                }
+                // Panel row hover (icon swap) needs a redraw on move;
+                // so does popup hover (wash follows the mouse rows).
+                if self.left_panel.open
+                    || self.right_panel.open
+                    || self.switcher.is_some()
+                    || self.slash_menu.is_some()
+                    || self.emoji_picker.is_some()
+                    || self.block_menu.is_some()
+                    || self.font_dropdown.is_some()
+                    || self.settings_open
+                {
                     self.request_redraw();
                 }
             }
@@ -1368,6 +1686,7 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                self.handle_gutter_release();
                 self.dragging = false;
                 self.dragging_blur = false;
                 self.dragging_scrollbar = None;
@@ -1428,6 +1747,7 @@ impl ApplicationHandler for App {
                 self.handle_media_file(path);
             }
             WindowEvent::RedrawRequested => {
+                self.last_frame_instant = Some(Instant::now());
                 self.sync_storage(false);
                 self.poll_videos();
                 if self.library_dirty
@@ -1440,6 +1760,7 @@ impl ApplicationHandler for App {
                     self.rebuild_library_tree();
                 }
                 self.update_animations();
+                self.update_gutter_hover();
                 let sidebar = self.sidebar_view();
                 let right_panel = self.right_panel_view();
                 let toolbar = self.toolbar_view();
@@ -1449,6 +1770,7 @@ impl ApplicationHandler for App {
                 let status = self.status_view();
                 let settings = self.settings_view();
                 let emoji = self.emoji_view();
+                let block_menu = self.block_menu_view();
                 let table_focus = self.table_focus_view();
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_after(self.caret_after);
@@ -1462,6 +1784,7 @@ impl ApplicationHandler for App {
                         database.as_ref(),
                         settings.as_ref(),
                         emoji.as_ref(),
+                        block_menu.as_ref(),
                         &status,
                         table_focus.as_ref(),
                     );
@@ -1470,10 +1793,14 @@ impl ApplicationHandler for App {
                 if let (Some(window), Some(renderer)) = (&self.window, &self.renderer)
                     && let Some((cx, cy, ch)) = renderer.caret_screen_pos(self.doc.cursor())
                 {
-                    window.set_ime_cursor_area(
-                        winit::dpi::LogicalPosition::new(cx as f64, cy as f64),
-                        winit::dpi::LogicalSize::new(2.0, ch as f64),
-                    );
+                    let rect = (cx, cy, ch);
+                    if self.last_ime_rect != Some(rect) {
+                        self.last_ime_rect = Some(rect);
+                        window.set_ime_cursor_area(
+                            winit::dpi::LogicalPosition::new(cx as f64, cy as f64),
+                            winit::dpi::LogicalSize::new(2.0, ch as f64),
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1489,6 +1816,22 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Learn the display refresh rate once winit has the modes
+        // (unavailable at right after window creation); retrying
+        // stops as soon as the renderer knows it.
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| !r.frame_interval_known())
+            && self
+                .last_refresh_probe
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            self.last_refresh_probe = Some(Instant::now());
+            if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer) {
+                renderer.update_frame_interval(window);
+            }
+        }
         // Timers exist only for a pending debounced save and for video
         // frame pacing; otherwise sleep until the next OS event.
         let now = Instant::now();
@@ -1523,6 +1866,25 @@ impl ApplicationHandler for App {
                 });
             }
         }
+        // Paused video players are evicted by poll_videos after a
+        // 10s grace period; wake up when the earliest expiry hits
+        // (poll only runs on redraws).
+        if let Some(deadline) = self
+            .videos
+            .values()
+            .filter_map(|p| p.paused_since)
+            .map(|t| t + Duration::from_secs(10))
+            .min()
+        {
+            if deadline <= now {
+                self.request_redraw();
+            } else {
+                wake = Some(match wake {
+                    Some(existing) => existing.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
         if self.videos.values().any(|player| player.playing) {
             let deadline = *self.video_deadline.get_or_insert(now);
             let effective = if deadline <= now {
@@ -1539,8 +1901,24 @@ impl ApplicationHandler for App {
             });
         }
         if self.animations_active() {
-            self.request_redraw();
-            let deadline = now + Duration::from_millis(16);
+            // `request_redraw` wakes the loop immediately, preempting
+            // `WaitUntil`, so requesting unconditionally here spins
+            // at full speed. Request only once per 16ms frame budget;
+            // before that, sleep until the budget elapses.
+            let interval = self
+                .renderer
+                .as_ref()
+                .map_or(Duration::from_millis(16), |r| r.frame_interval());
+            let due = self
+                .last_frame_instant
+                .is_none_or(|t| now.duration_since(t) >= interval);
+            if due {
+                self.request_redraw();
+            }
+            let deadline = match self.last_frame_instant {
+                Some(t) if !due => t + interval,
+                _ => now + interval,
+            };
             wake = Some(match wake {
                 Some(existing) => existing.min(deadline),
                 None => deadline,
@@ -1591,6 +1969,9 @@ fn main() {
         page_revision: 0,
         saved_doc_revision: 0,
         event_proxy: Some(event_loop.create_proxy()),
+        watched_db_path: None,
+        watcher_stop: None,
+        watcher_thread: None,
         last_saved_blocks: HashMap::new(),
         last_saved_order: Vec::new(),
         last_ext_check: None,
@@ -1599,6 +1980,7 @@ fn main() {
         save_deadline: None,
         videos: HashMap::new(),
         video_deadline: None,
+        last_external_temp: None,
         audio_handle: None,
         audio_player: None,
         audio_playing: None,
@@ -1623,6 +2005,13 @@ fn main() {
         switcher: None,
         emoji_picker: None,
         slash_menu: None,
+        block_menu: None,
+        gutter_drag: None,
+        hover_gutter_block: None,
+        pointer_inside: false,
+        gutter_hover_anims: std::collections::HashMap::new(),
+        block_glides: std::collections::HashMap::new(),
+        drag_float: None,
         slash_version_counter: 0,
         database: None,
         table_focus: None,
@@ -1642,6 +2031,7 @@ fn main() {
         editor_font: persisted.editor_font,
         ui_font: persisted.ui_font,
         code_font: persisted.code_font,
+        editor_font_size: persisted.editor_font_size,
         font_dropdown: None,
         settings_open: false,
         snow_theme: persisted.snow_theme,
@@ -1651,6 +2041,7 @@ fn main() {
         settings_sel_spring: None,
         settings_alpha_spring: None,
         settings_y_spring: None,
+        settings_hover_anims: HashMap::new(),
         caret_anim: None,
         last_caret_pos: None,
         scroll_spring: None,
@@ -1664,6 +2055,9 @@ fn main() {
         right_hover_anims: HashMap::new(),
         chevron_anims: HashMap::new(),
         last_anim_instant: None,
+        last_ime_rect: None,
+        last_frame_instant: None,
+        last_refresh_probe: None,
         fade_anim: None,
         left_panel_anim: None,
         right_panel_anim: None,
@@ -1672,9 +2066,12 @@ fn main() {
         dragging_scrollbar: None,
         caret_after: false,
         page_views: HashMap::new(),
+        page_view_order: std::collections::VecDeque::new(),
         status_counts: None,
     };
-    event_loop.run_app(&mut app).unwrap();
+    if let Err(e) = event_loop.run_app(&mut app) {
+        eprintln!("event loop exited with error: {e}");
+    }
 }
 
 #[cfg(test)]

@@ -48,10 +48,21 @@ impl App {
     /// loop so the next redraw reloads the page immediately. Events are
     /// debounced (150 ms) because a single SQLite commit touches the WAL
     /// several times.
-    pub(crate) fn start_storage_watcher(&self, db_path: &Path) {
+    pub(crate) fn start_storage_watcher(&mut self, db_path: &Path) {
         let Some(proxy) = self.event_proxy.clone() else {
             return;
         };
+        // Retire the previous watcher: flag it to stop (its
+        // park-timeout loop notices within ~50ms, drops the
+        // notify watcher/inotify fd, and the thread exits). The
+        // JoinHandle is dropped (detached), never joined on the
+        // UI thread.
+        if let Some(stop) = self.watcher_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.watcher_thread = None;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.watcher_stop = Some(std::sync::Arc::clone(&stop));
         let dir = match db_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -60,7 +71,7 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled.templ".to_string());
-        std::thread::spawn(move || {
+        self.watcher_thread = Some(std::thread::spawn(move || {
             let last_send = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
             let last_send_cb = Arc::clone(&last_send);
             let proxy_cb = proxy.clone();
@@ -101,10 +112,13 @@ impl App {
                 eprintln!("Failed to watch {}: {e}", dir.display());
                 return;
             }
-            loop {
-                std::thread::park();
+            // Park in bounded waits so a replaced watcher notices
+            // the stop flag, drops `watcher` (closing its inotify
+            // fd), and exits instead of leaking forever.
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::park_timeout(Duration::from_millis(50));
             }
-        });
+        }));
     }
 
     /// Pushes attachment labels/image bytes for the current document
@@ -124,7 +138,10 @@ impl App {
                     Ok(page) => {
                         let page_id = page.id.clone();
                         let switched = self.switch_to_page(&page_id);
-                        if switched {
+                        if switched
+                            && self.watched_db_path.as_deref() != Some(opened_path.as_path())
+                        {
+                            self.watched_db_path = Some(opened_path.clone());
                             self.start_storage_watcher(&opened_path);
                         }
                         switched
@@ -314,6 +331,9 @@ impl App {
                             .is_some_and(|s| s.db_path() != prev.file.as_path()))
                 {
                     self.history_back.push(prev);
+                    if self.history_back.len() > 512 {
+                        self.history_back.remove(0);
+                    }
                     self.history_forward.clear();
                 }
                 self.toolbar_version += 1;
@@ -371,7 +391,10 @@ impl App {
                     pending.insert(path);
                 }
                 for path in pending {
-                    let _ = index.reindex_file(&path);
+                    let result = index.reindex_file(&path);
+                    if let Err(e) = result {
+                        eprintln!("reindex_file failed: {e}");
+                    }
                 }
                 let _ = proxy.send_event(());
             }
@@ -397,6 +420,7 @@ impl App {
                 editor_font: self.editor_font.clone(),
                 ui_font: self.ui_font.clone(),
                 code_font: self.code_font.clone(),
+                editor_font_size: self.editor_font_size,
                 snow_theme: self.snow_theme,
                 background: self.background.clone(),
                 backdrop_blur: self.backdrop_blur,
@@ -468,7 +492,15 @@ impl App {
         };
         let key = (storage.db_path().to_path_buf(), page_id.clone());
         let scroll = self.renderer.as_ref().map_or(0.0, |r| r.scroll_offset());
-        self.page_views.insert(key, (self.doc.cursor(), scroll));
+        self.page_views.insert(key.clone(), (self.doc.cursor(), scroll));
+        // LRU order maintenance + hard cap (512 entries).
+        self.page_view_order.retain(|k| k != &key);
+        self.page_view_order.push_back(key);
+        while self.page_views.len() > 512
+            && let Some(old) = self.page_view_order.pop_front()
+        {
+            self.page_views.remove(&old);
+        }
     }
 
     pub(crate) fn navigate_entry(&mut self, entry: &HistoryEntry) {
@@ -488,6 +520,9 @@ impl App {
         };
         if let Some(current) = self.current_entry() {
             self.history_forward.push(current);
+            if self.history_forward.len() > 512 {
+                self.history_forward.remove(0);
+            }
         }
         self.suppress_history = true;
         self.navigate_entry(&target);
@@ -500,6 +535,9 @@ impl App {
         };
         if let Some(current) = self.current_entry() {
             self.history_back.push(current);
+            if self.history_back.len() > 512 {
+                self.history_back.remove(0);
+            }
         }
         self.suppress_history = true;
         self.navigate_entry(&target);
@@ -633,7 +671,9 @@ impl App {
             match templnote_storage::Workspace::open(&path) {
                 Ok(mut ws) => match ws.ensure_default_page() {
                     Ok(page) => {
-                        let _ = ws.rename_page(&page.id, &date);
+                        if let Err(e) = ws.rename_page(&page.id, &date) {
+                            eprintln!("Failed to name daily note page: {e}");
+                        }
                     }
                     Err(e) => {
                         eprintln!("Failed to create daily note: {e}");

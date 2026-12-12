@@ -8,6 +8,7 @@ pub enum ToolbarAction {
     Back,
     Forward,
     Reload,
+    Search,
 }
 
 /// Bottom status bar content (word count, block kind, zoom, ...).
@@ -33,6 +34,11 @@ pub struct SettingsView {
     pub dropdown: Option<FontDropdownView>,
     /// (row index, level 0..=1) of the graphical Blur slider, if any.
     pub blur: Option<(usize, f32)>,
+    /// Per-row mouse-hover progress (0..=1), parallel to `rows`.
+    pub hover_p: Vec<f32>,
+    /// First visible row (selected row is kept centered; rows
+    /// above this index are scrolled off).
+    pub first_row: usize,
 }
 
 /// Visible window of a font dropdown list.
@@ -48,6 +54,61 @@ pub struct FontDropdownView {
     /// Open-animation fade (0..=1) and grow-down progress.
     pub alpha: f32,
     pub grow: f32,
+    /// Per-option mouse-hover progress, parallel to `options`.
+    pub hover_p: Vec<f32>,
+}
+
+/// One row of the block gutter context menu.
+pub struct BlockMenuRowView {
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub danger: bool,
+    pub disabled: bool,
+    pub has_submenu: bool,
+    pub separator_before: bool,
+}
+
+/// Block gutter context-menu popup (frosted overlay, like slash).
+pub struct BlockMenuView {
+    /// Desired top-left anchor (just right of the gutter icon at the
+    /// block's top); the renderer clamps it into the window.
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub items: Vec<BlockMenuRowView>,
+    pub selected: usize,
+    pub sel_y: f32,
+    pub alpha: f32,
+    pub y_offset: f32,
+    pub submenu: Option<BlockSubmenuView>,
+    pub version: u64,
+    /// Per-item mouse-hover progress, parallel to `items`.
+    pub hover_p: Vec<f32>,
+}
+
+pub struct BlockSubmenuView {
+    pub items: Vec<BlockSubmenuRowView>,
+    pub selected: usize,
+    pub sel_y: f32,
+    pub alpha: f32,
+    /// First visible item index (windowing for short windows).
+    pub start: usize,
+    /// Number of visible items.
+    pub visible: usize,
+    /// Per-item mouse-hover progress, parallel to `items`.
+    pub hover_p: Vec<f32>,
+}
+
+pub struct BlockSubmenuRowView {
+    pub label: String,
+    pub checked: bool,
+}
+
+/// Hit result for the block menu overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockMenuHit {
+    Main(usize),
+    Sub(usize),
+    Panel,
 }
 
 pub struct ToolbarView {
@@ -55,6 +116,7 @@ pub struct ToolbarView {
     pub right_open: bool,
     pub can_back: bool,
     pub can_forward: bool,
+    pub search_open: bool,
     pub version: u64,
 }
 
@@ -79,6 +141,8 @@ pub struct SidebarRowView {
     pub y_offset: f32,
     /// Hover reveal progress (0..=1) for the icon crossfade/tint.
     pub hover_p: f32,
+    /// Whether this row can be deleted (shows the hover trash icon).
+    pub deletable: bool,
 }
 
 pub struct SidebarView {
@@ -107,15 +171,36 @@ pub struct RightPanelView {
     pub rows: Vec<SidebarRowView>,
 }
 
+/// One display row in the global-search palette: either a group
+/// header or a hit.
+pub struct SwitcherRowView {
+    /// Group header label ("Pages", "Blocks", ...), if this is a header.
+    pub header: Option<String>,
+    /// Display title with `[match]` markers around query terms.
+    pub title_hi: String,
+    /// Secondary text (snippet/context) with `[match]` markers.
+    pub sub_hi: String,
+    pub icon: Option<&'static str>,
+    /// Absolute index into the results list, `None` for headers.
+    pub hit_index: Option<usize>,
+}
+
 pub struct SwitcherView {
     pub query: String,
-    pub rows: Vec<String>,
+    pub rows: Vec<SwitcherRowView>,
+    /// Absolute selected result index.
     pub selected: usize,
     pub version: u64,
     /// Fractional selected row within the window (slides).
     pub sel_y: f32,
     pub alpha: f32,
     pub y_offset: f32,
+    /// Grow-down open animation progress (0..=1).
+    pub grow: f32,
+    /// Active filter description line.
+    pub filter_label: String,
+    /// Per-row mouse-hover progress, parallel to `rows`.
+    pub hover_p: Vec<f32>,
 }
 
 pub struct SlashView {
@@ -127,6 +212,8 @@ pub struct SlashView {
     pub sel_y: f32,
     pub alpha: f32,
     pub y_offset: f32,
+    /// Per-row mouse-hover progress, parallel to `rows`.
+    pub hover_p: Vec<f32>,
 }
 
 /// Table-block cell focus/edit state for the renderer.
@@ -147,14 +234,18 @@ pub struct DatabaseView {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub version: u64,
-    /// Fractional selected cell column/row (border slides between cells).
-    pub sel_col_frac: f32,
-    pub sel_row_frac: f32,
     /// Cell-editor fade (0..=1) while an edit is open/closing.
     pub editor_alpha: f32,
     /// Just-added row animation: (row index, alpha, y_offset).
     pub new_row: Option<(usize, f32, f32)>,
 }
+
+/// Database grid geometry shared by the app layer (scroll math)
+/// and the renderer (column widths/row height) — previously
+/// duplicated literals (280/170/36) in four places.
+pub const DB_FIRST_COL_W: f32 = 280.0;
+pub const DB_COL_W: f32 = 170.0;
+pub const DB_ROW_H: f32 = 36.0;
 
 /// Emoji picker grid geometry (shared by app + renderer).
 pub const EMOJI_COLS: usize = 13;
@@ -169,4 +260,6 @@ pub struct EmojiView {
     pub version: u64,
     pub alpha: f32,
     pub y_offset: f32,
+    /// Per-cell mouse-hover progress, parallel to `cells`.
+    pub hover_p: Vec<f32>,
 }

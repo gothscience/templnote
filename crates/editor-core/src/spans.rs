@@ -384,9 +384,59 @@ pub(crate) fn is_word_char(ch: char) -> bool {
     char_class(ch) == CharClass::Word
 }
 
+/// Windowed grapheme-boundary search shared by the helpers
+/// below: segments only a suffix window ending at `idx`
+/// (backing off at most ~256 bytes to a char boundary) instead
+/// of the whole string, so caret movement in a megabyte
+/// paragraph stays local. Returns the largest boundary
+/// `< idx` (strict) or `<= idx` (floor) found strictly inside
+/// the window — boundaries after the window's first segment
+/// are true grapheme boundaries (segmentation resyncs at the
+/// end of the partial first cluster). Returns None when the
+/// window may start mid-cluster in a way that could shift
+/// boundaries (regional-indicator parity) or when no interior
+/// boundary exists; callers then fall back to a full scan.
+fn windowed_boundary(s: &str, idx: usize, strict: bool) -> Option<usize> {
+    let idx = idx.min(s.len());
+    if idx == 0 {
+        return Some(0);
+    }
+    let mut from = idx.saturating_sub(256).min(s.len());
+    while from < s.len() && !s.is_char_boundary(from) {
+        from += 1;
+    }
+    if from > 0 {
+        // Regional-indicator parity depends on run length from
+        // the true cluster start; a window starting mid-run can
+        // shift every later boundary. Fall back to a full scan.
+        let first = s[from..].chars().next()?;
+        if ('\u{1f1e6}'..='\u{1f1ff}').contains(&first) {
+            return None;
+        }
+    }
+    let mut best = None;
+    for (pos, _) in s[from..].grapheme_indices(true) {
+        let abs = from + pos;
+        if abs > idx || (strict && abs == idx) {
+            break;
+        }
+        best = Some(abs);
+    }
+    match best {
+        // A boundary strictly inside the window (or the string
+        // start itself) is trustworthy; the window-start
+        // boundary alone is not (may be mid-cluster).
+        Some(p) if p > from || from == 0 => Some(p),
+        _ => None,
+    }
+}
+
 /// Previous grapheme-cluster boundary strictly before `idx`
 /// (movement/deletion never land inside a cluster).
-pub(crate) fn prev_char_boundary(s: &str, idx: usize) -> usize {
+pub fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    if let Some(p) = windowed_boundary(s, idx, true) {
+        return p;
+    }
     s.grapheme_indices(true)
         .map(|(pos, _)| pos)
         .rfind(|&pos| pos < idx)
@@ -394,18 +444,27 @@ pub(crate) fn prev_char_boundary(s: &str, idx: usize) -> usize {
 }
 
 /// Next grapheme-cluster boundary strictly after `idx`.
-pub(crate) fn next_char_boundary(s: &str, idx: usize) -> usize {
-    s.grapheme_indices(true)
-        .map(|(pos, _)| pos)
-        .filter(|&pos| pos > idx)
-        .find(|&pos| pos > idx)
+/// Segments only the suffix starting at `idx` (a local scan):
+/// the second cluster boundary in the suffix is the next true
+/// boundary whether `idx` is at a boundary or mid-cluster.
+pub fn next_char_boundary(s: &str, idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    s[idx..]
+        .grapheme_indices(true)
+        .nth(1)
+        .map(|(pos, _)| idx + pos)
         .unwrap_or(s.len())
 }
 
 /// Largest grapheme boundary <= `idx` (for clamping into a span).
-pub(crate) fn grapheme_floor(s: &str, idx: usize) -> usize {
+pub fn grapheme_floor(s: &str, idx: usize) -> usize {
     if idx >= s.len() {
         return s.len();
+    }
+    if let Some(p) = windowed_boundary(s, idx, false) {
+        return p;
     }
     s.grapheme_indices(true)
         .map(|(pos, _)| pos)

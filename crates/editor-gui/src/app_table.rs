@@ -172,13 +172,11 @@ impl App {
             return false;
         }
         let mut edit = self.table_edit.take().unwrap();
-        let prev_boundary = |text: &str, caret: usize| -> usize {
-            text[..caret]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
+        // Centralised grapheme-boundary helpers (editor-core):
+        // movement/deletion never split a cluster (ZWJ emoji,
+        // combining marks), and the caret is floored into the
+        // text so no slicing below can panic on a stale offset.
+        edit.caret = grapheme_floor(&edit.text, edit.caret);
         match key {
             Key::Named(NamedKey::Escape) => {
                 self.cancel_table_edit();
@@ -201,7 +199,7 @@ impl App {
             }
             Key::Named(NamedKey::Backspace) => {
                 if edit.caret > 0 {
-                    let prev = prev_boundary(&edit.text, edit.caret);
+                    let prev = prev_char_boundary(&edit.text, edit.caret);
                     edit.text.replace_range(prev..edit.caret, "");
                     edit.caret = prev;
                 }
@@ -211,11 +209,7 @@ impl App {
             }
             Key::Named(NamedKey::Delete) => {
                 if edit.caret < edit.text.len() {
-                    let next = edit.text[edit.caret..]
-                        .char_indices()
-                        .nth(1)
-                        .map(|(i, _)| i + edit.caret)
-                        .unwrap_or(edit.text.len());
+                    let next = next_char_boundary(&edit.text, edit.caret);
                     edit.text.replace_range(edit.caret..next, "");
                 }
                 self.table_edit = Some(edit);
@@ -224,7 +218,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowLeft) => {
                 if edit.caret > 0 {
-                    edit.caret = prev_boundary(&edit.text, edit.caret);
+                    edit.caret = prev_char_boundary(&edit.text, edit.caret);
                     self.table_edit = Some(edit);
                 } else {
                     self.table_edit = Some(edit);
@@ -235,11 +229,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowRight) => {
                 if edit.caret < edit.text.len() {
-                    edit.caret = edit.text[edit.caret..]
-                        .char_indices()
-                        .nth(1)
-                        .map(|(i, _)| i + edit.caret)
-                        .unwrap_or(edit.text.len());
+                    edit.caret = next_char_boundary(&edit.text, edit.caret);
                     self.table_edit = Some(edit);
                 } else {
                     self.table_edit = Some(edit);

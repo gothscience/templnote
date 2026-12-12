@@ -240,6 +240,168 @@ fn library_index_searches_templ_files() {
 }
 
 #[test]
+fn deleting_database_page_cascades_rows_database_and_properties() {
+    let (mut ws, dir) = temp_workspace();
+    let page = ws.create_page("Tasks").unwrap();
+    let schema = vec![
+        PropertyDef {
+            id: "title".into(),
+            name: "Name".into(),
+            kind: "title".into(),
+            options: vec![],
+        },
+        PropertyDef {
+            id: "status".into(),
+            name: "Status".into(),
+            kind: "select".into(),
+            options: vec!["Todo".into()],
+        },
+    ];
+    let db = ws.create_database(&page.id, "Tasks", schema).unwrap();
+    let row = ws.create_row(&page.id, "Row one").unwrap();
+    ws.set_property(&row.page_id, &db.id, "status", &serde_json::json!("Todo"))
+        .unwrap();
+    assert!(ws.get_database_for_page(&page.id).unwrap().is_some());
+    assert_eq!(ws.list_rows(&page.id).unwrap().len(), 1);
+
+    assert!(ws.delete_page(&page.id).unwrap());
+
+    assert!(ws.get_database_for_page(&page.id).unwrap().is_none());
+    assert!(ws.list_rows(&page.id).unwrap().is_empty());
+    assert!(
+        ws.list_pages()
+            .unwrap()
+            .iter()
+            .all(|p| p.id != page.id && p.id != row.page_id)
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn global_search_groups_pages_blocks_files_folders_and_db_items() {
+    let base = std::env::temp_dir().join(format!("templnote-global-{}", generate_id()));
+    let groceries = base.join("groceries");
+    std::fs::create_dir_all(&groceries).unwrap();
+    let src = groceries.join("notes.md");
+    std::fs::write(
+        &src,
+        "# Grocery list\n\nbuy oat milk\n\noat oat oat\n\nmore oat here\n",
+    )
+    .unwrap();
+    // SQLite sidecars must never surface as file hits.
+    std::fs::write(groceries.join("notes.templ-shm"), b"").unwrap();
+    std::fs::write(groceries.join("notes.templ-wal"), b"").unwrap();
+    let _templ = import_markdown_file(&src, &groceries).unwrap();
+    // A database (separate .templ in the same library folder).
+    {
+        let mut ws = Workspace::open(&base.join("tasks.templ")).unwrap();
+        let page = ws.create_page("Tasks").unwrap();
+        let schema = vec![
+            PropertyDef {
+                id: "title".into(),
+                name: "Name".into(),
+                kind: "title".into(),
+                options: vec![],
+            },
+            PropertyDef {
+                id: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                options: vec!["Todo".into(), "Done".into()],
+            },
+        ];
+        let db = ws.create_database(&page.id, "Tasks", schema).unwrap();
+        let row = ws.create_row(&page.id, "Zebra task").unwrap();
+        ws.set_property(
+            &row.page_id,
+            &db.id,
+            "status",
+            &serde_json::json!("Quixotic"),
+        )
+        .unwrap();
+    }
+
+    let mut index = LibraryIndex::open(&base).unwrap();
+    index.reindex_all(&base).unwrap();
+
+    // Block hit carries a block id.
+    let hits = index.search_global("oat", 10).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == GlobalHitKind::Block && !h.block_id.is_empty()),
+        "expected a block hit: {hits:?}"
+    );
+    // Block hits carry the exact matched line as their title.
+    let block_hit = hits
+        .iter()
+        .find(|h| h.kind == GlobalHitKind::Block)
+        .expect("block hit");
+    assert!(
+        block_hit.title.contains("oat"),
+        "expected matched line as block title: {block_hit:?}"
+    );
+    // Every occurrence is listed separately (1 + 3 + 1 = 5).
+    let occurrences = hits
+        .iter()
+        .filter(|h| h.kind == GlobalHitKind::Block)
+        .count();
+    assert!(occurrences >= 4, "expected per-occurrence hits: {hits:?}");
+    assert!(
+        hits.iter()
+            .filter(|h| h.kind == GlobalHitKind::Block)
+            .all(|h| h.match_end > h.match_start),
+        "occurrences must carry a match range: {hits:?}"
+    );
+    // Body-only matches never produce a Pages-group hit.
+    assert!(
+        hits.iter().all(|h| h.kind != GlobalHitKind::Page),
+        "body-only match leaked into Pages group: {hits:?}"
+    );
+    // File + folder hits by name.
+    let hits = index.search_global("notes", 10).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == GlobalHitKind::File && h.title == "notes.templ"),
+        "expected a file hit: {hits:?}"
+    );
+    assert!(
+        hits.iter().all(|h| h.kind != GlobalHitKind::File
+            || !(h.title.ends_with("-shm") || h.title.ends_with("-wal"))),
+        "sidecars leaked into file hits: {hits:?}"
+    );
+    // Title matches DO produce a Pages-group hit (page title is the
+    // file stem "notes" from the import).
+    assert!(
+        hits.iter().any(|h| h.kind == GlobalHitKind::Page),
+        "expected a page hit for title match: {hits:?}"
+    );
+    let hits = index.search_global("groceries", 10).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == GlobalHitKind::Folder && h.title == "groceries"),
+        "expected a folder hit: {hits:?}"
+    );
+    // Database-item hit via the row title (property-only matches no
+    // longer surface in the Database items group).
+    let hits = index.search_global("zebra", 10).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == GlobalHitKind::DatabaseItem && h.context == "Tasks"),
+        "expected a database-item hit: {hits:?}"
+    );
+    let hits = index.search_global("quixotic", 10).unwrap();
+    assert!(
+        hits.iter().all(|h| h.kind != GlobalHitKind::DatabaseItem),
+        "property-only match leaked into Database items group: {hits:?}"
+    );
+    // Empty query: recent pages (no blocks/files).
+    let hits = index.search_global("", 10).unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits.iter().all(|h| h.kind == GlobalHitKind::Page));
+    std::fs::remove_dir_all(base).ok();
+}
+
+#[test]
 fn legacy_workspace_migrates_to_templ_files() {
     let base = std::env::temp_dir().join(format!("templnote-legacy-{}", generate_id()));
     std::fs::create_dir_all(&base).unwrap();
@@ -303,4 +465,24 @@ fn import_details_becomes_toggle() {
     assert_eq!(blocks[0].content[0].text, "More");
     assert_eq!(blocks[1].level, 1);
     assert_eq!(blocks[2].level, 0);
+}
+
+#[test]
+fn table_align_amplification_is_truncated() {
+    // Regression: a crafted align vector (500k entries) forced
+    // normalized() to pad every row to 500k cells (~GBs from a
+    // ~4 MB file). Align beyond the longest row is meaningless
+    // and must be truncated on conversion.
+    use crate::dto::TableDataDto;
+    let dto = TableDataDto {
+        align: vec!["left".to_string(); 500_000],
+        rows: vec![vec![
+            vec![crate::dto::SegmentDto::default()],
+            vec![crate::dto::SegmentDto::default()],
+        ]],
+    };
+    let table = dto.to_table().unwrap();
+    assert_eq!(table.rows.len(), 1);
+    assert_eq!(table.rows[0].len(), 2);
+    assert_eq!(table.align.len(), 2);
 }

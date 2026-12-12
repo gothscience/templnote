@@ -2,6 +2,280 @@
 //! views the renderer draws each frame.
 use super::*;
 
+/// Fixed number of rows in `settings_rows()` (Zoom … Blur).
+/// Keyboard navigation uses this instead of allocating the
+/// rows vec just to learn its length.
+pub(crate) const SETTINGS_ROW_COUNT: usize = 12;
+
+/// Kinds offered by the gutter menu's "Turn into" submenu, with
+/// display labels. (Divider/Table/Math/Diagram/Footnote are
+/// excluded: converting existing content into them is destructive
+/// or meaningless from arbitrary text.)
+pub(crate) const TURN_INTO_KINDS: &[(BlockKind, &str)] = &[
+    (BlockKind::Paragraph, "Text"),
+    (BlockKind::Heading1, "Heading 1"),
+    (BlockKind::Heading2, "Heading 2"),
+    (BlockKind::Heading3, "Heading 3"),
+    (BlockKind::Heading4, "Heading 4"),
+    (BlockKind::Heading5, "Heading 5"),
+    (BlockKind::Heading6, "Heading 6"),
+    (BlockKind::BulletList, "Bulleted list"),
+    (BlockKind::NumberedList, "Numbered list"),
+    (BlockKind::Todo, "To-do"),
+    (BlockKind::Quote, "Quote"),
+    (BlockKind::Callout, "Callout"),
+    (BlockKind::Code, "Code"),
+    (BlockKind::Toggle, "Toggle"),
+];
+
+/// Applies two-way per-row hover springs (enter -> 1, leave -> 0,
+/// velocity preserved) and stamps each row's hover progress.
+fn apply_row_hover_springs(
+    anims: &mut std::collections::HashMap<String, Spring>,
+    rows: &mut [SidebarRowView],
+) {
+    for row in rows.iter_mut() {
+        if anims.contains_key(&row.node_id) || row.hovered {
+            let spring = anims
+                .entry(row.node_id.clone())
+                .or_insert_with(Spring::hover);
+            spring.retarget(if row.hovered { 1.0 } else { 0.0 });
+            row.hover_p = spring.value.clamp(0.0, 1.0);
+        }
+    }
+}
+
+/// Per-index mouse-hover springs for popup rows (the explorer
+/// panels' two-way hover: 300/30 spring to 1 on hover, back to 0
+/// on leave, velocity preserved). `keys` are the stable row keys
+/// in display order; returns hover progress parallel to `keys`.
+fn apply_index_hover_springs(
+    anims: &mut HashMap<usize, Spring>,
+    hovered: Option<usize>,
+    keys: &[usize],
+) -> Vec<f32> {
+    // Retarget stale entries (keys scrolled out of the window or
+    // no longer hovered) back to 0 so their springs can settle
+    // and be dropped by step_hover_anims instead of retaining
+    // target=1 forever.
+    for (key, spring) in anims.iter_mut() {
+        if Some(*key) != hovered {
+            spring.retarget(0.0);
+        }
+    }
+    keys.iter()
+        .map(|&key| {
+            if anims.contains_key(&key) || hovered == Some(key) {
+                let spring = anims
+                    .entry(key)
+                    .or_insert_with(Spring::hover);
+                spring.retarget(if hovered == Some(key) { 1.0 } else { 0.0 });
+                spring.value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
+/// Steps popup hover springs and drops settled, unhovered ones.
+pub(crate) fn step_hover_anims(anims: &mut HashMap<usize, Spring>, dt: f32) {
+    for spring in anims.values_mut() {
+        spring.step(dt);
+    }
+    anims.retain(|_, spring| spring.target > 0.5 || !spring.settled(0.001));
+}
+
+/// Folds popup hover-spring progress into a scene version term so
+/// the cached scene re-renders while hover washes fade.
+fn hover_version(anims: &HashMap<usize, Spring>) -> u64 {
+    anims.iter().fold(0u64, |acc, (&key, spring)| {
+        acc.wrapping_mul(1_000_003)
+            ^ ((spring.value.clamp(0.0, 1.0) * 2048.0).round() as u64)
+            ^ ((key as u64).wrapping_mul(97) << 24)
+    })
+}
+
+/// Folds accordion/hover animation progress into a version term so
+/// the cached scene re-renders while rows animate (not frozen).
+fn panel_anim_q(rows: &[SidebarRowView]) -> u64 {
+    rows.iter().fold(0u64, |acc, row| {
+        acc.wrapping_mul(1_000_003)
+            ^ ((row.alpha.clamp(0.0, 1.0) * 2048.0).round() as u64)
+            ^ (((row.y_offset * 16.0).round() as i64 as u64) << 16)
+            ^ (((row.hover_p.clamp(0.0, 1.0) * 2048.0).round() as u64) << 24)
+    })
+}
+
+/// Retargets a panel's selection-slide spring at the selected row
+/// and returns (quantized version term, current spring value).
+fn retarget_panel_sel_spring(
+    slot: &mut Option<Spring>,
+    rows: &[SidebarRowView],
+) -> (u64, Option<f32>) {
+    // Target is the row's *drawn* position including its accordion
+    // y_offset, so the bar tracks the text during unfold/fold
+    // animations instead of sitting at the base layout position.
+    let target_y = rows
+        .iter()
+        .find(|row| row.selected)
+        .map(|row| row.y + row.y_offset);
+    if let Some(y) = target_y {
+        match slot {
+            Some(spring) => {
+                // Full-travel glide (matches popup `retarget_sel`):
+                // the highlight travels the whole distance to the
+                // new row. Only large jumps (wrap-around, Home/End,
+                // far clicks — more than 3 rows / 78px away) catch
+                // up to within half a row with an approach velocity,
+                // so long trees never sweep and rapid stepping
+                // trails at most a few rows.
+                let delta = y - spring.value;
+                if delta.abs() > 78.0 {
+                    let dir = delta.signum();
+                    spring.value = y - dir * 13.0;
+                    spring.velocity = dir * 100.0;
+                }
+                spring.retarget(y);
+            }
+            None => *slot = Some(Spring::sel(y)),
+        }
+    }
+    let q = slot
+        .as_ref()
+        .map_or(0, |spring| (spring.value * 2.0).round() as i64 as u64);
+    // Drawn position pinned exactly to the selected row,
+    // mirroring the popup `clamped_sel_slide`: the spring may
+    // trail during fast stepping, but the quad always sits
+    // centered on the row's text in both directions (no
+    // direction-dependent swing from a nonzero lag bound).
+    let drawn_y = match (slot.as_ref(), target_y) {
+        (Some(_), Some(y)) => Some(y),
+        (Some(spring), None) => Some(spring.value),
+        (None, _) => None,
+    };
+    (q, drawn_y)
+}
+
+/// First visible index that centers `selected` in a window of
+/// `visible` rows (always-center auto-scroll for list popups).
+pub(crate) fn center_window_start(selected: usize, len: usize, visible: usize) -> usize {
+    if len == 0 || visible == 0 {
+        return 0;
+    }
+    selected
+        .saturating_sub(visible / 2)
+        .min(len.saturating_sub(visible))
+}
+
+/// Builds the gutter context-menu items for the block at `idx`
+/// (kind-specific rows appear/disappear; boundary moves disable).
+pub(crate) fn build_block_menu_items(doc: &Document, idx: usize) -> Vec<BlockMenuItem> {
+    let Some(block) = doc.blocks().get(idx) else {
+        return Vec::new();
+    };
+    let item = |label: &str,
+                shortcut: Option<&'static str>,
+                action: BlockMenuAction,
+                danger: bool,
+                disabled: bool,
+                separator_before: bool| BlockMenuItem {
+        label: label.to_string(),
+        shortcut,
+        action,
+        danger,
+        disabled,
+        separator_before,
+    };
+    let mut items = vec![
+        item(
+            "Turn into",
+            None,
+            BlockMenuAction::TurnIntoParent,
+            false,
+            false,
+            false,
+        ),
+        item(
+            "Duplicate",
+            Some("Ctrl+Alt+D"),
+            BlockMenuAction::Duplicate,
+            false,
+            false,
+            true,
+        ),
+        item(
+            "Move up",
+            Some("Alt+Shift+Up"),
+            BlockMenuAction::MoveUp,
+            false,
+            idx == 0,
+            false,
+        ),
+        item(
+            "Move down",
+            Some("Alt+Shift+Down"),
+            BlockMenuAction::MoveDown,
+            false,
+            doc.block_subtree_end(idx) >= doc.blocks().len(),
+            false,
+        ),
+        item(
+            "Copy as Markdown",
+            None,
+            BlockMenuAction::CopyMarkdown,
+            false,
+            false,
+            false,
+        ),
+        item(
+            "Select block",
+            None,
+            BlockMenuAction::SelectBlock,
+            false,
+            false,
+            false,
+        ),
+    ];
+    if block.kind == BlockKind::Todo {
+        items.push(item(
+            if block.checked {
+                "Mark incomplete"
+            } else {
+                "Mark complete"
+            },
+            None,
+            BlockMenuAction::ToggleDone,
+            false,
+            false,
+            false,
+        ));
+    }
+    if block.kind == BlockKind::Toggle {
+        items.push(item(
+            if block.collapsed {
+                "Expand"
+            } else {
+                "Collapse"
+            },
+            None,
+            BlockMenuAction::ToggleCollapse,
+            false,
+            false,
+            false,
+        ));
+    }
+    items.push(item(
+        "Delete",
+        Some("Ctrl+Alt+Backspace"),
+        BlockMenuAction::Delete,
+        true,
+        false,
+        true,
+    ));
+    items
+}
+
 impl App {
     pub(crate) fn sidebar_view(&mut self) -> SidebarView {
         if !self.left_panel.open && self.left_panel_anim.is_none() {
@@ -22,48 +296,21 @@ impl App {
         let width = self.effective_panel_width(PanelSide::Left);
         let (mx, my) = self.logical_mouse_pos();
         mark_row_hover(&mut rows, mx, my, width);
-        // Two-way per-row hover springs: enter springs to 1, leave
-        // springs back to 0 (velocity preserved on retarget).
-        for row in rows.iter_mut() {
-            if self.left_hover_anims.contains_key(&row.node_id) || row.hovered {
-                let spring = self
-                    .left_hover_anims
-                    .entry(row.node_id.clone())
-                    .or_insert_with(|| Spring::new(0.0, 0.0, 300.0, 30.0));
-                spring.retarget(if row.hovered { 1.0 } else { 0.0 });
-                row.hover_p = spring.value.clamp(0.0, 1.0);
-            }
-        }
+        apply_row_hover_springs(&mut self.left_hover_anims, &mut rows);
         let hover_idx = rows
             .iter()
             .position(|row| row.hovered)
             .map(|i| i + 1)
             .unwrap_or(0);
-        if let Some(y) = rows.iter().find(|row| row.selected).map(|row| row.y) {
-            match &mut self.left_sel_spring {
-                Some(spring) => spring.retarget(y),
-                None => self.left_sel_spring = Some(Spring::new(y, y, 300.0, 26.0)),
-            }
-        }
-        let sel_q = self
-            .left_sel_spring
-            .as_ref()
-            .map_or(0, |spring| (spring.value * 2.0).round() as i64 as u64);
-        // Fold accordion progress into the version so the cached
-        // scene re-renders while rows are animating (not frozen).
-        let anim_q = rows.iter().fold(0u64, |acc, row| {
-            acc.wrapping_mul(1_000_003)
-                ^ ((row.alpha.clamp(0.0, 1.0) * 255.0).round() as u64)
-                ^ (((row.y_offset * 2.0).round() as i64 as u64) << 16)
-                ^ (((row.hover_p.clamp(0.0, 1.0) * 255.0).round() as u64) << 24)
-        });
+        let (sel_q, selected_y) = retarget_panel_sel_spring(&mut self.left_sel_spring, &rows);
+        let anim_q = panel_anim_q(&rows);
         SidebarView {
             open: true,
             width,
             focused: self.panel_focus == PanelFocus::Left,
             version: ((self.sidebar_version * 1024 + hover_idx as u64) ^ (sel_q << 48))
                 ^ anim_q.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            selected_y: self.left_sel_spring.as_ref().map(|spring| spring.value),
+            selected_y,
             rows,
         }
     }
@@ -89,89 +336,271 @@ impl App {
         // Right panel occupies [logical_width - width, logical_width].
         let rel_x = mx - (self.logical_window_width() - width);
         mark_row_hover(&mut rows, rel_x, my, width);
-        for row in rows.iter_mut() {
-            if self.right_hover_anims.contains_key(&row.node_id) || row.hovered {
-                let spring = self
-                    .right_hover_anims
-                    .entry(row.node_id.clone())
-                    .or_insert_with(|| Spring::new(0.0, 0.0, 300.0, 30.0));
-                spring.retarget(if row.hovered { 1.0 } else { 0.0 });
-                row.hover_p = spring.value.clamp(0.0, 1.0);
-            }
-        }
+        apply_row_hover_springs(&mut self.right_hover_anims, &mut rows);
         let hover_idx = rows
             .iter()
             .position(|row| row.hovered)
             .map(|i| i + 1)
             .unwrap_or(0);
-        if let Some(y) = rows.iter().find(|row| row.selected).map(|row| row.y) {
-            match &mut self.right_sel_spring {
-                Some(spring) => spring.retarget(y),
-                None => self.right_sel_spring = Some(Spring::new(y, y, 300.0, 26.0)),
-            }
-        }
-        let sel_q = self
-            .right_sel_spring
-            .as_ref()
-            .map_or(0, |spring| (spring.value * 2.0).round() as i64 as u64);
-        let anim_q = rows.iter().fold(0u64, |acc, row| {
-            acc.wrapping_mul(1_000_003)
-                ^ ((row.alpha.clamp(0.0, 1.0) * 255.0).round() as u64)
-                ^ (((row.y_offset * 2.0).round() as i64 as u64) << 16)
-                ^ (((row.hover_p.clamp(0.0, 1.0) * 255.0).round() as u64) << 24)
-        });
+        let (sel_q, selected_y) = retarget_panel_sel_spring(&mut self.right_sel_spring, &rows);
+        let anim_q = panel_anim_q(&rows);
         RightPanelView {
             open: true,
             width,
             focused: self.panel_focus == PanelFocus::Right,
             version: ((self.right_version * 1024 + hover_idx as u64) ^ (sel_q << 48))
                 ^ anim_q.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            selected_y: self.right_sel_spring.as_ref().map(|spring| spring.value),
+            selected_y,
             rows,
         }
     }
 
     pub(crate) fn switcher_view(&mut self) -> Option<SwitcherView> {
         let sw = self.switcher.as_ref()?;
-        let end = (sw.start + 8).min(sw.results.len());
-        let rows = sw.results[sw.start..end]
-            .iter()
-            .map(|hit| {
-                if hit.snippet.is_empty() {
-                    hit.title.clone()
-                } else {
-                    let snippet: String = hit
-                        .snippet
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(56)
-                        .collect();
-                    format!("{} — {}", hit.title, snippet.trim())
+        let empty_query = sw.query.trim().is_empty() && sw.filter.is_none();
+        fn group_key(hit: &GlobalHit, empty_query: bool) -> &'static str {
+            if empty_query && hit.kind == GlobalHitKind::Page {
+                if hit.favorite { "Favorites" } else { "Recent" }
+            } else {
+                match hit.kind {
+                    GlobalHitKind::Page => "Pages",
+                    GlobalHitKind::DatabaseItem => "Database items",
+                    GlobalHitKind::Block => "Occurrences",
+                    GlobalHitKind::File => "Files",
+                    GlobalHitKind::Folder => "Folders",
                 }
-            })
+            }
+        }
+        fn clean_snippet(snippet: &str) -> String {
+            // Prefer the line containing the bracketed match.
+            let line = snippet
+                .lines()
+                .find(|l| l.contains('['))
+                .unwrap_or_else(|| snippet.lines().next().unwrap_or_default());
+            line.replace(['[', ']'], "")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        fn wrap_matches(text: &str, terms: &[String]) -> String {
+            if terms.is_empty() || text.is_empty() {
+                return text.to_owned();
+            }
+            let lower = text.to_lowercase();
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for term in terms {
+                if term.is_empty() {
+                    continue;
+                }
+                let mut from = 0;
+                while from < lower.len() {
+                    match lower[from..].find(term.as_str()) {
+                        Some(pos) => {
+                            ranges.push((from + pos, from + pos + term.len()));
+                            from += pos + term.len().max(1);
+                        }
+                        None => break,
+                    }
+                }
+            }
+            if ranges.is_empty() {
+                return text.to_owned();
+            }
+            ranges.sort_unstable();
+            let mut out = String::with_capacity(text.len() + 4);
+            let mut cur = 0usize;
+            for (start, end) in ranges {
+                let (start, end) = (start.min(text.len()), end.min(text.len()));
+                if start < cur || end <= start {
+                    continue;
+                }
+                if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                    continue;
+                }
+                out.push_str(&text[cur..start]);
+                out.push('[');
+                out.push_str(&text[start..end]);
+                out.push(']');
+                cur = end;
+            }
+            out.push_str(&text[cur..]);
+            out
+        }
+        let terms: Vec<String> = sw
+            .query
+            .to_lowercase()
+            .split_whitespace()
+            .map(|t| t.to_owned())
             .collect();
-        let (alpha, y_offset) = (sw.alpha_spring.value.clamp(0.0, 1.0), sw.y_spring.value);
+        // Paths are always shown relative to the Templnote working
+        // directory, never absolute. The library root itself renders
+        // as an empty string (a row then shows just its name).
+        let rel_display = |path: &str| -> String {
+            let p = std::path::Path::new(path);
+            if let Some(lib) = &self.library_dir
+                && let Ok(rest) = p.strip_prefix(lib)
+            {
+                return rest.to_string_lossy().into_owned();
+            }
+            // Outside the library: fall back to the final component
+            // rather than ever displaying an absolute path.
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let start = sw.start.min(sw.results.len());
+        let end = (start + 8).min(sw.results.len());
+        let mut rows: Vec<SwitcherRowView> = Vec::new();
+        let mut prev_key: Option<&'static str> = None;
+        for (idx, hit) in sw.results.iter().enumerate().skip(start).take(end - start) {
+            let key = group_key(hit, empty_query);
+            if prev_key != Some(key) {
+                rows.push(SwitcherRowView {
+                    header: Some(key.to_owned()),
+                    title_hi: String::new(),
+                    sub_hi: String::new(),
+                    icon: None,
+                    hit_index: None,
+                });
+                prev_key = Some(key);
+            }
+            let snippet = clean_snippet(&hit.snippet);
+            let (sub, icon): (String, Option<&'static str>) = match hit.kind {
+                GlobalHitKind::Page => (
+                    if snippet.is_empty()
+                        || !terms.iter().any(|t| snippet.to_lowercase().contains(t))
+                    {
+                        hit.context.clone()
+                    } else {
+                        snippet
+                    },
+                    Some("file-text"),
+                ),
+                GlobalHitKind::DatabaseItem => (
+                    if snippet.is_empty()
+                        || !terms.iter().any(|t| snippet.to_lowercase().contains(t))
+                    {
+                        hit.context.clone()
+                    } else {
+                        format!("{} · {}", hit.context, snippet)
+                    },
+                    Some("table"),
+                ),
+                GlobalHitKind::Block => (hit.context.clone(), Some("file-text")),
+                GlobalHitKind::File => (rel_display(&hit.context), Some("file")),
+                GlobalHitKind::Folder => (rel_display(&hit.context), Some("folder")),
+            };
+            let title = if hit.title.trim().is_empty() {
+                "Untitled".to_owned()
+            } else {
+                hit.title.clone()
+            };
+            let title_hi = wrap_matches(&title, &terms);
+            let sub_hi = wrap_matches(&sub, &terms);
+            rows.push(SwitcherRowView {
+                header: None,
+                title_hi,
+                sub_hi,
+                icon,
+                hit_index: Some(idx),
+            });
+        }
+        if rows.is_empty() {
+            rows.push(SwitcherRowView {
+                header: None,
+                title_hi: "No results".to_owned(),
+                sub_hi: String::new(),
+                icon: None,
+                hit_index: None,
+            });
+        }
+        let (alpha, y_offset, grow) = (
+            sw.alpha_spring.value.clamp(0.0, 1.0),
+            sw.y_spring.value,
+            sw.grow_spring.value,
+        );
         let query = sw.query.clone();
-        let selected = sw.selected.saturating_sub(sw.start);
+        let selected = sw.selected;
+        let filter_label = match sw.filter {
+            None => "All scopes · Tab cycles · Alt+1–6 scopes · Ctrl+Enter reveals".to_owned(),
+            Some(GlobalHitKind::Page) => {
+                "Pages · Tab cycles · Alt+1–6 scopes · Ctrl+Enter reveals".to_owned()
+            }
+            Some(GlobalHitKind::Block) => {
+                "Blocks · Tab cycles · Alt+1–6 scopes · Ctrl+Enter reveals".to_owned()
+            }
+            Some(GlobalHitKind::DatabaseItem) => {
+                "Database items · Tab cycles · Alt+1–6 scopes · Ctrl+Enter reveals".to_owned()
+            }
+            Some(GlobalHitKind::File) => {
+                "Files · Tab cycles · Alt+1–6 scopes · Ctrl+Enter reveals".to_owned()
+            }
+            Some(GlobalHitKind::Folder) => {
+                "Folders · Tab cycles · Alt+1–6 scopes · Ctrl+Enter reveals".to_owned()
+            }
+        };
         let base_version = sw.version;
-        let (sel_y, version) = {
+        let (sel_y, version, hover_p) = {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hovered = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.switcher_at_point(lx, ly));
             let sw = self.switcher.as_mut()?;
-            sw.sel_spring.retarget(sw.selected as f32);
-            let sel_y = sw.sel_spring.value - sw.start as f32;
-            let version =
-                base_version ^ (((sw.sel_spring.value * 10.0).round() as i64 as u64) << 32);
-            (sel_y, version)
+            sw.sel_spring.retarget_sel(sw.selected as f32);
+            let keys: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| row.hit_index.unwrap_or(usize::MAX - i))
+                .collect();
+            let hover_p = apply_index_hover_springs(&mut sw.hover_anims, hovered, &keys);
+            // Map the fractional result index onto display rows
+            // (headers inserted at group boundaries within the window).
+            let frac = sw
+                .sel_spring
+                .value
+                .clamp(start as f32, end.saturating_sub(1) as f32);
+            let disp_of = |result_idx: usize, results: &[GlobalHit], start: usize| -> f32 {
+                let mut headers = 0usize;
+                let mut prev: Option<&'static str> = None;
+                for hit in &results[start..=result_idx] {
+                    let key = group_key(hit, empty_query);
+                    if prev != Some(key) {
+                        headers += 1;
+                        prev = Some(key);
+                    }
+                }
+                (result_idx - start + headers) as f32
+            };
+            let i0 = frac.floor() as usize;
+            let i1 = (i0 + 1).min(end.saturating_sub(1));
+            let t = frac - i0 as f32;
+            let (d0, d1) = if end > start {
+                (
+                    disp_of(i0, &sw.results, start),
+                    disp_of(i1, &sw.results, start),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let sel_y = d0 + (d1 - d0) * t;
+            let version = base_version
+                ^ (((sw.sel_spring.value * 100.0).round() as i64 as u64) << 32)
+                ^ (((sw.grow_spring.value * 1000.0).round() as i64 as u64) << 48)
+                ^ hover_version(&sw.hover_anims);
+            (sel_y, version, hover_p)
         };
         Some(SwitcherView {
             alpha,
             y_offset,
+            grow,
+            filter_label,
             query,
             rows,
             selected,
             sel_y,
             version,
+            hover_p,
         })
     }
 
@@ -212,10 +641,10 @@ impl App {
         let editing = db.editing.clone();
         let scroll_x = db.scroll_x;
         let scroll_y = db.scroll_y;
-        let (sel_col_frac, sel_row_frac, editor_alpha, new_row, version) = {
+        let (editor_alpha, new_row, version) = {
             let db = self.database.as_mut()?;
-            db.sel_col_spring.retarget(db.selected.1 as f32);
-            db.sel_row_spring.retarget(db.selected.0 as f32);
+            db.sel_col_spring.retarget_sel(db.selected.1 as f32);
+            db.sel_row_spring.retarget_sel(db.selected.0 as f32);
             let editor_alpha = db.editor_spring.value.clamp(0.0, 1.0);
             let new_row = db.row_birth.and_then(|(at, idx)| {
                 let e = at.elapsed().as_secs_f32();
@@ -227,15 +656,9 @@ impl App {
                 }
             });
             let version = db.version
-                ^ (((db.sel_row_spring.value * 10.0).round() as i64 as u64) << 32)
-                ^ (((db.sel_col_spring.value * 10.0).round() as i64 as u64) << 48);
-            (
-                db.sel_col_spring.value,
-                db.sel_row_spring.value,
-                editor_alpha,
-                new_row,
-                version,
-            )
+                ^ (((db.sel_row_spring.value * 100.0).round() as i64 as u64) << 32)
+                ^ (((db.sel_col_spring.value * 100.0).round() as i64 as u64) << 48);
+            (editor_alpha, new_row, version)
         };
         Some(DatabaseView {
             columns,
@@ -245,8 +668,6 @@ impl App {
             scroll_x,
             scroll_y,
             version,
-            sel_col_frac,
-            sel_row_frac,
             editor_alpha,
             new_row,
         })
@@ -377,6 +798,10 @@ impl App {
             ("Editor font".to_string(), self.editor_font.clone()),
             ("UI font".to_string(), self.ui_font.clone()),
             ("Code font".to_string(), self.code_font.clone()),
+            (
+                "Editor size".to_string(),
+                format!("{} pt", self.editor_font_size.round() as i32),
+            ),
             ("Window size".to_string(), "Reset to default".to_string()),
             (
                 "Snow theme (3D)".to_string(),
@@ -416,39 +841,61 @@ impl App {
         version ^= (self.snow_theme as u64) << 36;
         version ^= self.background_version.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         version ^= ((self.backdrop_blur * 100.0).round() as u64) << 24;
-        if let Some(dd) = &mut self.font_dropdown {
-            dd.sel_spring.retarget(dd.selected as f32);
-        }
-        let dropdown = self.font_dropdown.as_ref().map(|dd| {
-            version ^= (dd.selected as u64) << 48
-                ^ ((dd.scroll as u64) << 52)
-                ^ ((dd.options.len() as u64) << 20)
-                ^ (dd.category as u64) << 58;
-            let start = dd.scroll.min(dd.options.len());
-            let end = (start + 8).min(dd.options.len());
-            version ^= ((dd.sel_spring.value * 10.0).round() as i64 as u64) << 16;
-            FontDropdownView {
-                row_index: match dd.category {
-                    FontCategory::Editor => 3,
-                    FontCategory::Ui => 4,
-                    FontCategory::Code => 5,
-                },
-                options: dd.options[start..end].to_vec(),
-                selected_in_window: dd.selected.saturating_sub(start),
-                sel_y: dd.sel_spring.value - start as f32,
-                alpha: dd.alpha_spring.value.clamp(0.0, 1.0),
-                grow: dd.grow_spring.value,
+        version ^=
+            ((self.editor_font_size * 100.0).round() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (mlx, mly) = self.logical_mouse_pos();
+        let dd_hover_win = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.font_dropdown_at_point(mlx, mly));
+        let settings_hovered = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.settings_at_point(mlx, mly));
+        let dropdown = match &mut self.font_dropdown {
+            Some(dd) => {
+                dd.sel_spring.retarget_sel(dd.selected as f32);
+                version ^= (dd.selected as u64) << 48
+                    ^ ((dd.scroll as u64) << 52)
+                    ^ ((dd.options.len() as u64) << 20)
+                    ^ (dd.category as u64) << 58;
+                let start = dd.scroll.min(dd.options.len());
+                let end = (start + 8).min(dd.options.len());
+                version ^= ((dd.sel_spring.value * 100.0).round() as i64 as u64) << 16;
+                let hovered = dd_hover_win.map(|window_idx| start + window_idx);
+                let keys: Vec<usize> = (start..end).collect();
+                let hover_p = apply_index_hover_springs(&mut dd.hover_anims, hovered, &keys);
+                version ^= hover_version(&dd.hover_anims);
+                Some(FontDropdownView {
+                    row_index: match dd.category {
+                        FontCategory::Editor => 3,
+                        FontCategory::Ui => 4,
+                        FontCategory::Code => 5,
+                        FontCategory::EditorSize => 6,
+                    },
+                    options: dd.options[start..end].to_vec(),
+                    selected_in_window: dd.selected.saturating_sub(start),
+                    sel_y: dd.sel_spring.value - start as f32,
+                    alpha: dd.alpha_spring.value.clamp(0.0, 1.0),
+                    grow: dd.grow_spring.value,
+                    hover_p,
+                })
             }
-        });
+            None => None,
+        };
         match &mut self.settings_sel_spring {
-            Some(spring) => spring.retarget(selected as f32),
+            Some(spring) => spring.retarget_sel(selected as f32),
             None => {
                 self.settings_sel_spring =
-                    Some(Spring::new(selected as f32, selected as f32, 300.0, 28.0));
+                    Some(Spring::sel(selected as f32));
             }
         }
         let sel_y = self.settings_sel_spring.as_ref().map_or(0.0, |s| s.value);
-        version ^= ((sel_y * 10.0).round() as i64 as u64) << 8;
+        version ^= ((sel_y * 100.0).round() as i64 as u64) << 8;
+        let row_keys: Vec<usize> = (0..rows.len()).collect();
+        let hover_p =
+            apply_index_hover_springs(&mut self.settings_hover_anims, settings_hovered, &row_keys);
+        version ^= hover_version(&self.settings_hover_anims);
         let (alpha, y_offset) = (
             self.settings_alpha_spring
                 .as_ref()
@@ -456,22 +903,31 @@ impl App {
             self.settings_y_spring.as_ref().map_or(0.0, |s| s.value),
         );
         let blur = Some((rows.len() - 1, self.backdrop_blur));
+        // Keep the selected settings row centered when the page is
+        // too short to show every row.
+        let visible_rows =
+            (((self.logical_window_height() - renderer::TOOLBAR_H - renderer::STATUS_H - 96.0)
+                .max(34.0))
+                / 34.0) as usize;
+        let first_row = center_window_start(selected, rows.len(), visible_rows);
         Some(SettingsView {
             rows,
             selected,
+            first_row,
             sel_y,
             version,
             dropdown,
             blur,
             alpha,
             y_offset,
+            hover_p,
         })
     }
 
     /// Builds the emoji picker view (visible window of results).
     pub(crate) fn emoji_view(&mut self) -> Option<EmojiView> {
         let picker = self.emoji_picker.as_ref()?;
-        let start = picker.scroll_row * EMOJI_COLS;
+        let start = (picker.scroll_row * EMOJI_COLS).min(picker.results.len());
         let end = (start + EMOJI_COLS * EMOJI_VISIBLE_ROWS).min(picker.results.len());
         let cells: Vec<String> = if start < end {
             picker.results[start..end]
@@ -487,13 +943,23 @@ impl App {
         );
         let query = picker.query.clone();
         let base_version = picker.version;
-        let (sel_frac, version) = {
+        let n_cells = cells.len();
+        let (sel_frac, version, hover_p) = {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hovered = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.emoji_at_point(lx, ly))
+                .map(|window_idx| start + window_idx);
             let picker = self.emoji_picker.as_mut()?;
-            picker.sel_spring.retarget(picker.selected as f32);
+            picker.sel_spring.retarget_sel(picker.selected as f32);
             let sel_frac = picker.sel_spring.value - start as f32;
-            let version =
-                base_version ^ (((picker.sel_spring.value * 10.0).round() as i64 as u64) << 32);
-            (sel_frac, version)
+            let keys: Vec<usize> = (start..start + n_cells).collect();
+            let hover_p = apply_index_hover_springs(&mut picker.hover_anims, hovered, &keys);
+            let version = base_version
+                ^ (((picker.sel_spring.value * 100.0).round() as i64 as u64) << 32)
+                ^ hover_version(&picker.hover_anims);
+            (sel_frac, version, hover_p)
         };
         Some(EmojiView {
             alpha,
@@ -502,6 +968,7 @@ impl App {
             sel_frac,
             cells,
             version,
+            hover_p,
         })
     }
 
@@ -512,18 +979,124 @@ impl App {
             right_open: self.right_panel.open,
             can_back: !self.history_back.is_empty(),
             can_forward: !self.history_forward.is_empty(),
+            search_open: self.switcher.is_some(),
             version: self.toolbar_version,
         }
     }
 
+    /// Block gutter context menu popup (slash-pattern springs).
+    pub(crate) fn block_menu_view(&mut self) -> Option<BlockMenuView> {
+        let menu = self.block_menu.as_ref()?;
+        let (anchor_x, anchor_y) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.gutter_rect_for(menu.block_index))
+            .map(|(x, y, w, _h)| (x + w + 6.0, y))
+            .unwrap_or((0.0, 0.0));
+        let current_kind = self.doc.blocks().get(menu.block_index).map(|b| b.kind);
+        let (sel_y, sub_sel_y, hover_p, sub_hover_p) = {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hit = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.block_menu_at_point(lx, ly));
+            let (hovered, sub_hovered) = match hit {
+                Some(BlockMenuHit::Main(i)) => (Some(i), None),
+                Some(BlockMenuHit::Sub(i)) => (None, Some(i)),
+                _ => (None, None),
+            };
+            let menu = self.block_menu.as_mut()?;
+            menu.sel_spring.retarget_sel(menu.selected as f32);
+            menu.sub_sel_spring.retarget_sel(menu.sub_selected as f32);
+            let main_keys: Vec<usize> = (0..menu.items.len()).collect();
+            let hover_p = apply_index_hover_springs(&mut menu.hover_anims, hovered, &main_keys);
+            let sub_keys: Vec<usize> = (0..TURN_INTO_KINDS.len()).collect();
+            let sub_hover_p =
+                apply_index_hover_springs(&mut menu.sub_hover_anims, sub_hovered, &sub_keys);
+            (
+                menu.sel_spring.value,
+                menu.sub_sel_spring.value,
+                hover_p,
+                sub_hover_p,
+            )
+        };
+        let menu = self.block_menu.as_ref()?;
+        let items = menu
+            .items
+            .iter()
+            .map(|item| BlockMenuRowView {
+                label: item.label.clone(),
+                shortcut: item.shortcut.map(str::to_string),
+                danger: item.danger,
+                disabled: item.disabled,
+                has_submenu: item.action == BlockMenuAction::TurnIntoParent,
+                separator_before: item.separator_before,
+            })
+            .collect::<Vec<_>>();
+        let submenu = if menu.sub_open || menu.sub_alpha_spring.value > 0.01 {
+            let avail_h =
+                (self.logical_window_height() - renderer::TOOLBAR_H - renderer::STATUS_H - 16.0)
+                    .max(28.0);
+            let visible = (((avail_h - 12.0) / 28.0) as usize)
+                .max(1)
+                .min(TURN_INTO_KINDS.len());
+            let start = center_window_start(menu.sub_selected, TURN_INTO_KINDS.len(), visible);
+            Some(BlockSubmenuView {
+                start,
+                visible,
+                items: TURN_INTO_KINDS
+                    .iter()
+                    .map(|(kind, label)| BlockSubmenuRowView {
+                        label: (*label).to_string(),
+                        checked: Some(*kind) == current_kind,
+                    })
+                    .collect(),
+                selected: menu.sub_selected,
+                sel_y: sub_sel_y,
+                alpha: menu.sub_alpha_spring.value.clamp(0.0, 1.0),
+                hover_p: sub_hover_p,
+            })
+        } else {
+            None
+        };
+        let version = ((menu.block_index as u64) << 40)
+            ^ ((menu.selected as u64) << 32)
+            ^ ((menu.sub_open as u64) << 31)
+            ^ ((menu.sub_selected as u64) << 24)
+            ^ (((menu.alpha_spring.value.clamp(0.0, 1.0) * 2048.0).round() as u64) << 8)
+            ^ ((menu.y_spring.value * 32.0).round() as u64)
+            ^ (((sel_y * 100.0).round() as u64) << 48)
+            ^ (((sub_sel_y * 100.0).round() as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ (((menu.sub_alpha_spring.value.clamp(0.0, 1.0) * 2048.0).round() as u64) << 16)
+            ^ hover_version(&menu.hover_anims)
+            ^ hover_version(&menu.sub_hover_anims)
+            ^ (menu.items.len() as u64);
+        Some(BlockMenuView {
+            anchor_x,
+            anchor_y,
+            items,
+            selected: menu.selected,
+            sel_y,
+            alpha: menu.alpha_spring.value.clamp(0.0, 1.0),
+            y_offset: menu.y_spring.value,
+            submenu,
+            version,
+            hover_p,
+        })
+    }
+
     pub(crate) fn slash_view(&mut self) -> Option<renderer::SlashView> {
+        if let Some(state) = &mut self.slash_menu {
+            refresh_slash_filter(state);
+        }
         let state = self.slash_menu.as_ref()?;
-        let filtered = slash_filtered_commands(&state.query);
-        let end = (state.start + 8).min(filtered.len());
+        let filtered = &state.filtered;
+        let start = state.start.min(filtered.len());
+        let end = (start + 8).min(filtered.len());
         let rows: Vec<String> = if filtered.is_empty() {
             vec!["No matching commands".to_owned()]
         } else {
-            filtered[state.start..end]
+            filtered[start..end]
                 .iter()
                 .map(|&i| SLASH_COMMANDS[i].name.to_owned())
                 .collect()
@@ -535,13 +1108,23 @@ impl App {
         let query = state.query.clone();
         let selected = state.selected.saturating_sub(state.start);
         let base_version = state.version;
-        let (sel_y, version) = {
+        let start0 = state.start;
+        let (sel_y, version, hover_p) = {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hovered = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.slash_at_point(lx, ly))
+                .map(|relative| start0 + relative);
             let state = self.slash_menu.as_mut()?;
-            state.sel_spring.retarget(state.selected as f32);
+            state.sel_spring.retarget_sel(state.selected as f32);
             let sel_y = state.sel_spring.value - state.start as f32;
-            let version =
-                base_version ^ (((state.sel_spring.value * 10.0).round() as i64 as u64) << 32);
-            (sel_y, version)
+            let keys: Vec<usize> = (state.start..state.start + rows.len()).collect();
+            let hover_p = apply_index_hover_springs(&mut state.hover_anims, hovered, &keys);
+            let version = base_version
+                ^ (((state.sel_spring.value * 100.0).round() as i64 as u64) << 32)
+                ^ hover_version(&state.hover_anims);
+            (sel_y, version, hover_p)
         };
         Some(renderer::SlashView {
             alpha,
@@ -551,6 +1134,7 @@ impl App {
             selected,
             sel_y,
             version,
+            hover_p,
         })
     }
 }
@@ -558,9 +1142,73 @@ impl App {
 /// Marks the row under the mouse (panel-relative x) as hovered.
 fn mark_row_hover(rows: &mut [SidebarRowView], mx: f32, my: f32, panel_w: f32) {
     for row in rows.iter_mut() {
-        row.hovered = mx >= 0.0 && mx < panel_w && my >= row.y && my < row.y + SIDEBAR_ROW_H;
+        // Hover follows the drawn position (including accordion
+        // y_offset), matching hit rects and glyph placement.
+        let drawn_y = row.y + row.y_offset;
+        row.hovered =
+            mx >= 0.0 && mx < panel_w && my >= drawn_y && my < drawn_y + SIDEBAR_ROW_H;
         if row.hovered {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod block_menu_tests {
+    use editor_core::{Block, BlockKind, Document};
+
+    use super::build_block_menu_items;
+
+    fn test_doc() -> Document {
+        let mut toggle = Block::new(BlockKind::Toggle, "parent");
+        toggle.collapsed = true;
+        let mut child = Block::new(BlockKind::Paragraph, "child");
+        child.level = 1;
+        Document::from_blocks(vec![
+            Block::new(BlockKind::Paragraph, "first"),
+            Block::new(BlockKind::Todo, "task"),
+            toggle,
+            child,
+            Block::new(BlockKind::Paragraph, "last"),
+        ])
+    }
+
+    #[test]
+    fn menu_items_kind_specific_rows() {
+        let doc = test_doc();
+        let para = build_block_menu_items(&doc, 0);
+        assert!(para.iter().all(|i| i.label != "Mark complete"));
+        assert!(para.iter().all(|i| i.label != "Collapse"));
+
+        let todo = build_block_menu_items(&doc, 1);
+        assert!(todo.iter().any(|i| i.label == "Mark complete"));
+
+        let toggle = build_block_menu_items(&doc, 2);
+        assert!(toggle.iter().any(|i| i.label == "Expand"));
+    }
+
+    #[test]
+    fn menu_items_boundary_disables_and_danger_delete() {
+        let doc = test_doc();
+        let first = build_block_menu_items(&doc, 0);
+        let up = first.iter().find(|i| i.label == "Move up").unwrap();
+        assert!(up.disabled);
+        let down = first.iter().find(|i| i.label == "Move down").unwrap();
+        assert!(!down.disabled);
+
+        let last = build_block_menu_items(&doc, 4);
+        let down = last.iter().find(|i| i.label == "Move down").unwrap();
+        assert!(down.disabled);
+
+        // Toggle at 2 has subtree ending at 4 (child at 3): still
+        // movable down (past "last"), so not disabled.
+        let toggle = build_block_menu_items(&doc, 2);
+        let down = toggle.iter().find(|i| i.label == "Move down").unwrap();
+        assert!(!down.disabled);
+
+        let delete = first.iter().find(|i| i.label == "Delete").unwrap();
+        assert!(delete.danger);
+        assert!(delete.separator_before);
+        assert_eq!(first[0].action, crate::BlockMenuAction::TurnIntoParent);
     }
 }

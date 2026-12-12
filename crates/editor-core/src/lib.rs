@@ -13,9 +13,11 @@ use unicode_segmentation::UnicodeSegmentation;
 mod markdown;
 mod spans;
 
-pub use markdown::parse_inline_markdown;
+pub use markdown::{block_to_markdown, parse_inline_markdown};
 use spans::*;
-pub use spans::{SpanAttrs, parse_span_attrs};
+pub use spans::{
+    SpanAttrs, grapheme_floor, next_char_boundary, parse_span_attrs, prev_char_boundary,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NamedColor {
@@ -312,7 +314,10 @@ impl TableData {
     /// Pads alignments/rows so every row has the same column count
     /// covering at least `row`/`col`.
     pub fn ensure_shape(&mut self, row: usize, col: usize) {
-        let cols = self.cols().max(col + 1).max(1);
+        // Belt-and-braces cap: a pathological `align` vector must
+        // not force every row to pad to its length (see storage
+        // DTO truncation, which is the primary guard).
+        let cols = self.cols().max(col + 1).clamp(1, 4096);
         self.align.resize(cols, CellAlign::Left);
         while self.rows.len() <= row {
             self.rows.push(vec![Vec::new(); cols]);
@@ -429,6 +434,10 @@ struct Snapshot {
     blocks: Vec<Block>,
     cursor: Cursor,
     selection_anchor: Option<Cursor>,
+    /// Estimated retained bytes, computed once at push time
+    /// (all owned strings incl. table cells), so stack totals
+    /// are O(steps) per push rather than O(steps x document).
+    bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +445,8 @@ enum EditKind {
     Typing,
     /// Consecutive deletions (Backspace/Delete/word-delete) coalesce.
     Deleting,
+    /// Consecutive block moves/drag steps coalesce into one undo unit.
+    BlockMove,
     Other,
 }
 
@@ -454,6 +465,11 @@ pub struct Document {
     redo_stack: VecDeque<Snapshot>,
     last_edit_kind: Option<EditKind>,
     revision: u64,
+    /// Lazily computed hidden-by-collapsed-toggle flags keyed
+    /// by revision (see `is_block_hidden`): navigation queries
+    /// this per candidate block, so the ancestor scan runs once
+    /// per revision instead of once per query.
+    hidden_cache: std::cell::RefCell<Option<(u64, Vec<bool>)>>,
 }
 
 impl Default for Document {
@@ -488,6 +504,7 @@ impl Document {
             redo_stack: VecDeque::new(),
             last_edit_kind: None,
             revision,
+            hidden_cache: std::cell::RefCell::new(None),
         }
     }
 
@@ -607,8 +624,15 @@ impl Document {
         let mut clamped = self.clamp_cursor(cursor);
         // Jumping to a block hidden inside a collapsed toggle
         // expands the toggle(s) so the caret stays visible.
+        let mut expanded_any = false;
         while let Some(toggle_idx) = self.hidden_toggle_ancestor(clamped.block_index) {
             self.blocks[toggle_idx].collapsed = false;
+            expanded_any = true;
+        }
+        if expanded_any {
+            // Direct mutation bypasses begin_edit/revision, so
+            // drop the cached hidden flags explicitly.
+            *self.hidden_cache.borrow_mut() = None;
         }
         clamped.byte_offset =
             clamp_offset_to_boundary(&self.blocks[clamped.block_index], clamped.byte_offset);
@@ -638,8 +662,38 @@ impl Document {
         None
     }
 
+    /// Single-pass hidden flags for every block (stack of toggle
+    /// ancestors by level — same semantics as
+    /// `hidden_toggle_ancestor`, computed for all blocks at once).
+    fn compute_hidden_flags(&self) -> Vec<bool> {
+        let mut flags = vec![false; self.blocks.len()];
+        let mut stack: Vec<(u32, bool)> = Vec::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            while matches!(stack.last(), Some(&(lvl, _)) if lvl >= block.level) {
+                stack.pop();
+            }
+            flags[i] = stack.iter().any(|&(_, collapsed)| collapsed);
+            if block.kind == BlockKind::Toggle {
+                stack.push((block.level, block.collapsed));
+            }
+        }
+        flags
+    }
+
     pub fn is_block_hidden(&self, idx: usize) -> bool {
-        self.hidden_toggle_ancestor(idx).is_some()
+        let revision = self.revision;
+        {
+            let cache = self.hidden_cache.borrow();
+            if let Some((rev, flags)) = &*cache
+                && *rev == revision
+            {
+                return flags.get(idx).copied().unwrap_or(false);
+            }
+        }
+        let flags = self.compute_hidden_flags();
+        let hidden = flags.get(idx).copied().unwrap_or(false);
+        *self.hidden_cache.borrow_mut() = Some((revision, flags));
+        hidden
     }
 
     pub fn set_cursor(&mut self, block_index: usize, byte_offset: usize) {
@@ -678,6 +732,7 @@ impl Document {
             blocks: self.blocks.clone(),
             cursor: self.cursor,
             selection_anchor: self.selection_anchor,
+            bytes: 0,
         }
     }
 
@@ -692,34 +747,57 @@ impl Document {
         self.last_edit_kind = None;
     }
 
-    fn push_snapshot(stack: &mut VecDeque<Snapshot>, snapshot: Snapshot) {
+    fn push_snapshot(stack: &mut VecDeque<Snapshot>, mut snapshot: Snapshot) {
+        // Count *all* owned strings — inline content, table cell
+        // contents (table blocks have empty `content`, so the old
+        // estimator reported ~96 bytes for megabyte tables and
+        // the byte cap never engaged), footnotes, links, ids and
+        // optional fields. Computed once here and cached on the
+        // snapshot, so stack totals stay O(steps) per push.
+        fn span_bytes(span: &InlineSpan) -> usize {
+            48 + span.text.len()
+                + span.link.as_deref().map_or(0, str::len)
+                + span.footnote.as_deref().map_or(0, str::len)
+        }
         fn snapshot_bytes(snapshot: &Snapshot) -> usize {
             snapshot
                 .blocks
                 .iter()
                 .map(|block| {
-                    96 + block
-                        .content
-                        .iter()
-                        .map(|span| 48 + span.text.len() + span.link.as_deref().map_or(0, str::len))
-                        .sum::<usize>()
+                    let mut bytes = 96 + block.id.len()
+                        + block.language.as_deref().map_or(0, str::len)
+                        + block.attachment_id.as_deref().map_or(0, str::len)
+                        + block.content.iter().map(span_bytes).sum::<usize>();
+                    if let Some(table) = &block.table {
+                        bytes += table
+                            .rows
+                            .iter()
+                            .flat_map(|row| row.iter())
+                            .map(|cell| cell.iter().map(span_bytes).sum::<usize>())
+                            .sum::<usize>();
+                    }
+                    bytes
                 })
                 .sum()
         }
+        snapshot.bytes = snapshot_bytes(&snapshot);
         stack.push_back(snapshot);
         while stack.len() > MAX_UNDO_STEPS {
             stack.pop_front();
         }
-        let mut total: usize = stack.iter().map(snapshot_bytes).sum();
+        let mut total: usize = stack.iter().map(|s| s.bytes).sum();
         while total > MAX_UNDO_BYTES && stack.len() > 1 {
             let old = stack.pop_front().expect("len > 1 checked");
-            total -= snapshot_bytes(&old);
+            total -= old.bytes;
         }
     }
 
     fn begin_edit(&mut self, kind: EditKind) {
         let coalesce = self.last_edit_kind == Some(kind)
-            && matches!(kind, EditKind::Typing | EditKind::Deleting)
+            && matches!(
+                kind,
+                EditKind::Typing | EditKind::Deleting | EditKind::BlockMove
+            )
             && !self.has_selection();
         if !coalesce {
             let snapshot = self.snapshot();
@@ -981,9 +1059,9 @@ impl Document {
             self.delete_range_internal(range);
         }
         let idx = self.cursor.block_index;
-        let (kind, level, language) = {
+        let (kind, level) = {
             let block = &self.blocks[idx];
-            (block.kind, block.level, block.language.clone())
+            (block.kind, block.level)
         };
         match kind {
             // Shift+Enter: soft newline inside multi-line-capable blocks.
@@ -1103,7 +1181,6 @@ impl Document {
                 self.split_block_inner(BlockKind::Paragraph, level, false, None);
             }
         }
-        let _ = language;
     }
 
     /// Physical split at the cursor (the new block inherits the kind).
@@ -1374,6 +1451,16 @@ impl Document {
     /// todos are copied unchecked) and moves the caret into the copy.
     pub fn duplicate_block(&mut self) -> bool {
         let idx = self.cursor.block_index;
+        self.duplicate_at(idx)
+    }
+
+    /// Duplicates the block at `idx` directly below it (new block id;
+    /// todos are copied unchecked) and moves the caret into the copy.
+    pub fn duplicate_at(&mut self, idx: usize) -> bool {
+        if idx >= self.blocks.len() {
+            return false;
+        }
+        let offset = self.cursor.byte_offset.min(self.blocks[idx].byte_len());
         self.begin_edit(EditKind::Other);
         let mut clone = self.blocks[idx].clone();
         clone.id = generate_id();
@@ -1381,7 +1468,10 @@ impl Document {
             clone.checked = false;
         }
         self.blocks.insert(idx + 1, clone);
-        self.cursor.block_index = idx + 1;
+        self.cursor = Cursor {
+            block_index: idx + 1,
+            byte_offset: offset,
+        };
         self.selection_anchor = None;
         true
     }
@@ -1393,6 +1483,15 @@ impl Document {
     /// document is never empty.
     pub fn delete_block(&mut self) -> bool {
         let idx = self.cursor.block_index;
+        self.delete_at(idx)
+    }
+
+    /// Deletes the block at `idx` outright (see `delete_block` for
+    /// caret placement, relative to `idx`).
+    pub fn delete_at(&mut self, idx: usize) -> bool {
+        if idx >= self.blocks.len() {
+            return false;
+        }
         self.begin_edit(EditKind::Other);
         if self.blocks.len() == 1 {
             self.blocks[idx] = Block::new(BlockKind::Paragraph, "");
@@ -1417,6 +1516,162 @@ impl Document {
         }
         self.selection_anchor = None;
         true
+    }
+
+    /// End index (exclusive) of the subtree rooted at `idx`: the
+    /// block plus, for toggles, its indented children. Other kinds
+    /// move as a single block.
+    pub fn block_subtree_end(&self, idx: usize) -> usize {
+        let Some(block) = self.blocks.get(idx) else {
+            return self.blocks.len();
+        };
+        if block.kind != BlockKind::Toggle {
+            return idx + 1;
+        }
+        let mut end = idx + 1;
+        while end < self.blocks.len() && self.blocks[end].level > block.level {
+            end += 1;
+        }
+        end
+    }
+
+    /// Moves the subtree rooted at `from` so it lands at
+    /// `insert_before` (an index into the pre-move block list;
+    /// `blocks.len()` moves to the end). Consecutive calls coalesce
+    /// into one undo step, so live drag-reorder is a single undo.
+    /// The caret follows its block. Returns false for no-ops.
+    pub fn move_block_to(&mut self, from: usize, insert_before: usize) -> bool {
+        let end = self.block_subtree_end(from);
+        if from >= self.blocks.len() || end <= from {
+            return false;
+        }
+        let insert_before = insert_before.min(self.blocks.len());
+        if insert_before >= from && insert_before <= end {
+            return false; // dropped onto itself / its own subtree
+        }
+        let len = end - from;
+        let ins = if insert_before > from {
+            insert_before - len
+        } else {
+            insert_before
+        };
+        if ins == from {
+            return false;
+        }
+        let c = self.cursor.block_index;
+        let new_caret = if c >= from && c < end {
+            ins + (c - from)
+        } else {
+            let c1 = if c >= end { c - len } else { c };
+            if c1 >= ins { c1 + len } else { c1 }
+        };
+        self.begin_edit(EditKind::BlockMove);
+        let segment: Vec<Block> = self.blocks.drain(from..end).collect();
+        for (i, block) in segment.into_iter().enumerate() {
+            self.blocks.insert(ins + i, block);
+        }
+        self.cursor.block_index = new_caret.min(self.blocks.len() - 1);
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Restores block order to the given id sequence (drag-cancel:
+    /// only reorders, never edits content). No-op unless `ids` is a
+    /// permutation of the current block ids.
+    pub fn restore_block_order(&mut self, ids: &[String]) {
+        if self.blocks.is_empty() || ids.len() != self.blocks.len() {
+            return;
+        }
+        let caret_id = self.blocks[self.cursor.block_index].id.clone();
+        let pos: std::collections::HashMap<&str, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        if self.blocks.iter().any(|b| !pos.contains_key(b.id.as_str())) {
+            return;
+        }
+        self.begin_edit(EditKind::BlockMove);
+        self.blocks
+            .sort_by_key(|b| pos.get(b.id.as_str()).copied().unwrap_or(usize::MAX));
+        if let Some(idx) = self.blocks.iter().position(|b| b.id == caret_id) {
+            self.cursor.block_index = idx;
+            self.cursor.byte_offset = self.cursor.byte_offset.min(self.blocks[idx].byte_len());
+        }
+        self.selection_anchor = None;
+    }
+
+    /// Converts the block at `idx` to `kind`, mirroring slash-menu
+    /// conversion resets (level/checked/language/attachment cleared,
+    /// fresh table grid, divider clears content + gains a following
+    /// paragraph). The caret stays on the block (or follows it into
+    /// the new paragraph after a divider conversion).
+    pub fn set_block_kind_at(&mut self, idx: usize, kind: BlockKind) -> bool {
+        if idx >= self.blocks.len() {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        {
+            let block = &mut self.blocks[idx];
+            block.kind = kind;
+            block.level = 0;
+            block.checked = false;
+            block.language = None;
+            block.attachment_id = None;
+            block.table = None;
+            block.callout_kind = CalloutKind::Note;
+            block.collapsed = false;
+            if kind == BlockKind::Divider {
+                block.content = Vec::new();
+            }
+            if kind == BlockKind::Table {
+                block.table = Some(TableData::default_grid());
+                block.content = Vec::new();
+            }
+        }
+        if kind == BlockKind::Divider {
+            self.blocks.insert(
+                idx + 1,
+                Block {
+                    table: None,
+                    callout_kind: CalloutKind::Note,
+                    collapsed: false,
+                    id: generate_id(),
+                    kind: BlockKind::Paragraph,
+                    level: 0,
+                    checked: false,
+                    language: None,
+                    attachment_id: None,
+                    content: Vec::new(),
+                },
+            );
+            if self.cursor.block_index == idx {
+                self.cursor = Cursor {
+                    block_index: idx + 1,
+                    byte_offset: 0,
+                };
+            } else if self.cursor.block_index > idx {
+                self.cursor.block_index += 1;
+            }
+        }
+        true
+    }
+
+    /// Selects exactly the block at `idx` (anchor at its start,
+    /// caret at its end).
+    pub fn select_block_at(&mut self, idx: usize) {
+        if idx >= self.blocks.len() {
+            return;
+        }
+        self.selection_anchor = Some(Cursor {
+            block_index: idx,
+            byte_offset: 0,
+        });
+        self.cursor = Cursor {
+            block_index: idx,
+            byte_offset: self.blocks[idx].byte_len(),
+        };
+        self.break_undo_group();
     }
 
     pub fn delete_selection(&mut self) -> bool {

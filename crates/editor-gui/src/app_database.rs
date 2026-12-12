@@ -55,8 +55,8 @@ impl App {
                     0.0,
                     None,
                     (
-                        Spring::new(0.0, 0.0, 300.0, 28.0),
-                        Spring::new(0.0, 0.0, 300.0, 28.0),
+                        Spring::sel(0.0),
+                        Spring::sel(0.0),
                         Spring::new(0.0, 0.0, 340.0, 30.0),
                         None,
                     ),
@@ -225,12 +225,15 @@ impl App {
         let database_id = db.database_id.clone();
         let property_id = property.id.clone();
         if let Some(storage) = &mut self.storage {
-            let _ = storage.set_property(
+            let result = storage.set_property(
                 &row_page,
                 &database_id,
                 &property_id,
                 &serde_json::json!(next),
             );
+            if let Err(e) = result {
+                eprintln!("set_property failed: {e}");
+            }
         }
         self.refresh_database_state();
     }
@@ -255,12 +258,15 @@ impl App {
         let database_id = db.database_id.clone();
         let property_id = property.id.clone();
         if let Some(storage) = &mut self.storage {
-            let _ = storage.set_property(
+            let result = storage.set_property(
                 &row_page,
                 &database_id,
                 &property_id,
                 &serde_json::json!(!current),
             );
+            if let Err(e) = result {
+                eprintln!("set_property failed: {e}");
+            }
         }
         self.refresh_database_state();
     }
@@ -279,10 +285,13 @@ impl App {
                 if let Some(db) = &mut self.database {
                     if !db.rows.is_empty() {
                         db.selected = (db.rows.len() - 1, 0);
+                        // Guarded by the is_empty check above: the
+                        // row_birth index must never underflow when
+                        // refresh yielded no rows (list_rows error).
+                        db.row_birth = Some((Instant::now(), db.rows.len() - 1));
                     }
                     db.editing = Some(String::new());
                     db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
-                    db.row_birth = Some((Instant::now(), db.rows.len() - 1));
                 }
                 self.database_focused = true;
                 self.db_touch();
@@ -300,7 +309,10 @@ impl App {
         };
         let row_page = row.page_id.clone();
         if let Some(storage) = &mut self.storage {
-            let _ = storage.delete_page(&row_page);
+            let result = storage.delete_page(&row_page);
+            if let Err(e) = result {
+                eprintln!("delete_page failed: {e}");
+            }
         }
         self.refresh_database_state();
     }
@@ -315,14 +327,14 @@ impl App {
             .iter()
             .enumerate()
             .take(col)
-            .map(|(i, _)| if i == 0 { 280.0 } else { 170.0 })
+            .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
             .sum();
-        let col_w = if col == 0 { 280.0 } else { 170.0 };
-        let cell_y = row as f32 * 36.0;
+        let col_w = if col == 0 { DB_FIRST_COL_W } else { DB_COL_W };
+        let cell_y = row as f32 * DB_ROW_H;
         if cell_y < db.scroll_y {
             db.scroll_y = cell_y;
-        } else if cell_y + 36.0 > db.scroll_y + 400.0 {
-            db.scroll_y = cell_y + 36.0 - 400.0;
+        } else if cell_y + DB_ROW_H > db.scroll_y + 400.0 {
+            db.scroll_y = cell_y + DB_ROW_H - 400.0;
         }
         if col_x < db.scroll_x {
             db.scroll_x = col_x;
@@ -394,7 +406,13 @@ impl App {
             }
             return;
         }
-        let (mut row, mut col) = db.selected;
+        // Clamp once at the use site: everything below indexes
+        // db.schema/db.rows by these values (the refresh path
+        // also clamps, but the invariant shouldn't rely on it).
+        let (mut row, mut col) = (
+            db.selected.0.min(row_count - 1),
+            db.selected.1.min(col_count - 1),
+        );
         match logical_key {
             Key::Named(NamedKey::ArrowUp) => row = row.saturating_sub(1),
             Key::Named(NamedKey::ArrowDown) => row = (row + 1).min(row_count - 1),
@@ -453,12 +471,15 @@ impl App {
                         let database_id = db.database_id.clone();
                         let property_id = db.schema[col].id.clone();
                         if let Some(storage) = &mut self.storage {
-                            let _ = storage.set_property(
+                            let result = storage.set_property(
                                 &row_page,
                                 &database_id,
                                 &property_id,
                                 &serde_json::json!(value),
                             );
+                            if let Err(e) = result {
+                                eprintln!("set_property failed: {e}");
+                            }
                         }
                         self.refresh_database_state();
                     }

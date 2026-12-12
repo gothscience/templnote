@@ -2,6 +2,106 @@
 //! shortcuts, editor keys), mouse press/drag, and the switcher /
 //! slash-menu modal logic.
 use super::*;
+use crate::app_views::{TURN_INTO_KINDS, build_block_menu_items, center_window_start};
+
+/// Next enabled menu index when moving selection by one (wraps).
+/// FLIP glide deltas for a block move: given the affected range
+/// `(id, old_top, height)` in document order, the segment
+/// `[from_rel, from_rel+len)` landing at `ins_rel`, returns
+/// `(id, old_top - predicted_new_top)` for blocks that move.
+/// Predicted tops replay the layout stacking (each block's
+/// original following gap) over the permuted order.
+fn move_glide_deltas(
+    entries: &[(String, f32, f32)],
+    from_rel: usize,
+    ins_rel: usize,
+    len: usize,
+) -> Vec<(String, f32)> {
+    let n = entries.len();
+    if n == 0 || len == 0 || from_rel + len > n || ins_rel > n - len {
+        return Vec::new();
+    }
+    let gap_after = |i: usize| -> f32 {
+        if i + 1 < n {
+            entries[i + 1].1 - entries[i].1 - entries[i].2
+        } else if n > 1 {
+            entries[n - 1].1 - entries[n - 2].1 - entries[n - 2].2
+        } else {
+            12.0
+        }
+    };
+    let mut order: Vec<usize> = (0..n).collect();
+    let segment: Vec<usize> = order.drain(from_rel..from_rel + len).collect();
+    for (i, v) in segment.into_iter().enumerate() {
+        order.insert(ins_rel + i, v);
+    }
+    let mut pred = entries[0].1;
+    let mut out = Vec::new();
+    for &orig in &order {
+        let delta = entries[orig].1 - pred;
+        if delta.abs() > 0.5 {
+            out.push((entries[orig].0.clone(), delta));
+        }
+        pred += entries[orig].2 + gap_after(orig);
+    }
+    out
+}
+
+/// Moves by `delta` enabled items without wrapping (PageUp/
+/// PageDown semantics: stops at the first/last enabled row).
+fn menu_move_by(items: &[BlockMenuItem], current: usize, delta: i32) -> usize {
+    let n = items.len();
+    if n == 0 {
+        return 0;
+    }
+    let down = delta > 0;
+    let mut idx = current.min(n - 1);
+    for _ in 0..delta.unsigned_abs() {
+        let mut probe = idx;
+        let mut found = None;
+        for _ in 0..n {
+            probe = if down {
+                if probe + 1 >= n {
+                    break;
+                }
+                probe + 1
+            } else {
+                if probe == 0 {
+                    break;
+                }
+                probe - 1
+            };
+            if !items[probe].disabled {
+                found = Some(probe);
+                break;
+            }
+        }
+        match found {
+            Some(p) => idx = p,
+            None => break,
+        }
+    }
+    idx
+}
+
+fn menu_move_selection(items: &[BlockMenuItem], current: usize, down: bool) -> usize {
+    let n = items.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut idx = current;
+    for _ in 0..n {
+        idx = if down {
+            (idx + 1) % n
+        } else {
+            (idx + n - 1) % n
+        };
+        if !items[idx].disabled {
+            return idx;
+        }
+    }
+    current
+}
 
 impl App {
     pub(crate) fn primary_block_action(&mut self) {
@@ -50,6 +150,7 @@ impl App {
             sw.closing = true;
             sw.alpha_spring.retarget(0.0);
             sw.y_spring.retarget(10.0);
+            sw.grow_spring.retarget(0.0);
         }
     }
 
@@ -88,37 +189,616 @@ impl App {
         self.close_font_dropdown();
     }
 
+    pub(crate) fn close_block_menu(&mut self) {
+        if let Some(menu) = &mut self.block_menu {
+            menu.closing = true;
+            menu.alpha_spring.retarget(0.0);
+            menu.y_spring.retarget(10.0);
+            menu.sub_alpha_spring.retarget(0.0);
+        }
+    }
+
+    pub(crate) fn open_block_menu(&mut self, idx: usize) {
+        if idx >= self.doc.blocks().len() {
+            return;
+        }
+        self.close_switcher();
+        self.close_slash_menu();
+        self.close_emoji_picker();
+        self.close_font_dropdown();
+        let items = build_block_menu_items(&self.doc, idx);
+        if let Some(menu) = &mut self.block_menu
+            && menu.block_index == idx
+            && menu.closing
+        {
+            // Reopening mid-close: reverse the springs in place.
+            menu.closing = false;
+            menu.alpha_spring.retarget(1.0);
+            menu.y_spring.retarget(0.0);
+            menu.items = items;
+            return;
+        }
+        let selected = items.iter().position(|i| !i.disabled).unwrap_or(0);
+        self.block_menu = Some(BlockMenuState {
+            block_index: idx,
+            items,
+            selected,
+            alpha_spring: Spring::popup_in(),
+            y_spring: Spring::popup_y(),
+            sel_spring: Spring::sel(selected as f32),
+            sub_open: false,
+            sub_selected: 0,
+            sub_alpha_spring: Spring::new(0.0, 0.0, 350.0, 37.0),
+            sub_sel_spring: Spring::sel(0.0),
+            hover_anims: HashMap::new(),
+            sub_hover_anims: HashMap::new(),
+            closing: false,
+        });
+    }
+
+    fn open_block_submenu(&mut self) {
+        let sel = {
+            let Some(menu) = &self.block_menu else {
+                return;
+            };
+            let current = self.doc.blocks().get(menu.block_index).map(|b| b.kind);
+            TURN_INTO_KINDS
+                .iter()
+                .position(|(k, _)| Some(*k) == current)
+                .unwrap_or(0)
+        };
+        if let Some(menu) = &mut self.block_menu {
+            menu.sub_open = true;
+            menu.sub_alpha_spring.retarget(1.0);
+            menu.sub_selected = sel;
+            menu.sub_sel_spring = Spring::sel(sel as f32);
+        }
+    }
+
+    fn close_block_submenu(&mut self) {
+        if let Some(menu) = &mut self.block_menu {
+            menu.sub_open = false;
+            menu.sub_alpha_spring.retarget(0.0);
+        }
+    }
+
+    fn activate_block_menu_item(&mut self, i: usize) {
+        let Some((action, idx, disabled)) = self.block_menu.as_ref().and_then(|m| {
+            m.items
+                .get(i)
+                .map(|item| (item.action, m.block_index, item.disabled))
+        }) else {
+            return;
+        };
+        if disabled {
+            return;
+        }
+        match action {
+            BlockMenuAction::TurnIntoParent => self.open_block_submenu(),
+            _ => {
+                self.execute_block_menu_action(action, idx);
+                self.close_block_menu();
+            }
+        }
+    }
+
+    fn activate_block_submenu_item(&mut self, i: usize) {
+        let Some(kind) = TURN_INTO_KINDS.get(i).map(|(k, _)| *k) else {
+            return;
+        };
+        let Some(idx) = self.block_menu.as_ref().map(|m| m.block_index) else {
+            return;
+        };
+        self.doc.set_block_kind_at(idx, kind);
+        self.refresh_media_cache();
+        self.close_block_menu();
+    }
+
+    fn execute_block_menu_action(&mut self, action: BlockMenuAction, idx: usize) {
+        match action {
+            BlockMenuAction::Duplicate => {
+                self.doc.duplicate_at(idx);
+            }
+            BlockMenuAction::Delete => {
+                self.doc.delete_at(idx);
+            }
+            BlockMenuAction::MoveUp => {
+                self.doc.move_block_to(idx, idx.saturating_sub(1));
+            }
+            BlockMenuAction::MoveDown => {
+                let end = self.doc.block_subtree_end(idx);
+                self.doc.move_block_to(idx, end + 1);
+            }
+            BlockMenuAction::CopyMarkdown => {
+                if let Some(block) = self.doc.blocks().get(idx) {
+                    let text = editor_core::block_to_markdown(block);
+                    self.internal_clipboard = text.clone();
+                    if let Some(clipboard) = &mut self.clipboard {
+                        let _ = clipboard.set_text(text);
+                    }
+                }
+            }
+            BlockMenuAction::SelectBlock => self.doc.select_block_at(idx),
+            BlockMenuAction::ToggleDone => {
+                self.doc.toggle_checked(idx);
+            }
+            BlockMenuAction::ToggleCollapse => {
+                self.doc.toggle_collapsed(idx);
+            }
+            BlockMenuAction::TurnIntoParent => {}
+        }
+        self.refresh_media_cache();
+    }
+
+    pub(crate) fn handle_block_menu_key(&mut self, logical_key: Key) {
+        if self.block_menu.as_ref().is_some_and(|m| m.closing) {
+            return;
+        }
+        let sub_open = self.block_menu.as_ref().is_some_and(|m| m.sub_open);
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                if sub_open {
+                    self.close_block_submenu();
+                } else {
+                    self.close_block_menu();
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) => {
+                let down = matches!(logical_key, Key::Named(NamedKey::ArrowDown));
+                if sub_open {
+                    if let Some(menu) = &mut self.block_menu {
+                        let n = TURN_INTO_KINDS.len();
+                        menu.sub_selected = if down {
+                            (menu.sub_selected + 1) % n
+                        } else {
+                            (menu.sub_selected + n - 1) % n
+                        };
+                    }
+                } else if let Some(menu) = &mut self.block_menu {
+                    menu.selected = menu_move_selection(&menu.items, menu.selected, down);
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if !sub_open
+                    && self.block_menu.as_ref().is_some_and(|m| {
+                        m.items
+                            .get(m.selected)
+                            .is_some_and(|i| i.action == BlockMenuAction::TurnIntoParent)
+                    })
+                {
+                    self.open_block_submenu();
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if sub_open {
+                    self.close_block_submenu();
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if sub_open {
+                    if let Some(menu) = &mut self.block_menu {
+                        menu.sub_selected = 0;
+                    }
+                } else if let Some(menu) = &mut self.block_menu
+                    && let Some(first) = menu.items.iter().position(|i| !i.disabled)
+                {
+                    menu.selected = first;
+                }
+            }
+            Key::Named(NamedKey::PageUp) => {
+                if sub_open {
+                    if let Some(menu) = &mut self.block_menu {
+                        menu.sub_selected = menu.sub_selected.saturating_sub(5);
+                    }
+                } else if let Some(menu) = &mut self.block_menu {
+                    menu.selected = menu_move_by(&menu.items, menu.selected, -5);
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if sub_open {
+                    if let Some(menu) = &mut self.block_menu {
+                        menu.sub_selected = TURN_INTO_KINDS.len() - 1;
+                    }
+                } else if let Some(menu) = &mut self.block_menu
+                    && let Some(last) = menu.items.iter().rposition(|i| !i.disabled)
+                {
+                    menu.selected = last;
+                }
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if sub_open {
+                    if let Some(menu) = &mut self.block_menu {
+                        menu.sub_selected =
+                            (menu.sub_selected + 5).min(TURN_INTO_KINDS.len() - 1);
+                    }
+                } else if let Some(menu) = &mut self.block_menu {
+                    menu.selected = menu_move_by(&menu.items, menu.selected, 5);
+                }
+            }
+            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
+                if sub_open {
+                    let sel = self
+                        .block_menu
+                        .as_ref()
+                        .map(|m| m.sub_selected)
+                        .unwrap_or(0);
+                    self.activate_block_submenu_item(sel);
+                } else {
+                    let sel = self.block_menu.as_ref().map(|m| m.selected).unwrap_or(0);
+                    self.activate_block_menu_item(sel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// (Re)starts a block's FLIP glide spring from `start`,
+    /// preserving any in-flight velocity.
+    pub(crate) fn glide_spring_insert(&mut self, id: String, start: f32) {
+        let vel = self.block_glides.get(&id).map_or(0.0, |sp| sp.velocity);
+        let mut sp = Spring::new(start, 0.0, 500.0, 38.0);
+        sp.velocity = vel;
+        self.block_glides.insert(id, sp);
+    }
+
+    /// Tracks gutter hover (anywhere on a block) and publishes
+    /// this frame's icon fades + glide offsets to the renderer.
+    /// Returns true when the hovered block changed.
+    pub(crate) fn update_gutter_hover(&mut self) -> bool {
+        let hovered = if self.gutter_drag.is_some()
+            || self.settings_open
+            || self.block_menu.is_some()
+            || !self.pointer_inside
+        {
+            None
+        } else {
+            let (lx, ly) = self.logical_mouse_pos();
+            self.renderer
+                .as_ref()
+                .and_then(|r| r.block_at_point(lx, ly))
+        };
+        let mut changed = false;
+        if hovered != self.hover_gutter_block {
+            changed = true;
+            if let Some(old) = self.hover_gutter_block
+                && let Some(sp) = self.gutter_hover_anims.get_mut(&old)
+            {
+                // Snappier fade-out so a trail of dying icons does
+                // not linger while crossing blocks.
+                sp.stiffness = 650.0;
+                sp.damping = 42.0;
+                sp.retarget(0.0);
+            }
+            self.hover_gutter_block = hovered;
+            if let Some(idx) = hovered {
+                let sp = self
+                    .gutter_hover_anims
+                    .entry(idx)
+                    .or_insert_with(Spring::hover);
+                sp.stiffness = 300.0;
+                sp.damping = 30.0;
+                sp.retarget(1.0);
+            }
+        }
+        // Edge autoscroll while dragging: holding the pointer near
+        // the viewport top/bottom edges scrolls the document (and
+        // the drag target keeps tracking on following frames).
+        if self.gutter_drag.as_ref().is_some_and(|d| d.dragging) && self.pointer_inside {
+            let (_, ly) = self.logical_mouse_pos();
+            if let Some(renderer) = &mut self.renderer {
+                let top_edge = renderer::TOOLBAR_H + 8.0;
+                let bottom_edge = renderer.logical_height() - renderer::STATUS_H - 8.0;
+                if ly < top_edge + 40.0 {
+                    renderer.scroll_by(-((top_edge + 40.0 - ly) * 3.0).min(360.0));
+                } else if ly > bottom_edge - 40.0 {
+                    renderer.scroll_by(((ly - (bottom_edge - 40.0)) * 3.0).min(360.0));
+                }
+            }
+        }
+        let alphas: Vec<(usize, f32)> = self
+            .gutter_hover_anims
+            .iter()
+            .filter(|(_, sp)| sp.value > 0.001)
+            .map(|(i, sp)| (*i, sp.value.clamp(0.0, 1.0)))
+            .collect();
+        let mut offsets: Vec<(String, f32)> = self
+            .block_glides
+            .iter()
+            .filter(|(_, sp)| sp.value.abs() > 0.05)
+            .map(|(id, sp)| (id.clone(), sp.value))
+            .collect();
+        // The dragged block floats on its spring instead of gliding
+        // slot-to-slot.
+        if let (Some(drag), Some(float)) = (&self.gutter_drag, &self.drag_float)
+            && drag.dragging
+        {
+            let float_top = float.value;
+            if self.renderer.as_ref().is_some_and(|r| r.drag_active()) {
+                // GPU drag layer: the captured texture quad follows
+                // the float spring; no layout offset needed.
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_drag_top(float_top - 2.0);
+                }
+            } else {
+                let dragged_id = self
+                    .doc
+                    .blocks()
+                    .get(drag.block_index)
+                    .map(|b| b.id.clone());
+                let top = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.frame_block_geometry(drag.block_index))
+                    .map(|(t, _)| t);
+                if let (Some(id), Some(top)) = (dragged_id, top) {
+                    offsets.retain(|(oid, _)| oid != &id);
+                    let off = float_top - top;
+                    if off.abs() > 0.05 {
+                        offsets.push((id, off));
+                    }
+                }
+            }
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_gutter_alphas(alphas);
+            renderer.set_block_glides(offsets);
+        }
+        changed
+    }
+
+    /// Live-reorder while a gutter drag is in progress: past the
+    /// 4px threshold the dragged subtree follows the mouse
+    /// (floating on a spring), neighbours glide to their new slots
+    /// (FLIP deltas predicted from the last frame's geometry), all
+    /// coalesced into one undo unit.
+    pub(crate) fn handle_gutter_motion(&mut self, ly: f32) {
+        let Some((from, started, start_y)) = self
+            .gutter_drag
+            .as_ref()
+            .map(|d| (d.block_index, d.dragging, d.start_y))
+        else {
+            return;
+        };
+        if !started {
+            if (ly - start_y).abs() < 4.0 {
+                return;
+            }
+            // Snapshot order + tops for Esc-cancel glide-back, and
+            // anchor the float spring at the block's current top.
+            let snapshot_ids: Vec<String> =
+                self.doc.blocks().iter().map(|b| b.id.clone()).collect();
+            let snapshot_tops: Vec<(String, f32)> = self
+                .renderer
+                .as_ref()
+                .map(|r| {
+                    r.frame_block_tops()
+                        .into_iter()
+                        .filter_map(|(idx, top)| {
+                            self.doc.blocks().get(idx).map(|b| (b.id.clone(), top))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let top = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.frame_block_geometry(from))
+                .map(|(t, _)| t)
+                .unwrap_or(ly);
+            if let Some(drag) = &mut self.gutter_drag {
+                drag.dragging = true;
+                drag.snapshot_ids = snapshot_ids;
+                drag.snapshot_tops = snapshot_tops;
+                drag.grab_offset = ly - top;
+            }
+            self.drag_float = Some(Spring::new(top, top, 650.0, 40.0));
+            // Capture the block's rendered pixels for the GPU drag
+            // layer (falls back to glide-offset floating if no
+            // scene is available yet).
+            if let Some(renderer) = &mut self.renderer {
+                renderer.begin_drag_capture(from);
+            }
+            self.close_block_menu();
+            self.hover_gutter_block = None;
+        }
+        if let Some((target, grab)) = self
+            .renderer
+            .as_mut()
+            .and_then(|r| r.drag_insert_before(ly))
+            .map(|t| {
+                (
+                    t,
+                    self.gutter_drag
+                        .as_ref()
+                        .map(|d| d.grab_offset)
+                        .unwrap_or(0.0),
+                )
+            })
+        {
+            if let Some(f) = &mut self.drag_float {
+                f.retarget(ly - grab);
+            }
+            let end = self.doc.block_subtree_end(from);
+            let len = end - from;
+            let ins = if target > from { target - len } else { target };
+            if ins != from && !(target >= from && target <= end) {
+                // Predicted glide deltas for the affected range,
+                // from the last frame's geometry (pre-move).
+                let lo = from.min(ins);
+                let hi = end.max(ins + len);
+                let dragged_id = self.doc.blocks().get(from).map(|b| b.id.clone());
+                let entries: Vec<(String, f32, f32)> = (lo..hi)
+                    .filter_map(|i| {
+                        self.renderer
+                            .as_ref()
+                            .and_then(|r| r.frame_block_geometry(i))
+                            .map(|(t, h)| (self.doc.blocks()[i].id.clone(), t, h))
+                    })
+                    .collect();
+                let deltas = if entries.len() == hi - lo {
+                    move_glide_deltas(&entries, from - lo, ins - lo, len)
+                } else {
+                    Vec::new()
+                };
+                if self.doc.move_block_to(from, target) {
+                    for (id, delta) in deltas {
+                        if Some(&id) == dragged_id.as_ref() {
+                            continue; // float handles the dragged block
+                        }
+                        let cur = self.block_glides.get(&id).map_or(0.0, |sp| sp.value);
+                        self.glide_spring_insert(id, cur + delta);
+                    }
+                    if let Some(drag) = &mut self.gutter_drag {
+                        drag.block_index = ins;
+                    }
+                    self.hover_gutter_block = Some(ins);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.set_drag_gutter(Some(ins));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gutter press released: a plain click opens the context menu;
+    /// a completed drag ends with the floated block gliding into
+    /// its slot from its current float offset.
+    pub(crate) fn handle_gutter_release(&mut self) {
+        let Some(drag) = self.gutter_drag.take() else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_drag_gutter(None);
+        }
+        if drag.dragging {
+            if let (Some(float), Some(block)) =
+                (&self.drag_float, self.doc.blocks().get(drag.block_index))
+            {
+                let id = block.id.clone();
+                if let Some((top, _)) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.frame_block_geometry(drag.block_index))
+                {
+                    let off = float.value - top;
+                    if off.abs() > 0.5 {
+                        self.glide_spring_insert(id, off);
+                    }
+                }
+            }
+            self.drag_float = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.end_drag_capture();
+            }
+            self.hover_gutter_block = Some(drag.block_index);
+        } else {
+            self.open_block_menu(drag.block_index);
+        }
+        self.request_redraw();
+    }
+
+    /// Esc during a gutter drag: restore the pre-drag block order;
+    /// every moved block glides back from its current visual top.
+    pub(crate) fn cancel_gutter_drag(&mut self) {
+        let Some(drag) = self.gutter_drag.take() else {
+            return;
+        };
+        if drag.dragging {
+            // Current visual top per block (slot top + live offset).
+            let mut visual: Vec<(String, f32)> = Vec::new();
+            for (i, block) in self.doc.blocks().iter().enumerate() {
+                let Some((top, _)) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.frame_block_geometry(i))
+                else {
+                    continue;
+                };
+                let off = if i == drag.block_index {
+                    self.drag_float.as_ref().map_or(0.0, |f| f.value - top)
+                } else {
+                    self.block_glides.get(&block.id).map_or(0.0, |sp| sp.value)
+                };
+                visual.push((block.id.clone(), top + off));
+            }
+            let snapshot_ids: Vec<String> = drag
+                .snapshot_tops
+                .iter()
+                .map(|(id, _)| id.clone())
+                .collect();
+            if let Some(renderer) = &mut self.renderer {
+                renderer.end_drag_capture();
+            }
+            self.doc.restore_block_order(&snapshot_ids);
+            let start_tops: std::collections::HashMap<&str, f32> = drag
+                .snapshot_tops
+                .iter()
+                .map(|(id, t)| (id.as_str(), *t))
+                .collect();
+            self.block_glides.clear();
+            for (id, vis_top) in visual {
+                if let Some(st) = start_tops.get(id.as_str()) {
+                    let delta = vis_top - st;
+                    if delta.abs() > 0.5 {
+                        self.glide_spring_insert(id, delta);
+                    }
+                }
+            }
+            self.drag_float = None;
+            self.refresh_media_cache();
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_drag_gutter(None);
+        }
+        self.hover_gutter_block = None;
+        self.request_redraw();
+    }
+
     pub(crate) fn toggle_settings(&mut self) {
         if self.settings_open {
             self.close_settings();
             return;
         }
         self.settings_open = true;
+        self.close_block_menu();
+        // Mutual exclusion: opening Settings closes the other
+        // popups (previously the gear could open Settings
+        // underneath an open search palette, with keyboard
+        // routing to the palette but the page visible behind).
+        self.close_switcher();
+        self.close_slash_menu();
+        self.close_emoji_picker();
         match &mut self.settings_alpha_spring {
             Some(spring) => spring.retarget(1.0),
             None => {
-                self.settings_alpha_spring = Some(Spring::new(0.0, 1.0, 300.0, 30.0));
+                self.settings_alpha_spring = Some(Spring::popup_in());
             }
         }
         match &mut self.settings_y_spring {
             Some(spring) => spring.retarget(0.0),
             None => {
-                self.settings_y_spring = Some(Spring::new(10.0, 0.0, 300.0, 24.0));
+                self.settings_y_spring = Some(Spring::popup_y());
             }
         }
     }
 
     pub(crate) fn open_switcher(&mut self) {
-        let results = self.search_library_pages("", 50);
+        self.close_block_menu();
+        self.close_slash_menu();
+        self.close_emoji_picker();
+        let results = self.search_global_library("", None);
         if let Some(sw) = &mut self.switcher {
             // Reopening mid-close: reverse the springs in place.
             sw.closing = false;
             sw.alpha_spring.retarget(1.0);
             sw.y_spring.retarget(0.0);
+            sw.grow_spring.retarget(1.0);
             sw.query.clear();
+            sw.filter = None;
             sw.results = results;
             sw.selected = 0;
             sw.start = 0;
+            sw.sel_spring.retarget_sel(0.0);
             sw.version += 1;
             return;
         }
@@ -128,10 +808,13 @@ impl App {
             selected: 0,
             start: 0,
             version: 1,
-            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
-            y_spring: Spring::new(10.0, 0.0, 300.0, 24.0),
-            sel_spring: Spring::new(0.0, 0.0, 300.0, 28.0),
+            alpha_spring: Spring::popup_in(),
+            y_spring: Spring::popup_y(),
+            sel_spring: Spring::sel(0.0),
+            grow_spring: Spring::popup_in(),
+            hover_anims: HashMap::new(),
             closing: false,
+            filter: None,
         });
     }
 
@@ -143,11 +826,120 @@ impl App {
             self.switcher = Some(sw);
             return;
         }
-        sw.results = self.search_library_pages(&sw.query.clone(), 50);
+        sw.results = self.search_global_library(&sw.query.clone(), sw.filter);
         sw.selected = 0;
         sw.start = 0;
+        sw.sel_spring.retarget_sel(0.0);
         sw.version += 1;
         self.switcher = Some(sw);
+    }
+
+    fn cycle_switcher_filter(&mut self, forward: bool) {
+        const ORDER: [Option<GlobalHitKind>; 6] = [
+            None,
+            Some(GlobalHitKind::Page),
+            Some(GlobalHitKind::Block),
+            Some(GlobalHitKind::DatabaseItem),
+            Some(GlobalHitKind::File),
+            Some(GlobalHitKind::Folder),
+        ];
+        if let Some(sw) = &mut self.switcher {
+            let cur = ORDER.iter().position(|f| *f == sw.filter).unwrap_or(0);
+            let next = if forward {
+                (cur + 1) % ORDER.len()
+            } else {
+                (cur + ORDER.len() - 1) % ORDER.len()
+            };
+            sw.filter = ORDER[next];
+        }
+        self.refresh_switcher();
+    }
+
+    fn open_hit_page(&mut self, hit: &GlobalHit) {
+        let file = PathBuf::from(&hit.file_path);
+        let current = self
+            .storage
+            .as_ref()
+            .map(|storage| storage.db_path().to_path_buf());
+        if current.as_deref() != Some(file.as_path()) {
+            self.open_storage_at(file);
+        }
+        if !hit.page_id.is_empty() {
+            self.switch_to_page(&hit.page_id);
+        }
+    }
+
+    /// Byte range of the first query term in a block's plain text.
+    fn term_range_in_block(&self, block_idx: usize, query: &str) -> Option<(usize, usize)> {
+        let text: String = self.doc.blocks()[block_idx]
+            .content
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let lower = text.to_lowercase();
+        for term in query.to_lowercase().split_whitespace() {
+            if let Some(pos) = lower.find(term) {
+                let mut start = pos;
+                while start > 0 && !text.is_char_boundary(start) {
+                    start -= 1;
+                }
+                let mut end = (pos + term.len()).min(text.len());
+                while end < text.len() && !text.is_char_boundary(end) {
+                    end += 1;
+                }
+                return Some((start, end.max(start)));
+            }
+        }
+        None
+    }
+
+    fn term_offset_in_block(&self, block_idx: usize, query: &str) -> Option<usize> {
+        self.term_range_in_block(block_idx, query)
+            .map(|(start, _)| start)
+    }
+
+    /// First (block, range) containing any query term.
+    fn find_term_block(&self, query: &str) -> Option<(usize, usize, usize)> {
+        for (idx, block) in self.doc.blocks().iter().enumerate() {
+            if block.kind == BlockKind::Table {
+                continue;
+            }
+            if let Some((start, end)) = self.term_range_in_block(idx, query) {
+                return Some((idx, start, end));
+            }
+        }
+        None
+    }
+
+    /// Places the caret at `start` and extends the selection to `end`.
+    fn select_range(&mut self, block_idx: usize, start: usize, end: usize) {
+        self.doc.place_cursor(
+            Cursor {
+                block_index: block_idx,
+                byte_offset: start,
+            },
+            false,
+        );
+        if end > start {
+            self.doc.place_cursor(
+                Cursor {
+                    block_index: block_idx,
+                    byte_offset: end,
+                },
+                true,
+            );
+        }
+        self.desired_column = None;
+    }
+
+    /// Whether `path` canonicalizes inside the library directory
+    /// (search-hit containment; always true without a library).
+    fn path_in_library(&self, path: &std::path::Path) -> bool {
+        let Some(lib) = &self.library_dir else {
+            return true;
+        };
+        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        canon(path).starts_with(canon(lib))
     }
 
     pub(crate) fn activate_switcher_selection(&mut self) {
@@ -158,17 +950,159 @@ impl App {
         else {
             return;
         };
-        self.close_switcher();
-        let file = PathBuf::from(&hit.file_path);
-        let current = self
-            .storage
+        let query = self
+            .switcher
             .as_ref()
-            .map(|storage| storage.db_path().to_path_buf());
-        if current.as_deref() != Some(file.as_path()) {
-            self.open_storage_at(file);
+            .map(|sw| sw.query.clone())
+            .unwrap_or_default();
+        self.close_switcher();
+        // Containment: index paths come from the library scan,
+        // but a crafted/pre-seeded index DB could point anywhere.
+        // Refuse to open (or xdg-open) paths outside the library.
+        if !self.path_in_library(std::path::Path::new(&hit.file_path)) {
+            eprintln!("Refusing search hit outside library: {}", hit.file_path);
+            return;
         }
-        self.switch_to_page(&hit.page_id);
+        match hit.kind {
+            GlobalHitKind::Page | GlobalHitKind::DatabaseItem => {
+                self.open_hit_page(&hit);
+                if !query.trim().is_empty()
+                    && self.page_id.as_deref() == Some(hit.page_id.as_str())
+                    && let Some((idx, start, end)) = self.find_term_block(&query)
+                {
+                    self.select_range(idx, start, end);
+                }
+            }
+            GlobalHitKind::Block => {
+                self.open_hit_page(&hit);
+                if let Some(idx) = self.doc.blocks().iter().position(|b| b.id == hit.block_id) {
+                    // Select the exact matched occurrence (tables keep
+                    // the plain caret placement below).
+                    if self.doc.blocks()[idx].kind != BlockKind::Table
+                        && hit.match_end > hit.match_start
+                    {
+                        self.select_range(idx, hit.match_start, hit.match_end);
+                        self.request_redraw();
+                        return;
+                    }
+                    // Land the caret on the first query term in the block.
+                    let offset = self.term_offset_in_block(idx, &query).unwrap_or(0);
+                    self.doc.place_cursor(
+                        Cursor {
+                            block_index: idx,
+                            byte_offset: offset,
+                        },
+                        false,
+                    );
+                    self.desired_column = None;
+                }
+            }
+            GlobalHitKind::File => {
+                if hit.file_path.ends_with(".templ") {
+                    // Open the file in-app at its first page.
+                    let first_page = self
+                        .index
+                        .as_ref()
+                        .and_then(|index| index.list_pages().ok())
+                        .and_then(|pages| {
+                            pages
+                                .into_iter()
+                                .find(|p| p.file_path == hit.file_path)
+                                .map(|p| p.page_id)
+                        });
+                    let file = PathBuf::from(&hit.file_path);
+                    let current = self
+                        .storage
+                        .as_ref()
+                        .map(|storage| storage.db_path().to_path_buf());
+                    if current.as_deref() != Some(file.as_path()) {
+                        self.open_storage_at(file);
+                    }
+                    if let Some(page_id) = first_page {
+                        self.switch_to_page(&page_id);
+                    }
+                } else {
+                    if let Err(e) = std::process::Command::new("xdg-open")
+                        .arg(&hit.file_path)
+                        .spawn()
+                    {
+                        eprintln!("Failed to open {} externally: {e}", hit.file_path);
+                    }
+                }
+            }
+            GlobalHitKind::Folder => {
+                self.reveal_hit_in_explorer(&hit);
+            }
+        }
         self.request_redraw();
+    }
+
+    /// Ctrl+Enter in the palette: reveal the hit in the Explorer.
+    pub(crate) fn reveal_switcher_selection(&mut self) {
+        let Some(hit) = self
+            .switcher
+            .as_ref()
+            .and_then(|sw| sw.results.get(sw.selected).cloned())
+        else {
+            return;
+        };
+        self.close_switcher();
+        self.reveal_hit_in_explorer(&hit);
+        self.request_redraw();
+    }
+
+    fn reveal_hit_in_explorer(&mut self, hit: &GlobalHit) {
+        self.assign_item_to(PanelSide::Left, PanelItem::FileExplorer);
+        let target: PathBuf = PathBuf::from(&hit.file_path);
+        // Expand every ancestor directory (relative to the library).
+        let expand_up_to: Option<PathBuf> = match hit.kind {
+            GlobalHitKind::Folder => target.parent().map(|p| p.to_path_buf()),
+            _ => target.parent().map(|p| p.to_path_buf()),
+        };
+        if let (Some(lib), Some(up_to)) = (self.library_dir.clone(), expand_up_to.clone())
+            && let Ok(rel) = up_to.strip_prefix(&lib)
+        {
+            let mut cur = lib.clone();
+            for comp in rel.components() {
+                cur.push(comp.as_os_str());
+                self.expanded_nodes.insert(format!("dir:{}", cur.display()));
+            }
+        }
+        if hit.kind != GlobalHitKind::Folder {
+            self.expanded_nodes
+                .insert(format!("file:{}", target.display()));
+        }
+        self.rebuild_library_tree();
+        // Preferred node, then fallbacks that exist in the tree.
+        let mut candidates: Vec<String> = Vec::new();
+        match hit.kind {
+            GlobalHitKind::Folder => {
+                candidates.push(format!("dir:{}", target.display()));
+            }
+            GlobalHitKind::File => {
+                candidates.push(format!("file:{}", target.display()));
+                if let Some(parent) = target.parent() {
+                    candidates.push(format!("dir:{}", parent.display()));
+                }
+            }
+            _ => {
+                if !hit.page_id.is_empty() {
+                    candidates.push(format!("page:{}:{}", hit.file_path, hit.page_id));
+                }
+                candidates.push(format!("file:{}", hit.file_path));
+                if let Some(parent) = target.parent() {
+                    candidates.push(format!("dir:{}", parent.display()));
+                }
+            }
+        }
+        if let Some(node) = candidates
+            .iter()
+            .find(|c| self.tree_nodes.iter().any(|n| &n.node_id == *c))
+        {
+            self.selected_node = Some(node.clone());
+        }
+        self.ensure_selected_visible();
+        self.sidebar_version += 1;
     }
 
     pub(crate) fn handle_switcher_key(&mut self, logical_key: Key) {
@@ -179,24 +1113,62 @@ impl App {
             Key::Named(NamedKey::Escape) => {
                 self.close_switcher();
             }
-            Key::Named(NamedKey::Enter) => self.activate_switcher_selection(),
-            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
+            Key::Named(NamedKey::Enter) => {
+                if self.modifiers.control_key() || self.modifiers.super_key() {
+                    self.reveal_switcher_selection();
+                } else {
+                    self.activate_switcher_selection();
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                if self.modifiers.shift_key() {
+                    self.cycle_switcher_filter(false);
+                } else {
+                    self.cycle_switcher_filter(true);
+                }
+            }
+            Key::Named(NamedKey::ArrowDown) => {
                 if let Some(sw) = &mut self.switcher
                     && !sw.results.is_empty()
                 {
-                    sw.selected = (sw.selected + 1).min(sw.results.len() - 1);
-                    if sw.selected >= sw.start + 8 {
-                        sw.start = sw.selected - 7;
-                    }
+                    sw.selected = (sw.selected + 1) % sw.results.len();
                     sw.version += 1;
                 }
             }
             Key::Named(NamedKey::ArrowUp) => {
+                if let Some(sw) = &mut self.switcher
+                    && !sw.results.is_empty()
+                {
+                    let len = sw.results.len();
+                    sw.selected = (sw.selected + len - 1) % len;
+                    sw.version += 1;
+                }
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if let Some(sw) = &mut self.switcher
+                    && !sw.results.is_empty()
+                {
+                    sw.selected = (sw.selected + 8).min(sw.results.len() - 1);
+                    sw.version += 1;
+                }
+            }
+            Key::Named(NamedKey::PageUp) => {
                 if let Some(sw) = &mut self.switcher {
-                    sw.selected = sw.selected.saturating_sub(1);
-                    if sw.selected < sw.start {
-                        sw.start = sw.selected;
-                    }
+                    sw.selected = sw.selected.saturating_sub(8);
+                    sw.version += 1;
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(sw) = &mut self.switcher {
+                    sw.selected = 0;
+                    sw.version += 1;
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(sw) = &mut self.switcher
+                    && !sw.results.is_empty()
+                {
+                    sw.selected = sw.results.len() - 1;
                     sw.version += 1;
                 }
             }
@@ -207,6 +1179,25 @@ impl App {
                 self.refresh_switcher();
             }
             Key::Character(s) => {
+                // Alt+1..6 jump straight to a filter scope.
+                if self.modifiers.alt_key() {
+                    let filter = match s.to_lowercase().as_str() {
+                        "1" => None,
+                        "2" => Some(GlobalHitKind::Page),
+                        "3" => Some(GlobalHitKind::Block),
+                        "4" => Some(GlobalHitKind::DatabaseItem),
+                        "5" => Some(GlobalHitKind::File),
+                        "6" => Some(GlobalHitKind::Folder),
+                        _ => None,
+                    };
+                    if matches!(s.to_lowercase().as_str(), "1" | "2" | "3" | "4" | "5" | "6") {
+                        if let Some(sw) = &mut self.switcher {
+                            sw.filter = filter;
+                        }
+                        self.refresh_switcher();
+                        return;
+                    }
+                }
                 if let Some(sw) = &mut self.switcher {
                     for ch in s.chars().filter(|c| !c.is_control()) {
                         sw.query.push(ch);
@@ -215,6 +1206,9 @@ impl App {
                 self.refresh_switcher();
             }
             _ => {}
+        }
+        if let Some(sw) = &mut self.switcher {
+            sw.start = center_window_start(sw.selected, sw.results.len(), 8);
         }
     }
 
@@ -227,6 +1221,7 @@ impl App {
     }
 
     pub(crate) fn open_slash_menu(&mut self) {
+        self.close_block_menu();
         self.slash_version_counter += 1;
         if let Some(state) = &mut self.slash_menu {
             state.closing = false;
@@ -240,20 +1235,26 @@ impl App {
         }
         self.slash_menu = Some(SlashState {
             query: String::new(),
+            filtered: Vec::new(),
+            filtered_query: String::new(),
             selected: 0,
             start: 0,
             version: self.slash_version_counter,
-            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
-            y_spring: Spring::new(10.0, 0.0, 300.0, 24.0),
-            sel_spring: Spring::new(0.0, 0.0, 300.0, 28.0),
+            alpha_spring: Spring::popup_in(),
+            y_spring: Spring::popup_y(),
+            sel_spring: Spring::sel(0.0),
+            hover_anims: HashMap::new(),
             closing: false,
         });
     }
 
     pub(crate) fn activate_slash_selection(&mut self) {
+        if let Some(state) = &mut self.slash_menu {
+            refresh_slash_filter(state);
+        }
         let Some(action) = self.slash_menu.as_ref().and_then(|state| {
-            let filtered = slash_filtered_commands(&state.query);
-            filtered
+            state
+                .filtered
                 .get(state.selected)
                 .map(|&i| SLASH_COMMANDS[i].action)
         }) else {
@@ -299,14 +1300,29 @@ impl App {
                 self.close_slash_menu();
             }
             Key::Named(NamedKey::Enter) => self.activate_slash_selection(),
-            Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::Tab) => {
+            Key::Named(NamedKey::ArrowDown) => {
                 if let Some(state) = &mut self.slash_menu {
-                    let len = slash_filtered_commands(&state.query).len();
+                    refresh_slash_filter(state);
+                    let len = state.filtered.len();
                     if len > 0 {
-                        state.selected = (state.selected + 1).min(len - 1);
-                        if state.selected >= state.start + 8 {
-                            state.start = state.selected - 7;
-                        }
+                        state.selected = (state.selected + 1) % len;
+                        state.version = {
+                            self.slash_version_counter += 1;
+                            self.slash_version_counter
+                        };
+                    }
+                }
+            }
+            Key::Named(NamedKey::Tab) => {
+                if let Some(state) = &mut self.slash_menu {
+                    refresh_slash_filter(state);
+                    let len = state.filtered.len();
+                    if len > 0 {
+                        state.selected = if self.modifiers.shift_key() {
+                            (state.selected + len - 1) % len
+                        } else {
+                            (state.selected + 1) % len
+                        };
                         state.version = {
                             self.slash_version_counter += 1;
                             self.slash_version_counter
@@ -316,14 +1332,63 @@ impl App {
             }
             Key::Named(NamedKey::ArrowUp) => {
                 if let Some(state) = &mut self.slash_menu {
-                    state.selected = state.selected.saturating_sub(1);
-                    if state.selected < state.start {
-                        state.start = state.selected;
+                    refresh_slash_filter(state);
+                    let len = state.filtered.len();
+                    if len > 0 {
+                        state.selected = (state.selected + len - 1) % len;
+                        state.version = {
+                            self.slash_version_counter += 1;
+                            self.slash_version_counter
+                        };
                     }
+                }
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if let Some(state) = &mut self.slash_menu {
+                    refresh_slash_filter(state);
+                    let len = state.filtered.len();
+                    if len > 0 {
+                        state.selected = (state.selected + 8).min(len - 1);
+                        state.version = {
+                            self.slash_version_counter += 1;
+                            self.slash_version_counter
+                        };
+                    }
+                }
+            }
+            Key::Named(NamedKey::PageUp) => {
+                if let Some(state) = &mut self.slash_menu {
+                    refresh_slash_filter(state);
+                    let len = state.filtered.len();
+                    if len > 0 {
+                        state.selected = state.selected.saturating_sub(8);
+                        state.version = {
+                            self.slash_version_counter += 1;
+                            self.slash_version_counter
+                        };
+                    }
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(state) = &mut self.slash_menu {
+                    state.selected = 0;
                     state.version = {
                         self.slash_version_counter += 1;
                         self.slash_version_counter
                     };
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(state) = &mut self.slash_menu {
+                    refresh_slash_filter(state);
+                    let len = state.filtered.len();
+                    if len > 0 {
+                        state.selected = len - 1;
+                        state.version = {
+                            self.slash_version_counter += 1;
+                            self.slash_version_counter
+                        };
+                    }
                 }
             }
             Key::Named(NamedKey::Backspace) => {
@@ -351,6 +1416,11 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if let Some(state) = &mut self.slash_menu {
+            refresh_slash_filter(state);
+            let len = state.filtered.len();
+            state.start = center_window_start(state.selected, len, 8);
         }
     }
 
@@ -425,6 +1495,16 @@ impl App {
         // Modal layers first: quick switcher, sidebar rename editing,
         // sidebar navigation, database grid. Global Ctrl shortcuts below
         // still take precedence over sidebar/database focus.
+        if self.gutter_drag.is_some() {
+            if matches!(logical_key, Key::Named(NamedKey::Escape)) {
+                self.cancel_gutter_drag();
+            }
+            return;
+        }
+        if self.block_menu.is_some() {
+            self.handle_block_menu_key(logical_key);
+            return;
+        }
         if self.switcher.is_some() {
             self.handle_switcher_key(logical_key);
             return;
@@ -796,12 +1876,68 @@ impl App {
                     self.sync_storage(true);
                     self.reload_from_storage();
                 }
+                ToolbarAction::Search => self.open_switcher(),
             }
             self.request_redraw();
             return;
         }
 
         // Slash menu clicks.
+        // Block gutter context menu clicks.
+        if self.block_menu.as_ref().is_some_and(|mb| !mb.closing) {
+            let hit = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.block_menu_at_point(lx, ly));
+            match hit {
+                Some(BlockMenuHit::Sub(i)) => {
+                    if let Some(mb) = &mut self.block_menu {
+                        mb.sub_selected = i;
+                    }
+                    self.activate_block_submenu_item(i);
+                    self.request_redraw();
+                    return;
+                }
+                Some(BlockMenuHit::Main(i)) => {
+                    // Disabled rows (e.g. Move up at the top) are
+                    // not clickable: parking the selection bar on
+                    // them would strand it where keyboard
+                    // navigation deliberately never lands.
+                    if self
+                        .block_menu
+                        .as_ref()
+                        .is_some_and(|mb| mb.items.get(i).is_some_and(|it| it.disabled))
+                    {
+                        return;
+                    }
+                    if let Some(mb) = &mut self.block_menu {
+                        mb.selected = i;
+                    }
+                    self.activate_block_menu_item(i);
+                    self.request_redraw();
+                    return;
+                }
+                Some(BlockMenuHit::Panel) => return,
+                None => self.close_block_menu(),
+            }
+        }
+        // Gutter press: capture for click (menu) vs drag (reorder).
+        if let Some(idx) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.gutter_at_point(lx, ly))
+        {
+            self.gutter_drag = Some(GutterDrag {
+                block_index: idx,
+                start_y: ly,
+                dragging: false,
+                snapshot_ids: Vec::new(),
+                snapshot_tops: Vec::new(),
+                grab_offset: 0.0,
+            });
+            self.request_redraw();
+            return;
+        }
         if self.slash_menu.as_ref().is_some_and(|state| !state.closing) {
             if let Some(relative) = self
                 .renderer
@@ -828,7 +1964,8 @@ impl App {
                 .and_then(|renderer| renderer.switcher_at_point(lx, ly))
             {
                 if let Some(sw) = &mut self.switcher {
-                    sw.selected = sw.start + relative;
+                    // The renderer reports absolute result indices.
+                    sw.selected = relative;
                 }
                 self.activate_switcher_selection();
             } else {
@@ -900,7 +2037,7 @@ impl App {
                     .as_ref()
                     .and_then(|renderer| renderer.blur_slider_fraction_at(lx, ly))
                 {
-                    self.settings_selected = 10;
+                    self.settings_selected = crate::app_views::SETTINGS_ROW_COUNT.saturating_sub(1);
                     self.apply_backdrop_blur(frac);
                     self.dragging_blur = true;
                     self.request_redraw();
@@ -936,7 +2073,18 @@ impl App {
             return;
         }
 
-        // Right panel clicks select and activate.
+        // Right panel clicks: the hover trash deletes immediately,
+        // otherwise select and activate.
+        if self.right_panel.open
+            && let Some(node_id) = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.right_trash_at_point(lx, ly))
+        {
+            self.delete_node(&node_id);
+            self.request_redraw();
+            return;
+        }
         if self.right_panel.open
             && let Some(node_id) = self
                 .renderer
@@ -966,8 +2114,18 @@ impl App {
             return;
         }
 
-        // Sidebar clicks select and activate.
+        // Sidebar clicks: the hover trash deletes immediately,
+        // otherwise select and activate.
         if self.left_panel.open && lx < self.effective_panel_width(PanelSide::Left) {
+            if let Some(node_id) = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.sidebar_trash_at_point(lx, ly))
+            {
+                self.delete_node(&node_id);
+                self.request_redraw();
+                return;
+            }
             if let Some(node_id) = self
                 .renderer
                 .as_ref()
@@ -1170,17 +2328,30 @@ impl App {
                 self.close_settings();
             }
             Key::Named(NamedKey::ArrowUp) => {
-                self.settings_selected = self.settings_selected.saturating_sub(1);
+                let count = crate::app_views::SETTINGS_ROW_COUNT;
+                if count > 0 {
+                    self.settings_selected = (self.settings_selected + count - 1) % count;
+                }
             }
             Key::Named(NamedKey::ArrowDown) => {
-                self.settings_selected = (self.settings_selected + 1).min(10);
+                let count = crate::app_views::SETTINGS_ROW_COUNT;
+                if count > 0 {
+                    self.settings_selected = (self.settings_selected + 1) % count;
+                }
             }
             Key::Named(NamedKey::Tab) => {
+                let count = crate::app_views::SETTINGS_ROW_COUNT.max(1);
                 if self.modifiers.shift_key() {
-                    self.settings_selected = (self.settings_selected + 10) % 11;
+                    self.settings_selected = (self.settings_selected + count - 1) % count;
                 } else {
-                    self.settings_selected = (self.settings_selected + 1) % 11;
+                    self.settings_selected = (self.settings_selected + 1) % count;
                 }
+            }
+            Key::Named(NamedKey::Home) => {
+                self.settings_selected = 0;
+            }
+            Key::Named(NamedKey::End) => {
+                self.settings_selected = crate::app_views::SETTINGS_ROW_COUNT - 1;
             }
             Key::Named(NamedKey::ArrowRight)
             | Key::Named(NamedKey::Enter)
@@ -1265,21 +2436,22 @@ impl App {
             3 => self.open_font_dropdown(FontCategory::Editor),
             4 => self.open_font_dropdown(FontCategory::Ui),
             5 => self.open_font_dropdown(FontCategory::Code),
-            8 => self.cycle_background(forward),
-            9 => self.activate_wallpaper_row(forward),
-            10 => {
+            6 => self.open_font_dropdown(FontCategory::EditorSize),
+            9 => self.cycle_background(forward),
+            10 => self.activate_wallpaper_row(forward),
+            11 => {
                 let delta = if forward { 0.1 } else { -0.1 };
                 let level = self.backdrop_blur + delta;
                 self.apply_backdrop_blur(level);
             }
-            7 => {
+            8 => {
                 self.snow_theme = !self.snow_theme;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_snow_theme(self.snow_theme);
                 }
                 self.mark_settings_dirty();
             }
-            6 => {
+            7 => {
                 if forward && let Some(window) = &self.window {
                     let _ = window.request_inner_size(winit::dpi::LogicalSize::new(
                         DEFAULT_WINDOW_WIDTH as f64,
@@ -1294,20 +2466,39 @@ impl App {
     /// Opens the font dropdown for a category, listing every family
     /// available in the font DB (system fonts + bundled defaults).
     pub(crate) fn open_font_dropdown(&mut self, category: FontCategory) {
-        let current = match category {
-            FontCategory::Editor => self.editor_font.clone(),
-            FontCategory::Ui => self.ui_font.clone(),
-            FontCategory::Code => self.code_font.clone(),
+        self.close_block_menu();
+        let (options, selected) = match category {
+            FontCategory::EditorSize => {
+                let options: Vec<String> = EDITOR_SIZE_LADDER
+                    .iter()
+                    .map(|pt| format!("{} pt", pt.round() as i32))
+                    .collect();
+                let selected = EDITOR_SIZE_LADDER
+                    .iter()
+                    .position(|pt| (*pt - self.editor_font_size).abs() < 0.01)
+                    .unwrap_or(2);
+                (options, selected)
+            }
+            FontCategory::Editor | FontCategory::Ui | FontCategory::Code => {
+            let current = match category {
+                FontCategory::Editor => self.editor_font.clone(),
+                FontCategory::Ui => self.ui_font.clone(),
+                FontCategory::Code => self.code_font.clone(),
+                // Handled by the outer match arm; value unused.
+                FontCategory::EditorSize => String::new(),
+            };
+            let mut options = self
+                .renderer
+                .as_mut()
+                .map(|renderer| renderer.available_font_families())
+                .unwrap_or_default();
+            if options.is_empty() {
+                options.push(current.clone());
+            }
+            let selected = options.iter().position(|f| f == &current).unwrap_or(0);
+            (options, selected)
+            }
         };
-        let mut options = self
-            .renderer
-            .as_mut()
-            .map(|renderer| renderer.available_font_families())
-            .unwrap_or_default();
-        if options.is_empty() {
-            options.push(current.clone());
-        }
-        let selected = options.iter().position(|f| f == &current).unwrap_or(0);
         let scroll = (selected / 8) * 8;
         if let Some(dd) = &mut self.font_dropdown {
             dd.closing = false;
@@ -1317,7 +2508,7 @@ impl App {
             dd.options = options;
             dd.selected = selected;
             dd.scroll = scroll;
-            dd.sel_spring = Spring::new(selected as f32, selected as f32, 300.0, 28.0);
+            dd.sel_spring = Spring::sel(selected as f32);
             return;
         }
         self.font_dropdown = Some(FontDropdownState {
@@ -1325,9 +2516,10 @@ impl App {
             options,
             selected,
             scroll,
-            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
-            grow_spring: Spring::new(0.0, 1.0, 300.0, 24.0),
-            sel_spring: Spring::new(selected as f32, selected as f32, 300.0, 28.0),
+            alpha_spring: Spring::popup_in(),
+            grow_spring: Spring::popup_in(),
+            sel_spring: Spring::sel(selected as f32),
+            hover_anims: HashMap::new(),
             closing: false,
         });
     }
@@ -1337,6 +2529,14 @@ impl App {
             FontCategory::Editor => self.editor_font = family.to_string(),
             FontCategory::Ui => self.ui_font = family.to_string(),
             FontCategory::Code => self.code_font = family.to_string(),
+            FontCategory::EditorSize => {
+                if let Ok(pt) = family.trim_end_matches(" pt").trim().parse::<f32>() {
+                    self.editor_font_size = snap_editor_size(pt);
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.set_editor_font_size(self.editor_font_size);
+                    }
+                }
+            }
         }
         if let Some(renderer) = &mut self.renderer {
             renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
@@ -1358,27 +2558,26 @@ impl App {
                 return;
             };
             let adjust_scroll = |dd: &mut FontDropdownState| {
-                if dd.selected < dd.scroll {
-                    dd.scroll = dd.selected;
-                } else if dd.selected >= dd.scroll + 8 {
-                    dd.scroll = dd.selected - 7;
-                }
+                dd.scroll = center_window_start(dd.selected, dd.options.len(), 8);
             };
             match logical_key {
                 Key::Named(NamedKey::Escape) => Action::Close,
-                Key::Named(NamedKey::Enter) => dd
+                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => dd
                     .options
                     .get(dd.selected)
                     .map(|f| Action::Apply(f.clone()))
                     .unwrap_or(Action::None),
                 Key::Named(NamedKey::ArrowUp) => {
-                    dd.selected = dd.selected.saturating_sub(1);
+                    if !dd.options.is_empty() {
+                        let len = dd.options.len();
+                        dd.selected = (dd.selected + len - 1) % len;
+                    }
                     adjust_scroll(dd);
                     Action::None
                 }
                 Key::Named(NamedKey::ArrowDown) => {
                     if !dd.options.is_empty() {
-                        dd.selected = (dd.selected + 1).min(dd.options.len() - 1);
+                        dd.selected = (dd.selected + 1) % dd.options.len();
                     }
                     adjust_scroll(dd);
                     Action::None
@@ -1424,6 +2623,7 @@ impl App {
     }
 
     pub(crate) fn open_emoji_picker(&mut self) {
+        self.close_block_menu();
         if let Some(picker) = &mut self.emoji_picker {
             picker.closing = false;
             picker.alpha_spring.retarget(1.0);
@@ -1436,9 +2636,10 @@ impl App {
             return;
         }
         self.emoji_picker = Some(EmojiPickerState {
-            alpha_spring: Spring::new(0.0, 1.0, 300.0, 30.0),
-            y_spring: Spring::new(10.0, 0.0, 300.0, 24.0),
-            sel_spring: Spring::new(0.0, 0.0, 300.0, 28.0),
+            alpha_spring: Spring::popup_in(),
+            y_spring: Spring::popup_y(),
+            sel_spring: Spring::sel(0.0),
+            hover_anims: HashMap::new(),
             closing: false,
             query: String::new(),
             results: filter_emoji(""),
@@ -1488,29 +2689,46 @@ impl App {
                     Action::None
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
-                    picker.selected = picker.selected.saturating_sub(1);
+                    if !picker.results.is_empty() {
+                        let len = picker.results.len();
+                        picker.selected = (picker.selected + len - 1) % len;
+                    }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
                     Action::None
                 }
                 Key::Named(NamedKey::ArrowRight) => {
                     if !picker.results.is_empty() {
-                        picker.selected = (picker.selected + 1).min(picker.results.len() - 1);
+                        picker.selected = (picker.selected + 1) % picker.results.len();
                     }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
                     Action::None
                 }
                 Key::Named(NamedKey::ArrowUp) => {
-                    picker.selected = picker.selected.saturating_sub(EMOJI_COLS);
+                    if !picker.results.is_empty() {
+                        let len = picker.results.len();
+                        if picker.selected >= EMOJI_COLS {
+                            picker.selected -= EMOJI_COLS;
+                        } else {
+                            // Wrap to the last row, same column.
+                            let col = picker.selected % EMOJI_COLS;
+                            let last_row_start = ((len - 1) / EMOJI_COLS) * EMOJI_COLS;
+                            picker.selected = (last_row_start + col).min(len - 1);
+                        }
+                    }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
                     Action::None
                 }
                 Key::Named(NamedKey::ArrowDown) => {
                     if !picker.results.is_empty() {
-                        picker.selected =
-                            (picker.selected + EMOJI_COLS).min(picker.results.len() - 1);
+                        if picker.selected + EMOJI_COLS < picker.results.len() {
+                            picker.selected += EMOJI_COLS;
+                        } else {
+                            // Wrap to the first row, same column.
+                            picker.selected %= EMOJI_COLS;
+                        }
                     }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
@@ -1624,10 +2842,118 @@ fn adjust_emoji_scroll(picker: &mut EmojiPickerState) {
         picker.scroll_row = 0;
         return;
     }
+    // Always center the selected row in the visible grid window.
     let row = picker.selected / EMOJI_COLS;
-    if row < picker.scroll_row {
-        picker.scroll_row = row;
-    } else if row >= picker.scroll_row + EMOJI_VISIBLE_ROWS {
-        picker.scroll_row = row + 1 - EMOJI_VISIBLE_ROWS;
+    let total_rows = picker.results.len().div_ceil(EMOJI_COLS);
+    let max_row = total_rows.saturating_sub(EMOJI_VISIBLE_ROWS);
+    picker.scroll_row = row.saturating_sub(EMOJI_VISIBLE_ROWS / 2).min(max_row);
+}
+
+#[cfg(test)]
+mod glide_tests {
+    use super::move_glide_deltas;
+
+    fn entries() -> Vec<(String, f32, f32)> {
+        // A(0,h30) B(40,h30) C(80,h30) D(120,h30): uniform 10px gaps.
+        ["a", "b", "c", "d"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.to_string(), i as f32 * 40.0, 30.0))
+            .collect()
+    }
+
+    #[test]
+    fn glide_deltas_swap_adjacent() {
+        // Move A (rel 0) to rel 1: B glides up 40, A glides down -40.
+        let deltas = move_glide_deltas(&entries(), 0, 1, 1);
+        assert_eq!(
+            deltas,
+            vec![("b".to_string(), 40.0), ("a".to_string(), -40.0)]
+        );
+    }
+
+    #[test]
+    fn glide_deltas_move_to_end_and_noop() {
+        // Move A to the end (ins_rel 3): B,C,D each glide up one slot.
+        let deltas = move_glide_deltas(&entries(), 0, 3, 1);
+        assert_eq!(
+            deltas,
+            vec![
+                ("b".to_string(), 40.0),
+                ("c".to_string(), 40.0),
+                ("d".to_string(), 40.0),
+                ("a".to_string(), -120.0),
+            ]
+        );
+        // Identity move produces no deltas.
+        assert!(move_glide_deltas(&entries(), 1, 1, 1).is_empty());
+    }
+
+    #[test]
+    fn glide_deltas_subtree_move() {
+        // Move segment B+C (rel 1..3, len 2) to rel 0.
+        let deltas = move_glide_deltas(&entries(), 1, 0, 2);
+        assert_eq!(
+            deltas,
+            vec![
+                ("b".to_string(), 40.0),
+                ("c".to_string(), 40.0),
+                ("a".to_string(), -80.0),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod sel_spring_tests {
+    use super::Spring;
+
+    #[test]
+    fn retarget_sel_full_travel_glide() {
+        // One-row step: full travel — value/velocity untouched at
+        // retarget time, the spring glides the whole row (~250ms
+        // to settle within 0.02 rows) with no wild overshoot.
+        let mut sp = Spring::new(0.0, 0.0, 350.0, 37.0);
+        sp.retarget_sel(1.0);
+        assert_eq!(sp.value, 0.0);
+        assert_eq!(sp.velocity, 0.0);
+        let mut peak = sp.value;
+        for i in 0..66 {
+            sp.retarget_sel(1.0);
+            sp.step(1.0 / 165.0);
+            peak = peak.max(sp.value);
+            if i == 16 {
+                // ~100ms in: mid-travel between the two rows.
+                assert!(
+                    (0.35..0.75).contains(&sp.value),
+                    "mid-travel value {}",
+                    sp.value
+                );
+            }
+        }
+        assert!((sp.value - 1.0).abs() < 0.02, "settled value {}", sp.value);
+        assert!(peak < 1.1, "overshoot peak {peak}");
+
+        // Wrap-around (last -> first): large-jump catch-up — no
+        // sweep through the list; value pulled to within half a
+        // row of the target with an approach velocity.
+        let mut sp2 = Spring::new(9.0, 9.0, 350.0, 37.0);
+        sp2.retarget_sel(0.0);
+        assert!((sp2.value - 0.5).abs() < 0.001, "value {}", sp2.value);
+        assert!((sp2.velocity + 4.0).abs() < 0.001, "velocity {}", sp2.velocity);
+        for _ in 0..90 {
+            sp2.retarget_sel(0.0);
+            sp2.step(1.0 / 165.0);
+        }
+        assert!(sp2.value.abs() < 0.05, "settled value {}", sp2.value);
+
+        // Sub-half-row retarget: value/velocity preserved, spring
+        // just retargets (no snap, no kick reset).
+        let mut sp3 = Spring::new(0.0, 0.0, 350.0, 37.0);
+        sp3.velocity = 2.0;
+        sp3.retarget_sel(0.3);
+        assert_eq!(sp3.value, 0.0);
+        assert_eq!(sp3.velocity, 2.0);
+        assert_eq!(sp3.target, 0.3);
     }
 }

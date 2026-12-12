@@ -222,11 +222,21 @@ fn require_string<'a>(args: &'a Value, key: &str) -> ToolResult2<'a> {
 
 type ToolResult2<'a> = Result<&'a str, String>;
 
+/// Serializes a tool result; failures surface as a logged
+/// explicit null rather than being indistinguishable from a
+/// legitimate null result.
+fn j<T: serde::Serialize>(v: T) -> Value {
+    serde_json::to_value(v).unwrap_or_else(|e| {
+        eprintln!("failed to serialize tool result: {e}");
+        Value::Null
+    })
+}
+
 fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<Value> {
     match name {
         "list_pages" => {
             let pages = workspace.list_pages().map_err(|e| e.to_string())?;
-            Ok(json!({"pages": serde_json::to_value(pages).unwrap_or(Value::Null)}))
+            Ok(json!({"pages": j(pages)}))
         }
         "get_document" => {
             let page_id = resolve_page_id(workspace, args)?;
@@ -234,7 +244,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .get_page(&page_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("page not found: {page_id}"))?;
-            Ok(serde_json::to_value(page).unwrap_or(Value::Null))
+            Ok(j(page))
         }
         "get_block" => {
             let page_id = resolve_page_id(workspace, args)?;
@@ -243,7 +253,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .get_block(&page_id, &block_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("block not found: {block_id}"))?;
-            Ok(serde_json::to_value(block).unwrap_or(Value::Null))
+            Ok(j(block))
         }
         "insert_blocks" => insert_blocks(workspace, args),
         "update_block" => update_block(workspace, args),
@@ -257,8 +267,8 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .ok_or_else(|| format!("page is not a database: {page_id}"))?;
             let rows = workspace.list_rows(&page_id).map_err(|e| e.to_string())?;
             Ok(json!({
-                "database": serde_json::to_value(database).unwrap_or(Value::Null),
-                "rows": serde_json::to_value(rows).unwrap_or(Value::Null),
+                "database": j(database),
+                "rows": j(rows),
             }))
         }
         "create_database" => {
@@ -272,6 +282,9 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .get("schema")
                 .and_then(Value::as_array)
                 .ok_or("missing required array argument: schema")?;
+            if schema_input.len() > 128 {
+                return Err("database schema must have at most 128 properties".to_string());
+            }
             let mut schema: Vec<PropertyDef> = Vec::new();
             for (i, item) in schema_input.iter().enumerate() {
                 let name = item
@@ -338,7 +351,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
             let database = workspace
                 .create_database(&page_id, &title, schema)
                 .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(database).unwrap_or(Value::Null))
+            Ok(j(database))
         }
         "add_row" => {
             let page_id = resolve_page_id(workspace, args)?;
@@ -346,7 +359,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
             let row = workspace
                 .create_row(&page_id, title)
                 .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(row).unwrap_or(Value::Null))
+            Ok(j(row))
         }
         "set_property" => {
             let page_id = require_string(args, "page_id")?.to_owned();
@@ -356,6 +369,9 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .get("value")
                 .ok_or("missing required argument: value")?
                 .clone();
+            if value.to_string().len() > 1024 * 1024 {
+                return Err("property value exceeds 1 MiB limit".to_string());
+            }
             workspace
                 .set_property(&page_id, &database_id, &property_id, &value)
                 .map_err(|e| e.to_string())?;
@@ -363,7 +379,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
         }
         "list_attachments" => {
             let attachments = workspace.list_attachments().map_err(|e| e.to_string())?;
-            Ok(json!({"attachments": serde_json::to_value(attachments).unwrap_or(Value::Null)}))
+            Ok(json!({"attachments": j(attachments)}))
         }
         "add_attachment" => {
             let filename = require_string(args, "filename")?.to_owned();
@@ -385,7 +401,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
             let summary = workspace
                 .add_attachment(&filename, &mime, &data)
                 .map_err(|e| e.to_string())?;
-            Ok(serde_json::to_value(summary).unwrap_or(Value::Null))
+            Ok(j(summary))
         }
         other => Err(format!("unknown tool: {other}")),
     }
@@ -414,6 +430,9 @@ fn insert_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         .ok_or("missing required array argument: blocks")?;
     if inputs.is_empty() {
         return Err("blocks must not be empty".to_string());
+    }
+    if inputs.len() > 1000 {
+        return Err("at most 1000 blocks per insert_blocks call".to_string());
     }
     let mut new_blocks = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -543,7 +562,7 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     Ok(json!({
         "page_id": page_id,
         "revision": revision,
-        "block": serde_json::to_value(updated).unwrap_or(Value::Null),
+        "block": j(updated),
     }))
 }
 
@@ -738,6 +757,9 @@ fn parse_table_input(input: &Value) -> Result<TableDataDto, String> {
             let arr = v
                 .as_array()
                 .ok_or("table align must be an array of strings")?;
+            if arr.len() > 64 {
+                return Err("table align must have at most 64 entries".to_string());
+            }
             let mut out = Vec::with_capacity(arr.len());
             for a in arr {
                 let name = a.as_str().ok_or("table align entries must be strings")?;
@@ -754,11 +776,19 @@ fn parse_table_input(input: &Value) -> Result<TableDataDto, String> {
 
 fn content_from_input(content: &Value) -> Result<Vec<SegmentDto>, String> {
     match content {
-        Value::String(text) => Ok(parse_inline_markdown(text)
-            .iter()
-            .map(SegmentDto::from)
-            .collect()),
+        Value::String(text) => {
+            if text.len() > 1024 * 1024 {
+                return Err("content string exceeds 1 MiB limit".to_string());
+            }
+            Ok(parse_inline_markdown(text)
+                .iter()
+                .map(SegmentDto::from)
+                .collect())
+        }
         Value::Array(segments) => {
+            if segments.len() > 10_000 {
+                return Err("content must have at most 10000 segments".to_string());
+            }
             let mut out = Vec::with_capacity(segments.len());
             for segment in segments {
                 out.push(segment_from_input(segment)?);
@@ -778,6 +808,9 @@ fn segment_from_input(segment: &Value) -> Result<SegmentDto, String> {
         .and_then(Value::as_str)
         .ok_or("segment missing required string field: text")?
         .to_owned();
+    if text.len() > 1024 * 1024 {
+        return Err("segment text exceeds 1 MiB limit".to_string());
+    }
     let bool_field = |key: &str| -> Result<bool, String> {
         match segment.get(key) {
             None | Some(Value::Null) => Ok(false),

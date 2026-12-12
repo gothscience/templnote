@@ -3,7 +3,7 @@
 
 use super::{Result, StorageError};
 use editor_core::{
-    Block, BlockKind, CalloutKind, CellAlign, Document, InlineSpan, NamedColor, TableData,
+    Block, BlockKind, CalloutKind, CellAlign, InlineSpan, NamedColor, TableData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,8 +110,19 @@ impl TableDataDto {
             }
             rows.push(out_row);
         }
+        // Truncate `align` to the longest row: entries beyond
+        // the widest row have no cells, and `normalized()` would
+        // otherwise pad every row to `align.len()` — a crafted
+        // file with 500k align strings amplifies ~4 MB of JSON
+        // into gigabytes of empty cells on load.
+        let max_row_len = rows.iter().map(|r| r.len()).max().unwrap_or(0);
         Ok(TableData {
-            align: self.align.iter().map(|a| CellAlign::from_name(a)).collect(),
+            align: self
+                .align
+                .iter()
+                .take(max_row_len)
+                .map(|a| CellAlign::from_name(a))
+                .collect(),
             rows,
         }
         .normalized())
@@ -166,7 +177,11 @@ impl BlockDto {
             (0, false, None)
         } else {
             (
-                self.level,
+                // Clamp untrusted level (crafted DB rows can carry
+                // u32::MAX via a -1 cast at the storage layer):
+                // interactive indent caps far below this; 64 keeps
+                // markdown import compatibility.
+                self.level.min(64),
                 self.checked && kind == BlockKind::Todo,
                 if matches!(
                     kind,
@@ -275,10 +290,6 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
     }
 }
 
-pub fn document_to_block_dtos(doc: &Document) -> Vec<BlockDto> {
-    doc.blocks().iter().map(block_to_dto).collect()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PropertyDef {
     pub id: String,
@@ -346,6 +357,5 @@ pub struct AttachmentData {
     pub filename: String,
     pub mime: String,
     pub size: i64,
-    pub sha256: String,
     pub data: Vec<u8>,
 }
