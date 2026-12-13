@@ -4,49 +4,6 @@
 use super::*;
 use crate::app_views::{TURN_INTO_KINDS, build_block_menu_items, center_window_start};
 
-/// Next enabled menu index when moving selection by one (wraps).
-/// FLIP glide deltas for a block move: given the affected range
-/// `(id, old_top, height)` in document order, the segment
-/// `[from_rel, from_rel+len)` landing at `ins_rel`, returns
-/// `(id, old_top - predicted_new_top)` for blocks that move.
-/// Predicted tops replay the layout stacking (each block's
-/// original following gap) over the permuted order.
-fn move_glide_deltas(
-    entries: &[(String, f32, f32)],
-    from_rel: usize,
-    ins_rel: usize,
-    len: usize,
-) -> Vec<(String, f32)> {
-    let n = entries.len();
-    if n == 0 || len == 0 || from_rel + len > n || ins_rel > n - len {
-        return Vec::new();
-    }
-    let gap_after = |i: usize| -> f32 {
-        if i + 1 < n {
-            entries[i + 1].1 - entries[i].1 - entries[i].2
-        } else if n > 1 {
-            entries[n - 1].1 - entries[n - 2].1 - entries[n - 2].2
-        } else {
-            12.0
-        }
-    };
-    let mut order: Vec<usize> = (0..n).collect();
-    let segment: Vec<usize> = order.drain(from_rel..from_rel + len).collect();
-    for (i, v) in segment.into_iter().enumerate() {
-        order.insert(ins_rel + i, v);
-    }
-    let mut pred = entries[0].1;
-    let mut out = Vec::new();
-    for &orig in &order {
-        let delta = entries[orig].1 - pred;
-        if delta.abs() > 0.5 {
-            out.push((entries[orig].0.clone(), delta));
-        }
-        pred += entries[orig].2 + gap_after(orig);
-    }
-    out
-}
-
 /// Moves by `delta` enabled items without wrapping (PageUp/
 /// PageDown semantics: stops at the first/last enabled row).
 fn menu_move_by(items: &[BlockMenuItem], current: usize, delta: i32) -> usize {
@@ -105,14 +62,14 @@ fn menu_move_selection(items: &[BlockMenuItem], current: usize, down: bool) -> u
 
 impl App {
     pub(crate) fn primary_block_action(&mut self) {
-        let idx = self.doc.cursor().block_index;
-        let Some(block) = self.doc.blocks().get(idx) else {
+        let path = self.doc.cursor();
+        let Some(block) = self.doc.block_at_cursor_path(&path) else {
             return;
         };
         let (kind, attachment_id) = (block.kind, block.attachment_id.clone());
         match kind {
             BlockKind::Todo => {
-                self.doc.toggle_checked(idx);
+                self.doc.toggle_checked(&path);
             }
             BlockKind::Audio => {
                 if let Some(id) = attachment_id {
@@ -130,11 +87,16 @@ impl App {
                 }
             }
             BlockKind::Image => {
-                let len = self.doc.blocks()[idx].byte_len();
+                let len = self
+                    .doc
+                    .block_at_cursor_path(&path)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0);
                 self.doc.place_cursor(
                     Cursor {
-                        block_index: idx,
+                        block_index: path.block_index,
                         byte_offset: len,
+                        column: path.column,
                     },
                     false,
                 );
@@ -198,17 +160,17 @@ impl App {
         }
     }
 
-    pub(crate) fn open_block_menu(&mut self, idx: usize) {
-        if idx >= self.doc.blocks().len() {
+    pub(crate) fn open_block_menu(&mut self, path: Cursor) {
+        if self.doc.block_at_cursor_path(&path).is_none() {
             return;
         }
         self.close_switcher();
         self.close_slash_menu();
         self.close_emoji_picker();
         self.close_font_dropdown();
-        let items = build_block_menu_items(&self.doc, idx, &self.source_blocks);
+        let items = build_block_menu_items(&self.doc, &path, &self.source_blocks);
         if let Some(menu) = &mut self.block_menu
-            && menu.block_index == idx
+            && menu.block_path == path
             && menu.closing
         {
             // Reopening mid-close: reverse the springs in place.
@@ -220,13 +182,14 @@ impl App {
         }
         let selected = items.iter().position(|i| !i.disabled).unwrap_or(0);
         self.block_menu = Some(BlockMenuState {
-            block_index: idx,
+            block_path: path,
             items,
             selected,
             alpha_spring: Spring::popup_in(),
             y_spring: Spring::popup_y(),
             sel_spring: Spring::sel(selected as f32),
             sub_open: false,
+            sub_items: Vec::new(),
             sub_selected: 0,
             sub_alpha_spring: Spring::new(0.0, 0.0, 350.0, 37.0),
             sub_sel_spring: Spring::sel(0.0),
@@ -236,18 +199,208 @@ impl App {
         });
     }
 
-    fn open_block_submenu(&mut self) {
-        let sel = {
-            let Some(menu) = &self.block_menu else {
-                return;
+    fn open_block_submenu(&mut self, parent: BlockMenuAction) {
+        let Some(menu) = &self.block_menu else {
+            return;
+        };
+        let path = menu.block_path;
+        let Some(block) = self.doc.block_at_cursor_path(&path).cloned() else {
+            return;
+        };
+        // Uniform span color/highlight across the block (None =
+        // mixed/empty, checked against the Default row only when
+        // every span agrees on None).
+        let uniform = |highlight: bool| -> Option<Option<editor_core::NamedColor>> {
+            let mut spans = block.all_spans().into_iter();
+            let first = match spans.next() {
+                Some(s) => {
+                    if highlight {
+                        s.highlight
+                    } else {
+                        s.color
+                    }
+                }
+                None => return Some(None),
             };
-            let current = self.doc.blocks().get(menu.block_index).map(|b| b.kind);
-            TURN_INTO_KINDS
+            let get = |s: &editor_core::InlineSpan| {
+                if highlight {
+                    s.highlight
+                } else {
+                    s.color
+                }
+            };
+            if spans.all(|s| get(s) == first) {
+                Some(first)
+            } else {
+                None
+            }
+        };
+        let (items, sel) = match parent {
+            BlockMenuAction::TurnIntoParent => {
+                let items: Vec<SubmenuItem> = TURN_INTO_KINDS
+                    .iter()
+                    .filter(|(kind, _)| {
+                        *kind != BlockKind::Columns || path.column.is_none()
+                    })
+                    .map(|(kind, label)| SubmenuItem {
+                        label: (*label).to_string(),
+                        checked: *kind == block.kind,
+                        action: SubmenuAction::TurnInto(*kind),
+                    })
+                    .collect();
+                let sel = items.iter().position(|i| i.checked).unwrap_or(0);
+                (items, sel)
+            }
+            BlockMenuAction::AlignParent => {
+                let items: Vec<SubmenuItem> = [
+                    editor_core::BlockAlign::Left,
+                    editor_core::BlockAlign::Center,
+                    editor_core::BlockAlign::Right,
+                    editor_core::BlockAlign::Justify,
+                ]
                 .iter()
-                .position(|(k, _)| Some(*k) == current)
-                .unwrap_or(0)
+                .map(|a| SubmenuItem {
+                    label: a.display_name().to_string(),
+                    checked: *a == block.align,
+                    action: SubmenuAction::Align(*a),
+                })
+                .collect();
+                let sel = items.iter().position(|i| i.checked).unwrap_or(0);
+                (items, sel)
+            }
+            BlockMenuAction::TextColorParent => {
+                let current = uniform(false);
+                let mut items = vec![SubmenuItem {
+                    label: "Default".to_string(),
+                    checked: current == Some(None),
+                    action: SubmenuAction::TextColor(None),
+                }];
+                for c in editor_core::NamedColor::ALL {
+                    items.push(SubmenuItem {
+                        label: format!("{:?}", c),
+                        checked: current == Some(Some(c)),
+                        action: SubmenuAction::TextColor(Some(c)),
+                    });
+                }
+                let sel = items.iter().position(|i| i.checked).unwrap_or(0);
+                (items, sel)
+            }
+            BlockMenuAction::HighlightParent => {
+                let current = uniform(true);
+                let mut items = vec![SubmenuItem {
+                    label: "None".to_string(),
+                    checked: current == Some(None),
+                    action: SubmenuAction::Highlight(None),
+                }];
+                for c in editor_core::NamedColor::ALL {
+                    items.push(SubmenuItem {
+                        label: format!("{:?}", c),
+                        checked: current == Some(Some(c)),
+                        action: SubmenuAction::Highlight(Some(c)),
+                    });
+                }
+                let sel = items.iter().position(|i| i.checked).unwrap_or(0);
+                (items, sel)
+            }
+            BlockMenuAction::FontParent => {
+                let families = self
+                    .renderer
+                    .as_mut()
+                    .map(|r| r.available_font_families())
+                    .unwrap_or_default();
+                let mut items = vec![SubmenuItem {
+                    label: "Default".to_string(),
+                    checked: block.font.is_none(),
+                    action: SubmenuAction::Font(None),
+                }];
+                for fam in families {
+                    let checked = block.font.as_deref() == Some(fam.as_str());
+                    items.push(SubmenuItem {
+                        label: fam.clone(),
+                        checked,
+                        action: SubmenuAction::Font(Some(fam)),
+                    });
+                }
+                let sel = items.iter().position(|i| i.checked).unwrap_or(0);
+                (items, sel)
+            }
+            BlockMenuAction::ColumnParent => {
+                let mut items: Vec<SubmenuItem> = Vec::new();
+                if let Some((top, col)) = path.column {
+                    let count = self
+                        .doc
+                        .blocks()
+                        .get(top)
+                        .and_then(|b| b.columns.as_ref())
+                        .map(|c| c.len())
+                        .unwrap_or(0);
+                    for c in 0..count {
+                        items.push(SubmenuItem {
+                            label: format!("Column {}", c + 1),
+                            checked: c == col,
+                            action: SubmenuAction::MoveToColumn(c),
+                        });
+                    }
+                    for n in 2..=5usize {
+                        items.push(SubmenuItem {
+                            label: format!("Columns · {n}"),
+                            checked: n == count,
+                            action: SubmenuAction::SetColumnCount(n),
+                        });
+                    }
+                    items.push(SubmenuItem {
+                        label: "Add column left".to_string(),
+                        checked: false,
+                        action: SubmenuAction::AddColumnLeft,
+                    });
+                    items.push(SubmenuItem {
+                        label: "Add column right".to_string(),
+                        checked: false,
+                        action: SubmenuAction::AddColumnRight,
+                    });
+                    items.push(SubmenuItem {
+                        label: "Remove column".to_string(),
+                        checked: false,
+                        action: SubmenuAction::RemoveColumn,
+                    });
+                    items.push(SubmenuItem {
+                        label: "Ungroup columns".to_string(),
+                        checked: false,
+                        action: SubmenuAction::UngroupColumns,
+                    });
+                } else if block.kind == BlockKind::Columns {
+                    let count = block.columns.as_ref().map(|c| c.len()).unwrap_or(0);
+                    for n in 2..=5usize {
+                        items.push(SubmenuItem {
+                            label: format!("Columns · {n}"),
+                            checked: n == count,
+                            action: SubmenuAction::SetColumnCount(n),
+                        });
+                    }
+                    items.push(SubmenuItem {
+                        label: "Ungroup columns".to_string(),
+                        checked: false,
+                        action: SubmenuAction::UngroupColumns,
+                    });
+                } else {
+                    items.push(SubmenuItem {
+                        label: "Add column left".to_string(),
+                        checked: false,
+                        action: SubmenuAction::AddColumnLeft,
+                    });
+                    items.push(SubmenuItem {
+                        label: "Add column right".to_string(),
+                        checked: false,
+                        action: SubmenuAction::AddColumnRight,
+                    });
+                }
+                let sel = items.iter().position(|i| i.checked).unwrap_or(0);
+                (items, sel)
+            }
+            _ => return,
         };
         if let Some(menu) = &mut self.block_menu {
+            menu.sub_items = items;
             menu.sub_open = true;
             menu.sub_alpha_spring.retarget(1.0);
             menu.sub_selected = sel;
@@ -263,10 +416,10 @@ impl App {
     }
 
     fn activate_block_menu_item(&mut self, i: usize) {
-        let Some((action, idx, disabled)) = self.block_menu.as_ref().and_then(|m| {
+        let Some((action, path, disabled)) = self.block_menu.as_ref().and_then(|m| {
             m.items
                 .get(i)
-                .map(|item| (item.action, m.block_index, item.disabled))
+                .map(|item| (item.action, m.block_path, item.disabled))
         }) else {
             return;
         };
@@ -274,43 +427,98 @@ impl App {
             return;
         }
         match action {
-            BlockMenuAction::TurnIntoParent => self.open_block_submenu(),
+            BlockMenuAction::TurnIntoParent
+            | BlockMenuAction::AlignParent
+            | BlockMenuAction::TextColorParent
+            | BlockMenuAction::HighlightParent
+            | BlockMenuAction::FontParent
+            | BlockMenuAction::ColumnParent => self.open_block_submenu(action),
             _ => {
-                self.execute_block_menu_action(action, idx);
+                self.execute_block_menu_action(action, &path);
                 self.close_block_menu();
             }
         }
     }
 
     fn activate_block_submenu_item(&mut self, i: usize) {
-        let Some(kind) = TURN_INTO_KINDS.get(i).map(|(k, _)| *k) else {
+        let Some(action) = self
+            .block_menu
+            .as_ref()
+            .and_then(|m| m.sub_items.get(i).map(|item| item.action.clone()))
+        else {
             return;
         };
-        let Some(idx) = self.block_menu.as_ref().map(|m| m.block_index) else {
+        let Some(path) = self.block_menu.as_ref().map(|m| m.block_path) else {
             return;
         };
-        self.doc.set_block_kind_at(idx, kind);
+        match action {
+            SubmenuAction::TurnInto(kind) => {
+                self.doc.set_block_kind_at(&path, kind);
+            }
+            SubmenuAction::Align(align) => {
+                self.doc.set_block_align_at(&path, align);
+            }
+            SubmenuAction::TextColor(color) => {
+                self.doc.set_block_text_color(&path, color);
+            }
+            SubmenuAction::Highlight(color) => {
+                self.doc.set_block_highlight(&path, color);
+            }
+            SubmenuAction::Font(font) => {
+                self.doc.set_block_font_at(&path, font);
+            }
+            SubmenuAction::MoveToColumn(col) => {
+                self.doc.move_block_to_column(&path, col);
+            }
+            SubmenuAction::SetColumnCount(n) => {
+                self.doc.set_column_count(&path, n);
+            }
+            SubmenuAction::AddColumnLeft => {
+                self.doc.add_column_at(&path, -1);
+            }
+            SubmenuAction::AddColumnRight => {
+                self.doc.add_column_at(&path, 1);
+            }
+            SubmenuAction::RemoveColumn => {
+                self.doc.remove_column(&path);
+            }
+            SubmenuAction::UngroupColumns => {
+                self.doc.ungroup_columns(&path);
+            }
+        }
         self.refresh_media_cache();
         self.close_block_menu();
     }
 
-    fn execute_block_menu_action(&mut self, action: BlockMenuAction, idx: usize) {
+    fn execute_block_menu_action(&mut self, action: BlockMenuAction, path: &Cursor) {
         match action {
             BlockMenuAction::Duplicate => {
-                self.doc.duplicate_at(idx);
+                self.doc.duplicate_at(path);
             }
             BlockMenuAction::Delete => {
-                self.doc.delete_at(idx);
+                self.doc.delete_at(path);
             }
             BlockMenuAction::MoveUp => {
-                self.doc.move_block_to(idx, idx.saturating_sub(1));
+                if path.block_index > 0 {
+                    let to = Cursor {
+                        block_index: path.block_index - 1,
+                        byte_offset: 0,
+                        column: path.column,
+                    };
+                    self.doc.move_block_to(path, &to);
+                }
             }
             BlockMenuAction::MoveDown => {
-                let end = self.doc.block_subtree_end(idx);
-                self.doc.move_block_to(idx, end + 1);
+                let end = self.doc.block_subtree_end(path);
+                let to = Cursor {
+                    block_index: end + 1,
+                    byte_offset: 0,
+                    column: path.column,
+                };
+                self.doc.move_block_to(path, &to);
             }
             BlockMenuAction::CopyMarkdown => {
-                if let Some(block) = self.doc.blocks().get(idx) {
+                if let Some(block) = self.doc.block_at_cursor_path(path) {
                     let text = editor_core::block_to_markdown(block);
                     self.internal_clipboard = text.clone();
                     if let Some(clipboard) = &mut self.clipboard {
@@ -318,15 +526,15 @@ impl App {
                     }
                 }
             }
-            BlockMenuAction::SelectBlock => self.doc.select_block_at(idx),
+            BlockMenuAction::SelectBlock => self.doc.select_block_at(path),
             BlockMenuAction::ToggleDone => {
-                self.doc.toggle_checked(idx);
+                self.doc.toggle_checked(path);
             }
             BlockMenuAction::ToggleCollapse => {
-                self.doc.toggle_collapsed(idx);
+                self.doc.toggle_collapsed(path);
             }
             BlockMenuAction::ToggleSourcePreview => {
-                if let Some(block) = self.doc.blocks().get(idx) {
+                if let Some(block) = self.doc.block_at_cursor_path(path) {
                     let id = block.id.clone();
                     if !self.source_blocks.remove(&id) {
                         self.source_blocks.insert(id);
@@ -338,7 +546,12 @@ impl App {
                     renderer.set_fade(0.82);
                 }
             }
-            BlockMenuAction::TurnIntoParent => {}
+            BlockMenuAction::TurnIntoParent
+            | BlockMenuAction::AlignParent
+            | BlockMenuAction::TextColorParent
+            | BlockMenuAction::HighlightParent
+            | BlockMenuAction::FontParent
+            | BlockMenuAction::ColumnParent => {}
         }
         self.refresh_media_cache();
     }
@@ -360,7 +573,7 @@ impl App {
                 let down = matches!(logical_key, Key::Named(NamedKey::ArrowDown));
                 if sub_open {
                     if let Some(menu) = &mut self.block_menu {
-                        let n = TURN_INTO_KINDS.len();
+                        let n = menu.sub_items.len();
                         menu.sub_selected = if down {
                             (menu.sub_selected + 1) % n
                         } else {
@@ -373,13 +586,21 @@ impl App {
             }
             Key::Named(NamedKey::ArrowRight) => {
                 if !sub_open
-                    && self.block_menu.as_ref().is_some_and(|m| {
-                        m.items
-                            .get(m.selected)
-                            .is_some_and(|i| i.action == BlockMenuAction::TurnIntoParent)
+                    && let Some(action) = self.block_menu.as_ref().and_then(|m| {
+                        m.items.get(m.selected).filter(|i| {
+                            matches!(
+                                i.action,
+                                BlockMenuAction::TurnIntoParent
+                                    | BlockMenuAction::AlignParent
+                                    | BlockMenuAction::TextColorParent
+                                    | BlockMenuAction::HighlightParent
+                                    | BlockMenuAction::FontParent
+                                    | BlockMenuAction::ColumnParent
+                            )
+                        }).map(|i| i.action)
                     })
                 {
-                    self.open_block_submenu();
+                    self.open_block_submenu(action);
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => {
@@ -410,7 +631,7 @@ impl App {
             Key::Named(NamedKey::End) => {
                 if sub_open {
                     if let Some(menu) = &mut self.block_menu {
-                        menu.sub_selected = TURN_INTO_KINDS.len() - 1;
+                        menu.sub_selected = menu.sub_items.len().saturating_sub(1);
                     }
                 } else if let Some(menu) = &mut self.block_menu
                     && let Some(last) = menu.items.iter().rposition(|i| !i.disabled)
@@ -422,7 +643,7 @@ impl App {
                 if sub_open {
                     if let Some(menu) = &mut self.block_menu {
                         menu.sub_selected =
-                            (menu.sub_selected + 5).min(TURN_INTO_KINDS.len() - 1);
+                            (menu.sub_selected + 5).min(menu.sub_items.len().saturating_sub(1));
                     }
                 } else if let Some(menu) = &mut self.block_menu {
                     menu.selected = menu_move_by(&menu.items, menu.selected, 5);
@@ -508,7 +729,7 @@ impl App {
                 }
             }
         }
-        let alphas: Vec<(usize, f32)> = self
+        let alphas: Vec<(renderer::BlockPath, f32)> = self
             .gutter_hover_anims
             .iter()
             .filter(|(_, sp)| sp.value > 0.001)
@@ -528,20 +749,24 @@ impl App {
             let float_top = float.value;
             if self.renderer.as_ref().is_some_and(|r| r.drag_active()) {
                 // GPU drag layer: the captured texture quad follows
-                // the float spring; no layout offset needed.
+                // the float springs; no layout offset needed.
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_drag_top(float_top - 2.0);
+                    renderer.set_drag_x_offset(
+                        self.drag_float_x
+                            .as_ref()
+                            .map_or(0.0, |f| f.value),
+                    );
                 }
             } else {
                 let dragged_id = self
                     .doc
-                    .blocks()
-                    .get(drag.block_index)
+                    .block_at_cursor_path(&drag.block_path)
                     .map(|b| b.id.clone());
                 let top = self
                     .renderer
                     .as_ref()
-                    .and_then(|r| r.frame_block_geometry(drag.block_index))
+                    .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path)))
                     .map(|(t, _)| t);
                 if let (Some(id), Some(top)) = (dragged_id, top) {
                     offsets.retain(|(oid, _)| oid != &id);
@@ -559,139 +784,141 @@ impl App {
         changed
     }
 
-    /// Live-reorder while a gutter drag is in progress: past the
-    /// 4px threshold the dragged subtree follows the mouse
-    /// (floating on a spring), neighbours glide to their new slots
-    /// (FLIP deltas predicted from the last frame's geometry), all
-    /// coalesced into one undo unit.
-    pub(crate) fn handle_gutter_motion(&mut self, ly: f32) {
-        let Some((from, started, start_y)) = self
+    /// Live column-separator resize: adjust the two adjacent
+    /// column weights from the drag start snapshot (the undo
+    /// step was begun at press time in `handle_mouse_press`).
+    pub(crate) fn handle_column_resize_motion(&mut self, lx: f32) {
+        let Some(drag) = &self.column_resize else {
+            return;
+        };
+        let (top, boundary, start_x, start_weights) = (
+            drag.top,
+            drag.boundary,
+            drag.start_x,
+            drag.start_weights.clone(),
+        );
+        let avail = self
+            .renderer
+            .as_ref()
+            .map(|r| r.column_width())
+            .unwrap_or(720.0)
+            .max(100.0);
+        let sum: f32 = start_weights.iter().sum::<f32>().max(0.001);
+        let delta = (lx - start_x) / avail * sum;
+        let min_weight = 80.0 / avail * sum;
+        let pair = start_weights[boundary] + start_weights[boundary + 1];
+        let raw_left = start_weights[boundary] + delta;
+        let at_limit = raw_left < min_weight || raw_left > pair - min_weight;
+        let weights =
+            editor_core::Document::resized_weights(&start_weights, boundary, delta, min_weight);
+        self.doc.set_column_weights(top, weights);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_resize_at_limit(at_limit);
+        }
+    }
+
+    /// Gutter drag motion: past a small threshold the dragged
+    /// block floats on a spring following the pointer. The
+    /// document is NOT mutated during the drag (columns make
+    /// live reordering messy); the drop applies once on release
+    /// via `drag_target_at_point`.
+    pub(crate) fn handle_gutter_motion(&mut self, lx: f32, ly: f32) {
+        let Some((path, started, start_x, start_y)) = self
             .gutter_drag
             .as_ref()
-            .map(|d| (d.block_index, d.dragging, d.start_y))
+            .map(|d| (d.block_path, d.dragging, d.start_x, d.start_y))
         else {
             return;
         };
         if !started {
-            if (ly - start_y).abs() < 4.0 {
+            if (lx - start_x).abs() < 4.0 && (ly - start_y).abs() < 4.0 {
                 return;
             }
-            // Snapshot order + tops for Esc-cancel glide-back, and
-            // anchor the float spring at the block's current top.
-            let snapshot_ids: Vec<String> =
-                self.doc.blocks().iter().map(|b| b.id.clone()).collect();
-            let snapshot_tops: Vec<(String, f32)> = self
-                .renderer
-                .as_ref()
-                .map(|r| {
-                    r.frame_block_tops()
-                        .into_iter()
-                        .filter_map(|(idx, top)| {
-                            self.doc.blocks().get(idx).map(|b| (b.id.clone(), top))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
             let top = self
                 .renderer
                 .as_ref()
-                .and_then(|r| r.frame_block_geometry(from))
+                .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&path)))
                 .map(|(t, _)| t)
                 .unwrap_or(ly);
             if let Some(drag) = &mut self.gutter_drag {
                 drag.dragging = true;
-                drag.snapshot_ids = snapshot_ids;
-                drag.snapshot_tops = snapshot_tops;
                 drag.grab_offset = ly - top;
             }
             self.drag_float = Some(Spring::new(top, top, 650.0, 40.0));
-            // Capture the block's rendered pixels for the GPU drag
-            // layer (falls back to glide-offset floating if no
-            // scene is available yet).
+            self.drag_float_x = Some(Spring::new(0.0, 0.0, 650.0, 40.0));
             if let Some(renderer) = &mut self.renderer {
-                renderer.begin_drag_capture(from);
+                renderer.begin_drag_capture(renderer::path_from_cursor(&path));
+                renderer.set_drag_gutter(Some(renderer::path_from_cursor(&path)));
+                let origin_x = renderer.drag_capture_rect().0;
+                if let Some(drag) = &mut self.gutter_drag {
+                    drag.grab_offset_x = start_x - origin_x;
+                }
             }
             self.close_block_menu();
             self.hover_gutter_block = None;
         }
-        if let Some((target, grab)) = self
-            .renderer
-            .as_mut()
-            .and_then(|r| r.drag_insert_before(ly))
-            .map(|t| {
-                (
-                    t,
-                    self.gutter_drag
-                        .as_ref()
-                        .map(|d| d.grab_offset)
-                        .unwrap_or(0.0),
-                )
-            })
-        {
-            if let Some(f) = &mut self.drag_float {
-                f.retarget(ly - grab);
-            }
-            let end = self.doc.block_subtree_end(from);
-            let len = end - from;
-            let ins = if target > from { target - len } else { target };
-            if ins != from && !(target >= from && target <= end) {
-                // Predicted glide deltas for the affected range,
-                // from the last frame's geometry (pre-move).
-                let lo = from.min(ins);
-                let hi = end.max(ins + len);
-                let dragged_id = self.doc.blocks().get(from).map(|b| b.id.clone());
-                let entries: Vec<(String, f32, f32)> = (lo..hi)
-                    .filter_map(|i| {
-                        self.renderer
-                            .as_ref()
-                            .and_then(|r| r.frame_block_geometry(i))
-                            .map(|(t, h)| (self.doc.blocks()[i].id.clone(), t, h))
-                    })
-                    .collect();
-                let deltas = if entries.len() == hi - lo {
-                    move_glide_deltas(&entries, from - lo, ins - lo, len)
-                } else {
-                    Vec::new()
-                };
-                if self.doc.move_block_to(from, target) {
-                    for (id, delta) in deltas {
-                        if Some(&id) == dragged_id.as_ref() {
-                            continue; // float handles the dragged block
-                        }
-                        let cur = self.block_glides.get(&id).map_or(0.0, |sp| sp.value);
-                        self.glide_spring_insert(id, cur + delta);
-                    }
-                    if let Some(drag) = &mut self.gutter_drag {
-                        drag.block_index = ins;
-                    }
-                    self.hover_gutter_block = Some(ins);
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.set_drag_gutter(Some(ins));
-                    }
+        let grab = self
+            .gutter_drag
+            .as_ref()
+            .map(|d| d.grab_offset)
+            .unwrap_or(0.0);
+        if let Some(f) = &mut self.drag_float {
+            f.retarget(ly - grab);
+        }
+        // Live drop preview + horizontal float follow.
+        let grab_x = self
+            .gutter_drag
+            .as_ref()
+            .map(|d| d.grab_offset_x)
+            .unwrap_or(0.0);
+        let win_w = self.logical_window_width();
+        if let Some(renderer) = &mut self.renderer {
+            let preview = renderer.drag_target_at_point(lx, ly).map(|t| match t {
+                renderer::DragTarget::Before(p) => {
+                    renderer::DragPreview::Before(renderer::path_from_cursor(&p))
                 }
+                renderer::DragTarget::NewColumn { target, side } => {
+                    renderer::DragPreview::NewColumn(
+                        renderer::path_from_cursor(&target),
+                        side,
+                    )
+                }
+            });
+            renderer.set_drag_preview(preview);
+            let (cap_x, _, cap_w, _) = renderer.drag_capture_rect();
+            let desired =
+                (lx - grab_x - cap_x).clamp(-cap_x, (win_w - cap_x - cap_w).max(-cap_x));
+            if let Some(f) = &mut self.drag_float_x {
+                f.retarget(desired);
             }
         }
     }
 
     /// Gutter press released: a plain click opens the context menu;
-    /// a completed drag ends with the floated block gliding into
-    /// its slot from its current float offset.
+    /// a completed drag applies the drop target under the pointer
+    /// (move within/across columns, or pair into a new column).
     pub(crate) fn handle_gutter_release(&mut self) {
         let Some(drag) = self.gutter_drag.take() else {
             return;
         };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_drag_gutter(None);
+            renderer.set_drag_preview(None);
+            renderer.set_drag_x_offset(0.0);
         }
+        self.drag_float_x = None;
         if drag.dragging {
-            if let (Some(float), Some(block)) =
-                (&self.drag_float, self.doc.blocks().get(drag.block_index))
-            {
+            // Glide the dragged block from its float offset into
+            // its (possibly new) slot.
+            if let (Some(float), Some(block)) = (
+                &self.drag_float,
+                self.doc.block_at_cursor_path(&drag.block_path),
+            ) {
                 let id = block.id.clone();
                 if let Some((top, _)) = self
                     .renderer
                     .as_ref()
-                    .and_then(|r| r.frame_block_geometry(drag.block_index))
+                    .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path)))
                 {
                     let off = float.value - top;
                     if off.abs() > 0.5 {
@@ -703,65 +930,61 @@ impl App {
             if let Some(renderer) = &mut self.renderer {
                 renderer.end_drag_capture();
             }
-            self.hover_gutter_block = Some(drag.block_index);
+            let (lx, ly) = self.logical_mouse_pos();
+            if let Some(target) = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.drag_target_at_point(lx, ly))
+            {
+                match target {
+                    renderer::DragTarget::Before(p) => {
+                        self.doc.move_block_to(&drag.block_path, &p);
+                    }
+                    renderer::DragTarget::NewColumn { target, side } => {
+                        self.doc.pair_columns(&drag.block_path, &target, side);
+                    }
+                }
+            }
+            self.hover_gutter_block = None;
+            self.refresh_media_cache();
         } else {
-            self.open_block_menu(drag.block_index);
+            self.open_block_menu(drag.block_path);
         }
         self.request_redraw();
     }
 
-    /// Esc during a gutter drag: restore the pre-drag block order;
-    /// every moved block glides back from its current visual top.
+    /// Esc during a gutter drag: the document was never mutated
+    /// mid-drag, so cancelling just glides the floated block back
+    /// to its slot.
     pub(crate) fn cancel_gutter_drag(&mut self) {
         let Some(drag) = self.gutter_drag.take() else {
             return;
         };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.end_drag_capture();
+            renderer.set_drag_gutter(None);
+            renderer.set_drag_preview(None);
+            renderer.set_drag_x_offset(0.0);
+        }
+        self.drag_float_x = None;
         if drag.dragging {
-            // Current visual top per block (slot top + live offset).
-            let mut visual: Vec<(String, f32)> = Vec::new();
-            for (i, block) in self.doc.blocks().iter().enumerate() {
-                let Some((top, _)) = self
+            if let (Some(float), Some(block)) = (
+                &self.drag_float,
+                self.doc.block_at_cursor_path(&drag.block_path),
+            ) {
+                let id = block.id.clone();
+                if let Some((top, _)) = self
                     .renderer
                     .as_ref()
-                    .and_then(|r| r.frame_block_geometry(i))
-                else {
-                    continue;
-                };
-                let off = if i == drag.block_index {
-                    self.drag_float.as_ref().map_or(0.0, |f| f.value - top)
-                } else {
-                    self.block_glides.get(&block.id).map_or(0.0, |sp| sp.value)
-                };
-                visual.push((block.id.clone(), top + off));
-            }
-            let snapshot_ids: Vec<String> = drag
-                .snapshot_tops
-                .iter()
-                .map(|(id, _)| id.clone())
-                .collect();
-            if let Some(renderer) = &mut self.renderer {
-                renderer.end_drag_capture();
-            }
-            self.doc.restore_block_order(&snapshot_ids);
-            let start_tops: std::collections::HashMap<&str, f32> = drag
-                .snapshot_tops
-                .iter()
-                .map(|(id, t)| (id.as_str(), *t))
-                .collect();
-            self.block_glides.clear();
-            for (id, vis_top) in visual {
-                if let Some(st) = start_tops.get(id.as_str()) {
-                    let delta = vis_top - st;
-                    if delta.abs() > 0.5 {
-                        self.glide_spring_insert(id, delta);
+                    .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path)))
+                {
+                    let off = float.value - top;
+                    if off.abs() > 0.5 {
+                        self.glide_spring_insert(id, off);
                     }
                 }
             }
             self.drag_float = None;
-            self.refresh_media_cache();
-        }
-        if let Some(renderer) = &mut self.renderer {
-            renderer.set_drag_gutter(None);
         }
         self.hover_gutter_block = None;
         self.request_redraw();
@@ -773,6 +996,13 @@ impl App {
             return;
         }
         self.settings_open = true;
+        // A pending header title edit routes ahead of Settings
+        // and would keep swallowing keys behind the modal:
+        // cancel it (never commit implicitly on modal open).
+        if self.title_edit.take().is_some() {
+            self.clear_title_caret_anim();
+        }
+        self.close_link_popup();
         self.close_block_menu();
         // Mutual exclusion: opening Settings closes the other
         // popups (previously the gear could open Settings
@@ -883,12 +1113,8 @@ impl App {
     }
 
     /// Byte range of the first query term in a block's plain text.
-    fn term_range_in_block(&self, block_idx: usize, query: &str) -> Option<(usize, usize)> {
-        let text: String = self.doc.blocks()[block_idx]
-            .content
-            .iter()
-            .map(|s| s.text.as_str())
-            .collect();
+    fn term_range_in_block(&self, path: &Cursor, query: &str) -> Option<(usize, usize)> {
+        let text: String = self.doc.block_at_cursor_path(path)?.content.iter().map(|s| s.text.as_str()).collect();
         let lower = text.to_lowercase();
         for term in query.to_lowercase().split_whitespace() {
             if let Some(pos) = lower.find(term) {
@@ -906,38 +1132,43 @@ impl App {
         None
     }
 
-    fn term_offset_in_block(&self, block_idx: usize, query: &str) -> Option<usize> {
-        self.term_range_in_block(block_idx, query)
+    fn term_offset_in_block(&self, path: &Cursor, query: &str) -> Option<usize> {
+        self.term_range_in_block(path, query)
             .map(|(start, _)| start)
     }
 
-    /// First (block, range) containing any query term.
-    fn find_term_block(&self, query: &str) -> Option<(usize, usize, usize)> {
-        for (idx, block) in self.doc.blocks().iter().enumerate() {
+    /// First (block path, range) containing any query term.
+    fn find_term_block(&self, query: &str) -> Option<(Cursor, usize, usize)> {
+        for path in self.doc.flat_paths() {
+            let Some(block) = self.doc.block_at_cursor_path(&path) else {
+                continue;
+            };
             if block.kind == BlockKind::Table {
                 continue;
             }
-            if let Some((start, end)) = self.term_range_in_block(idx, query) {
-                return Some((idx, start, end));
+            if let Some((start, end)) = self.term_range_in_block(&path, query) {
+                return Some((path, start, end));
             }
         }
         None
     }
 
     /// Places the caret at `start` and extends the selection to `end`.
-    fn select_range(&mut self, block_idx: usize, start: usize, end: usize) {
+    fn select_range(&mut self, path: &Cursor, start: usize, end: usize) {
         self.doc.place_cursor(
             Cursor {
-                block_index: block_idx,
+                block_index: path.block_index,
                 byte_offset: start,
+                column: path.column,
             },
             false,
         );
         if end > start {
             self.doc.place_cursor(
                 Cursor {
-                    block_index: block_idx,
+                    block_index: path.block_index,
                     byte_offset: end,
+                    column: path.column,
                 },
                 true,
             );
@@ -981,29 +1212,34 @@ impl App {
                 self.open_hit_page(&hit);
                 if !query.trim().is_empty()
                     && self.page_id.as_deref() == Some(hit.page_id.as_str())
-                    && let Some((idx, start, end)) = self.find_term_block(&query)
+                    && let Some((path, start, end)) = self.find_term_block(&query)
                 {
-                    self.select_range(idx, start, end);
+                    self.select_range(&path, start, end);
                 }
             }
             GlobalHitKind::Block => {
                 self.open_hit_page(&hit);
-                if let Some(idx) = self.doc.blocks().iter().position(|b| b.id == hit.block_id) {
+                let found = self.doc.flat_paths().into_iter().find(|p| {
+                    self.doc
+                        .block_at_cursor_path(p)
+                        .is_some_and(|b| b.id == hit.block_id)
+                });
+                if let Some(path) = found {
                     // Select the exact matched occurrence (tables keep
                     // the plain caret placement below).
-                    if self.doc.blocks()[idx].kind != BlockKind::Table
-                        && hit.match_end > hit.match_start
-                    {
-                        self.select_range(idx, hit.match_start, hit.match_end);
+                    let kind = self.doc.block_at_cursor_path(&path).unwrap().kind;
+                    if kind != BlockKind::Table && hit.match_end > hit.match_start {
+                        self.select_range(&path, hit.match_start, hit.match_end);
                         self.request_redraw();
                         return;
                     }
                     // Land the caret on the first query term in the block.
-                    let offset = self.term_offset_in_block(idx, &query).unwrap_or(0);
+                    let offset = self.term_offset_in_block(&path, &query).unwrap_or(0);
                     self.doc.place_cursor(
                         Cursor {
-                            block_index: idx,
+                            block_index: path.block_index,
                             byte_offset: offset,
+                            column: path.column,
                         },
                         false,
                     );
@@ -1034,13 +1270,16 @@ impl App {
                     if let Some(page_id) = first_page {
                         self.switch_to_page(&page_id);
                     }
-                } else {
-                    if let Err(e) = std::process::Command::new("xdg-open")
-                        .arg(&hit.file_path)
-                        .spawn()
-                    {
-                        eprintln!("Failed to open {} externally: {e}", hit.file_path);
-                    }
+                } else if executable_extension_denied(Path::new(&hit.file_path)) {
+                    eprintln!(
+                        "Refusing to open executable-type file externally: {}",
+                        hit.file_path
+                    );
+                } else if let Err(e) = std::process::Command::new("xdg-open")
+                    .arg(&hit.file_path)
+                    .spawn()
+                {
+                    eprintln!("Failed to open {} externally: {e}", hit.file_path);
                 }
             }
             GlobalHitKind::Folder => {
@@ -1192,6 +1431,10 @@ impl App {
                 self.refresh_switcher();
             }
             Key::Character(s) => {
+                // Ctrl/Super letters are shortcuts, not query text.
+                if self.modifiers.control_key() || self.modifiers.super_key() {
+                    return;
+                }
                 // Alt+1..6 jump straight to a filter scope.
                 if self.modifiers.alt_key() {
                     let filter = match s.to_lowercase().as_str() {
@@ -1229,7 +1472,10 @@ impl App {
         if self.doc.has_selection() {
             return false;
         }
-        let block = &self.doc.blocks()[self.doc.cursor().block_index];
+        let cursor = self.doc.cursor();
+        let Some(block) = self.doc.block_at_cursor_path(&cursor) else {
+            return false;
+        };
         block.is_text_empty() && !matches!(block.kind, BlockKind::Code | BlockKind::Divider)
     }
 
@@ -1263,7 +1509,7 @@ impl App {
 
     pub(crate) fn activate_slash_selection(&mut self) {
         if let Some(state) = &mut self.slash_menu {
-            refresh_slash_filter(state);
+            refresh_slash_filter(state, self.doc.cursor().column.is_some());
         }
         let Some(action) = self.slash_menu.as_ref().and_then(|state| {
             state
@@ -1280,8 +1526,8 @@ impl App {
             }
             SlashAction::Callout(variant) => {
                 if self.doc.execute_slash_command(BlockKind::Callout) {
-                    let idx = self.doc.cursor().block_index;
-                    self.doc.set_callout_kind(idx, variant);
+                    let path = self.doc.cursor();
+                    self.doc.set_callout_kind(&path, variant);
                 }
             }
             SlashAction::Media(kind) => {
@@ -1289,16 +1535,30 @@ impl App {
                     && let Some((_file_kind, attachment_id)) = self.ingest_media_path(&path)
                     && self.doc.execute_slash_command(kind)
                 {
-                    let idx = self.doc.cursor().block_index;
-                    self.doc.set_block_attachment(idx, attachment_id);
+                    let path = self.doc.cursor();
+                    self.doc.set_block_attachment(&path, attachment_id);
                     self.refresh_media_cache();
                 }
             }
             SlashAction::Database => {
-                if self.database.is_some() {
+                if self.doc.cursor().column.is_some() {
+                    // Deferred: page-level database creation from
+                    // inside a column becomes a plain table block.
+                    self.doc.execute_slash_command(BlockKind::Table);
+                } else if self.database.is_some() {
                     eprintln!("Slash: page is already a database");
                 } else if self.doc.execute_slash_command(BlockKind::Paragraph) {
                     self.create_database_current();
+                }
+            }
+            SlashAction::Columns(n) => {
+                let path = self.doc.cursor();
+                if self.doc.execute_slash_command(BlockKind::Paragraph) {
+                    if path.column.is_some() {
+                        self.doc.set_column_count(&path, n as usize);
+                    } else {
+                        self.doc.create_columns(n as usize);
+                    }
                 }
             }
         }
@@ -1315,7 +1575,7 @@ impl App {
             Key::Named(NamedKey::Enter) => self.activate_slash_selection(),
             Key::Named(NamedKey::ArrowDown) => {
                 if let Some(state) = &mut self.slash_menu {
-                    refresh_slash_filter(state);
+                    refresh_slash_filter(state, self.doc.cursor().column.is_some());
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = (state.selected + 1) % len;
@@ -1328,7 +1588,7 @@ impl App {
             }
             Key::Named(NamedKey::Tab) => {
                 if let Some(state) = &mut self.slash_menu {
-                    refresh_slash_filter(state);
+                    refresh_slash_filter(state, self.doc.cursor().column.is_some());
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = if self.modifiers.shift_key() {
@@ -1345,7 +1605,7 @@ impl App {
             }
             Key::Named(NamedKey::ArrowUp) => {
                 if let Some(state) = &mut self.slash_menu {
-                    refresh_slash_filter(state);
+                    refresh_slash_filter(state, self.doc.cursor().column.is_some());
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = (state.selected + len - 1) % len;
@@ -1358,7 +1618,7 @@ impl App {
             }
             Key::Named(NamedKey::PageDown) => {
                 if let Some(state) = &mut self.slash_menu {
-                    refresh_slash_filter(state);
+                    refresh_slash_filter(state, self.doc.cursor().column.is_some());
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = (state.selected + 8).min(len - 1);
@@ -1371,7 +1631,7 @@ impl App {
             }
             Key::Named(NamedKey::PageUp) => {
                 if let Some(state) = &mut self.slash_menu {
-                    refresh_slash_filter(state);
+                    refresh_slash_filter(state, self.doc.cursor().column.is_some());
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = state.selected.saturating_sub(8);
@@ -1393,7 +1653,7 @@ impl App {
             }
             Key::Named(NamedKey::End) => {
                 if let Some(state) = &mut self.slash_menu {
-                    refresh_slash_filter(state);
+                    refresh_slash_filter(state, self.doc.cursor().column.is_some());
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = len - 1;
@@ -1416,6 +1676,9 @@ impl App {
                 }
             }
             Key::Character(s) => {
+                if self.modifiers.control_key() || self.modifiers.super_key() {
+                    return;
+                }
                 if let Some(state) = &mut self.slash_menu {
                     for ch in s.chars().filter(|c| !c.is_control()) {
                         state.query.push(ch);
@@ -1431,7 +1694,7 @@ impl App {
             _ => {}
         }
         if let Some(state) = &mut self.slash_menu {
-            refresh_slash_filter(state);
+            refresh_slash_filter(state, self.doc.cursor().column.is_some());
             let len = state.filtered.len();
             state.start = center_window_start(state.selected, len, 8);
         }
@@ -1475,17 +1738,15 @@ impl App {
                 self.doc.place_cursor(new_cursor, extend);
             }
             Some(_) => {
-                let block_len = self.doc.blocks()[cursor.block_index].byte_len();
-                let target = if end {
-                    Cursor {
-                        block_index: cursor.block_index,
-                        byte_offset: block_len,
-                    }
-                } else {
-                    Cursor {
-                        block_index: cursor.block_index,
-                        byte_offset: 0,
-                    }
+                let block_len = self
+                    .doc
+                    .block_at_cursor_path(&cursor)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0);
+                let target = Cursor {
+                    block_index: cursor.block_index,
+                    byte_offset: if end { block_len } else { 0 },
+                    column: cursor.column,
                 };
                 self.doc.place_cursor(target, extend);
             }
@@ -1496,6 +1757,92 @@ impl App {
                     self.doc.move_home(extend);
                 }
             }
+        }
+    }
+
+    /// Routes an IME commit to the active text field (same modal
+    /// priority as `handle_key`). Commits previously always landed
+    /// in the document — even while composing in the title/meta/
+    /// sidebar/table editors, the switcher, or behind Settings.
+    pub(crate) fn route_ime_commit(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        if self.block_menu.is_some() {
+            return;
+        }
+        if self.switcher.is_some() {
+            if let Some(sw) = &mut self.switcher {
+                sw.query.push_str(&clean);
+            }
+            self.refresh_switcher();
+            if let Some(sw) = &mut self.switcher {
+                sw.start = center_window_start(sw.selected, sw.results.len(), 8);
+            }
+            return;
+        }
+        if self.title_edit.is_some() {
+            if let Some(edit) = &mut self.title_edit {
+                edit.buffer.insert_str(edit.caret, &clean);
+                edit.caret += clean.len();
+            }
+            return;
+        }
+        if self
+            .meta_edit
+            .as_ref()
+            .is_some_and(|edit| edit.alpha_spring.target == 0.0)
+        {
+            return;
+        }
+        if self.meta_edit.is_some() {
+            if let Some(edit) = &mut self.meta_edit {
+                edit.buffer.push_str(&clean);
+            }
+            self.inspector_version += 1;
+            self.sidebar_version += 1;
+            self.right_version += 1;
+            return;
+        }
+        if self.emoji_picker.is_some() {
+            if let Some(picker) = &mut self.emoji_picker
+                && !picker.closing
+            {
+                picker.query.push_str(&clean);
+                refresh_emoji_picker(picker);
+            }
+            return;
+        }
+        if self.settings_open {
+            // No free-text field is active; never leak the commit
+            // into the document behind the modal.
+            return;
+        }
+        if self.sidebar_edit.is_some() {
+            if let Some(edit) = &mut self.sidebar_edit {
+                edit.buffer.push_str(&clean);
+            }
+            self.sidebar_version += 1;
+            return;
+        }
+        if self.table_edit.is_some() {
+            let mut edit = self.table_edit.take().unwrap();
+            edit.caret = grapheme_floor(&edit.text, edit.caret);
+            edit.text.insert_str(edit.caret, &clean);
+            edit.caret += clean.len();
+            self.table_edit = Some(edit);
+            self.bump_table_scene();
+            return;
+        }
+        if self.panel_focus == PanelFocus::Editor && !self.database_focused {
+            self.doc.insert_str(&clean);
+            self.after_text_insert();
+            self.desired_column = None;
+            self.caret_after = true;
         }
     }
 
@@ -1524,6 +1871,10 @@ impl App {
         }
         if self.slash_menu.is_some() {
             self.handle_slash_key(logical_key);
+            return;
+        }
+        if self.title_edit.is_some() {
+            self.handle_title_edit_key(logical_key);
             return;
         }
         if self.meta_edit.is_some() {
@@ -1688,9 +2039,7 @@ impl App {
                 Key::Named(NamedKey::Home) => {
                     self.caret_after = false;
                     self.doc.place_cursor(
-                        Cursor {
-                            block_index: 0,
-                            byte_offset: 0,
+                        Cursor { block_index: 0, column: None, byte_offset: 0,
                         },
                         extend,
                     );
@@ -1698,9 +2047,7 @@ impl App {
                 Key::Named(NamedKey::End) => {
                     self.caret_after = true;
                     let last = self.doc.blocks().len() - 1;
-                    let target = Cursor {
-                        block_index: last,
-                        byte_offset: self.doc.blocks()[last].byte_len(),
+                    let target = Cursor { block_index: last, column: None, byte_offset: self.doc.blocks()[last].byte_len(),
                     };
                     self.doc.place_cursor(target, extend);
                 }
@@ -1949,22 +2296,64 @@ impl App {
             }
         }
         // Gutter press: capture for click (menu) vs drag (reorder).
-        if let Some(idx) = self
+        if let Some(path) = self
             .renderer
             .as_ref()
             .and_then(|renderer| renderer.gutter_at_point(lx, ly))
         {
             self.gutter_drag = Some(GutterDrag {
-                block_index: idx,
+                block_path: renderer::cursor_from_path(path, 0),
+                start_x: lx,
+                grab_offset_x: 0.0,
                 start_y: ly,
                 dragging: false,
-                snapshot_ids: Vec::new(),
-                snapshot_tops: Vec::new(),
                 grab_offset: 0.0,
             });
             self.request_redraw();
             return;
         }
+        // Column separator press: start a width-resize drag (a
+        // double-click resets the group to equal widths).
+        if let Some((top, boundary)) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.separator_at_point(lx, ly))
+        {
+            if count >= 2 {
+                let n = self
+                    .doc
+                    .blocks()
+                    .get(top)
+                    .and_then(|b| b.columns.as_ref())
+                    .map(|c| c.len())
+                    .unwrap_or(0);
+                if n >= 2 {
+                    self.doc.begin_column_resize();
+                    self.doc
+                        .set_column_weights(top, vec![1.0; n]);
+                }
+            } else {
+                let weights = self
+                    .doc
+                    .blocks()
+                    .get(top)
+                    .map(|b| b.column_weights.clone())
+                    .unwrap_or_default();
+                self.doc.begin_column_resize();
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_resizing(true);
+                }
+                self.column_resize = Some(ColumnResizeDrag {
+                    top,
+                    boundary,
+                    start_x: lx,
+                    start_weights: weights,
+                });
+            }
+            self.request_redraw();
+            return;
+        }
+
         // `[[` link popup clicks (before slash: same corner).
         if self.link_popup.as_ref().is_some_and(|state| !state.closing) {
             if let Some(relative) = self
@@ -2141,11 +2530,8 @@ impl App {
                 self.request_redraw();
                 return;
             }
-            if let Some(block_idx) = node_id
-                .strip_prefix("outline:")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
-                self.jump_to_outline_block(block_idx);
+            if let Some(path) = Self::outline_path_from_node(&node_id) {
+                self.jump_to_outline_block(&path);
                 self.request_redraw();
                 return;
             }
@@ -2188,11 +2574,8 @@ impl App {
                     self.request_redraw();
                     return;
                 }
-                if let Some(block_idx) = node_id
-                    .strip_prefix("outline:")
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    self.jump_to_outline_block(block_idx);
+                if let Some(path) = Self::outline_path_from_node(&node_id) {
+                    self.jump_to_outline_block(&path);
                     self.request_redraw();
                     return;
                 }
@@ -2234,6 +2617,62 @@ impl App {
         // Clicks that miss the grid return focus to the document.
         self.database_focused = false;
 
+        // Page header hits (cover band/buttons/ghosts, title, tags)
+        // take precedence over document caret placement. A press
+        // anywhere else first commits an in-progress title edit.
+        if self.title_edit.is_some()
+            && !self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.header_hit_at_point(lx, ly) == Some(HeaderHit::Title))
+        {
+            self.commit_title_edit();
+        }
+        if let Some(hit) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.header_hit_at_point(lx, ly))
+        {
+            match hit {
+                HeaderHit::ChangeCover | HeaderHit::AddCover => self.pick_cover_image(),
+                HeaderHit::RemoveCover => self.remove_cover(),
+                HeaderHit::AddTag | HeaderHit::Tag(_) => {
+                    // Tags are edited in the Properties inspector.
+                    if !self.right_panel.open {
+                        self.toggle_panel(PanelSide::Right);
+                    }
+                    self.activate_meta_row("meta:tags");
+                }
+                HeaderHit::Title => {
+                    if self.title_edit.is_some() {
+                        // Click-to-position while editing.
+                        let caret_at = self
+                            .renderer
+                            .as_ref()
+                            .and_then(|r| r.title_caret_at_point(lx, ly));
+                        if let (Some(caret), Some(edit)) = (caret_at, &mut self.title_edit) {
+                            edit.caret = caret.min(edit.buffer.len());
+                            while edit.caret > 0 && !edit.buffer.is_char_boundary(edit.caret) {
+                                edit.caret -= 1;
+                            }
+                        }
+                    } else {
+                        self.begin_title_edit();
+                    }
+                }
+                HeaderHit::CoverBand => {
+                    self.cover_drag = Some(CoverDrag {
+                        start_x: lx,
+                        start_y: ly,
+                        start_focal_x: self.cover_focal_x,
+                        start_focal_y: self.cover_focal_y,
+                    });
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
         // Clicking a media block toggles playback (audio/video) or opens
         // the file externally; images fall through to cursor placement.
         if let Some((_block_idx, att_id, kind)) = self
@@ -2260,7 +2699,7 @@ impl App {
             .as_ref()
             .and_then(|renderer| renderer.todo_checkbox_at_point(lx, ly))
         {
-            self.doc.toggle_checked(cursor.block_index);
+            self.doc.toggle_checked(&cursor);
             self.doc.place_cursor(cursor, false);
             self.desired_column = None;
             self.request_redraw();
@@ -2279,9 +2718,7 @@ impl App {
                 })
         {
             self.doc.place_cursor(
-                Cursor {
-                    block_index: def_idx,
-                    byte_offset: 0,
+                Cursor { block_index: def_idx, column: None, byte_offset: 0,
                 },
                 false,
             );
@@ -2316,14 +2753,16 @@ impl App {
             }
         }
 
-        if let Some(toggle_idx) = self
+        if let Some(toggle_path) = self
             .renderer
             .as_ref()
             .and_then(|renderer| renderer.toggle_at_point(lx, ly))
-            && self.doc.toggle_collapsed(toggle_idx)
         {
-            self.request_redraw();
-            return;
+            let toggle_cursor = renderer::cursor_from_path(toggle_path, 0);
+            if self.doc.toggle_collapsed(&toggle_cursor) {
+                self.request_redraw();
+                return;
+            }
         }
         if let Some((tb, tr, tc)) = self
             .renderer
@@ -2334,9 +2773,7 @@ impl App {
                 self.commit_table_edit();
             }
             self.doc.place_cursor(
-                Cursor {
-                    block_index: tb,
-                    byte_offset: 0,
+                Cursor { block_index: tb, column: None, byte_offset: 0,
                 },
                 false,
             );
@@ -2362,11 +2799,16 @@ impl App {
             }
             _ => {
                 // Triple-click: select the whole block.
-                let block_len = self.doc.blocks()[cursor.block_index].byte_len();
+                let block_len = self
+                    .doc
+                    .block_at_cursor_path(&cursor)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0);
                 self.doc.place_cursor(
                     Cursor {
                         block_index: cursor.block_index,
                         byte_offset: 0,
+                        column: cursor.column,
                     },
                     false,
                 );
@@ -2374,6 +2816,7 @@ impl App {
                     Cursor {
                         block_index: cursor.block_index,
                         byte_offset: block_len,
+                        column: cursor.column,
                     },
                     true,
                 );
@@ -2967,61 +3410,6 @@ fn adjust_emoji_scroll(picker: &mut EmojiPickerState) {
     let total_rows = picker.results.len().div_ceil(EMOJI_COLS);
     let max_row = total_rows.saturating_sub(EMOJI_VISIBLE_ROWS);
     picker.scroll_row = row.saturating_sub(EMOJI_VISIBLE_ROWS / 2).min(max_row);
-}
-
-#[cfg(test)]
-mod glide_tests {
-    use super::move_glide_deltas;
-
-    fn entries() -> Vec<(String, f32, f32)> {
-        // A(0,h30) B(40,h30) C(80,h30) D(120,h30): uniform 10px gaps.
-        ["a", "b", "c", "d"]
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id.to_string(), i as f32 * 40.0, 30.0))
-            .collect()
-    }
-
-    #[test]
-    fn glide_deltas_swap_adjacent() {
-        // Move A (rel 0) to rel 1: B glides up 40, A glides down -40.
-        let deltas = move_glide_deltas(&entries(), 0, 1, 1);
-        assert_eq!(
-            deltas,
-            vec![("b".to_string(), 40.0), ("a".to_string(), -40.0)]
-        );
-    }
-
-    #[test]
-    fn glide_deltas_move_to_end_and_noop() {
-        // Move A to the end (ins_rel 3): B,C,D each glide up one slot.
-        let deltas = move_glide_deltas(&entries(), 0, 3, 1);
-        assert_eq!(
-            deltas,
-            vec![
-                ("b".to_string(), 40.0),
-                ("c".to_string(), 40.0),
-                ("d".to_string(), 40.0),
-                ("a".to_string(), -120.0),
-            ]
-        );
-        // Identity move produces no deltas.
-        assert!(move_glide_deltas(&entries(), 1, 1, 1).is_empty());
-    }
-
-    #[test]
-    fn glide_deltas_subtree_move() {
-        // Move segment B+C (rel 1..3, len 2) to rel 0.
-        let deltas = move_glide_deltas(&entries(), 1, 0, 2);
-        assert_eq!(
-            deltas,
-            vec![
-                ("b".to_string(), 40.0),
-                ("c".to_string(), 40.0),
-                ("a".to_string(), -80.0),
-            ]
-        );
-    }
 }
 
 #[cfg(test)]

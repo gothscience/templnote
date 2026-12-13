@@ -3,7 +3,7 @@
 
 use super::{Result, StorageError};
 use editor_core::{
-    Block, BlockKind, CalloutKind, CellAlign, InlineSpan, NamedColor, TableData,
+    Block, BlockAlign, BlockKind, CalloutKind, CellAlign, InlineSpan, NamedColor, TableData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -171,13 +171,45 @@ pub struct BlockDto {
     /// Collapsed state for Toggle blocks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub collapsed: bool,
+    /// Paragraph alignment ("left" when absent/None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align: Option<String>,
+    /// Per-block font family override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    /// Parent Columns block id (storage flattening only; tree
+    /// consumers use `columns` nesting instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Column index within the parent Columns block (0 = first).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub column: u32,
+    /// Child documents for Columns blocks: one DTO list per column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<Vec<BlockDto>>>,
+    /// Relative column widths for Columns blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_weights: Vec<f32>,
     pub content: Vec<SegmentDto>,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl BlockDto {
     pub fn to_block(&self) -> Result<Block> {
-        let kind = BlockKind::from_name(&self.kind, self.level)
+        self.to_block_nested(false)
+    }
+
+    fn to_block_nested(&self, nested: bool) -> Result<Block> {
+        let mut kind = BlockKind::from_name(&self.kind, self.level)
             .ok_or_else(|| StorageError::InvalidBlockType(self.kind.clone()))?;
+        // Columns never nest: a Columns DTO inside a column
+        // degrades to a plain paragraph of its own content.
+        if nested && kind == BlockKind::Columns {
+            kind = BlockKind::Paragraph;
+        }
         let (level, checked, language) = if kind.heading_level().is_some() {
             (0, false, None)
         } else {
@@ -222,6 +254,35 @@ impl BlockDto {
             .as_deref()
             .and_then(CalloutKind::from_name)
             .unwrap_or_default();
+        let (columns, column_weights) = if kind == BlockKind::Columns {
+            let cols: Vec<editor_core::Document> = self
+                .columns
+                .as_ref()
+                .map(|columns| {
+                    columns
+                        .iter()
+                        .map(|col| {
+                            let blocks: Result<Vec<Block>> =
+                                col.iter().map(|d| d.to_block_nested(true)).collect();
+                            blocks.map(editor_core::Document::from_blocks)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let mut weights: Vec<f32> = self
+                .column_weights
+                .iter()
+                .map(|w| if w.is_finite() && *w > 0.0 { *w } else { 1.0 })
+                .collect();
+            weights.truncate(cols.len());
+            while weights.len() < cols.len() {
+                weights.push(1.0);
+            }
+            (Some(cols), weights)
+        } else {
+            (None, Vec::new())
+        };
         Ok(Block {
             id: self.id.clone(),
             kind,
@@ -232,11 +293,32 @@ impl BlockDto {
             table,
             callout_kind,
             collapsed: self.collapsed,
+            align: self
+                .align
+                .as_deref()
+                .and_then(BlockAlign::from_name)
+                .unwrap_or_default(),
+            font: self
+                .font
+                .as_ref()
+                .map(|f| f.trim().to_string())
+                .filter(|f| !f.is_empty() && f.chars().count() <= 128),
+            columns,
+            column_weights,
             content,
         })
     }
 
     pub fn plain_text(&self) -> String {
+        if let Some(columns) = &self.columns {
+            let mut parts: Vec<String> = Vec::new();
+            for col in columns {
+                for child in col {
+                    parts.push(child.plain_text());
+                }
+            }
+            return parts.join("\n");
+        }
         if let Some(table) = &self.table {
             return table
                 .rows
@@ -294,7 +376,29 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
             None
         },
         collapsed: block.collapsed,
-        content: block.content.iter().map(SegmentDto::from).collect(),
+        align: (block.align != BlockAlign::Left).then(|| block.align.name().to_owned()),
+        font: block.font.clone(),
+        parent_id: None,
+        column: 0,
+        columns: if block.kind == BlockKind::Columns {
+            block.columns.as_ref().map(|cols| {
+                cols.iter()
+                    .map(|doc| doc.blocks().iter().map(block_to_dto).collect())
+                    .collect()
+            })
+        } else {
+            None
+        },
+        column_weights: if block.kind == BlockKind::Columns {
+            block.column_weights.clone()
+        } else {
+            Vec::new()
+        },
+        content: if block.kind == BlockKind::Columns {
+            Vec::new()
+        } else {
+            block.content.iter().map(SegmentDto::from).collect()
+        },
     }
 }
 

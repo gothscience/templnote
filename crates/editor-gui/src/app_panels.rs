@@ -16,6 +16,12 @@ impl App {
     }
 
     pub(crate) fn handle_sidebar_edit_key(&mut self, logical_key: Key) {
+        // Ctrl/Super letters are shortcuts, not name text.
+        if matches!(logical_key, Key::Character(_))
+            && (self.modifiers.control_key() || self.modifiers.super_key())
+        {
+            return;
+        }
         match logical_key {
             Key::Named(NamedKey::Enter) => self.commit_sidebar_rename(),
             Key::Named(NamedKey::Escape) => {
@@ -25,6 +31,13 @@ impl App {
             Key::Named(NamedKey::Backspace) => {
                 if let Some(edit) = &mut self.sidebar_edit {
                     edit.buffer.pop();
+                }
+                self.sidebar_version += 1;
+            }
+            // Space arrives as NamedKey::Space, not Character.
+            Key::Named(NamedKey::Space) => {
+                if let Some(edit) = &mut self.sidebar_edit {
+                    edit.buffer.push(' ');
                 }
                 self.sidebar_version += 1;
             }
@@ -330,20 +343,59 @@ impl App {
 
     pub(crate) fn open_outline_panel(&mut self) {
         self.assign_item_to(PanelSide::Right, PanelItem::Outline);
-        if let Some(&first) = self.heading_block_indices().first() {
-            self.selected_node = Some(format!("outline:{first}"));
+        if let Some(first) = self.heading_block_indices().first() {
+            self.selected_node = Some(Self::outline_node_id(first));
         }
         self.ensure_selected_visible_for(PanelSide::Right);
     }
 
-    pub(crate) fn heading_block_indices(&self) -> Vec<usize> {
-        self.doc
-            .blocks()
-            .iter()
-            .enumerate()
-            .filter(|(_, block)| block.kind.heading_level().is_some())
-            .map(|(idx, _)| idx)
-            .collect()
+    pub(crate) fn heading_block_indices(&self) -> Vec<Cursor> {
+        // Cached by document revision: the outline panel rebuilds
+        // per frame, and an uncached scan walks every block (and
+        // allocates a full path list) each time. Cleared on page
+        // switch alongside the other per-page caches.
+        let revision = self.doc.revision();
+        if let Some((cached_rev, paths)) = self.heading_cache.borrow().as_ref()
+            && *cached_rev == revision
+        {
+            return paths.clone();
+        }
+        let paths: Vec<Cursor> = self
+            .doc
+            .flat_paths()
+            .into_iter()
+            .filter(|p| {
+                self.doc
+                    .block_at_cursor_path(p)
+                    .is_some_and(|b| b.kind.heading_level().is_some())
+            })
+            .collect();
+        *self.heading_cache.borrow_mut() = Some((revision, paths.clone()));
+        paths
+    }
+
+    /// Encodes a heading path as an outline node id
+    /// (`outline:<top>:<column|-1>:<index>`).
+    pub(crate) fn outline_node_id(path: &Cursor) -> String {
+        let (top, col) = match path.column {
+            Some((t, c)) => (t, c as i64),
+            None => (path.block_index, -1),
+        };
+        format!("outline:{top}:{col}:{}", path.block_index)
+    }
+
+    /// Decodes an outline node id back to a block path.
+    pub(crate) fn outline_path_from_node(id: &str) -> Option<Cursor> {
+        let rest = id.strip_prefix("outline:")?;
+        let mut parts = rest.split(':');
+        let top: usize = parts.next()?.parse().ok()?;
+        let col: i64 = parts.next()?.parse().ok()?;
+        let index: usize = parts.next()?.parse().ok()?;
+        Some(Cursor {
+            block_index: index,
+            byte_offset: 0,
+            column: if col < 0 { None } else { Some((top, col as usize)) },
+        })
     }
 
     pub(crate) fn outline_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
@@ -372,8 +424,24 @@ impl App {
             .enumerate()
             .skip(start)
             .take(80)
-            .map(|(i, &block_idx)| {
-                let block = &self.doc.blocks()[block_idx];
+            .map(|(i, &path)| {
+                let Some(block) = self.doc.block_at_cursor_path(&path) else {
+                    return SidebarRowView {
+                        node_id: Self::outline_node_id(&path),
+                        label: String::new(),
+                        depth: 0,
+                        y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                        selected: false,
+                        icon: None,
+                        chevron_down: None,
+                        chevron_p: 0.0,
+                        hovered: false,
+                        hover_p: 0.0,
+                        alpha: 1.0,
+                        y_offset: 0.0,
+                        deletable: false,
+                    };
+                };
                 let level = block.kind.heading_level().unwrap_or(1) as usize;
                 let text = block.plain_text();
                 let label = if text.trim().is_empty() {
@@ -381,7 +449,7 @@ impl App {
                 } else {
                     text.trim().to_owned()
                 };
-                let node_id = format!("outline:{block_idx}");
+                let node_id = Self::outline_node_id(&path);
                 SidebarRowView {
                     selected: self.selected_node.as_ref() == Some(&node_id),
                     node_id,
@@ -401,14 +469,8 @@ impl App {
             .collect()
     }
 
-    pub(crate) fn jump_to_outline_block(&mut self, block_idx: usize) {
-        self.doc.place_cursor(
-            Cursor {
-                block_index: block_idx,
-                byte_offset: 0,
-            },
-            false,
-        );
+    pub(crate) fn jump_to_outline_block(&mut self, path: &Cursor) {
+        self.doc.place_cursor(*path, false);
         self.panel_focus = PanelFocus::Editor;
         self.database_focused = false;
         self.desired_column = None;
@@ -419,8 +481,8 @@ impl App {
     pub(crate) fn handle_outline_key(&mut self, side: PanelSide, logical_key: Key) {
         let headings = self.heading_block_indices();
         let current_pos = self.selected_node.as_ref().and_then(|id| {
-            let block_idx: usize = id.strip_prefix("outline:")?.parse().ok()?;
-            headings.iter().position(|&b| b == block_idx)
+            let path = Self::outline_path_from_node(id)?;
+            headings.iter().position(|&b| b == path)
         });
         match logical_key {
             Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
@@ -432,7 +494,7 @@ impl App {
                 if !headings.is_empty() {
                     let n = headings.len();
                     let pos = (current_pos.unwrap_or(0) + n - 1) % n;
-                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.selected_node = Some(Self::outline_node_id(&headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }
@@ -440,21 +502,21 @@ impl App {
             Key::Named(NamedKey::ArrowDown) => {
                 if !headings.is_empty() {
                     let pos = (current_pos.unwrap_or(0) + 1) % headings.len();
-                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.selected_node = Some(Self::outline_node_id(&headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }
             }
             Key::Named(NamedKey::Home) => {
-                if let Some(&first) = headings.first() {
-                    self.selected_node = Some(format!("outline:{first}"));
+                if let Some(first) = headings.first() {
+                    self.selected_node = Some(Self::outline_node_id(first));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }
             }
             Key::Named(NamedKey::End) => {
-                if let Some(&last) = headings.last() {
-                    self.selected_node = Some(format!("outline:{last}"));
+                if let Some(last) = headings.last() {
+                    self.selected_node = Some(Self::outline_node_id(last));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }
@@ -465,7 +527,7 @@ impl App {
                         .unwrap_or(0)
                         .saturating_sub(10)
                         .min(headings.len() - 1);
-                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.selected_node = Some(Self::outline_node_id(&headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }
@@ -473,15 +535,15 @@ impl App {
             Key::Named(NamedKey::PageDown) => {
                 if !headings.is_empty() {
                     let pos = (current_pos.unwrap_or(0) + 10).min(headings.len() - 1);
-                    self.selected_node = Some(format!("outline:{}", headings[pos]));
+                    self.selected_node = Some(Self::outline_node_id(&headings[pos]));
                     self.ensure_selected_visible_for(side);
                     self.bump_panel_version(side);
                 }
             }
             Key::Named(NamedKey::Enter) => {
                 if let Some(pos) = current_pos {
-                    let block_idx = headings[pos];
-                    self.jump_to_outline_block(block_idx);
+                    let path = headings[pos];
+                    self.jump_to_outline_block(&path);
                 }
             }
             _ => {}

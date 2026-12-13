@@ -26,7 +26,7 @@ impl App {
         })
     }
 
-    fn bump_table_scene(&mut self) {
+    pub(crate) fn bump_table_scene(&mut self) {
         if let Some(renderer) = &mut self.renderer {
             renderer.bump_scene_epoch();
         }
@@ -85,8 +85,12 @@ impl App {
             span.superscript = false;
             vec![span]
         };
-        self.doc
-            .set_table_cell(edit.block_index, edit.row, edit.col, spans);
+        self.doc.set_table_cell(
+            &editor_core::Cursor::new(edit.block_index, 0),
+            edit.row,
+            edit.col,
+            spans,
+        );
     }
 
     fn cancel_table_edit(&mut self) {
@@ -108,7 +112,7 @@ impl App {
         let next = cur as i32 + delta;
         let (nr, nc) = if next >= total as i32 {
             if edit {
-                self.doc.push_table_row(b);
+                self.doc.push_table_row(&Cursor::new(b, 0));
             }
             (rows, 0)
         } else if next < 0 {

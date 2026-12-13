@@ -131,6 +131,47 @@ impl InlineSpan {
     }
 }
 
+/// Paragraph alignment for a block (rendered via cosmic-text
+/// `Align`); Left is the default and persists as "left".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum BlockAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl BlockAlign {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BlockAlign::Left => "left",
+            BlockAlign::Center => "center",
+            BlockAlign::Right => "right",
+            BlockAlign::Justify => "justify",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "left" | "start" => BlockAlign::Left,
+            "center" | "centre" => BlockAlign::Center,
+            "right" | "end" => BlockAlign::Right,
+            "justify" | "justified" => BlockAlign::Justify,
+            _ => return None,
+        })
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            BlockAlign::Left => "Left",
+            BlockAlign::Center => "Center",
+            BlockAlign::Right => "Right",
+            BlockAlign::Justify => "Justify",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum BlockKind {
     #[default]
@@ -157,6 +198,10 @@ pub enum BlockKind {
     Diagram,
     Footnote,
     Toggle,
+    /// Side-by-side columns; each column is its own child
+    /// `Document` (stored in `Block::columns`), so every block
+    /// kind and editing command works inside a column.
+    Columns,
 }
 
 impl BlockKind {
@@ -185,6 +230,7 @@ impl BlockKind {
             BlockKind::Diagram => "diagram",
             BlockKind::Footnote => "footnote",
             BlockKind::Toggle => "toggle",
+            BlockKind::Columns => "columns",
         }
     }
 
@@ -216,6 +262,7 @@ impl BlockKind {
             BlockKind::Diagram => "Diagram",
             BlockKind::Footnote => "Footnote",
             BlockKind::Toggle => "Toggle",
+            BlockKind::Columns => "Columns",
         }
     }
 
@@ -259,6 +306,7 @@ impl BlockKind {
             "diagram" => BlockKind::Diagram,
             "footnote" => BlockKind::Footnote,
             "toggle" => BlockKind::Toggle,
+            "columns" | "column_list" => BlockKind::Columns,
             _ => return None,
         })
     }
@@ -359,10 +407,14 @@ impl TableData {
     /// Pads alignments/rows so every row has the same column count
     /// covering at least `row`/`col`.
     pub fn ensure_shape(&mut self, row: usize, col: usize) {
-        // Belt-and-braces cap: a pathological `align` vector must
-        // not force every row to pad to its length (see storage
-        // DTO truncation, which is the primary guard).
-        let cols = self.cols().max(col + 1).clamp(1, 4096);
+        // Belt-and-braces caps: a pathological `align` vector or
+        // ragged crafted table must not force every row to pad to
+        // its length (see storage DTO truncation, the primary
+        // guard). Total cells are capped so a small crafted file
+        // cannot amplify into gigabytes of row padding.
+        let cols = self.cols().max(col.saturating_add(1)).clamp(1, 4096);
+        let max_rows = (262_144 / cols).max(1);
+        let row = row.min(max_rows.saturating_sub(1));
         self.align.resize(cols, CellAlign::Left);
         while self.rows.len() <= row {
             self.rows.push(vec![Vec::new(); cols]);
@@ -373,7 +425,9 @@ impl TableData {
     }
 
     pub fn normalized(mut self) -> Self {
-        let cols = self.cols().max(1);
+        let cols = self.cols().clamp(1, 4096);
+        let max_rows = (262_144 / cols).max(1);
+        self.rows.truncate(max_rows);
         self.ensure_shape(0, cols - 1);
         self
     }
@@ -395,6 +449,17 @@ pub struct Block {
     pub callout_kind: CalloutKind,
     /// Collapsed state for Toggle blocks (later phases).
     pub collapsed: bool,
+    /// Paragraph alignment (Left unless set via the block menu).
+    pub align: BlockAlign,
+    /// Per-block font family override (None = global editor font).
+    pub font: Option<String>,
+    /// Child documents for Columns blocks (one per column);
+    /// `None` for every other kind. Columns never nest (a Columns
+    /// block's children are ordinary block lists).
+    pub columns: Option<Vec<Document>>,
+    /// Relative column widths for Columns blocks (fractions,
+    /// same length as `columns`); empty elsewhere.
+    pub column_weights: Vec<f32>,
     pub content: Vec<InlineSpan>,
 }
 
@@ -410,6 +475,10 @@ impl Block {
             table: None,
             callout_kind: CalloutKind::Note,
             collapsed: false,
+            align: BlockAlign::Left,
+            font: None,
+            columns: None,
+            column_weights: Vec::new(),
             content: if text.is_empty() {
                 Vec::new()
             } else {
@@ -481,6 +550,20 @@ impl Block {
             .map(|l| format!("eq:{l}"));
     }
 
+    /// Every span in the block, including table cells (for
+    /// whole-block color/highlight application and menu checks).
+    pub fn all_spans(&self) -> Vec<&InlineSpan> {
+        let mut out: Vec<&InlineSpan> = self.content.iter().collect();
+        if let Some(table) = &self.table {
+            for row in &table.rows {
+                for cell in row {
+                    out.extend(cell.iter());
+                }
+            }
+        }
+        out
+    }
+
     pub fn byte_len(&self) -> usize {
         self.content.iter().map(|s| s.text.len()).sum()
     }
@@ -500,10 +583,47 @@ pub fn generate_id() -> String {
 
 const MAX_INDENT_LEVEL: u32 = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
     pub block_index: usize,
     pub byte_offset: usize,
+    /// `Some((container_top_index, column_index))` when the cursor
+    /// is inside a Columns block's child document (`block_index`
+    /// is then the index within that column); `None` for ordinary
+    /// top-level blocks.
+    pub column: Option<(usize, usize)>,
+}
+
+impl Cursor {
+    pub fn new(block_index: usize, byte_offset: usize) -> Self {
+        Self {
+            block_index,
+            byte_offset,
+            column: None,
+        }
+    }
+
+    /// Reading-order key: top-level blocks sort by their index;
+    /// a Columns container's children sort at the container's
+    /// position, column-major.
+    fn order_key(&self) -> (usize, usize, usize, usize) {
+        match self.column {
+            Some((top, col)) => (top, col + 1, self.block_index, self.byte_offset),
+            None => (self.block_index, 0, self.block_index, self.byte_offset),
+        }
+    }
+}
+
+impl PartialOrd for Cursor {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Cursor {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -534,6 +654,7 @@ const MAX_UNDO_STEPS: usize = 200;
 /// once the estimated total exceeds this budget (64 MiB).
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Debug)]
 pub struct Document {
     blocks: Vec<Block>,
     cursor: Cursor,
@@ -555,6 +676,24 @@ impl Default for Document {
     }
 }
 
+// Manual Clone: the hidden-flag cache is per-instance scratch and
+// starts empty on the clone (child column documents clone the
+// same way, recursively through Block).
+impl Clone for Document {
+    fn clone(&self) -> Self {
+        Self {
+            blocks: self.blocks.clone(),
+            cursor: self.cursor,
+            selection_anchor: self.selection_anchor,
+            undo_stack: self.undo_stack.clone(),
+            redo_stack: self.redo_stack.clone(),
+            last_edit_kind: self.last_edit_kind,
+            revision: self.revision,
+            hidden_cache: std::cell::RefCell::new(None),
+        }
+    }
+}
+
 impl Document {
     pub fn new() -> Self {
         Self::from_blocks(vec![Block::new(BlockKind::Paragraph, "")])
@@ -570,11 +709,9 @@ impl Document {
         } else {
             blocks
         };
-        Self {
+        let mut doc = Self {
             blocks,
-            cursor: Cursor {
-                block_index: 0,
-                byte_offset: 0,
+            cursor: Cursor { block_index: 0, column: None, byte_offset: 0,
             },
             selection_anchor: None,
             undo_stack: VecDeque::new(),
@@ -582,11 +719,315 @@ impl Document {
             last_edit_kind: None,
             revision,
             hidden_cache: std::cell::RefCell::new(None),
-        }
+        };
+        // Normalize crafted/legacy containers (empty columns,
+        // <2-column groups) so layout never sees degenerate
+        // shapes; then clamp the initial cursor into a real block.
+        doc.normalize_columns();
+        doc.cursor = doc.clamp_cursor(doc.cursor);
+        doc
     }
 
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    // ----- column-aware block resolution -------------------------------
+    //
+    // A cursor addresses a block either at top level
+    // (`column: None`, `block_index` = top-level index) or inside
+    // one column of a Columns container (`column: Some((top, col))`,
+    // `block_index` = index within that column's document).
+    // Reading order is column-major: top-level blocks in order,
+    // with a container's columns spliced in at its position.
+
+    /// Block list addressed by (top-level index, column): the
+    /// top-level list for `None`, a column's list otherwise.
+    fn list_at(&self, top: usize, column: Option<usize>) -> Option<&Vec<Block>> {
+        match column {
+            None => Some(&self.blocks),
+            Some(col) => self
+                .blocks
+                .get(top)?
+                .columns
+                .as_ref()?
+                .get(col)
+                .map(|d| &d.blocks),
+        }
+    }
+
+    fn list_at_mut(&mut self, top: usize, column: Option<usize>) -> Option<&mut Vec<Block>> {
+        match column {
+            None => Some(&mut self.blocks),
+            Some(col) => self
+                .blocks
+                .get_mut(top)?
+                .columns
+                .as_mut()?
+                .get_mut(col)
+                .map(|d| &mut d.blocks),
+        }
+    }
+
+    /// The block list containing the cursor (falls back to the
+    /// top-level list for a stale cursor; `clamp_cursor` keeps
+    /// cursors valid at every entry point).
+    fn cursor_list(&self) -> &Vec<Block> {
+        match self.cursor.column {
+            Some((top, _)) => self
+                .list_at(top, self.cursor.column.map(|(_, c)| c))
+                .unwrap_or(&self.blocks),
+            None => &self.blocks,
+        }
+    }
+
+    fn cursor_list_mut(&mut self) -> &mut Vec<Block> {
+        if let Some((top, col)) = self.cursor.column {
+            let valid = self
+                .blocks
+                .get(top)
+                .and_then(|b| b.columns.as_ref())
+                .and_then(|cols| cols.get(col))
+                .is_some();
+            if valid {
+                return &mut self.blocks[top].columns.as_mut().unwrap()[col].blocks;
+            }
+        }
+        &mut self.blocks
+    }
+
+    fn block_at_cursor(&self) -> &Block {
+        let list = self.cursor_list();
+        &list[self.cursor.block_index.min(list.len().saturating_sub(1))]
+    }
+
+    fn block_at_cursor_mut(&mut self) -> &mut Block {
+        let idx = self.cursor.block_index;
+        let list = self.cursor_list_mut();
+        let idx = idx.min(list.len().saturating_sub(1));
+        &mut list[idx]
+    }
+
+    /// Resolves a path cursor to its block (None for top-level
+    /// container blocks addressed without a column, use
+    /// `block_at_path` for those).
+    pub fn block_at_cursor_path(&self, cursor: &Cursor) -> Option<&Block> {
+        let (top, col) = match cursor.column {
+            Some(v) => v,
+            None => return self.blocks.get(cursor.block_index),
+        };
+        self.list_at(top, Some(col))?
+            .get(cursor.block_index)
+    }
+
+    pub fn block_at_cursor_path_mut(
+        &mut self,
+        cursor: &Cursor,
+    ) -> Option<&mut Block> {
+        let (top, col) = match cursor.column {
+            Some(v) => v,
+            None => return self.blocks.get_mut(cursor.block_index),
+        };
+        self.list_at_mut(top, Some(col))?
+            .get_mut(cursor.block_index)
+    }
+
+    /// Block by explicit path parts (top-level index, optional
+    /// column index, index within the list). `column: None` with
+    /// any index addresses the top-level list (containers
+    /// included) — used by the renderer/GUI/menu layer.
+    pub fn block_at_path(
+        &self,
+        top: usize,
+        column: Option<usize>,
+        index: usize,
+    ) -> Option<&Block> {
+        match column {
+            None => self.blocks.get(index),
+            Some(col) => self.list_at(top, Some(col))?.get(index),
+        }
+    }
+
+    pub fn block_at_path_mut(
+        &mut self,
+        top: usize,
+        column: Option<usize>,
+        index: usize,
+    ) -> Option<&mut Block> {
+        match column {
+            None => self.blocks.get_mut(index),
+            Some(col) => self.list_at_mut(top, Some(col))?.get_mut(index),
+        }
+    }
+
+    /// New cursor in the same list as `like`.
+    fn same_list_cursor(&self, like: &Cursor, index: usize, byte_offset: usize) -> Cursor {
+        Cursor {
+            block_index: index,
+            byte_offset,
+            column: like.column,
+        }
+    }
+
+    /// Every text-addressable block in reading order as path
+    /// cursors (byte_offset 0): top-level blocks, with a Columns
+    /// container expanded to its columns' blocks (column-major).
+    /// The container itself has no path (it is not typeable).
+    pub fn flat_paths(&self) -> Vec<Cursor> {
+        let mut out = Vec::new();
+        for (top, block) in self.blocks.iter().enumerate() {
+            if block.kind == BlockKind::Columns {
+                if let Some(cols) = &block.columns {
+                    for (col, doc) in cols.iter().enumerate() {
+                        for idx in 0..doc.blocks.len() {
+                            out.push(Cursor {
+                                block_index: idx,
+                                byte_offset: 0,
+                                column: Some((top, col)),
+                            });
+                        }
+                    }
+                }
+            } else {
+                out.push(Cursor {
+                    block_index: top,
+                    byte_offset: 0,
+                    column: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// All blocks in reading order (containers expanded).
+    pub fn flat_blocks(&self) -> Vec<&Block> {
+        self.flat_paths()
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p))
+            .collect()
+    }
+
+    /// Whether the document contains any Columns block.
+    pub fn contains_columns(&self) -> bool {
+        self.blocks.iter().any(|b| b.kind == BlockKind::Columns)
+    }
+
+    /// Position of a cursor's block in reading order.
+    fn flat_pos_of(&self, cursor: &Cursor) -> Option<usize> {
+        self.flat_paths().iter().position(|p| {
+            p.block_index == cursor.block_index && p.column == cursor.column
+        })
+    }
+
+    /// Prunes empty columns from every container and dissolves
+    /// containers left with fewer than two columns (splicing the
+    /// surviving column's blocks into the top level). Called at
+    /// the end of structural operations that can empty a column.
+    /// Sanitizes a container's weights to its column count:
+    /// finite positive values kept, others replaced with 1.0.
+    fn sanitize_weights(block: &mut Block) {
+        let Some(cols) = &block.columns else {
+            block.column_weights.clear();
+            return;
+        };
+        let n = cols.len();
+        let mut w: Vec<f32> = block
+            .column_weights
+            .iter()
+            .map(|x| if x.is_finite() && *x > 0.0 { *x } else { 1.0 })
+            .collect();
+        w.truncate(n);
+        while w.len() < n {
+            w.push(1.0);
+        }
+        block.column_weights = w;
+    }
+
+    fn normalize_columns(&mut self) {
+        // Flatten containers nested inside columns (crafted
+        // documents only — ops forbid creating them): splice a
+        // nested container's columns into its parent column,
+        // column-major. Bounded passes keep clone/layout
+        // recursion shallow even for adversarial nesting.
+        fn splice_deep(blocks: &mut Vec<Block>) -> bool {
+            let mut changed = false;
+            let mut out: Vec<Block> = Vec::with_capacity(blocks.len());
+            for mut b in blocks.drain(..) {
+                if b.kind == BlockKind::Columns
+                    && let Some(cols) = b.columns.take()
+                {
+                    changed = true;
+                    for doc in cols {
+                        out.extend(doc.blocks);
+                    }
+                } else {
+                    out.push(b);
+                }
+            }
+            *blocks = out;
+            changed
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            for block in self.blocks.iter_mut() {
+                if let Some(cols) = &mut block.columns {
+                    for doc in cols.iter_mut() {
+                        changed |= splice_deep(&mut doc.blocks);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut i = 0;
+        while i < self.blocks.len() {
+            if self.blocks[i].kind != BlockKind::Columns {
+                i += 1;
+                continue;
+            }
+            let mut cols = self.blocks[i].columns.take().unwrap_or_default();
+            // Cap at the product maximum (5): fold excess columns'
+            // blocks into the last kept column instead of dropping.
+            while cols.len() > 5 {
+                let extra = cols.pop().unwrap();
+                cols.last_mut().unwrap().blocks.extend(extra.blocks);
+            }
+            cols.retain(|d| !d.blocks.is_empty());
+            if cols.len() >= 2 {
+                let block = &mut self.blocks[i];
+                block.columns = Some(cols);
+                Self::sanitize_weights(block);
+                i += 1;
+            } else {
+                let remaining: Vec<Block> = cols
+                    .into_iter()
+                    .next()
+                    .map(|d| d.blocks)
+                    .unwrap_or_else(|| vec![Block::new(BlockKind::Paragraph, "")]);
+                let rest = self.blocks.split_off(i + 1);
+                self.blocks.truncate(i);
+                self.blocks.extend(remaining);
+                self.blocks.extend(rest);
+            }
+        }
+    }
+
+    /// Deep clone with fresh ids everywhere (duplicate support).
+    fn clone_fresh(block: &Block) -> Block {
+        fn fresh(block: &mut Block) {
+            block.id = generate_id();
+            if let Some(cols) = &mut block.columns {
+                for doc in cols.iter_mut() {
+                    for child in doc.blocks.iter_mut() {
+                        fresh(child);
+                    }
+                }
+            }
+        }
+        let mut copy = block.clone();
+        fresh(&mut copy);
+        copy
     }
 
     pub fn cursor(&self) -> Cursor {
@@ -624,18 +1065,30 @@ impl Document {
         let Some((start, end)) = self.selection_range() else {
             return String::new();
         };
-        if start.block_index == end.block_index {
-            return self.blocks[start.block_index].text_range(start.byte_offset, end.byte_offset);
+        let paths = self.flat_paths();
+        let (Some(sp), Some(ep)) = (self.flat_pos_of(&start), self.flat_pos_of(&end)) else {
+            return String::new();
+        };
+        if sp == ep {
+            return self
+                .block_at_cursor_path(&start)
+                .map(|b| b.text_range(start.byte_offset, end.byte_offset))
+                .unwrap_or_default();
         }
         let mut out = String::new();
-        let first = &self.blocks[start.block_index];
-        out.push_str(&first.text_range(start.byte_offset, first.byte_len()));
-        for block in &self.blocks[start.block_index + 1..end.block_index] {
+        if let Some(first) = self.block_at_cursor_path(&start) {
+            out.push_str(&first.text_range(start.byte_offset, first.byte_len()));
+        }
+        for path in &paths[sp + 1..ep] {
             out.push('\n');
-            out.push_str(&block.plain_text());
+            if let Some(block) = self.block_at_cursor_path(path) {
+                out.push_str(&block.plain_text());
+            }
         }
         out.push('\n');
-        out.push_str(&self.blocks[end.block_index].text_range(0, end.byte_offset));
+        if let Some(last) = self.block_at_cursor_path(&end) {
+            out.push_str(&last.text_range(0, end.byte_offset));
+        }
         out
     }
 
@@ -645,21 +1098,29 @@ impl Document {
     }
 
     pub fn select_all(&mut self) {
-        let last = self.blocks.len() - 1;
+        let paths = self.flat_paths();
+        let (Some(first), Some(last)) = (paths.first(), paths.last()) else {
+            return;
+        };
         self.selection_anchor = Some(Cursor {
-            block_index: 0,
+            block_index: first.block_index,
             byte_offset: 0,
+            column: first.column,
         });
+        let last_len = self
+            .block_at_cursor_path(last)
+            .map(|b| b.byte_len())
+            .unwrap_or(0);
         self.cursor = Cursor {
-            block_index: last,
-            byte_offset: self.blocks[last].byte_len(),
+            block_index: last.block_index,
+            byte_offset: last_len,
+            column: last.column,
         };
         self.break_undo_group();
     }
 
     pub fn select_word_at_cursor(&mut self) {
-        let block_idx = self.cursor.block_index;
-        let text = self.blocks[block_idx].plain_text();
+        let text = self.block_at_cursor().plain_text();
         let offset = self.cursor.byte_offset.min(text.len());
         if text.is_empty() {
             self.selection_anchor = Some(self.cursor);
@@ -686,14 +1147,8 @@ impl Document {
             }
             end = next_char_boundary(&text, end);
         }
-        self.selection_anchor = Some(Cursor {
-            block_index: block_idx,
-            byte_offset: start,
-        });
-        self.cursor = Cursor {
-            block_index: block_idx,
-            byte_offset: end,
-        };
+        self.selection_anchor = Some(self.same_list_cursor(&self.cursor, self.cursor.block_index, start));
+        self.cursor = self.same_list_cursor(&self.cursor, self.cursor.block_index, end);
         self.break_undo_group();
     }
 
@@ -702,8 +1157,10 @@ impl Document {
         // Jumping to a block hidden inside a collapsed toggle
         // expands the toggle(s) so the caret stays visible.
         let mut expanded_any = false;
-        while let Some(toggle_idx) = self.hidden_toggle_ancestor(clamped.block_index) {
-            self.blocks[toggle_idx].collapsed = false;
+        while let Some(toggle_path) = self.hidden_toggle_ancestor_path(&clamped) {
+            if let Some(block) = self.block_at_cursor_path_mut(&toggle_path) {
+                block.collapsed = false;
+            }
             expanded_any = true;
         }
         if expanded_any {
@@ -711,8 +1168,9 @@ impl Document {
             // drop the cached hidden flags explicitly.
             *self.hidden_cache.borrow_mut() = None;
         }
-        clamped.byte_offset =
-            clamp_offset_to_boundary(&self.blocks[clamped.block_index], clamped.byte_offset);
+        if let Some(block) = self.block_at_cursor_path(&clamped) {
+            clamped.byte_offset = clamp_offset_to_boundary(block, clamped.byte_offset);
+        }
         self.prepare_move(extend);
         self.cursor = clamped;
     }
@@ -720,8 +1178,21 @@ impl Document {
     /// Index of the innermost collapsed Toggle hiding `idx`, if any.
     /// Toggle children are the following blocks with greater level.
     pub fn hidden_toggle_ancestor(&self, idx: usize) -> Option<usize> {
+        self.hidden_toggle_ancestor_path(&Cursor::new(idx, 0))
+            .map(|c| c.block_index)
+    }
+
+    /// Path of the innermost collapsed Toggle hiding the cursor's
+    /// block (searches within the cursor's own list).
+    pub fn hidden_toggle_ancestor_path(&self, cursor: &Cursor) -> Option<Cursor> {
+        let (top, col) = match cursor.column {
+            Some(v) => v,
+            None => (cursor.block_index, 0),
+        };
+        let list = self.list_at(top, cursor.column.map(|(_, c)| c))?;
+        let idx = cursor.block_index.min(list.len().saturating_sub(1));
         let mut stack: Vec<(u32, bool, usize)> = Vec::new();
-        for (i, block) in self.blocks.iter().enumerate().take(idx + 1) {
+        for (i, block) in list.iter().enumerate().take(idx + 1) {
             while matches!(stack.last(), Some(&(lvl, _, _)) if lvl >= block.level) {
                 stack.pop();
             }
@@ -730,22 +1201,23 @@ impl Document {
                     .iter()
                     .rev()
                     .find(|(_, collapsed, _)| *collapsed)
-                    .map(|(_, _, ti)| *ti);
+                    .map(|(_, _, ti)| self.same_list_cursor(cursor, *ti, 0));
             }
             if block.kind == BlockKind::Toggle {
                 stack.push((block.level, block.collapsed, i));
             }
         }
+        let _ = col;
         None
     }
 
-    /// Single-pass hidden flags for every block (stack of toggle
+    /// Single-pass hidden flags for a block list (stack of toggle
     /// ancestors by level — same semantics as
-    /// `hidden_toggle_ancestor`, computed for all blocks at once).
-    fn compute_hidden_flags(&self) -> Vec<bool> {
-        let mut flags = vec![false; self.blocks.len()];
+    /// `hidden_toggle_ancestor_path`, computed for all at once).
+    fn compute_hidden_flags(list: &[Block]) -> Vec<bool> {
+        let mut flags = vec![false; list.len()];
         let mut stack: Vec<(u32, bool)> = Vec::new();
-        for (i, block) in self.blocks.iter().enumerate() {
+        for (i, block) in list.iter().enumerate() {
             while matches!(stack.last(), Some(&(lvl, _)) if lvl >= block.level) {
                 stack.pop();
             }
@@ -758,36 +1230,101 @@ impl Document {
     }
 
     pub fn is_block_hidden(&self, idx: usize) -> bool {
+        self.is_block_hidden_path(&Cursor::new(idx, 0))
+    }
+
+    /// Whether the cursor's block is hidden inside a collapsed
+    /// Toggle (top-level uses the revision cache; column lists
+    /// compute directly — they are small).
+    pub fn is_block_hidden_path(&self, cursor: &Cursor) -> bool {
+        if let Some((top, _)) = cursor.column {
+            let Some(list) = self.list_at(top, cursor.column.map(|(_, c)| c)) else {
+                return false;
+            };
+            return Self::compute_hidden_flags(list)
+                .get(cursor.block_index)
+                .copied()
+                .unwrap_or(false);
+        }
         let revision = self.revision;
         {
             let cache = self.hidden_cache.borrow();
             if let Some((rev, flags)) = &*cache
                 && *rev == revision
             {
-                return flags.get(idx).copied().unwrap_or(false);
+                return flags.get(cursor.block_index).copied().unwrap_or(false);
             }
         }
-        let flags = self.compute_hidden_flags();
-        let hidden = flags.get(idx).copied().unwrap_or(false);
+        let flags = Self::compute_hidden_flags(&self.blocks);
+        let hidden = flags.get(cursor.block_index).copied().unwrap_or(false);
         *self.hidden_cache.borrow_mut() = Some((revision, flags));
         hidden
     }
 
     pub fn set_cursor(&mut self, block_index: usize, byte_offset: usize) {
-        self.place_cursor(
-            Cursor {
-                block_index,
-                byte_offset,
-            },
-            false,
-        );
+        self.place_cursor(Cursor::new(block_index, byte_offset), false);
     }
 
     fn clamp_cursor(&self, cursor: Cursor) -> Cursor {
+        if let Some((top, col)) = cursor.column {
+            let container_ok = self
+                .blocks
+                .get(top)
+                .is_some_and(|b| b.kind == BlockKind::Columns && b.columns.is_some());
+            if !container_ok {
+                return self.clamp_cursor(Cursor {
+                    block_index: top,
+                    byte_offset: cursor.byte_offset,
+                    column: None,
+                });
+            }
+            let cols = self.blocks[top].columns.as_ref().unwrap();
+            let col = col.min(cols.len().saturating_sub(1));
+            if let Some(list) = self.list_at(top, Some(col))
+                && !list.is_empty()
+            {
+                let idx = cursor.block_index.min(list.len() - 1);
+                let byte = clamp_offset_to_boundary(&list[idx], cursor.byte_offset);
+                return Cursor {
+                    block_index: idx,
+                    byte_offset: byte,
+                    column: Some((top, col)),
+                };
+            }
+            // Empty column slot: fall back to the first flat block.
+            let paths = self.flat_paths();
+            return paths.first().copied().unwrap_or(Cursor::new(0, 0));
+        }
         let block_index = cursor.block_index.min(self.blocks.len() - 1);
+        if self.blocks[block_index].kind == BlockKind::Columns {
+            // Containers are not typeable: redirect into their
+            // first non-empty column's first block (or the nearest
+            // flat block when the container is degenerate).
+            if let Some(cols) = &self.blocks[block_index].columns {
+                for (c, doc) in cols.iter().enumerate() {
+                    if !doc.blocks.is_empty() {
+                        return Cursor {
+                            block_index: 0,
+                            byte_offset: 0,
+                            column: Some((block_index, c)),
+                        };
+                    }
+                }
+            }
+            let paths = self.flat_paths();
+            if let Some(p) = paths.first() {
+                let mut c = *p;
+                c.byte_offset = 0;
+                return c;
+            }
+        }
         Cursor {
             block_index,
-            byte_offset: clamp_offset_to_boundary(&self.blocks[block_index], cursor.byte_offset),
+            byte_offset: clamp_offset_to_boundary(
+                &self.blocks[block_index],
+                cursor.byte_offset,
+            ),
+            column: None,
         }
     }
 
@@ -836,26 +1373,33 @@ impl Document {
                 + span.link.as_deref().map_or(0, str::len)
                 + span.footnote.as_deref().map_or(0, str::len)
         }
+        fn block_bytes(block: &Block) -> usize {
+            let mut bytes = 96 + block.id.len()
+                + block.language.as_deref().map_or(0, str::len)
+                + block.attachment_id.as_deref().map_or(0, str::len)
+                + block.font.as_deref().map_or(0, str::len)
+                + block.column_weights.len() * 4
+                + block.content.iter().map(span_bytes).sum::<usize>();
+            if let Some(table) = &block.table {
+                bytes += table.align.len() * 8;
+            }
+            if let Some(table) = &block.table {
+                bytes += table
+                    .rows
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .map(|cell| cell.iter().map(span_bytes).sum::<usize>())
+                    .sum::<usize>();
+            }
+            if let Some(cols) = &block.columns {
+                for doc in cols {
+                    bytes += doc.blocks().iter().map(block_bytes).sum::<usize>();
+                }
+            }
+            bytes
+        }
         fn snapshot_bytes(snapshot: &Snapshot) -> usize {
-            snapshot
-                .blocks
-                .iter()
-                .map(|block| {
-                    let mut bytes = 96 + block.id.len()
-                        + block.language.as_deref().map_or(0, str::len)
-                        + block.attachment_id.as_deref().map_or(0, str::len)
-                        + block.content.iter().map(span_bytes).sum::<usize>();
-                    if let Some(table) = &block.table {
-                        bytes += table
-                            .rows
-                            .iter()
-                            .flat_map(|row| row.iter())
-                            .map(|cell| cell.iter().map(span_bytes).sum::<usize>())
-                            .sum::<usize>();
-                    }
-                    bytes
-                })
-                .sum()
+            snapshot.blocks.iter().map(block_bytes).sum()
         }
         snapshot.bytes = snapshot_bytes(&snapshot);
         stack.push_back(snapshot);
@@ -938,7 +1482,7 @@ impl Document {
     /// Inserts spaces to the next multiple-of-4 tab stop (its own undo
     /// step; mid-text Tab behaviour).
     pub fn insert_tab(&mut self) {
-        let block = &self.blocks[self.cursor.block_index];
+        let block = self.block_at_cursor();
         let before = block.text_range(0, self.cursor.byte_offset);
         let column = before
             .rsplit('\n')
@@ -954,7 +1498,7 @@ impl Document {
     /// Tab: indents the touched blocks, or inserts spaces mid-text/code.
     pub fn press_tab(&mut self) {
         let (kind, offset) = {
-            let block = &self.blocks[self.cursor.block_index];
+            let block = self.block_at_cursor();
             (block.kind, self.cursor.byte_offset)
         };
         let indentable = matches!(
@@ -974,43 +1518,62 @@ impl Document {
     }
 
     pub fn indent(&mut self) {
-        let range = self.touched_block_range();
+        let range = self.touched_block_paths();
         if range
             .iter()
-            .filter(|&&i| is_indentable(self.blocks[i].kind))
-            .all(|&i| self.blocks[i].level >= MAX_INDENT_LEVEL)
+            .filter(|p| {
+                self.block_at_cursor_path(p)
+                    .is_some_and(|b| is_indentable(b.kind))
+            })
+            .all(|p| {
+                self.block_at_cursor_path(p).unwrap().level >= MAX_INDENT_LEVEL
+            })
         {
             return;
         }
         self.begin_edit(EditKind::Other);
-        for i in range {
-            if is_indentable(self.blocks[i].kind) {
-                self.blocks[i].level = (self.blocks[i].level + 1).min(MAX_INDENT_LEVEL);
+        for p in range {
+            let block = self.block_at_cursor_path_mut(&p).unwrap();
+            if is_indentable(block.kind) {
+                block.level = (block.level + 1).min(MAX_INDENT_LEVEL);
             }
         }
     }
 
     pub fn outdent(&mut self) {
-        let range = self.touched_block_range();
-        if range.iter().all(|&i| self.blocks[i].level == 0) {
+        let range = self.touched_block_paths();
+        if range
+            .iter()
+            .all(|p| self.block_at_cursor_path(p).unwrap().level == 0)
+        {
             return;
         }
         self.begin_edit(EditKind::Other);
-        for i in range {
-            self.blocks[i].level = self.blocks[i].level.saturating_sub(1);
+        for p in range {
+            let block = self.block_at_cursor_path_mut(&p).unwrap();
+            block.level = block.level.saturating_sub(1);
         }
     }
 
-    fn touched_block_range(&self) -> Vec<usize> {
+    fn touched_block_paths(&self) -> Vec<Cursor> {
+        let paths = self.flat_paths();
         match self.selection_range() {
-            Some((start, end)) => (start.block_index..=end.block_index).collect(),
-            None => vec![self.cursor.block_index],
+            Some((start, end)) => {
+                let (Some(sp), Some(ep)) =
+                    (self.flat_pos_of(&start), self.flat_pos_of(&end))
+                else {
+                    return vec![self.cursor];
+                };
+                paths[sp..=ep].to_vec()
+            }
+            None => vec![self.cursor],
         }
     }
 
     /// Pastes possibly multi-line text. Inline Markdown in the pasted text
     /// is parsed into formatted segments.
     pub fn insert_text(&mut self, text: &str) {
+        self.cursor = self.clamp_cursor(self.cursor);
         let normalized: String = text.replace("\r\n", "\n").replace('\r', "\n");
         if normalized.is_empty() {
             return;
@@ -1026,42 +1589,47 @@ impl Document {
         let first_len: usize = first_spans.iter().map(|s| s.text.len()).sum();
         {
             let cursor = self.cursor;
-            insert_spans_into_content(
-                &mut self.blocks[cursor.block_index].content,
-                cursor.byte_offset,
-                first_spans,
-            );
+            let block = self.block_at_cursor_mut();
+            insert_spans_into_content(&mut block.content, cursor.byte_offset, first_spans);
             self.cursor.byte_offset += first_len;
         }
         for part in parts {
             let part_spans = parse_inline_markdown(part);
             let part_len: usize = part_spans.iter().map(|s| s.text.len()).sum();
             // Split at the cursor and prepend this line to the remainder.
-            let kind = self.blocks[self.cursor.block_index].kind;
-            let level = self.blocks[self.cursor.block_index].level;
-            let language = self.blocks[self.cursor.block_index].language.clone();
+            let (kind, level, language) = {
+                let b = self.block_at_cursor();
+                (b.kind, b.level, b.language.clone())
+            };
+            let idx = self.cursor.block_index;
             let (left, right) = split_content(
-                &self.blocks[self.cursor.block_index].content,
+                &self.cursor_list()[idx].content,
                 self.cursor.byte_offset,
             );
-            self.blocks[self.cursor.block_index].content = left;
+            self.cursor_list_mut()[idx].content = left;
             let mut new_content = part_spans;
             new_content.extend(right);
+            // Paste-created blocks start from defaults, like Enter.
             let new_block = Block {
                 table: None,
                 callout_kind: CalloutKind::Note,
                 collapsed: false,
+                align: BlockAlign::Left,
+                font: None,
                 id: generate_id(),
                 kind,
                 level,
                 checked: false,
                 language,
                 attachment_id: None,
+                columns: None,
+                column_weights: Vec::new(),
                 content: new_content,
             };
             self.cursor.block_index += 1;
             self.cursor.byte_offset = part_len;
-            self.blocks.insert(self.cursor.block_index, new_block);
+            let at = self.cursor.block_index;
+            self.cursor_list_mut().insert(at, new_block);
         }
         self.selection_anchor = None;
     }
@@ -1070,9 +1638,8 @@ impl Document {
     /// it to a paragraph first, so the text goes somewhere visible
     /// instead of into a block that never renders its content.
     fn convert_current_nontextual(&mut self) {
-        let idx = self.cursor.block_index;
-        if is_nontextual(self.blocks[idx].kind) {
-            let block = &mut self.blocks[idx];
+        if is_nontextual(self.block_at_cursor().kind) {
+            let block = self.block_at_cursor_mut();
             block.kind = BlockKind::Paragraph;
             block.level = 0;
             block.checked = false;
@@ -1083,6 +1650,7 @@ impl Document {
     }
 
     fn insert_segment(&mut self, s: &str, kind: EditKind, style: InsertStyle) {
+        self.cursor = self.clamp_cursor(self.cursor);
         if s.is_empty() {
             return;
         }
@@ -1092,12 +1660,8 @@ impl Document {
         }
         self.convert_current_nontextual();
         let cursor = self.cursor;
-        insert_into_content(
-            &mut self.blocks[cursor.block_index].content,
-            cursor.byte_offset,
-            s,
-            style,
-        );
+        let block = self.block_at_cursor_mut();
+        insert_into_content(&mut block.content, cursor.byte_offset, s, style);
         self.cursor.byte_offset += s.len();
         self.selection_anchor = None;
     }
@@ -1120,12 +1684,8 @@ impl Document {
 
     fn insert_in_block_newline(&mut self) {
         let cursor = self.cursor;
-        insert_into_content(
-            &mut self.blocks[cursor.block_index].content,
-            cursor.byte_offset,
-            "\n",
-            InsertStyle::Inherit,
-        );
+        let block = self.block_at_cursor_mut();
+        insert_into_content(&mut block.content, cursor.byte_offset, "\n", InsertStyle::Inherit);
         self.cursor.byte_offset += 1;
         self.selection_anchor = None;
     }
@@ -1137,7 +1697,7 @@ impl Document {
         }
         let idx = self.cursor.block_index;
         let (kind, level) = {
-            let block = &self.blocks[idx];
+            let block = self.block_at_cursor();
             (block.kind, block.level)
         };
         match kind {
@@ -1156,35 +1716,34 @@ impl Document {
                 self.insert_in_block_newline();
             }
             BlockKind::Code => {
-                let at_end = self.cursor.byte_offset >= self.blocks[idx].byte_len();
+                let at_end = self.cursor.byte_offset >= self.block_at_cursor().byte_len();
                 if at_end {
-                    // Exit the code block: into the existing next block,
-                    // or a fresh paragraph when the code block is last.
-                    if idx + 1 < self.blocks.len() {
-                        self.cursor = Cursor {
-                            block_index: idx + 1,
-                            byte_offset: 0,
-                        };
+                    // Exit the code block: into the next block in the
+                    // same list (column), or a fresh paragraph there
+                    // when the code block is last in its list.
+                    if idx + 1 < self.cursor_list().len() {
+                        self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
                     } else {
-                        self.blocks.insert(
+                        self.cursor_list_mut().insert(
                             idx + 1,
                             Block {
                                 table: None,
                                 callout_kind: CalloutKind::Note,
                                 collapsed: false,
+                                align: BlockAlign::Left,
+                                font: None,
                                 id: generate_id(),
                                 kind: BlockKind::Paragraph,
                                 level: 0,
                                 checked: false,
                                 language: None,
                                 attachment_id: None,
+                                columns: None,
+                                column_weights: Vec::new(),
                                 content: Vec::new(),
                             },
                         );
-                        self.cursor = Cursor {
-                            block_index: idx + 1,
-                            byte_offset: 0,
-                        };
+                        self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
                     }
                     self.selection_anchor = None;
                 } else {
@@ -1196,19 +1755,20 @@ impl Document {
                     table: None,
                     callout_kind: CalloutKind::Note,
                     collapsed: false,
+                    align: BlockAlign::Left,
+                    font: None,
                     id: generate_id(),
                     kind: BlockKind::Paragraph,
                     level: 0,
                     checked: false,
                     language: None,
                     attachment_id: None,
+                    columns: None,
+                    column_weights: Vec::new(),
                     content: Vec::new(),
                 };
-                self.blocks.insert(idx + 1, new_block);
-                self.cursor = Cursor {
-                    block_index: idx + 1,
-                    byte_offset: 0,
-                };
+                self.cursor_list_mut().insert(idx + 1, new_block);
+                self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
                 self.selection_anchor = None;
             }
             BlockKind::BulletList
@@ -1216,13 +1776,17 @@ impl Document {
             | BlockKind::Todo
             | BlockKind::Quote
             | BlockKind::Callout
-                if self.blocks[idx].is_text_empty() =>
+                if self.block_at_cursor().is_text_empty() =>
             {
-                let block = &mut self.blocks[idx];
+                let block = &mut self.cursor_list_mut()[idx];
                 block.kind = BlockKind::Paragraph;
                 block.level = 0;
                 block.checked = false;
                 block.language = None;
+                // Empty block converting out of a list/quote kind
+                // also drops its block-level formatting.
+                block.align = BlockAlign::Left;
+                block.font = None;
                 self.cursor.byte_offset = 0;
                 self.selection_anchor = None;
             }
@@ -1254,6 +1818,7 @@ impl Document {
             | BlockKind::Math
             | BlockKind::Diagram
             | BlockKind::Footnote
+            | BlockKind::Columns
             | BlockKind::Paragraph => {
                 self.split_block_inner(BlockKind::Paragraph, level, false, None);
             }
@@ -1266,9 +1831,8 @@ impl Document {
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
         }
-        let idx = self.cursor.block_index;
         let (kind, level, checked, language) = {
-            let block = &self.blocks[idx];
+            let block = self.block_at_cursor();
             (
                 block.kind,
                 block.level,
@@ -1290,27 +1854,32 @@ impl Document {
         new_checked: bool,
         new_language: Option<String>,
     ) {
+        self.cursor = self.clamp_cursor(self.cursor);
         let idx = self.cursor.block_index;
         let offset = self.cursor.byte_offset;
-        let (left, right) = split_content(&self.blocks[idx].content, offset);
-        self.blocks[idx].content = left;
+        let (left, right) = split_content(&self.cursor_list()[idx].content, offset);
+        self.cursor_list_mut()[idx].content = left;
+        // The new block starts from defaults (Left + global font);
+        // the original block keeps its formatting, and text moved
+        // into the new block keeps its inline span styles.
         let new_block = Block {
             table: None,
             callout_kind: CalloutKind::Note,
             collapsed: false,
+            align: BlockAlign::Left,
+            font: None,
             id: generate_id(),
             kind: new_kind,
             level: new_level,
             checked: new_checked,
             language: new_language,
             attachment_id: None,
+            columns: None,
+            column_weights: Vec::new(),
             content: right,
         };
-        self.blocks.insert(idx + 1, new_block);
-        self.cursor = Cursor {
-            block_index: idx + 1,
-            byte_offset: 0,
-        };
+        self.cursor_list_mut().insert(idx + 1, new_block);
+        self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
         self.selection_anchor = None;
     }
 
@@ -1320,28 +1889,27 @@ impl Document {
             self.delete_range_internal(range);
             return;
         }
-        let idx = self.cursor.block_index;
         if self.cursor.byte_offset == 0 {
-            match self.blocks[idx].kind {
+            match self.block_at_cursor().kind {
                 // Indented list/quote: outdent one level first.
                 BlockKind::BulletList
                 | BlockKind::NumberedList
                 | BlockKind::Todo
                 | BlockKind::Quote
                 | BlockKind::Callout
-                    if self.blocks[idx].level > 0 =>
+                    if self.block_at_cursor().level > 0 =>
                 {
                     self.begin_edit(EditKind::Other);
-                    self.blocks[idx].level -= 1;
+                    self.block_at_cursor_mut().level -= 1;
                     return;
                 }
                 // Typed blocks convert back to a paragraph in place.
                 BlockKind::Heading1
+                | BlockKind::Heading6
                 | BlockKind::Heading2
                 | BlockKind::Heading3
                 | BlockKind::Heading4
                 | BlockKind::Heading5
-                | BlockKind::Heading6
                 | BlockKind::BulletList
                 | BlockKind::NumberedList
                 | BlockKind::Todo
@@ -1353,16 +1921,23 @@ impl Document {
                 | BlockKind::Math
                 | BlockKind::Diagram
                 | BlockKind::Footnote
-                | BlockKind::Toggle => {
+                | BlockKind::Toggle
+                | BlockKind::Columns => {
                     self.begin_edit(EditKind::Other);
-                    let block = &mut self.blocks[idx];
+                    let block = self.block_at_cursor_mut();
                     block.kind = BlockKind::Paragraph;
                     block.level = 0;
                     block.checked = false;
                     block.language = None;
                     block.attachment_id = None;
                     block.table = None;
+                    block.columns = None;
+                    block.column_weights.clear();
                     block.collapsed = false;
+                    // Converting back to a plain paragraph also
+                    // drops block-level formatting.
+                    block.align = BlockAlign::Left;
+                    block.font = None;
                     self.selection_anchor = None;
                     return;
                 }
@@ -1370,11 +1945,11 @@ impl Document {
                 // converts instead, keeping the document non-empty).
                 BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File => {
                     self.begin_edit(EditKind::Other);
-                    self.delete_media_block(idx);
+                    self.delete_media_block_at_cursor();
                     return;
                 }
                 BlockKind::Paragraph => {
-                    if idx == 0 {
+                    if self.flat_pos_of(&self.cursor) == Some(0) {
                         return;
                     }
                 }
@@ -1384,63 +1959,202 @@ impl Document {
         self.backspace_inner();
     }
 
-    /// Deletes the media block at `idx` (or converts it to a paragraph
-    /// when it is the document's only block). Caller handles undo/edit
-    /// bookkeeping.
-    fn delete_media_block(&mut self, idx: usize) {
-        if self.blocks.len() == 1 {
-            let block = &mut self.blocks[idx];
+    /// Deletes the media block at the cursor (or converts it to a
+    /// paragraph when it is the document's only block). Caller
+    /// handles undo/edit bookkeeping.
+    fn delete_media_block_at_cursor(&mut self) {
+        let paths = self.flat_paths();
+        let Some(pos) = self.flat_pos_of(&self.cursor) else {
+            return;
+        };
+        if paths.len() == 1 {
+            let block = self.block_at_cursor_mut();
             block.kind = BlockKind::Paragraph;
             block.attachment_id = None;
         } else {
-            self.blocks.remove(idx);
-            self.cursor = if idx > 0 {
-                let prev_len = self.blocks[idx - 1].byte_len();
-                Cursor {
-                    block_index: idx - 1,
-                    byte_offset: prev_len,
-                }
+            let target = self.cursor;
+            self.remove_block_at_path(&target);
+            self.normalize_columns();
+            let paths2 = self.flat_paths();
+            if paths2.is_empty() {
+                self.blocks.push(Block::new(BlockKind::Paragraph, ""));
             } else {
-                Cursor {
-                    block_index: 0,
-                    byte_offset: 0,
-                }
-            };
+                let pick = if pos > 0 { pos - 1 } else { 0 };
+                let pick = pick.min(paths2.len() - 1);
+                let mut c = paths2[pick];
+                c.byte_offset = if pos > 0 {
+                    self.block_at_cursor_path(&c).map(|b| b.byte_len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                self.cursor = c;
+            }
         }
         self.selection_anchor = None;
     }
 
-    fn backspace_inner(&mut self) {
-        let idx = self.cursor.block_index;
-        let offset = self.cursor.byte_offset;
-        if offset > 0 {
-            let prev = prev_offset_in_block(&self.blocks[idx], offset);
-            delete_content_range(&mut self.blocks[idx].content, prev..offset);
-            self.cursor.byte_offset = prev;
-        } else if idx > 0 {
-            if is_nontextual(self.blocks[idx - 1].kind) {
-                // Backspace at the start of the block after a divider /
-                // media block removes that block instead of merging
-                // this block's text into it.
-                self.blocks.remove(idx - 1);
-                self.cursor = Cursor {
-                    block_index: idx - 1,
-                    byte_offset: 0,
-                };
-                self.selection_anchor = None;
-                return;
+    /// Removes the block at a path cursor from its list.
+    fn remove_block_at_path(&mut self, path: &Cursor) {
+        match path.column {
+            None => {
+                if path.block_index < self.blocks.len() {
+                    self.blocks.remove(path.block_index);
+                }
             }
-            let current = self.blocks.remove(idx);
-            let prev_idx = idx - 1;
-            let join_offset = self.blocks[prev_idx].byte_len();
-            let mut merged = std::mem::take(&mut self.blocks[prev_idx].content);
-            merged.extend(current.content);
-            normalize_spans(&mut merged);
-            self.blocks[prev_idx].content = merged;
-            self.cursor = Cursor {
-                block_index: prev_idx,
-                byte_offset: join_offset,
-            };
+            Some((top, col)) => {
+                if let Some(list) = self.list_at_mut(top, Some(col))
+                    && path.block_index < list.len()
+                {
+                    list.remove(path.block_index);
+                }
+            }
+        }
+    }
+
+    /// When a block's content has been fully deleted, its
+    /// block-level formatting resets to defaults (Left + global
+    /// font) — mirroring span colors/highlight, which vanish with
+    /// the text. Callers must have begun an edit, so undo restores
+    /// text and formatting together. Table blocks keep their data
+    /// outside `content`, so they are exempt.
+    fn reset_format_if_empty_path(&mut self, path: &Cursor) {
+        let Some(block) = self.block_at_cursor_path_mut(path) else {
+            return;
+        };
+        if block.table.is_some() || block.byte_len() > 0 {
+            return;
+        }
+        block.align = BlockAlign::Left;
+        block.font = None;
+    }
+
+    fn backspace_inner(&mut self) {
+        self.cursor = self.clamp_cursor(self.cursor);
+        let cursor = self.cursor;
+        let idx = cursor.block_index;
+        let offset = cursor.byte_offset;
+        if offset > 0 {
+            let prev = prev_offset_in_block(self.block_at_cursor(), offset);
+            delete_content_range(&mut self.block_at_cursor_mut().content, prev..offset);
+            self.cursor.byte_offset = prev;
+            let now = self.cursor;
+            self.reset_format_if_empty_path(&now);
+            self.selection_anchor = None;
+            return;
+        }
+        // At a block start: merge within the same list; across
+        // lists jump (or merge up out of column 0, see below).
+        let paths = self.flat_paths();
+        let Some(pos) = self.flat_pos_of(&cursor) else {
+            return;
+        };
+        if pos == 0 {
+            self.selection_anchor = None;
+            return;
+        }
+        let prev_path = paths[pos - 1];
+        if prev_path.column == cursor.column {
+            // Same list: merge into the previous block (or remove
+            // a nontextual previous block, as before).
+            let mut join_offset = 0usize;
+            let mut removed_prev = false;
+            {
+                let list = self.cursor_list_mut();
+                if is_nontextual(list[idx - 1].kind) {
+                    list.remove(idx - 1);
+                    removed_prev = true;
+                } else {
+                    let current = list.remove(idx);
+                    join_offset = list[idx - 1].byte_len();
+                    let mut merged = std::mem::take(&mut list[idx - 1].content);
+                    merged.extend(current.content);
+                    normalize_spans(&mut merged);
+                    list[idx - 1].content = merged;
+                }
+            }
+            self.cursor = self.same_list_cursor(
+                &cursor,
+                idx - 1,
+                if removed_prev { 0 } else { join_offset },
+            );
+            let now = self.cursor;
+            self.reset_format_if_empty_path(&now);
+            self.selection_anchor = None;
+            return;
+        }
+        match cursor.column {
+            // Start of a right-hand column: jump to the end of the
+            // previous column's last block (no cross-column merge).
+            Some((_, col)) if col > 0 => {
+                let end = self
+                    .block_at_cursor_path(&prev_path)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0);
+                self.cursor = Cursor {
+                    block_index: prev_path.block_index,
+                    byte_offset: end,
+                    column: prev_path.column,
+                };
+            }
+            // Start of column 0: merge up into the block above the
+            // container when that block is a plain top-level block;
+            // otherwise (previous container) jump to its end.
+            Some((top, 0)) => {
+                if prev_path.column.is_none() {
+                    let current = {
+                        let list = self.cursor_list_mut();
+                        let cur = list.remove(idx);
+                        // Keep the column alive with a placeholder
+                        // block: only explicit Remove-column (or
+                        // normalize after structural deletes) may
+                        // delete a column's structure.
+                        if list.is_empty() {
+                            list.push(Block::new(BlockKind::Paragraph, ""));
+                        }
+                        cur
+                    };
+                    let join_offset = self.blocks[prev_path.block_index].byte_len();
+                    let mut merged = std::mem::take(
+                        &mut self.blocks[prev_path.block_index].content,
+                    );
+                    merged.extend(current.content);
+                    normalize_spans(&mut merged);
+                    self.blocks[prev_path.block_index].content = merged;
+                    self.cursor = Cursor {
+                        block_index: prev_path.block_index,
+                        byte_offset: join_offset,
+                        column: None,
+                    };
+                    let now = self.cursor;
+                    self.reset_format_if_empty_path(&now);
+                    let _ = top;
+                    self.normalize_columns();
+                    self.cursor = self.clamp_cursor(self.cursor);
+                } else {
+                    let end = self
+                        .block_at_cursor_path(&prev_path)
+                        .map(|b| b.byte_len())
+                        .unwrap_or(0);
+                    self.cursor = Cursor {
+                        block_index: prev_path.block_index,
+                        byte_offset: end,
+                        column: prev_path.column,
+                    };
+                }
+            }
+            // Top-level block right below a container: jump into
+            // the container's last block end (no merge down).
+            _ => {
+                let end = self
+                    .block_at_cursor_path(&prev_path)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0);
+                self.cursor = Cursor {
+                    block_index: prev_path.block_index,
+                    byte_offset: end,
+                    column: prev_path.column,
+                };
+            }
         }
         self.selection_anchor = None;
     }
@@ -1451,24 +2165,24 @@ impl Document {
             self.delete_range_internal(range);
             return;
         }
-        let idx = self.cursor.block_index;
-        if self.blocks[idx].kind == BlockKind::Divider {
-            self.begin_edit(EditKind::Other);
-            self.blocks[idx].kind = BlockKind::Paragraph;
-            return;
+        match self.block_at_cursor().kind {
+            BlockKind::Divider => {
+                self.begin_edit(EditKind::Other);
+                self.block_at_cursor_mut().kind = BlockKind::Paragraph;
+                return;
+            }
+            BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File => {
+                // Delete on a media block deletes it outright (mirrors
+                // Backspace); a sole block converts instead.
+                self.begin_edit(EditKind::Other);
+                self.delete_media_block_at_cursor();
+                return;
+            }
+            _ => {}
         }
-        if matches!(
-            self.blocks[idx].kind,
-            BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File
-        ) {
-            // Delete on a media block deletes it outright (mirrors
-            // Backspace); a sole block converts instead.
-            self.begin_edit(EditKind::Other);
-            self.delete_media_block(idx);
-            return;
-        }
-        let at_end =
-            idx + 1 >= self.blocks.len() && self.cursor.byte_offset >= self.blocks[idx].byte_len();
+        let paths = self.flat_paths();
+        let at_end = self.flat_pos_of(&self.cursor).is_some_and(|p| p + 1 >= paths.len())
+            && self.cursor.byte_offset >= self.block_at_cursor().byte_len();
         if at_end {
             return;
         }
@@ -1477,31 +2191,84 @@ impl Document {
     }
 
     fn delete_forward_inner(&mut self) {
-        let idx = self.cursor.block_index;
-        let offset = self.cursor.byte_offset;
-        if offset < self.blocks[idx].byte_len() {
-            let next = next_offset_in_block(&self.blocks[idx], offset);
-            delete_content_range(&mut self.blocks[idx].content, offset..next);
-        } else if idx + 1 < self.blocks.len() {
-            if is_nontextual(self.blocks[idx + 1].kind) {
-                // Forward-deleting into a divider/media block removes
-                // just that block; merging would silently swallow it
-                // (and its attachment reference).
-                self.blocks.remove(idx + 1);
-            } else {
-                let next_block = self.blocks.remove(idx + 1);
-                let mut merged = std::mem::take(&mut self.blocks[idx].content);
-                merged.extend(next_block.content);
+        self.cursor = self.clamp_cursor(self.cursor);
+        let cursor = self.cursor;
+        let idx = cursor.block_index;
+        let offset = cursor.byte_offset;
+        if offset < self.block_at_cursor().byte_len() {
+            let next = next_offset_in_block(self.block_at_cursor(), offset);
+            delete_content_range(&mut self.block_at_cursor_mut().content, offset..next);
+            let now = self.cursor;
+            self.reset_format_if_empty_path(&now);
+        } else {
+            let paths = self.flat_paths();
+            let Some(pos) = self.flat_pos_of(&cursor) else {
+                self.selection_anchor = None;
+                return;
+            };
+            if pos + 1 >= paths.len() {
+                self.selection_anchor = None;
+                return;
+            }
+            let next_path = paths[pos + 1];
+            if next_path.column == cursor.column {
+                // Same list: remove a nontextual next block, else merge.
+                let remove_next;
+                {
+                    let list = self.cursor_list_mut();
+                    if is_nontextual(list[idx + 1].kind) {
+                        list.remove(idx + 1);
+                        remove_next = false;
+                    } else {
+                        let next_block = list.remove(idx + 1);
+                        let mut merged = std::mem::take(&mut list[idx].content);
+                        merged.extend(next_block.content);
+                        normalize_spans(&mut merged);
+                        list[idx].content = merged;
+                        remove_next = true;
+                    }
+                }
+                let _ = remove_next;
+                let now = self.cursor;
+                self.reset_format_if_empty_path(&now);
+            } else if cursor.column.is_none()
+                && next_path.column == Some((cursor.block_index + 1, 0))
+                && next_path.block_index == 0
+            {
+                // Merge-down (symmetric with Backspace's merge-up):
+                // pull column 0's first block up into this block,
+                // leaving a placeholder so the column survives.
+                let next_content = {
+                    let (next_top, _) = next_path.column.unwrap();
+                    let list = self.list_at_mut(next_top, Some(0)).unwrap();
+                    let nb = list.remove(0);
+                    if list.is_empty() {
+                        list.push(Block::new(BlockKind::Paragraph, ""));
+                    }
+                    nb.content
+                };
+                let block = self.block_at_cursor_mut();
+                let mut merged = std::mem::take(&mut block.content);
+                merged.extend(next_content);
                 normalize_spans(&mut merged);
-                self.blocks[idx].content = merged;
+                block.content = merged;
+                let now = self.cursor;
+                self.reset_format_if_empty_path(&now);
+            } else {
+                // Across lists: jump to the next block's start.
+                self.cursor = Cursor {
+                    block_index: next_path.block_index,
+                    byte_offset: 0,
+                    column: next_path.column,
+                };
             }
         }
         self.selection_anchor = None;
     }
 
     /// Moves the caret's block one position up, swapping it with the
-    /// block above; the caret follows the block. Returns false at the
-    /// top of the document.
+    /// block above *in the same list* (column); the caret follows
+    /// the block. Returns false at the top of its list.
     pub fn reorder_block_up(&mut self) -> bool {
         self.reorder_block(-1)
     }
@@ -1514,188 +2281,402 @@ impl Document {
     fn reorder_block(&mut self, delta: i32) -> bool {
         let idx = self.cursor.block_index;
         let target = idx as i32 + delta;
-        if target < 0 || target as usize >= self.blocks.len() {
+        if target < 0 || target as usize >= self.cursor_list().len() {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        self.blocks.swap(idx, target as usize);
+        let list = self.cursor_list_mut();
+        list.swap(idx, target as usize);
         self.cursor.block_index = target as usize;
         self.selection_anchor = None;
         true
     }
 
-    /// Duplicates the caret's block directly below it (new block id;
-    /// todos are copied unchecked) and moves the caret into the copy.
+    /// Duplicates the caret's block directly below it (new block ids
+    /// throughout the copy; todos are copied unchecked) and moves
+    /// the caret into the copy.
     pub fn duplicate_block(&mut self) -> bool {
-        let idx = self.cursor.block_index;
-        self.duplicate_at(idx)
+        let path = self.cursor;
+        self.duplicate_at(&path)
     }
 
-    /// Duplicates the block at `idx` directly below it (new block id;
-    /// todos are copied unchecked) and moves the caret into the copy.
-    pub fn duplicate_at(&mut self, idx: usize) -> bool {
-        if idx >= self.blocks.len() {
-            return false;
-        }
-        let offset = self.cursor.byte_offset.min(self.blocks[idx].byte_len());
+    /// Duplicates the block at `path` directly below it in its list.
+    pub fn duplicate_at(&mut self, path: &Cursor) -> bool {
+        let (offset, mut clone) = {
+            let Some(block) = self.block_at_cursor_path(path) else {
+                return false;
+            };
+            let offset = if *path == self.cursor {
+                self.cursor.byte_offset.min(block.byte_len())
+            } else {
+                0
+            };
+            (offset, Self::clone_fresh(block))
+        };
         self.begin_edit(EditKind::Other);
-        let mut clone = self.blocks[idx].clone();
-        clone.id = generate_id();
         if clone.kind == BlockKind::Todo {
             clone.checked = false;
         }
-        self.blocks.insert(idx + 1, clone);
-        self.cursor = Cursor {
-            block_index: idx + 1,
-            byte_offset: offset,
-        };
+        let idx = path.block_index;
+        match path.column {
+            None => self.blocks.insert(idx + 1, clone),
+            Some((top, col)) => {
+                self.list_at_mut(top, Some(col)).unwrap().insert(idx + 1, clone)
+            }
+        }
+        self.cursor = self.same_list_cursor(path, idx + 1, offset);
         self.selection_anchor = None;
         true
     }
 
     /// Deletes the caret's block outright (unlike Backspace at a block
     /// start, which converts/merges). The caret lands at the end of the
-    /// previous block, or at the start of the next when deleting the
-    /// first block. A sole block is reset to an empty paragraph so the
-    /// document is never empty.
+    /// previous block in reading order, or at the start of the next
+    /// when deleting the first. A sole block is reset to an empty
+    /// paragraph so the document is never empty.
     pub fn delete_block(&mut self) -> bool {
-        let idx = self.cursor.block_index;
-        self.delete_at(idx)
+        let path = self.cursor;
+        self.delete_at(&path)
     }
 
-    /// Deletes the block at `idx` outright (see `delete_block` for
-    /// caret placement, relative to `idx`).
-    pub fn delete_at(&mut self, idx: usize) -> bool {
-        if idx >= self.blocks.len() {
+    /// Deletes the block at `path` outright (see `delete_block`).
+    pub fn delete_at(&mut self, path: &Cursor) -> bool {
+        if self.block_at_cursor_path(path).is_none() {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        if self.blocks.len() == 1 {
-            self.blocks[idx] = Block::new(BlockKind::Paragraph, "");
+        let paths = self.flat_paths();
+        if paths.len() == 1 {
+            // Sole block document-wide: reset it in place.
+            let fresh = Block::new(BlockKind::Paragraph, "");
+            match path.column {
+                None => self.blocks[path.block_index] = fresh,
+                Some((top, col)) => {
+                    self.list_at_mut(top, Some(col)).unwrap()[path.block_index] = fresh
+                }
+            }
             self.cursor = Cursor {
-                block_index: 0,
+                block_index: path.block_index,
                 byte_offset: 0,
+                column: path.column,
             };
         } else {
-            self.blocks.remove(idx);
-            self.cursor = if idx > 0 {
-                let prev_len = self.blocks[idx - 1].byte_len();
-                Cursor {
-                    block_index: idx - 1,
-                    byte_offset: prev_len,
-                }
+            let pos = self.flat_pos_of(path).unwrap_or(0);
+            self.remove_block_at_path(path);
+            self.normalize_columns();
+            let paths2 = self.flat_paths();
+            if paths2.is_empty() {
+                self.blocks.push(Block::new(BlockKind::Paragraph, ""));
+                self.cursor = Cursor::new(0, 0);
             } else {
-                Cursor {
-                    block_index: 0,
-                    byte_offset: 0,
-                }
-            };
+                let pick = if pos > 0 { pos - 1 } else { 0 }.min(paths2.len() - 1);
+                let mut c = paths2[pick];
+                c.byte_offset = if pos > 0 {
+                    self.block_at_cursor_path(&c).map(|b| b.byte_len()).unwrap_or(0)
+                } else {
+                    0
+                };
+                self.cursor = c;
+            }
         }
         self.selection_anchor = None;
         true
     }
 
-    /// End index (exclusive) of the subtree rooted at `idx`: the
-    /// block plus, for toggles, its indented children. Other kinds
-    /// move as a single block.
-    pub fn block_subtree_end(&self, idx: usize) -> usize {
-        let Some(block) = self.blocks.get(idx) else {
-            return self.blocks.len();
+    /// End index (exclusive, within the path's list) of the subtree
+    /// rooted at `path`: the block plus, for toggles, its indented
+    /// children. Other kinds move as a single block.
+    pub fn block_subtree_end(&self, path: &Cursor) -> usize {
+        let (top, col) = match path.column {
+            Some(v) => v,
+            None => (path.block_index, 0),
+        };
+        let Some(list) = self.list_at(top, path.column.map(|(_, c)| c)) else {
+            return 0;
+        };
+        let idx = path.block_index;
+        let Some(block) = list.get(idx) else {
+            return list.len();
         };
         if block.kind != BlockKind::Toggle {
             return idx + 1;
         }
         let mut end = idx + 1;
-        while end < self.blocks.len() && self.blocks[end].level > block.level {
+        while end < list.len() && list[end].level > block.level {
             end += 1;
         }
+        let _ = col;
         end
     }
 
     /// Moves the subtree rooted at `from` so it lands at
-    /// `insert_before` (an index into the pre-move block list;
-    /// `blocks.len()` moves to the end). Consecutive calls coalesce
-    /// into one undo step, so live drag-reorder is a single undo.
-    /// The caret follows its block. Returns false for no-ops.
-    pub fn move_block_to(&mut self, from: usize, insert_before: usize) -> bool {
-        let end = self.block_subtree_end(from);
-        if from >= self.blocks.len() || end <= from {
+    /// `insert_before` (a path whose list/index receives it;
+    /// index == list length appends). Works within a list and
+    /// across lists (into/out of columns); a Columns container
+    /// itself can never move into a column. Consecutive calls
+    /// coalesce into one undo step, so live drag-reorder is a
+    /// single undo. The caret follows its block (remapped by id
+    /// after column normalization). Returns false for no-ops.
+    pub fn move_block_to(&mut self, from: &Cursor, insert_before: &Cursor) -> bool {
+        let Some(from_block) = self.block_at_cursor_path(from) else {
+            return false;
+        };
+        if from_block.kind == BlockKind::Columns && insert_before.column.is_some() {
             return false;
         }
-        let insert_before = insert_before.min(self.blocks.len());
-        if insert_before >= from && insert_before <= end {
+        let end = self.block_subtree_end(from);
+        let seg_len = end.saturating_sub(from.block_index);
+        if seg_len == 0 {
+            return false;
+        }
+        let same_list = from.column == insert_before.column;
+        if same_list
+            && insert_before.block_index >= from.block_index
+            && insert_before.block_index <= end
+        {
             return false; // dropped onto itself / its own subtree
         }
-        let len = end - from;
-        let ins = if insert_before > from {
-            insert_before - len
-        } else {
-            insert_before
+        // Validate destination list exists.
+        let dst_len = match insert_before.column {
+            None => self.blocks.len(),
+            Some((top, col)) => {
+                let Some(list) = self.list_at(top, Some(col)) else {
+                    return false;
+                };
+                list.len()
+            }
         };
-        if ins == from {
+        if insert_before.block_index > dst_len {
             return false;
         }
-        let c = self.cursor.block_index;
-        let new_caret = if c >= from && c < end {
-            ins + (c - from)
-        } else {
-            let c1 = if c >= end { c - len } else { c };
-            if c1 >= ins { c1 + len } else { c1 }
-        };
-        self.begin_edit(EditKind::BlockMove);
-        let segment: Vec<Block> = self.blocks.drain(from..end).collect();
-        for (i, block) in segment.into_iter().enumerate() {
-            self.blocks.insert(ins + i, block);
+        // A segment containing a Columns block can never land
+        // inside a column (that would nest containers).
+        if insert_before.column.is_some() {
+            let seg_has_container = match from.column {
+                None => self.blocks[from.block_index..end]
+                    .iter()
+                    .any(|b| b.kind == BlockKind::Columns),
+                Some((top, col)) => self
+                    .list_at(top, Some(col))
+                    .unwrap()[from.block_index..end]
+                    .iter()
+                    .any(|b| b.kind == BlockKind::Columns),
+            };
+            if seg_has_container {
+                return false;
+            }
         }
-        self.cursor.block_index = new_caret.min(self.blocks.len() - 1);
+        // Capture the destination container's id BEFORE draining:
+        // removing the segment can shift its top-level index.
+        let dst_container_id: Option<String> = match insert_before.column {
+            Some((top, _)) => Some(self.blocks[top].id.clone()),
+            None => None,
+        };
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
+        self.begin_edit(EditKind::BlockMove);
+        // Drain the segment from its list.
+        let segment: Vec<Block> = match from.column {
+            None => self.blocks.drain(from.block_index..end).collect(),
+            Some((top, col)) => self
+                .list_at_mut(top, Some(col))
+                .unwrap()
+                .drain(from.block_index..end)
+                .collect(),
+        };
+        // Insertion index in the destination list (post-removal
+        // adjustment when moving down within the same list).
+        let ins = if same_list && insert_before.block_index > from.block_index {
+            insert_before.block_index - seg_len
+        } else {
+            insert_before.block_index
+        };
+        match insert_before.column {
+            None => {
+                for (i, block) in segment.into_iter().enumerate() {
+                    self.blocks.insert(ins + i, block);
+                }
+            }
+            Some((_, col)) => {
+                // Re-resolve the container by id (top index may
+                // have shifted when the segment came from above).
+                let top_now = self
+                    .blocks
+                    .iter()
+                    .position(|b| Some(&b.id) == dst_container_id.as_ref());
+                match top_now {
+                    Some(top_now) => {
+                        let list = self.list_at_mut(top_now, Some(col)).unwrap();
+                        let ins = ins.min(list.len());
+                        for (i, block) in segment.into_iter().enumerate() {
+                            list.insert(ins + i, block);
+                        }
+                    }
+                    None => {
+                        // Container vanished with the segment
+                        // (guarded above; belt-and-braces): never
+                        // lose the moved blocks.
+                        for block in segment {
+                            self.blocks.push(block);
+                        }
+                    }
+                }
+            }
+        }
+        self.normalize_columns();
+        if let Some(p) = self
+            .flat_paths()
+            .into_iter()
+            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
+        {
+            self.cursor = Cursor {
+                block_index: p.block_index,
+                byte_offset: caret_byte,
+                column: p.column,
+            };
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
         self.selection_anchor = None;
         true
     }
 
     /// Restores block order to the given id sequence (drag-cancel:
-    /// only reorders, never edits content). No-op unless `ids` is a
-    /// permutation of the current block ids.
+    /// only reorders, never edits content), applied per list
+    /// (top level and each column). No-op unless `ids` lists
+    /// exactly the document's flat block ids.
     pub fn restore_block_order(&mut self, ids: &[String]) {
-        if self.blocks.is_empty() || ids.len() != self.blocks.len() {
+        if ids.is_empty() || ids.len() != self.flat_paths().len() {
             return;
         }
-        let caret_id = self.blocks[self.cursor.block_index].id.clone();
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
         let pos: std::collections::HashMap<&str, usize> = ids
             .iter()
             .enumerate()
             .map(|(i, id)| (id.as_str(), i))
             .collect();
-        if self.blocks.iter().any(|b| !pos.contains_key(b.id.as_str())) {
+        if self.flat_blocks().iter().any(|b| !pos.contains_key(b.id.as_str())) {
             return;
         }
         self.begin_edit(EditKind::BlockMove);
         self.blocks
             .sort_by_key(|b| pos.get(b.id.as_str()).copied().unwrap_or(usize::MAX));
-        if let Some(idx) = self.blocks.iter().position(|b| b.id == caret_id) {
-            self.cursor.block_index = idx;
-            self.cursor.byte_offset = self.cursor.byte_offset.min(self.blocks[idx].byte_len());
+        for block in self.blocks.iter_mut() {
+            if let Some(cols) = &mut block.columns {
+                for doc in cols.iter_mut() {
+                    doc.blocks
+                        .sort_by_key(|b| pos.get(b.id.as_str()).copied().unwrap_or(usize::MAX));
+                }
+            }
+        }
+        if let Some(p) = self
+            .flat_paths()
+            .into_iter()
+            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
+        {
+            self.cursor = Cursor {
+                block_index: p.block_index,
+                byte_offset: caret_byte,
+                column: p.column,
+            };
+            self.cursor = self.clamp_cursor(self.cursor);
         }
         self.selection_anchor = None;
     }
 
-    /// Converts the block at `idx` to `kind`, mirroring slash-menu
+    /// Converts the block at `path` to `kind`, mirroring slash-menu
     /// conversion resets (level/checked/language/attachment cleared,
     /// fresh table grid, divider clears content + gains a following
-    /// paragraph). The caret stays on the block (or follows it into
-    /// the new paragraph after a divider conversion).
-    pub fn set_block_kind_at(&mut self, idx: usize, kind: BlockKind) -> bool {
-        if idx >= self.blocks.len() {
+    /// paragraph). Converting to Columns wraps the block as column
+    /// 0 beside a new empty column (not offered inside a column).
+    /// The caret stays on the block (or follows it into the new
+    /// paragraph after a divider conversion).
+    pub fn set_block_kind_at(&mut self, path: &Cursor, kind: BlockKind) -> bool {
+        let Some(existing_kind) = self.block_at_cursor_path(path).map(|b| b.kind) else {
+            return false;
+        };
+        if kind == BlockKind::Columns && (existing_kind == BlockKind::Columns || path.column.is_some()) {
+            return false;
+        }
+        // Same-kind conversion is a no-op: the generic reset below
+        // would otherwise wipe the block (fresh table grid, cleared
+        // attachment/language/level) when the user picks the kind
+        // the block already has.
+        if kind == existing_kind {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        {
+        if kind == BlockKind::Columns {
+            let idx = path.block_index;
             let block = &mut self.blocks[idx];
+            let content = std::mem::take(&mut block.content);
+            let align = block.align;
+            let font = block.font.take();
+            let mut first = Block::new(BlockKind::Paragraph, "");
+            first.content = content;
+            first.align = align;
+            first.font = font;
+            block.kind = BlockKind::Columns;
+            block.level = 0;
+            block.checked = false;
+            block.language = None;
+            block.attachment_id = None;
+            block.table = None;
+            block.callout_kind = CalloutKind::Note;
+            block.collapsed = false;
+            block.align = BlockAlign::Left;
+            block.columns = Some(vec![
+                Document::from_blocks(vec![first]),
+                Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "")]),
+            ]);
+            block.column_weights = vec![1.0, 1.0];
+            if self.cursor.column.is_none() && self.cursor.block_index == idx {
+                self.cursor = Cursor {
+                    block_index: 0,
+                    byte_offset: self.cursor.byte_offset,
+                    column: Some((idx, 0)),
+                };
+                self.cursor = self.clamp_cursor(self.cursor);
+            }
+            return true;
+        }
+        // Converting a container to a plain kind splices its
+        // children back into the parent list (column-major) instead
+        // of dropping them; the first child then takes the new kind.
+        let mut target = *path;
+        if existing_kind == BlockKind::Columns {
+            let idx = path.block_index;
+            let mut children: Vec<Block> = Vec::new();
+            if let Some(cols) = self.blocks[idx].columns.take() {
+                for col_doc in cols {
+                    children.extend(col_doc.blocks);
+                }
+            }
+            if children.is_empty() {
+                children.push(Block::new(BlockKind::Paragraph, ""));
+            }
+            self.blocks[idx] = children.remove(0);
+            for (off, child) in children.into_iter().enumerate() {
+                self.blocks.insert(idx + 1 + off, child);
+            }
+            target = Cursor {
+                block_index: idx,
+                byte_offset: 0,
+                column: path.column,
+            };
+            self.selection_anchor = None;
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
+        {
+            let block = self.block_at_cursor_path_mut(&target).unwrap();
             block.kind = kind;
             block.level = 0;
             block.checked = false;
             block.language = None;
             block.attachment_id = None;
             block.table = None;
+            block.columns = None;
+            block.column_weights.clear();
             block.callout_kind = CalloutKind::Note;
             block.collapsed = false;
             if kind == BlockKind::Divider {
@@ -1707,47 +2688,47 @@ impl Document {
             }
         }
         if kind == BlockKind::Divider {
-            self.blocks.insert(
-                idx + 1,
-                Block {
-                    table: None,
-                    callout_kind: CalloutKind::Note,
-                    collapsed: false,
-                    id: generate_id(),
-                    kind: BlockKind::Paragraph,
-                    level: 0,
-                    checked: false,
-                    language: None,
-                    attachment_id: None,
-                    content: Vec::new(),
-                },
-            );
-            if self.cursor.block_index == idx {
-                self.cursor = Cursor {
-                    block_index: idx + 1,
-                    byte_offset: 0,
-                };
-            } else if self.cursor.block_index > idx {
+            let new_block = Block {
+                table: None,
+                callout_kind: CalloutKind::Note,
+                collapsed: false,
+                align: BlockAlign::Left,
+                font: None,
+                id: generate_id(),
+                kind: BlockKind::Paragraph,
+                level: 0,
+                checked: false,
+                language: None,
+                attachment_id: None,
+                columns: None,
+                column_weights: Vec::new(),
+                content: Vec::new(),
+            };
+            let idx = path.block_index;
+            match path.column {
+                None => self.blocks.insert(idx + 1, new_block),
+                Some((top, col)) => {
+                    self.list_at_mut(top, Some(col)).unwrap().insert(idx + 1, new_block)
+                }
+            }
+            if self.cursor.column == path.column && self.cursor.block_index == idx {
+                self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
+            } else if self.cursor.column == path.column && self.cursor.block_index > idx {
                 self.cursor.block_index += 1;
             }
         }
         true
     }
 
-    /// Selects exactly the block at `idx` (anchor at its start,
+    /// Selects exactly the block at `path` (anchor at its start,
     /// caret at its end).
-    pub fn select_block_at(&mut self, idx: usize) {
-        if idx >= self.blocks.len() {
+    pub fn select_block_at(&mut self, path: &Cursor) {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return;
-        }
-        self.selection_anchor = Some(Cursor {
-            block_index: idx,
-            byte_offset: 0,
-        });
-        self.cursor = Cursor {
-            block_index: idx,
-            byte_offset: self.blocks[idx].byte_len(),
         };
+        let len = block.byte_len();
+        self.selection_anchor = Some(self.same_list_cursor(path, path.block_index, 0));
+        self.cursor = self.same_list_cursor(path, path.block_index, len);
         self.break_undo_group();
     }
 
@@ -1761,45 +2742,505 @@ impl Document {
     }
 
     /// Inserts a media block (image/audio/video/file) referencing an
-    /// attachment, at the cursor. An empty paragraph at the cursor is
-    /// converted in place. Returns the new block's index.
-    pub fn insert_media_block(&mut self, kind: BlockKind, attachment_id: String) -> usize {
+    /// attachment, at the cursor (in the cursor's list). An empty
+    /// paragraph at the cursor is converted in place. Returns the
+    /// new block's path.
+    pub fn insert_media_block(&mut self, kind: BlockKind, attachment_id: String) -> Cursor {
         self.begin_edit(EditKind::Other);
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
         }
         let idx = self.cursor.block_index;
         let current_is_empty_paragraph = {
-            let block = &self.blocks[idx];
+            let block = self.block_at_cursor();
             block.kind == BlockKind::Paragraph && block.is_text_empty()
         };
         if current_is_empty_paragraph {
-            let block = &mut self.blocks[idx];
+            let block = self.block_at_cursor_mut();
             block.kind = kind;
             block.attachment_id = Some(attachment_id);
             self.cursor.byte_offset = 0;
-            idx
+            self.cursor
         } else {
-            self.blocks.insert(
-                idx + 1,
-                Block {
-                    table: None,
-                    callout_kind: CalloutKind::Note,
-                    collapsed: false,
-                    id: generate_id(),
-                    kind,
-                    level: 0,
-                    checked: false,
-                    language: None,
-                    attachment_id: Some(attachment_id),
-                    content: Vec::new(),
-                },
-            );
-            self.cursor = Cursor {
-                block_index: idx + 1,
-                byte_offset: 0,
+            let new_block = Block {
+                table: None,
+                callout_kind: CalloutKind::Note,
+                collapsed: false,
+                align: BlockAlign::Left,
+                font: None,
+                id: generate_id(),
+                kind,
+                level: 0,
+                checked: false,
+                language: None,
+                attachment_id: Some(attachment_id),
+                columns: None,
+                column_weights: Vec::new(),
+                content: Vec::new(),
             };
-            idx + 1
+            match self.cursor.column {
+                None => self.blocks.insert(idx + 1, new_block),
+                Some((top, col)) => {
+                    self.list_at_mut(top, Some(col)).unwrap().insert(idx + 1, new_block)
+                }
+            }
+            self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
+            self.cursor
+        }
+    }
+
+    /// Creates a column group at the cursor (slash "Columns · N"):
+    /// the cursor block becomes column 0's first block and empty
+    /// columns follow. Inside an existing column this appends one
+    /// column to that group instead. Returns false when already at
+    /// the 5-column maximum or the cursor block is a container.
+    /// Wraps the top-level block at `top` into a Columns container
+    /// (its content becomes column 0's first block). Caller must
+    /// have begun an edit. Assumes the block is not already a
+    /// container.
+    fn wrap_block_into_columns(&mut self, top: usize, count: usize) {
+        let count = count.clamp(2, 5);
+        let block = &mut self.blocks[top];
+        let content = std::mem::take(&mut block.content);
+        let align = block.align;
+        let font = block.font.take();
+        let mut first = Block::new(BlockKind::Paragraph, "");
+        first.content = content;
+        first.align = align;
+        first.font = font;
+        let mut cols = vec![Document::from_blocks(vec![first])];
+        for _ in 1..count {
+            cols.push(Document::from_blocks(vec![Block::new(
+                BlockKind::Paragraph,
+                "",
+            )]));
+        }
+        block.kind = BlockKind::Columns;
+        block.level = 0;
+        block.checked = false;
+        block.language = None;
+        block.attachment_id = None;
+        block.table = None;
+        block.callout_kind = CalloutKind::Note;
+        block.collapsed = false;
+        block.align = BlockAlign::Left;
+        block.columns = Some(cols);
+        block.column_weights = vec![1.0; count];
+    }
+
+    /// Remaps the cursor to the block with `id` (byte offset
+    /// preserved, clamped), if it still exists.
+    fn remap_cursor_by_id(&mut self, id: &str, byte: usize) {
+        if let Some(p) = self
+            .flat_paths()
+            .into_iter()
+            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == id))
+        {
+            self.cursor = Cursor {
+                block_index: p.block_index,
+                byte_offset: byte,
+                column: p.column,
+            };
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
+    }
+
+    /// Creates a column group at the cursor (slash "Columns · N"):
+    /// the cursor block becomes column 0's first block and empty
+    /// columns follow. Inside an existing column this appends one
+    /// column to that group instead. Returns false when already at
+    /// the 5-column maximum or the cursor block is a container.
+    pub fn create_columns(&mut self, count: usize) -> bool {
+        let path = self.cursor;
+        self.create_columns_at(&path, count)
+    }
+
+    /// Path-based `create_columns` (block-menu/gutter entry points
+    /// act on blocks other than the caret's).
+    pub fn create_columns_at(&mut self, path: &Cursor, count: usize) -> bool {
+        let count = count.clamp(2, 5);
+        match path.column {
+            Some((top, _)) => {
+                let Some(container) = self.blocks.get(top) else {
+                    return false;
+                };
+                if container.kind != BlockKind::Columns {
+                    return false;
+                }
+                let cur = container.columns.as_ref().map(|c| c.len()).unwrap_or(0);
+                if cur == 0 || cur >= 5 {
+                    return false;
+                }
+                self.begin_edit(EditKind::Other);
+                let block = &mut self.blocks[top];
+                Self::sanitize_weights(block);
+                block.columns.as_mut().unwrap().push(Document::from_blocks(vec![Block::new(
+                    BlockKind::Paragraph,
+                    "",
+                )]));
+                block.column_weights.push(1.0);
+                true
+            }
+            None => {
+                let idx = path.block_index;
+                if !self.blocks.get(idx).is_some_and(|b| b.kind != BlockKind::Columns) {
+                    return false;
+                }
+                let caret_id = self.block_at_cursor().id.clone();
+                let caret_byte = self.cursor.byte_offset;
+                let on_block = self.cursor.column.is_none() && self.cursor.block_index == idx;
+                self.begin_edit(EditKind::Other);
+                self.wrap_block_into_columns(idx, count);
+                if on_block {
+                    self.cursor = Cursor {
+                        block_index: 0,
+                        byte_offset: caret_byte,
+                        column: Some((idx, 0)),
+                    };
+                    self.cursor = self.clamp_cursor(self.cursor);
+                } else {
+                    self.remap_cursor_by_id(&caret_id, caret_byte);
+                }
+                true
+            }
+        }
+    }
+
+    /// Adds one empty column next to `path`'s column (inside a
+    /// group), or pairs `path`'s block into a fresh 2-column group
+    /// (ungrouped; `side` < 0 puts the block in the left column).
+    pub fn add_column_at(&mut self, path: &Cursor, side: i32) -> bool {
+        match path.column {
+            Some((top, col)) => {
+                let Some(container) = self.blocks.get(top) else {
+                    return false;
+                };
+                if container.kind != BlockKind::Columns {
+                    return false;
+                }
+                let cur = container.columns.as_ref().map(|c| c.len()).unwrap_or(0);
+                if cur == 0 || cur >= 5 || col >= cur {
+                    return false;
+                }
+                let insert_at = if side < 0 { col } else { col + 1 }.min(cur);
+                let caret_id = self.block_at_cursor().id.clone();
+                let caret_byte = self.cursor.byte_offset;
+                self.begin_edit(EditKind::Other);
+                let block = &mut self.blocks[top];
+                Self::sanitize_weights(block);
+                block.columns.as_mut().unwrap().insert(
+                    insert_at,
+                    Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "")]),
+                );
+                block.column_weights.insert(insert_at, 1.0);
+                self.remap_cursor_by_id(&caret_id, caret_byte);
+                true
+            }
+            None => {
+                let idx = path.block_index;
+                if !self.blocks.get(idx).is_some_and(|b| b.kind != BlockKind::Columns) {
+                    return false;
+                }
+                let caret_id = self.block_at_cursor().id.clone();
+                let caret_byte = self.cursor.byte_offset;
+                let on_block = self.cursor.column.is_none() && self.cursor.block_index == idx;
+                self.begin_edit(EditKind::Other);
+                self.wrap_block_into_columns(idx, 2);
+                if side < 0 {
+                    let cols = self.blocks[idx].columns.as_mut().unwrap();
+                    cols.swap(0, 1);
+                }
+                if on_block {
+                    let col = if side < 0 { 1 } else { 0 };
+                    self.cursor = Cursor {
+                        block_index: 0,
+                        byte_offset: caret_byte,
+                        column: Some((idx, col)),
+                    };
+                    self.cursor = self.clamp_cursor(self.cursor);
+                } else {
+                    self.remap_cursor_by_id(&caret_id, caret_byte);
+                }
+                true
+            }
+        }
+    }
+
+    /// Pairs the dragged block with a top-level target block into
+    /// a fresh 2-column group (gutter drag to a block's edge):
+    /// `side` < 0 puts the dragged block left of the target.
+    pub fn pair_columns(&mut self, dragged: &Cursor, target: &Cursor, side: i32) -> bool {
+        if target.column.is_some() || *dragged == *target {
+            return false;
+        }
+        let Some(dragged_block) = self.block_at_cursor_path(dragged) else {
+            return false;
+        };
+        if dragged_block.kind == BlockKind::Columns {
+            return false;
+        }
+        let target_id = match self.blocks.get(target.block_index) {
+            Some(b) if b.kind != BlockKind::Columns => b.id.clone(),
+            _ => return false,
+        };
+        // Segment ids (subtree within the dragged list) in order.
+        let seg_end = self.block_subtree_end(dragged);
+        let seg_ids: Vec<String> = match dragged.column {
+            None => self.blocks[dragged.block_index..seg_end]
+                .iter()
+                .map(|b| b.id.clone())
+                .collect(),
+            Some((top, col)) => self
+                .list_at(top, Some(col))
+                .unwrap()[dragged.block_index..seg_end]
+                .iter()
+                .map(|b| b.id.clone())
+                .collect(),
+        };
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
+        let insert_before = if side < 0 {
+            *target
+        } else {
+            Cursor {
+                block_index: self.block_subtree_end(target),
+                byte_offset: 0,
+                column: None,
+            }
+        };
+        if !self.move_block_to(dragged, &insert_before) {
+            return false;
+        }
+        let Some(tidx) = self.blocks.iter().position(|b| b.id == target_id) else {
+            return false;
+        };
+        self.begin_edit(EditKind::BlockMove);
+        self.wrap_block_into_columns(tidx, 2);
+        if side < 0 {
+            let tpath = Cursor {
+                block_index: 0,
+                byte_offset: 0,
+                column: Some((tidx, 0)),
+            };
+            if !self.move_block_to_column(&tpath, 1) {
+                return false;
+            }
+        }
+        let dest_col = if side < 0 { 0 } else { 1 };
+        for id in &seg_ids {
+            if let Some(p) = self
+                .flat_paths()
+                .into_iter()
+                .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == *id))
+                .filter(|p| p.column.is_none())
+            {
+                self.move_block_to_column(&p, dest_col);
+            }
+        }
+        self.remap_cursor_by_id(&caret_id, caret_byte);
+        true
+    }
+
+    /// Appends the block at `path` to the neighbouring column
+    /// (left if any, else right) and removes its column — the
+    /// "remove column" operation preserves content by appending.
+    /// Actually removes the whole column at `path.column`.
+    pub fn remove_column(&mut self, path: &Cursor) -> bool {
+        let Some((top, col)) = path.column else {
+            return false;
+        };
+        let Some(block) = self.blocks.get(top) else {
+            return false;
+        };
+        let Some(cols) = &block.columns else {
+            return false;
+        };
+        if col >= cols.len() || cols.len() < 2 {
+            return false;
+        }
+        let target = if col > 0 { col - 1 } else { 1 };
+        self.begin_edit(EditKind::Other);
+        Self::sanitize_weights(&mut self.blocks[top]);
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
+        let block = &mut self.blocks[top];
+        let cols = block.columns.as_mut().unwrap();
+        let removed = cols.remove(col);
+        cols[target].blocks.extend(removed.blocks);
+        if target > col {
+            // target index shifted down after removal
+        }
+        block.column_weights.remove(col);
+        self.normalize_columns();
+        if let Some(p) = self
+            .flat_paths()
+            .into_iter()
+            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
+        {
+            self.cursor = Cursor {
+                block_index: p.block_index,
+                byte_offset: caret_byte,
+                column: p.column,
+            };
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
+        true
+    }
+
+    /// Moves the block at `path` to the end of column `target`
+    /// in the same container. Returns false if already there.
+    pub fn move_block_to_column(&mut self, path: &Cursor, target: usize) -> bool {
+        let Some((top, src_col)) = path.column else {
+            return false;
+        };
+        if src_col == target {
+            return false;
+        }
+        let insert_before = Cursor {
+            block_index: usize::MAX,
+            byte_offset: 0,
+            column: Some((top, target)),
+        };
+        // Append sentinel: block_index == dst list len.
+        let dst_len = self
+            .list_at(top, Some(target))
+            .map(|l| l.len())
+            .unwrap_or(0);
+        let insert_before = Cursor {
+            block_index: dst_len,
+            ..insert_before
+        };
+        self.move_block_to(path, &insert_before)
+    }
+
+    /// Dissolves the container at `path`'s top index (all columns'
+    /// blocks splice into the top level in reading order).
+    pub fn ungroup_columns(&mut self, path: &Cursor) -> bool {
+        let top = match path.column {
+            Some((top, _)) => top,
+            None => path.block_index,
+        };
+        if !self.blocks.get(top).is_some_and(|b| b.kind == BlockKind::Columns) {
+            return false;
+        }
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
+        self.begin_edit(EditKind::Other);
+        let container = self.blocks.remove(top);
+        let mut blocks: Vec<Block> = Vec::new();
+        if let Some(cols) = container.columns {
+            for doc in cols {
+                blocks.extend(doc.blocks);
+            }
+        }
+        if blocks.is_empty() {
+            blocks.push(Block::new(BlockKind::Paragraph, ""));
+        }
+        for (i, b) in blocks.into_iter().enumerate() {
+            self.blocks.insert(top + i, b);
+        }
+        if let Some(p) = self
+            .flat_paths()
+            .into_iter()
+            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
+        {
+            self.cursor = Cursor {
+                block_index: p.block_index,
+                byte_offset: caret_byte,
+                column: p.column,
+            };
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
+        self.selection_anchor = None;
+        true
+    }
+
+    /// Adjusts the two weights adjacent to `boundary` by `delta`
+    /// (keeping their sum), clamped so neither drops below
+    /// `min_weight`. Pure helper for separator drags.
+    pub fn resized_weights(
+        weights: &[f32],
+        boundary: usize,
+        delta: f32,
+        min_weight: f32,
+    ) -> Vec<f32> {
+        let mut out = weights.to_vec();
+        if boundary + 1 >= out.len() {
+            return out;
+        }
+        let pair = out[boundary] + out[boundary + 1];
+        if pair <= min_weight * 2.0 {
+            return out;
+        }
+        let new_left = (out[boundary] + delta).clamp(min_weight, pair - min_weight);
+        out[boundary + 1] = pair - new_left;
+        out[boundary] = new_left;
+        out
+    }
+
+    /// Sets the container's exact column count (2..=5): grows with
+    /// empty columns, shrinks by appending trailing columns' blocks
+    /// to the new last column. Works from any member path or the
+    /// container path itself.
+    pub fn set_column_count(&mut self, path: &Cursor, count: usize) -> bool {
+        let top = match path.column {
+            Some((top, _)) => top,
+            None => path.block_index,
+        };
+        let Some(block) = self.blocks.get(top) else {
+            return false;
+        };
+        if block.kind != BlockKind::Columns {
+            return false;
+        }
+        let count = count.clamp(2, 5);
+        let cur = block.columns.as_ref().map(|c| c.len()).unwrap_or(0);
+        if cur == count {
+            return false;
+        }
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
+        self.begin_edit(EditKind::Other);
+        let block = &mut self.blocks[top];
+        if count > cur {
+            for _ in cur..count {
+                block
+                    .columns
+                    .as_mut()
+                    .unwrap()
+                    .push(Document::from_blocks(vec![Block::new(
+                        BlockKind::Paragraph,
+                        "",
+                    )]));
+                block.column_weights.push(1.0);
+            }
+        } else {
+            while block.columns.as_ref().unwrap().len() > count {
+                let removed = block.columns.as_mut().unwrap().pop().unwrap();
+                let last = block.columns.as_mut().unwrap().last_mut().unwrap();
+                last.blocks.extend(removed.blocks);
+                block.column_weights.pop();
+            }
+        }
+        self.normalize_columns();
+        self.remap_cursor_by_id(&caret_id, caret_byte);
+        true
+    }
+
+    /// Starts a column-resize drag (one undo step for the drag).
+    pub fn begin_column_resize(&mut self) {
+        self.begin_edit(EditKind::Other);
+    }
+
+    /// Sets a container's column weights without its own undo step
+    /// (live resize drags call `begin_column_resize` first).
+    pub fn set_column_weights(&mut self, top: usize, weights: Vec<f32>) {
+        if let Some(block) = self.blocks.get_mut(top)
+            && block.kind == BlockKind::Columns
+        {
+            block.column_weights = weights;
+            Self::sanitize_weights(block);
+            self.revision += 1;
         }
     }
 
@@ -1821,27 +3262,24 @@ impl Document {
         let Some((start, end)) = self.selection_range() else {
             return;
         };
+        let paths = self.flat_paths();
+        let (Some(sp), Some(ep)) = (self.flat_pos_of(&start), self.flat_pos_of(&end)) else {
+            return;
+        };
         self.begin_edit(EditKind::Other);
-        for (block_idx, block) in self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .skip(start.block_index)
-            .take(end.block_index - start.block_index + 1)
-        {
-            let seg_start = if block_idx == start.block_index {
-                start.byte_offset
-            } else {
-                0
-            };
-            let seg_end = if block_idx == end.block_index {
-                end.byte_offset
-            } else {
-                block.byte_len()
-            };
+        for (i, path) in paths[sp..=ep].iter().enumerate() {
+            let block_len = self
+                .block_at_cursor_path(path)
+                .map(|b| b.byte_len())
+                .unwrap_or(0);
+            let seg_start = if i == 0 { start.byte_offset } else { 0 };
+            let seg_end = if i == ep - sp { end.byte_offset } else { block_len };
             if seg_start >= seg_end {
                 continue;
             }
+            let Some(block) = self.block_at_cursor_path_mut(path) else {
+                continue;
+            };
             // Does every character in range already carry the mark?
             let mut all_have = true;
             {
@@ -1885,25 +3323,21 @@ impl Document {
         let Some((start, end)) = self.selection_range() else {
             return false;
         };
+        let paths = self.flat_paths();
+        let (Some(sp), Some(ep)) = (self.flat_pos_of(&start), self.flat_pos_of(&end)) else {
+            return false;
+        };
         self.begin_edit(EditKind::Other);
-        for (block_idx, block) in self
-            .blocks
-            .iter_mut()
-            .enumerate()
-            .skip(start.block_index)
-            .take(end.block_index - start.block_index + 1)
-        {
-            let seg_start = if block_idx == start.block_index {
-                start.byte_offset
-            } else {
-                0
-            };
-            let seg_end = if block_idx == end.block_index {
-                end.byte_offset
-            } else {
-                block.byte_len()
-            };
-            if seg_start < seg_end {
+        for (i, path) in paths[sp..=ep].iter().enumerate() {
+            let block_len = self
+                .block_at_cursor_path(path)
+                .map(|b| b.byte_len())
+                .unwrap_or(0);
+            let seg_start = if i == 0 { start.byte_offset } else { 0 };
+            let seg_end = if i == ep - sp { end.byte_offset } else { block_len };
+            if seg_start < seg_end
+                && let Some(block) = self.block_at_cursor_path_mut(path)
+            {
                 apply_op_to_range(
                     &mut block.content,
                     seg_start..seg_end,
@@ -1925,29 +3359,23 @@ impl Document {
     /// lands just after the inserted span. One undo step.
     pub fn replace_block_range_with_span(
         &mut self,
-        block_index: usize,
+        path: &Cursor,
         start: usize,
         end: usize,
         span: InlineSpan,
     ) -> bool {
-        let Some(block) = self.blocks.get(block_index) else {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         let len = block.byte_len();
         let start = start.min(len);
         let end = end.clamp(start, len);
         self.begin_edit(EditKind::Other);
-        delete_content_range(&mut self.blocks[block_index].content, start..end);
+        let block = self.block_at_cursor_path_mut(path).unwrap();
+        delete_content_range(&mut block.content, start..end);
         let inserted_len = span.text.len();
-        insert_spans_into_content(
-            &mut self.blocks[block_index].content,
-            start,
-            vec![span],
-        );
-        self.cursor = Cursor {
-            block_index,
-            byte_offset: start + inserted_len,
-        };
+        insert_spans_into_content(&mut block.content, start, vec![span]);
+        self.cursor = self.same_list_cursor(path, path.block_index, start + inserted_len);
         self.selection_anchor = None;
         true
     }
@@ -1959,8 +3387,8 @@ impl Document {
     /// must not start/end with whitespace, must be single-line,
     /// and must look math-ish (a command/script char, or a short
     /// whitespace-free token). Returns whether anything converted.
-    pub fn convert_inline_math_in_block(&mut self, block_index: usize) -> bool {
-        let Some(block) = self.blocks.get(block_index) else {
+    pub fn convert_inline_math_in_block(&mut self, path: &Cursor) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         if matches!(
@@ -2018,11 +3446,13 @@ impl Document {
         self.begin_edit(EditKind::Other);
         // Right-to-left so earlier offsets stay valid.
         for &(open, close) in pairs.iter().rev() {
-            let content = &mut self.blocks[block_index].content;
+            let content = &mut self.block_at_cursor_path_mut(path).unwrap().content;
             delete_content_range(content, close..close + 1);
             delete_content_range(content, open..open + 1);
             apply_mark_to_range(content, open..close - 1, InlineMark::Math);
-            if self.cursor.block_index == block_index {
+            if self.cursor.block_index == path.block_index
+                && self.cursor.column == path.column
+            {
                 if self.cursor.byte_offset > close {
                     self.cursor.byte_offset -= 2;
                 } else if self.cursor.byte_offset > open {
@@ -2038,7 +3468,7 @@ impl Document {
     pub fn equation_numbers(&self) -> std::collections::HashMap<String, usize> {
         let mut out = std::collections::HashMap::new();
         let mut next = 0usize;
-        for block in &self.blocks {
+        for block in self.flat_blocks() {
             if block.kind == BlockKind::Math {
                 next += 1;
                 out.insert(block.id.clone(), next);
@@ -2052,8 +3482,7 @@ impl Document {
     /// transforms the block to `kind`. A divider transform also inserts
     /// a fresh paragraph below it. One undo step.
     pub fn execute_slash_command(&mut self, kind: BlockKind) -> bool {
-        let idx = self.cursor.block_index;
-        let plain = self.blocks[idx].plain_text();
+        let plain = self.block_at_cursor().plain_text();
         if !plain.starts_with('/') {
             return false;
         }
@@ -2061,17 +3490,19 @@ impl Document {
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
         }
-        delete_content_range(&mut self.blocks[self.cursor.block_index].content, 0..1);
+        delete_content_range(&mut self.block_at_cursor_mut().content, 0..1);
         self.cursor.byte_offset = 0;
         let idx = self.cursor.block_index;
         {
-            let block = &mut self.blocks[idx];
+            let block = self.block_at_cursor_mut();
             block.kind = kind;
             block.level = 0;
             block.checked = false;
             block.language = None;
             block.attachment_id = None;
             block.table = None;
+            block.columns = None;
+            block.column_weights.clear();
             block.callout_kind = CalloutKind::Note;
             block.collapsed = false;
             if kind == BlockKind::Divider {
@@ -2084,49 +3515,49 @@ impl Document {
         }
         self.selection_anchor = None;
         if kind == BlockKind::Divider {
-            self.blocks.insert(
-                idx + 1,
-                Block {
-                    table: None,
-                    callout_kind: CalloutKind::Note,
-                    collapsed: false,
-                    id: generate_id(),
-                    kind: BlockKind::Paragraph,
-                    level: 0,
-                    checked: false,
-                    language: None,
-                    attachment_id: None,
-                    content: Vec::new(),
-                },
-            );
-            self.cursor = Cursor {
-                block_index: idx + 1,
-                byte_offset: 0,
+            let new_block = Block {
+                table: None,
+                callout_kind: CalloutKind::Note,
+                collapsed: false,
+                align: BlockAlign::Left,
+                font: None,
+                id: generate_id(),
+                kind: BlockKind::Paragraph,
+                level: 0,
+                checked: false,
+                language: None,
+                attachment_id: None,
+                columns: None,
+                column_weights: Vec::new(),
+                content: Vec::new(),
             };
+            self.cursor_list_mut().insert(idx + 1, new_block);
+            self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
         }
         true
     }
 
     /// Attaches media bytes (by attachment ID) to a block.
-    pub fn set_block_attachment(&mut self, block_index: usize, attachment_id: String) -> bool {
-        let Some(_block) = self.blocks.get_mut(block_index) else {
+    pub fn set_block_attachment(&mut self, path: &Cursor, attachment_id: String) -> bool {
+        if self.block_at_cursor_path(path).is_none() {
             return false;
-        };
+        }
         self.begin_edit(EditKind::Other);
-        self.blocks[block_index].attachment_id = Some(attachment_id);
+        self.block_at_cursor_path_mut(path).unwrap().attachment_id = Some(attachment_id);
         true
     }
 
     /// Flips a todo block's checked state. Returns whether it applied.
-    pub fn toggle_checked(&mut self, block_index: usize) -> bool {
-        let Some(block) = self.blocks.get_mut(block_index) else {
+    pub fn toggle_checked(&mut self, path: &Cursor) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         if block.kind != BlockKind::Todo {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        self.blocks[block_index].checked = !self.blocks[block_index].checked;
+        let block = self.block_at_cursor_path_mut(path).unwrap();
+        block.checked = !block.checked;
         true
     }
 
@@ -2134,36 +3565,51 @@ impl Document {
     /// as needed). Used by the grid cell editor.
     pub fn set_table_cell(
         &mut self,
-        block_index: usize,
+        path: &Cursor,
         row: usize,
         col: usize,
         spans: Vec<InlineSpan>,
     ) -> bool {
-        let Some(block) = self.blocks.get(block_index) else {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         if block.kind != BlockKind::Table {
             return false;
         }
+        // ensure_shape caps growth (4096 cols / 262k cells); edits
+        // beyond the ensured shape are refused, never indexed blind.
+        if row >= 4096 || col >= 4096 {
+            return false;
+        }
         self.begin_edit(EditKind::Other);
-        let table = self.blocks[block_index]
+        let table = self
+            .block_at_cursor_path_mut(path)
+            .unwrap()
             .table
             .get_or_insert_with(TableData::default_grid);
         table.ensure_shape(row, col);
-        table.rows[row][col] = spans;
+        let Some(row_cells) = table.rows.get_mut(row) else {
+            return false;
+        };
+        let Some(cell) = row_cells.get_mut(col) else {
+            return false;
+        };
+        *cell = spans;
         true
     }
 
     /// Appends an empty row to a Table block.
-    pub fn push_table_row(&mut self, block_index: usize) -> bool {
-        let Some(block) = self.blocks.get(block_index) else {
+    pub fn push_table_row(&mut self, path: &Cursor) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         if block.kind != BlockKind::Table {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        let table = self.blocks[block_index]
+        let table = self
+            .block_at_cursor_path_mut(path)
+            .unwrap()
             .table
             .get_or_insert_with(TableData::default_grid);
         let cols = table.cols().max(1);
@@ -2173,32 +3619,120 @@ impl Document {
     }
 
     /// Sets the alert variant of a Callout block.
-    pub fn set_callout_kind(&mut self, block_index: usize, kind: CalloutKind) -> bool {
-        let Some(block) = self.blocks.get(block_index) else {
+    /// Sets a block's paragraph alignment. One undo step.
+    pub fn set_block_align_at(&mut self, path: &Cursor, align: BlockAlign) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
+            return false;
+        };
+        if block.align == align {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.block_at_cursor_path_mut(path).unwrap().align = align;
+        true
+    }
+
+    /// Sets (or clears) a block's font-family override.
+    pub fn set_block_font_at(&mut self, path: &Cursor, font: Option<String>) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
+            return false;
+        };
+        let font = font
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty() && f.chars().count() <= 128);
+        if block.font == font {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        self.block_at_cursor_path_mut(path).unwrap().font = font;
+        true
+    }
+
+    /// Applies a text color to every span in a block (table cells
+    /// included). `None` clears it. Returns whether anything changed.
+    pub fn set_block_text_color(&mut self, path: &Cursor, color: Option<NamedColor>) -> bool {
+        self.apply_block_span_color(path, color, false)
+    }
+
+    /// Applies a highlight color to every span in a block.
+    pub fn set_block_highlight(&mut self, path: &Cursor, color: Option<NamedColor>) -> bool {
+        self.apply_block_span_color(path, color, true)
+    }
+
+    fn apply_block_span_color(
+        &mut self,
+        path: &Cursor,
+        color: Option<NamedColor>,
+        highlight: bool,
+    ) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
+            return false;
+        };
+        let changed = block.all_spans().iter().any(|s| {
+            if highlight {
+                s.highlight != color
+            } else {
+                s.color != color
+            }
+        });
+        if !changed {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        let block = self.block_at_cursor_path_mut(path).unwrap();
+        let apply = |span: &mut InlineSpan| {
+            if highlight {
+                span.highlight = color;
+            } else {
+                span.color = color;
+            }
+        };
+        for span in &mut block.content {
+            apply(span);
+        }
+        if let Some(table) = &mut block.table {
+            for row in &mut table.rows {
+                for cell in row.iter_mut() {
+                    for span in cell.iter_mut() {
+                        apply(span);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn set_callout_kind(&mut self, path: &Cursor, kind: CalloutKind) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         if block.kind != BlockKind::Callout {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        self.blocks[block_index].callout_kind = kind;
+        self.block_at_cursor_path_mut(path).unwrap().callout_kind = kind;
         true
     }
 
     /// Flips a Toggle block's collapsed state.
-    pub fn toggle_collapsed(&mut self, block_index: usize) -> bool {
-        let Some(block) = self.blocks.get(block_index) else {
+    pub fn toggle_collapsed(&mut self, path: &Cursor) -> bool {
+        let Some(block) = self.block_at_cursor_path(path) else {
             return false;
         };
         if block.kind != BlockKind::Toggle {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        self.blocks[block_index].collapsed = !self.blocks[block_index].collapsed;
-        if self.blocks[block_index].collapsed && self.is_block_hidden(self.cursor.block_index) {
+        let now_collapsed = {
+            let block = self.block_at_cursor_path_mut(path).unwrap();
+            block.collapsed = !block.collapsed;
+            block.collapsed
+        };
+        if now_collapsed && self.is_block_hidden_path(&self.cursor) {
             self.cursor = Cursor {
-                block_index,
+                block_index: path.block_index,
                 byte_offset: 0,
+                column: path.column,
             };
             self.selection_anchor = None;
         }
@@ -2210,7 +3744,7 @@ impl Document {
             self.delete_selection();
             return;
         }
-        if self.cursor.block_index == 0 && self.cursor.byte_offset == 0 {
+        if self.flat_pos_of(&self.cursor) == Some(0) && self.cursor.byte_offset == 0 {
             return;
         }
         self.begin_edit(EditKind::Deleting);
@@ -2225,10 +3759,9 @@ impl Document {
             self.delete_selection();
             return;
         }
-        let last = self.blocks.len() - 1;
-        if self.cursor.block_index == last
-            && self.cursor.byte_offset >= self.blocks[last].byte_len()
-        {
+        let paths = self.flat_paths();
+        let at_last = self.flat_pos_of(&self.cursor).is_some_and(|p| p + 1 >= paths.len());
+        if at_last && self.cursor.byte_offset >= self.block_at_cursor().byte_len() {
             return;
         }
         self.begin_edit(EditKind::Deleting);
@@ -2239,23 +3772,61 @@ impl Document {
     }
 
     fn delete_range_internal(&mut self, (start, end): (Cursor, Cursor)) {
-        if start.block_index == end.block_index {
-            delete_content_range(
-                &mut self.blocks[start.block_index].content,
-                start.byte_offset..end.byte_offset,
-            );
+        let paths = self.flat_paths();
+        let (Some(sp), Some(ep)) = (self.flat_pos_of(&start), self.flat_pos_of(&end)) else {
+            self.cursor = start;
+            self.selection_anchor = None;
+            return;
+        };
+        // Remember the start block's id so the cursor can be
+        // remapped after column normalization (dissolving a
+        // container shifts top-level indices at/after it).
+        let start_id = self
+            .block_at_cursor_path(&start)
+            .map(|b| b.id.clone())
+            .unwrap_or_default();
+        if sp == ep {
+            if let Some(block) = self.block_at_cursor_path_mut(&start) {
+                delete_content_range(
+                    &mut block.content,
+                    start.byte_offset..end.byte_offset,
+                );
+            }
         } else {
-            let (_, tail) = split_content(&self.blocks[end.block_index].content, end.byte_offset);
-            let (head, _) =
-                split_content(&self.blocks[start.block_index].content, start.byte_offset);
-            self.blocks[start.block_index].content = head;
-            self.blocks.drain(start.block_index + 1..=end.block_index);
-            let mut merged = std::mem::take(&mut self.blocks[start.block_index].content);
+            let (_, tail) = split_content(
+                &self.block_at_cursor_path(&end).unwrap().content,
+                end.byte_offset,
+            );
+            let (head, _) = split_content(
+                &self.block_at_cursor_path(&start).unwrap().content,
+                start.byte_offset,
+            );
+            let mut merged = head;
             merged.extend(tail);
             normalize_spans(&mut merged);
-            self.blocks[start.block_index].content = merged;
+            self.block_at_cursor_path_mut(&start).unwrap().content = merged;
+            // Remove fully covered blocks back-to-front so earlier
+            // flat paths stay valid while deleting.
+            for fp in (sp + 1..=ep).rev() {
+                self.remove_block_at_path(&paths[fp]);
+            }
         }
-        self.cursor = start;
+        self.reset_format_if_empty_path(&start);
+        self.normalize_columns();
+        // Remap the cursor by block id (normalization may have
+        // spliced/dissolved containers around it).
+        let remapped = self
+            .flat_paths()
+            .into_iter()
+            .find(|p| {
+                self.block_at_cursor_path(p).is_some_and(|b| b.id == start_id)
+            })
+            .map(|p| Cursor {
+                block_index: p.block_index,
+                byte_offset: start.byte_offset,
+                column: p.column,
+            });
+        self.cursor = remapped.map(|c| self.clamp_cursor(c)).unwrap_or(start);
         self.selection_anchor = None;
     }
 
@@ -2265,17 +3836,18 @@ impl Document {
     /// (`# `, `- [ ] `, `---`, ...), convert the block. Returns whether a
     /// conversion happened. Part of the current typing undo step.
     fn try_block_markdown_shortcut(&mut self) -> bool {
+        self.cursor = self.clamp_cursor(self.cursor);
         let idx = self.cursor.block_index;
-        let current_kind = self.blocks[idx].kind;
+        let current_kind = self.cursor_list()[idx].kind;
         // ```rust<space>: a freshly-created code block whose entire
         // content is one bare word plus the triggering space captures
         // that word as its syntax-highlighting language.
         if current_kind == BlockKind::Code {
             let cursor = self.cursor.byte_offset;
             let whole =
-                self.blocks[idx].byte_len() == cursor && self.blocks[idx].language.is_none();
+                self.cursor_list()[idx].byte_len() == cursor && self.cursor_list()[idx].language.is_none();
             if whole && cursor > 1 && cursor <= 32 {
-                let before = self.blocks[idx].text_range(0, cursor);
+                let before = self.cursor_list()[idx].text_range(0, cursor);
                 if let Some(word) = before.strip_suffix(' ')
                     && !word.is_empty()
                     && word.len() <= 20
@@ -2284,8 +3856,8 @@ impl Document {
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || "+#_-".contains(c))
                 {
-                    delete_content_range(&mut self.blocks[idx].content, 0..cursor);
-                    self.blocks[idx].language = Some(word.to_owned());
+                    delete_content_range(&mut self.cursor_list_mut()[idx].content, 0..cursor);
+                    self.cursor_list_mut()[idx].language = Some(word.to_owned());
                     self.cursor.byte_offset = 0;
                     self.selection_anchor = None;
                     return true;
@@ -2297,8 +3869,8 @@ impl Document {
         // `[!note] ` inside it turns it into a callout instead.
         if current_kind == BlockKind::Quote {
             let cursor = self.cursor.byte_offset;
-            if self.blocks[idx].byte_len() == cursor && cursor <= 32 {
-                let before = self.blocks[idx].text_range(0, cursor);
+            if self.cursor_list()[idx].byte_len() == cursor && cursor <= 32 {
+                let before = self.cursor_list()[idx].text_range(0, cursor);
                 let valid = before
                     .strip_prefix("[!")
                     .and_then(|s| s.strip_suffix("] "))
@@ -2306,8 +3878,8 @@ impl Document {
                         !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphabetic())
                     });
                 if valid {
-                    delete_content_range(&mut self.blocks[idx].content, 0..cursor);
-                    self.blocks[idx].kind = BlockKind::Callout;
+                    delete_content_range(&mut self.cursor_list_mut()[idx].content, 0..cursor);
+                    self.cursor_list_mut()[idx].kind = BlockKind::Callout;
                     self.cursor.byte_offset = 0;
                     self.selection_anchor = None;
                     return true;
@@ -2325,15 +3897,15 @@ impl Document {
         if cursor > 64 {
             return false;
         }
-        let plain_prefix = self.blocks[idx].text_range(0, cursor);
+        let plain_prefix = self.cursor_list()[idx].text_range(0, cursor);
         let prefix = plain_prefix.as_str();
 
         // "- [ ] " first becomes a bullet at "- "; completing "[ ] " in a
         // bullet block then converts it to a todo.
         if current_kind == BlockKind::BulletList && prefix == "[ ] " {
-            delete_content_range(&mut self.blocks[idx].content, 0..4);
-            self.blocks[idx].kind = BlockKind::Todo;
-            self.blocks[idx].checked = false;
+            delete_content_range(&mut self.cursor_list_mut()[idx].content, 0..4);
+            self.cursor_list_mut()[idx].kind = BlockKind::Todo;
+            self.cursor_list_mut()[idx].checked = false;
             self.cursor.byte_offset = 0;
             self.selection_anchor = None;
             return true;
@@ -2347,7 +3919,7 @@ impl Document {
         } else if prefix == "```" {
             (BlockKind::Code, 3, 0)
         } else if prefix == "- [ ] " || prefix == "* [ ] " {
-            (BlockKind::Todo, 6, self.blocks[idx].level)
+            (BlockKind::Todo, 6, self.cursor_list()[idx].level)
         } else if prefix == "###### " {
             (BlockKind::Heading6, 7, 0)
         } else if prefix == "##### " {
@@ -2361,11 +3933,11 @@ impl Document {
         } else if prefix == "# " {
             (BlockKind::Heading1, 2, 0)
         } else if prefix == "- " || prefix == "* " {
-            (BlockKind::BulletList, 2, self.blocks[idx].level)
+            (BlockKind::BulletList, 2, self.cursor_list()[idx].level)
         } else if callout_pattern_len(prefix).is_some() {
-            (BlockKind::Callout, prefix.len(), self.blocks[idx].level)
+            (BlockKind::Callout, prefix.len(), self.cursor_list()[idx].level)
         } else if prefix == "> " {
-            (BlockKind::Quote, 2, self.blocks[idx].level)
+            (BlockKind::Quote, 2, self.cursor_list()[idx].level)
         } else if let Some(digits) = prefix.strip_suffix(". ")
             && !digits.is_empty()
             && digits.bytes().all(|b| b.is_ascii_digit())
@@ -2373,40 +3945,41 @@ impl Document {
             (
                 BlockKind::NumberedList,
                 prefix.len(),
-                self.blocks[idx].level,
+                self.cursor_list()[idx].level,
             )
         } else {
             return false;
         };
 
-        delete_content_range(&mut self.blocks[idx].content, 0..pattern_len);
+        delete_content_range(&mut self.cursor_list_mut()[idx].content, 0..pattern_len);
         if kind == BlockKind::Divider {
             // Remaining text after the cursor becomes a new paragraph below.
-            let remaining = std::mem::take(&mut self.blocks[idx].content);
-            self.blocks[idx].kind = BlockKind::Divider;
-            self.blocks[idx].level = 0;
-            self.blocks[idx].language = None;
-            self.blocks.insert(
+            let remaining = std::mem::take(&mut self.cursor_list_mut()[idx].content);
+            self.cursor_list_mut()[idx].kind = BlockKind::Divider;
+            self.cursor_list_mut()[idx].level = 0;
+            self.cursor_list_mut()[idx].language = None;
+            self.cursor_list_mut().insert(
                 idx + 1,
                 Block {
                     table: None,
                     callout_kind: CalloutKind::Note,
                     collapsed: false,
+                    align: BlockAlign::Left,
+                    font: None,
                     id: generate_id(),
                     kind: BlockKind::Paragraph,
                     level: 0,
                     checked: false,
                     language: None,
                     attachment_id: None,
+                    columns: None,
+                    column_weights: Vec::new(),
                     content: remaining,
                 },
             );
-            self.cursor = Cursor {
-                block_index: idx + 1,
-                byte_offset: 0,
-            };
+            self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
         } else {
-            let block = &mut self.blocks[idx];
+            let block = &mut self.cursor_list_mut()[idx];
             block.kind = kind;
             block.level = new_level;
             block.checked = false;
@@ -2434,9 +4007,9 @@ impl Document {
         // trigger keystrokes in huge blocks stay cheap. Constructs longer
         // than the window simply don't transform while typing.
         const WINDOW: usize = 8192;
-        let end = self.cursor.byte_offset.min(self.blocks[idx].byte_len());
-        let base = clamp_offset_to_boundary(&self.blocks[idx], end.saturating_sub(WINDOW));
-        let plain = self.blocks[idx].text_range(base, end);
+        let end = self.cursor.byte_offset.min(self.cursor_list()[idx].byte_len());
+        let base = clamp_offset_to_boundary(&self.cursor_list()[idx], end.saturating_sub(WINDOW));
+        let plain = self.cursor_list()[idx].text_range(base, end);
         let prefix = plain.as_str();
 
         // Delimiter pairs, longest first.
@@ -2481,13 +4054,13 @@ impl Document {
                 continue;
             }
             apply_mark_to_range(
-                &mut self.blocks[idx].content,
+                &mut self.cursor_list_mut()[idx].content,
                 base + inner_start..base + close_start,
                 mark,
             );
-            delete_content_range(&mut self.blocks[idx].content, base + close_start..end);
+            delete_content_range(&mut self.cursor_list_mut()[idx].content, base + close_start..end);
             delete_content_range(
-                &mut self.blocks[idx].content,
+                &mut self.cursor_list_mut()[idx].content,
                 base + open..base + inner_start,
             );
             self.cursor.byte_offset = base + open + inner.len();
@@ -2508,13 +4081,13 @@ impl Document {
                 if inner_start < inner_end {
                     let inner_len = inner_end - inner_start;
                     apply_attrs_to_range(
-                        &mut self.blocks[idx].content,
+                        &mut self.cursor_list_mut()[idx].content,
                         base + inner_start..base + inner_end,
                         &marks,
                     );
-                    delete_content_range(&mut self.blocks[idx].content, base + attr_brace..end);
+                    delete_content_range(&mut self.cursor_list_mut()[idx].content, base + attr_brace..end);
                     delete_content_range(
-                        &mut self.blocks[idx].content,
+                        &mut self.cursor_list_mut()[idx].content,
                         base + open..base + inner_start,
                     );
                     self.cursor.byte_offset = base + open + inner_len;
@@ -2539,13 +4112,13 @@ impl Document {
                     let inner_len = inner_end - inner_start;
                     let url = url.to_owned();
                     apply_op_to_range(
-                        &mut self.blocks[idx].content,
+                        &mut self.cursor_list_mut()[idx].content,
                         base + inner_start..base + inner_end,
                         MarkOp::Link(url),
                     );
-                    delete_content_range(&mut self.blocks[idx].content, base + mid..end);
+                    delete_content_range(&mut self.cursor_list_mut()[idx].content, base + mid..end);
                     delete_content_range(
-                        &mut self.blocks[idx].content,
+                        &mut self.cursor_list_mut()[idx].content,
                         base + open..base + inner_start,
                     );
                     self.cursor.byte_offset = base + open + inner_len;
@@ -2598,8 +4171,7 @@ impl Document {
 
     pub fn move_end(&mut self, extend: bool) {
         self.prepare_move(extend);
-        let idx = self.cursor.block_index;
-        self.cursor.byte_offset = self.blocks[idx].byte_len();
+        self.cursor.byte_offset = self.block_at_cursor().byte_len();
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
@@ -2613,113 +4185,155 @@ impl Document {
     }
 
     /// Ctrl+Up: jump to the current block's start, or to the previous
-    /// block's start when already there.
+    /// visible block's start when already there.
     pub fn move_block_up(&mut self, extend: bool) {
         self.prepare_move(extend);
         if self.cursor.byte_offset > 0 {
             self.cursor.byte_offset = 0;
-        } else if self.cursor.block_index > 0 {
-            self.cursor.block_index -= 1;
+        } else if let Some(prev) = self.prev_visible_flat() {
+            self.cursor = prev;
             self.cursor.byte_offset = 0;
         }
     }
 
     /// Ctrl+Down: jump to the current block's end, or to the next
-    /// block's end when already there.
+    /// visible block's end when already there.
     pub fn move_block_down(&mut self, extend: bool) {
         self.prepare_move(extend);
-        let idx = self.cursor.block_index;
-        if self.cursor.byte_offset < self.blocks[idx].byte_len() {
-            self.cursor.byte_offset = self.blocks[idx].byte_len();
-        } else if idx + 1 < self.blocks.len() {
-            self.cursor.block_index += 1;
-            let next = self.cursor.block_index;
-            self.cursor.byte_offset = self.blocks[next].byte_len();
+        if self.cursor.byte_offset < self.block_at_cursor().byte_len() {
+            self.cursor.byte_offset = self.block_at_cursor().byte_len();
+        } else if let Some(next) = self.next_visible_flat() {
+            self.cursor = next;
+            self.cursor.byte_offset = self.block_at_cursor().byte_len();
         }
+    }
+
+    /// Previous visible block in reading order as a caret at its
+    /// start (byte 0 kept by caller adjustments where needed).
+    fn prev_visible_flat(&self) -> Option<Cursor> {
+        let paths = self.flat_paths();
+        let pos = self.flat_pos_of(&self.cursor)?;
+        let mut i = pos;
+        while i > 0 {
+            i -= 1;
+            if !self.is_block_hidden_path(&paths[i]) {
+                return Some(paths[i]);
+            }
+        }
+        None
+    }
+
+    fn next_visible_flat(&self) -> Option<Cursor> {
+        let paths = self.flat_paths();
+        let pos = self.flat_pos_of(&self.cursor)?;
+        let mut i = pos;
+        while i + 1 < paths.len() {
+            i += 1;
+            if !self.is_block_hidden_path(&paths[i]) {
+                return Some(paths[i]);
+            }
+        }
+        None
     }
 
     fn move_left_inner(&mut self) {
         if self.cursor.byte_offset > 0 {
-            self.cursor.byte_offset = prev_offset_in_block(
-                &self.blocks[self.cursor.block_index],
-                self.cursor.byte_offset,
-            );
-        } else if self.cursor.block_index > 0 {
-            self.cursor.block_index -= 1;
-            self.cursor.byte_offset = self.blocks[self.cursor.block_index].byte_len();
+            self.cursor.byte_offset =
+                prev_offset_in_block(self.block_at_cursor(), self.cursor.byte_offset);
+        } else if let Some(prev) = self.prev_visible_flat() {
+            let end = self
+                .block_at_cursor_path(&prev)
+                .map(|b| b.byte_len())
+                .unwrap_or(0);
+            self.cursor = Cursor {
+                block_index: prev.block_index,
+                byte_offset: end,
+                column: prev.column,
+            };
         }
     }
 
     fn move_right_inner(&mut self) {
-        let idx = self.cursor.block_index;
-        if self.cursor.byte_offset < self.blocks[idx].byte_len() {
+        if self.cursor.byte_offset < self.block_at_cursor().byte_len() {
             self.cursor.byte_offset =
-                next_offset_in_block(&self.blocks[idx], self.cursor.byte_offset);
-        } else if idx + 1 < self.blocks.len() {
-            self.cursor.block_index += 1;
-            self.cursor.byte_offset = 0;
+                next_offset_in_block(self.block_at_cursor(), self.cursor.byte_offset);
+        } else if let Some(next) = self.next_visible_flat() {
+            self.cursor = Cursor {
+                block_index: next.block_index,
+                byte_offset: 0,
+                column: next.column,
+            };
         }
     }
 
     fn move_up_inner(&mut self) {
-        let mut idx = self.cursor.block_index;
-        while idx > 0 {
-            idx -= 1;
-            if !self.is_block_hidden(idx) {
-                self.cursor.block_index = idx;
-                self.cursor.byte_offset =
-                    clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
-                return;
-            }
+        if let Some(prev) = self.prev_visible_flat() {
+            let byte = self.cursor.byte_offset;
+            self.cursor = Cursor {
+                block_index: prev.block_index,
+                byte_offset: 0,
+                column: prev.column,
+            };
+            self.cursor.byte_offset = clamp_offset_to_boundary(
+                self.block_at_cursor(),
+                byte,
+            );
         }
     }
 
     fn move_down_inner(&mut self) {
-        let mut idx = self.cursor.block_index;
-        while idx + 1 < self.blocks.len() {
-            idx += 1;
-            if !self.is_block_hidden(idx) {
-                self.cursor.block_index = idx;
-                self.cursor.byte_offset =
-                    clamp_offset_to_boundary(&self.blocks[idx], self.cursor.byte_offset);
-                return;
-            }
+        if let Some(next) = self.next_visible_flat() {
+            let byte = self.cursor.byte_offset;
+            self.cursor = Cursor {
+                block_index: next.block_index,
+                byte_offset: 0,
+                column: next.column,
+            };
+            self.cursor.byte_offset = clamp_offset_to_boundary(
+                self.block_at_cursor(),
+                byte,
+            );
         }
     }
 
     fn move_word_left_inner(&mut self) {
         if self.cursor.byte_offset == 0 {
-            if self.cursor.block_index == 0 {
-                return;
-            }
             // Cross into the previous visible block and keep
             // scanning there, so one press lands at the start of
             // its last word.
-            let mut target = self.cursor.block_index;
-            while target > 0 {
-                target -= 1;
-                if !self.is_block_hidden(target) {
-                    break;
-                }
-            }
-            if target == self.cursor.block_index {
+            let Some(prev) = self.prev_visible_flat() else {
                 return;
-            }
-            self.cursor.block_index = target;
-            self.cursor.byte_offset = self.blocks[self.cursor.block_index].byte_len();
-            if self.cursor.byte_offset == 0 {
+            };
+            let end = self
+                .block_at_cursor_path(&prev)
+                .map(|b| b.byte_len())
+                .unwrap_or(0);
+            self.cursor = Cursor {
+                block_index: prev.block_index,
+                byte_offset: end,
+                column: prev.column,
+            };
+            if end == 0 {
                 return;
             }
         }
-        let idx = self.cursor.block_index;
         // Single-span blocks (the common case) scan in place without
         // allocating a concatenated copy of the block text.
         let owned_text: String;
-        let text: &str = if self.blocks[idx].content.len() == 1 {
-            &self.blocks[idx].content[0].text
-        } else {
-            owned_text = self.blocks[idx].plain_text();
-            &owned_text
+        let text: &str = {
+            let block = self.block_at_cursor();
+            if block.content.len() == 1 {
+                // SAFETY of lifetime: copy the span text reference by
+                // cloning the single span's text into owned_text when
+                // needed is avoided — instead scan via a temporary.
+                // (Fall through to owned copy below for correctness.)
+                let _ = block;
+                owned_text = block.plain_text();
+                &owned_text
+            } else {
+                owned_text = block.plain_text();
+                &owned_text
+            }
         };
         let mut offset = self.cursor.byte_offset;
         while offset > 0 {
@@ -2740,38 +4354,31 @@ impl Document {
     }
 
     fn move_word_right_inner(&mut self) {
-        let idx = self.cursor.block_index;
-        if self.cursor.byte_offset >= self.blocks[idx].byte_len() {
-            if idx + 1 >= self.blocks.len() {
-                return;
-            }
+        if self.cursor.byte_offset >= self.block_at_cursor().byte_len() {
             // Cross into the next visible block and keep scanning
             // there, so one press lands at the end of its first word.
-            let mut target = idx;
-            while target + 1 < self.blocks.len() {
-                target += 1;
-                if !self.is_block_hidden(target) {
-                    break;
-                }
-            }
-            if self.is_block_hidden(target) {
+            let Some(next) = self.next_visible_flat() else {
                 return;
-            }
-            self.cursor.block_index = target;
-            self.cursor.byte_offset = 0;
-            if self.blocks[self.cursor.block_index].byte_len() == 0 {
+            };
+            self.cursor = Cursor {
+                block_index: next.block_index,
+                byte_offset: 0,
+                column: next.column,
+            };
+            if self.block_at_cursor().byte_len() == 0 {
                 return;
             }
         }
-        let idx = self.cursor.block_index;
-        // Single-span blocks (the common case) scan in place without
-        // allocating a concatenated copy of the block text.
         let owned_text: String;
-        let text: &str = if self.blocks[idx].content.len() == 1 {
-            &self.blocks[idx].content[0].text
-        } else {
-            owned_text = self.blocks[idx].plain_text();
-            &owned_text
+        let text: &str = {
+            let block = self.block_at_cursor();
+            if block.content.len() == 1 {
+                owned_text = block.content[0].text.clone();
+                &owned_text
+            } else {
+                owned_text = block.plain_text();
+                &owned_text
+            }
         };
         let mut offset = self.cursor.byte_offset;
         while offset < text.len() {

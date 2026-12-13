@@ -45,12 +45,7 @@ pub(crate) fn parse_into(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan
 /// grow the call stack without bound).
 const MAX_INLINE_DEPTH: u32 = 64;
 
-fn parse_into_depth(
-    text: &str,
-    base: &InlineSpan,
-    out: &mut Vec<InlineSpan>,
-    depth: u32,
-) {
+fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, depth: u32) {
     if depth > MAX_INLINE_DEPTH {
         if !text.is_empty() {
             let mut span = base.clone();
@@ -66,8 +61,73 @@ fn parse_into_depth(
     // quadratic time. Within one frame a failed search from
     // position p implies failure from every later position.
     let mut dead: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
-    let mut dead_brace = false;
-    let mut dead_paren = false;
+    // Per-frame position index over this slice. Closers are found
+    // by binary search and inner-validity checks (whitespace /
+    // newline / bracket presence in a range) are O(log n), so a
+    // run of invalid openers sharing one distant closer cannot
+    // rescan the remainder per opener (previously quadratic on
+    // crafted paste/import text such as thousands of `[` before a
+    // single invalid `](...)`).
+    let mut char_starts: Vec<usize> = Vec::new();
+    let mut whitespace: Vec<usize> = Vec::new();
+    let mut newline: Vec<usize> = Vec::new();
+    let mut dollars: Vec<usize> = Vec::new();
+    let mut open_brackets: Vec<usize> = Vec::new();
+    let mut close_brackets: Vec<usize> = Vec::new();
+    let mut pipes: Vec<usize> = Vec::new();
+    let mut wiki_closes: Vec<usize> = Vec::new();
+    let mut bracket_parens: Vec<usize> = Vec::new();
+    let mut bracket_braces: Vec<usize> = Vec::new();
+    let mut paren_closes: Vec<usize> = Vec::new();
+    let mut brace_closes: Vec<usize> = Vec::new();
+    for (pos, ch) in text.char_indices() {
+        char_starts.push(pos);
+        if ch.is_whitespace() {
+            whitespace.push(pos);
+        }
+        match ch {
+            '\n' => newline.push(pos),
+            '$' => dollars.push(pos),
+            '[' => open_brackets.push(pos),
+            ']' => {
+                close_brackets.push(pos);
+                if text[pos..].starts_with("]]") {
+                    wiki_closes.push(pos);
+                }
+                if text[pos..].starts_with("](") {
+                    bracket_parens.push(pos);
+                }
+                if text[pos..].starts_with("]{") {
+                    bracket_braces.push(pos);
+                }
+            }
+            '|' => pipes.push(pos),
+            ')' => paren_closes.push(pos),
+            '}' => brace_closes.push(pos),
+            _ => {}
+        }
+    }
+    fn lower_bound(v: &[usize], x: usize) -> usize {
+        v.partition_point(|&p| p < x)
+    }
+    fn next_ge(v: &[usize], from: usize) -> Option<usize> {
+        v.get(lower_bound(v, from)).copied()
+    }
+    fn range_has_pos(v: &[usize], start: usize, end: usize) -> bool {
+        let idx = lower_bound(v, start);
+        idx < v.len() && v[idx] < end
+    }
+    // True when [start, end) contains a non-whitespace character.
+    let range_has_non_ws = |start: usize, end: usize| -> bool {
+        let chars = lower_bound(&char_starts, end) - lower_bound(&char_starts, start);
+        let ws = lower_bound(&whitespace, end) - lower_bound(&whitespace, start);
+        chars > ws
+    };
+    // Attr-list parses are cached by range: many `[` openers can
+    // share one `{...}` suffix, and re-parsing it per opener is
+    // quadratic on crafted input.
+    let mut attrs_cache: std::collections::HashMap<(usize, usize), Option<SpanAttrs>> =
+        std::collections::HashMap::new();
     let mut i = 0usize;
     while i < text.len() {
         // <sub>..</sub> / <sup>..</sup> (GitHub HTML styling tags)
@@ -92,7 +152,12 @@ fn parse_into_depth(
                             inner_base.superscript = true;
                             inner_base.subscript = false;
                         }
-                        parse_into_depth(&text[inner_start..inner_end], &inner_base, out, depth + 1);
+                        parse_into_depth(
+                            &text[inner_start..inner_end],
+                            &inner_base,
+                            out,
+                            depth + 1,
+                        );
                         i = inner_end + closing.len();
                         continue;
                     }
@@ -105,168 +170,136 @@ fn parse_into_depth(
         // [[target]] / [[target|label]] wiki link. Targets with an
         // explicit scheme (page:/attachment:/cite:) keep it; a bare
         // target is a page *title* resolved later (LinkTarget::Wiki).
-        if text[i..].starts_with("[[") && !dead.contains("]]") {
-            match text[i + 2..].find("]]") {
-                Some(rel_end) => {
-                    let inner = &text[i + 2..i + 2 + rel_end];
-                    let (target, label) = match inner.split_once('|') {
-                        Some((t, l)) => (t.trim(), l),
-                        None => (inner.trim(), inner.trim()),
-                    };
-                    if !target.is_empty() && !label.is_empty() {
-                        let href = if target.starts_with("page:")
-                            || target.starts_with("attachment:")
-                            || target.starts_with("cite:")
-                        {
-                            target.to_owned()
-                        } else {
-                            LinkTarget::Wiki(target.to_owned()).href()
-                        };
-                        let mut inner_base = base.clone();
-                        inner_base.link = Some(href);
-                        parse_into_depth(label, &inner_base, out, depth + 1);
-                        i += 2 + rel_end + 2;
-                        continue;
-                    }
-                }
-                None => {
-                    dead.insert("]]");
-                }
+        if text[i..].starts_with("[[")
+            && let Some(close_pos) = next_ge(&wiki_closes, i + 2)
+        {
+            let inner_start = i + 2;
+            let inner_end = close_pos;
+            let pipe_pos = next_ge(&pipes, inner_start).filter(|&p| p < inner_end);
+            // Validity mirrors the trim/split checks below
+            // without rescanning the inner text per opener.
+            let valid = match pipe_pos {
+                Some(p) => range_has_non_ws(inner_start, p) && p + 1 < inner_end,
+                None => range_has_non_ws(inner_start, inner_end),
+            };
+            if valid {
+                let inner = &text[inner_start..inner_end];
+                let (target, label) = match inner.split_once('|') {
+                    Some((t, l)) => (t.trim(), l),
+                    None => (inner.trim(), inner.trim()),
+                };
+                let href = if target.starts_with("page:")
+                    || target.starts_with("attachment:")
+                    || target.starts_with("cite:")
+                {
+                    target.to_owned()
+                } else {
+                    LinkTarget::Wiki(target.to_owned()).href()
+                };
+                let mut inner_base = base.clone();
+                inner_base.link = Some(href);
+                parse_into_depth(label, &inner_base, out, depth + 1);
+                i = inner_end + 2;
+                continue;
             }
         }
         // $…$ inline math (single-line, non-empty, no edge spaces).
-        if text[i..].starts_with('$') && !text[i..].starts_with("$$") && !dead.contains("$") {
-            match text[i + 1..].find('$') {
-                Some(rel_close) => {
-                    let inner = &text[i + 1..i + 1 + rel_close];
-                    if !inner.is_empty()
-                        && !inner.contains('\n')
-                        && !inner.starts_with(char::is_whitespace)
-                        && !inner.ends_with(char::is_whitespace)
-                    {
-                        let mut span = base.clone();
-                        span.text = inner.to_owned();
-                        span.math = true;
-                        span.code = false;
-                        push_span(out, span);
-                        i += 1 + rel_close + 1;
-                        continue;
-                    }
-                }
-                None => {
-                    dead.insert("$");
-                }
+        if text[i..].starts_with('$')
+            && !text[i..].starts_with("$$")
+            && let Some(close_pos) = next_ge(&dollars, i + 1)
+        {
+            let inner_start = i + 1;
+            let inner = &text[inner_start..close_pos];
+            if !inner.is_empty()
+                && !range_has_pos(&newline, inner_start, close_pos)
+                && !inner.starts_with(char::is_whitespace)
+                && !inner.ends_with(char::is_whitespace)
+            {
+                let mut span = base.clone();
+                span.text = inner.to_owned();
+                span.math = true;
+                span.code = false;
+                push_span(out, span);
+                i = close_pos + 1;
+                continue;
             }
         }
         // [^label] footnote reference
-        if text[i..].starts_with("[^") && !dead.contains("]") {
-            match text[i + 2..].find(']') {
-                Some(close) => {
-                    let label = &text[i + 2..i + 2 + close];
-                    if !label.is_empty() && !label.chars().any(|c| c.is_whitespace() || c == '[') {
-                        let mut span = base.clone();
-                        span.text = label.to_owned();
-                        span.footnote = Some(label.to_owned());
-                        push_span(out, span);
-                        i += 2 + close + 1;
-                        continue;
-                    }
-                }
-                None => {
-                    dead.insert("]");
-                }
+        if text[i..].starts_with("[^")
+            && let Some(close_pos) = next_ge(&close_brackets, i + 2)
+        {
+            let label_start = i + 2;
+            let label = &text[label_start..close_pos];
+            if !label.is_empty()
+                && !range_has_pos(&whitespace, label_start, close_pos)
+                && !range_has_pos(&open_brackets, label_start, close_pos)
+            {
+                let mut span = base.clone();
+                span.text = label.to_owned();
+                span.footnote = Some(label.to_owned());
+                push_span(out, span);
+                i = close_pos + 1;
+                continue;
             }
         }
         // [label]{attrs}
-        if text[i..].starts_with('[') && !dead.contains("]{") {
-            match text[i..].find("]{") {
-                Some(b) => {
-                    let label_start = i + 1;
-                    let label_end = i + b;
-                    let attrs_start = label_end + 2;
-                    if !dead_brace {
-                        match text[attrs_start..].find('}') {
-                            Some(close) => {
-                                let attrs_end = attrs_start + close;
-                                if let Some(attrs) = parse_span_attrs(&text[attrs_start..attrs_end]) {
-                                    let mut inner_base = base.clone();
-                                    if attrs.bold {
-                                        inner_base.bold = true;
-                                    }
-                                    if attrs.italic {
-                                        inner_base.italic = true;
-                                    }
-                                    if attrs.underline {
-                                        inner_base.underline = true;
-                                    }
-                                    if attrs.strikethrough {
-                                        inner_base.strikethrough = true;
-                                    }
-                                    if attrs.code {
-                                        inner_base.code = true;
-                                    }
-                                    if attrs.color.is_some() {
-                                        inner_base.color = attrs.color;
-                                    }
-                                    if attrs.highlight.is_some() {
-                                        inner_base.highlight = attrs.highlight;
-                                    }
-                                    if attrs.link.is_some() {
-                                        inner_base.link = attrs.link.clone();
-                                    }
-                                    parse_into_depth(
-                                        &text[label_start..label_end],
-                                        &inner_base,
-                                        out,
-                                        depth + 1,
-                                    );
-                                    i = attrs_end + 1;
-                                    continue;
-                                }
-                            }
-                            None => {
-                                dead_brace = true;
-                            }
-                        }
+        if text[i..].starts_with('[')
+            && let Some(bpos) = next_ge(&bracket_braces, i)
+        {
+            let label_start = i + 1;
+            let label_end = bpos;
+            let attrs_start = label_end + 2;
+            if let Some(attrs_end) = next_ge(&brace_closes, attrs_start) {
+                let cached = attrs_cache
+                    .entry((attrs_start, attrs_end))
+                    .or_insert_with(|| parse_span_attrs(&text[attrs_start..attrs_end]));
+                if let Some(attrs) = cached.clone() {
+                    let mut inner_base = base.clone();
+                    if attrs.bold {
+                        inner_base.bold = true;
                     }
-                }
-                None => {
-                    dead.insert("]{");
+                    if attrs.italic {
+                        inner_base.italic = true;
+                    }
+                    if attrs.underline {
+                        inner_base.underline = true;
+                    }
+                    if attrs.strikethrough {
+                        inner_base.strikethrough = true;
+                    }
+                    if attrs.code {
+                        inner_base.code = true;
+                    }
+                    if attrs.color.is_some() {
+                        inner_base.color = attrs.color;
+                    }
+                    if attrs.highlight.is_some() {
+                        inner_base.highlight = attrs.highlight;
+                    }
+                    if attrs.link.is_some() {
+                        inner_base.link = attrs.link.clone();
+                    }
+                    parse_into_depth(&text[label_start..label_end], &inner_base, out, depth + 1);
+                    i = attrs_end + 1;
+                    continue;
                 }
             }
         }
         // [label](url)
-        if text[i..].starts_with('[') && !dead.contains("](") {
-            match text[i..].find("](") {
-                Some(b) => {
-                    let label_start = i + 1;
-                    let label_end = i + b;
-                    let url_start = label_end + 2;
-                    if !dead_paren {
-                        match text[url_start..].find(')') {
-                            Some(close) => {
-                                let url = &text[url_start..url_start + close];
-                                if !url.is_empty() && !url.contains(char::is_whitespace) {
-                                    let mut inner_base = base.clone();
-                                    inner_base.link = Some(url.to_owned());
-                                    parse_into_depth(
-                                        &text[label_start..label_end],
-                                        &inner_base,
-                                        out,
-                                        depth + 1,
-                                    );
-                                    i = url_start + close + 1;
-                                    continue;
-                                }
-                            }
-                            None => {
-                                dead_paren = true;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    dead.insert("](");
+        if text[i..].starts_with('[')
+            && let Some(bpos) = next_ge(&bracket_parens, i)
+        {
+            let label_start = i + 1;
+            let label_end = bpos;
+            let url_start = label_end + 2;
+            if let Some(close_pos) = next_ge(&paren_closes, url_start) {
+                let url = &text[url_start..close_pos];
+                if !url.is_empty() && !range_has_pos(&whitespace, url_start, close_pos) {
+                    let mut inner_base = base.clone();
+                    inner_base.link = Some(url.to_owned());
+                    parse_into_depth(&text[label_start..label_end], &inner_base, out, depth + 1);
+                    i = close_pos + 1;
+                    continue;
                 }
             }
         }
@@ -340,6 +373,23 @@ pub fn block_to_markdown(block: &Block) -> String {
     // which would otherwise try to allocate gigabytes of indent.
     let indent = "  ".repeat(block.level.min(64) as usize);
     match block.kind {
+        BlockKind::Columns => {
+            let cols = block.columns.as_ref().map(|v| v.len()).unwrap_or(0);
+            let mut out = format!("<!-- columns:{cols} -->\n");
+            if let Some(columns) = &block.columns {
+                for (i, col) in columns.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str("<!-- column -->\n");
+                    }
+                    for child in col.blocks() {
+                        out.push_str(&block_to_markdown(child));
+                        out.push('\n');
+                    }
+                }
+            }
+            out.push_str("<!-- /columns -->");
+            out
+        }
         BlockKind::Divider => "---".to_string(),
         BlockKind::Heading1
         | BlockKind::Heading2

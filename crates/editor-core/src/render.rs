@@ -237,8 +237,19 @@ fn read_script(chars: &[char], start: usize) -> Option<(String, usize)> {
 /// `\left(…\right)` loses its sizing commands, and `\label{…}` is
 /// dropped (the label is stored on the block, not displayed).
 pub fn render_math_preview(src: &str) -> String {
+    // Size cap: pathological inputs degrade to (truncated) source
+    // text instead of unbounded recursive rendering.
+    if src.len() > 65_536 {
+        return src.chars().take(65_536).collect();
+    }
     // A trailing \label{...} is block metadata, not display text.
-    let src = strip_math_label(src);
+    render_math_inner(strip_math_label(src), 0)
+}
+
+fn render_math_inner(src: &str, depth: usize) -> String {
+    if depth > 32 {
+        return src.to_owned();
+    }
     let chars: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
@@ -267,8 +278,8 @@ pub fn render_math_preview(src: &str) -> String {
                     if let Some((num, after_num)) = read_group(&chars, j)
                         && let Some((den, after_den)) = read_group(&chars, after_num)
                     {
-                        let num_r = render_math_preview(&num);
-                        let den_r = render_math_preview(&den);
+                        let num_r = render_math_inner(&num, depth + 1);
+                        let den_r = render_math_inner(&den, depth + 1);
                         let complex = |s: &str| {
                             s.trim().chars().count() > 3
                                 || s.contains([' ', '+', '-', '=', '/', '\u{2215}'])
@@ -283,6 +294,13 @@ pub fn render_math_preview(src: &str) -> String {
                         i = after_den;
                         continue;
                     }
+                    if chars.get(j) == Some(&'{') {
+                        // Unclosed group: the rest of the input is
+                        // literal — rescanning it per command is
+                        // quadratic on crafted broken math.
+                        out.push_str(&chars[j..].iter().collect::<String>());
+                        break;
+                    }
                     out.push_str(&format!("\\{name}"));
                     i = j;
                 }
@@ -291,19 +309,19 @@ pub fn render_math_preview(src: &str) -> String {
                     let mut k = j;
                     let mut root: Option<String> = None;
                     if chars.get(k) == Some(&'[') {
-                        let mut depth = 0usize;
+                        let mut bracket_depth = 0usize;
                         let mut inner = String::new();
                         while k < chars.len() {
                             match chars[k] {
                                 '[' => {
-                                    depth += 1;
-                                    if depth > 1 {
+                                    bracket_depth += 1;
+                                    if bracket_depth > 1 {
                                         inner.push('[');
                                     }
                                 }
                                 ']' => {
-                                    depth -= 1;
-                                    if depth == 0 {
+                                    bracket_depth -= 1;
+                                    if bracket_depth == 0 {
                                         k += 1;
                                         break;
                                     }
@@ -313,10 +331,14 @@ pub fn render_math_preview(src: &str) -> String {
                             }
                             k += 1;
                         }
-                        root = Some(render_math_preview(&inner));
+                        root = Some(render_math_inner(&inner, depth + 1));
+                    }
+                    if chars.get(k) == Some(&'{') && read_group(&chars, k).is_none() {
+                        out.push_str(&chars[j..].iter().collect::<String>());
+                        break;
                     }
                     if let Some((inner, after)) = read_group(&chars, k) {
-                        let inner_r = render_math_preview(&inner);
+                        let inner_r = render_math_inner(&inner, depth + 1);
                         let complex = inner_r.trim().chars().count() > 3
                             || inner_r.contains([' ', '+', '-', '=']);
                         match (&root, complex) {
@@ -364,7 +386,7 @@ pub fn render_math_preview(src: &str) -> String {
                             "mathring" => "\u{030a}",
                             _ => "\u{0332}",
                         };
-                        let rendered = render_math_preview(&inner);
+                        let rendered = render_math_inner(&inner, depth + 1);
                         let mut cs = rendered.chars();
                         if let Some(first) = cs.next() {
                             out.push(first);
@@ -407,7 +429,7 @@ pub fn render_math_preview(src: &str) -> String {
                 (subscript_char, '(', ')')
             };
             if let Some((script, after)) = read_script(&chars, i + 1) {
-                let rendered = render_math_preview(&script);
+                let rendered = render_math_inner(&script, depth + 1);
                 // Map what has a super/subscript form and pass the
                 // rest through (\pi has none, but `i` in `i\pi`
                 // does) — only fall back to `^(…)` when nothing maps.
@@ -484,6 +506,9 @@ pub fn math_label(src: &str) -> Option<String> {
 /// arrows normalised. This is a readable preview, not a layout
 /// engine — the source remains canonical and editable.
 pub fn render_diagram_preview(src: &str) -> String {
+    if src.len() > 65_536 {
+        return src.chars().take(65_536).collect();
+    }
     // First pass: node id -> label (`A[Start]` defines A = "Start"),
     // so bare ids on later lines (`B --> A`) show their labels.
     let mut labels: std::collections::HashMap<String, String> = std::collections::HashMap::new();

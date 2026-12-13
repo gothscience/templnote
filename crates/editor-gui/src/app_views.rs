@@ -28,6 +28,7 @@ pub(crate) const TURN_INTO_KINDS: &[(BlockKind, &str)] = &[
     (BlockKind::Callout, "Callout"),
     (BlockKind::Code, "Code"),
     (BlockKind::Toggle, "Toggle"),
+    (BlockKind::Columns, "Columns"),
 ];
 
 /// Applies two-way per-row hover springs (enter -> 1, leave -> 0,
@@ -174,11 +175,21 @@ pub(crate) fn center_window_start(selected: usize, len: usize, visible: usize) -
 /// (kind-specific rows appear/disappear; boundary moves disable).
 pub(crate) fn build_block_menu_items(
     doc: &Document,
-    idx: usize,
+    path: &Cursor,
     source_blocks: &std::collections::HashSet<String>,
 ) -> Vec<BlockMenuItem> {
-    let Some(block) = doc.blocks().get(idx) else {
+    let Some(block) = doc.block_at_cursor_path(path) else {
         return Vec::new();
+    };
+    let list_len = match path.column {
+        None => doc.blocks().len(),
+        Some((top, col)) => doc
+            .blocks()
+            .get(top)
+            .and_then(|b| b.columns.as_ref())
+            .and_then(|cols| cols.get(col))
+            .map(|d| d.blocks().len())
+            .unwrap_or(0),
     };
     let item = |label: &str,
                 shortcut: Option<&'static str>,
@@ -193,6 +204,29 @@ pub(crate) fn build_block_menu_items(
         disabled,
         separator_before,
     };
+    // Format submenus: alignment/font only where they render
+    // meaningfully (not code/math/diagram/table/media); color +
+    // highlight also apply to math/diagram/table spans. Code
+    // blocks are excluded entirely (syntax highlighting owns
+    // their colors, and they lay out monospaced left-aligned).
+    let textual = !matches!(
+        block.kind,
+        BlockKind::Columns
+            | BlockKind::Code
+            | BlockKind::Math
+            | BlockKind::Diagram
+            | BlockKind::Table
+            | BlockKind::Divider
+            | BlockKind::Image
+            | BlockKind::Audio
+            | BlockKind::Video
+            | BlockKind::File
+    );
+    let colorable = textual
+        || matches!(
+            block.kind,
+            BlockKind::Math | BlockKind::Diagram | BlockKind::Table
+        );
     let mut items = vec![
         item(
             "Turn into",
@@ -215,7 +249,7 @@ pub(crate) fn build_block_menu_items(
             Some("Alt+Shift+Up"),
             BlockMenuAction::MoveUp,
             false,
-            idx == 0,
+            path.block_index == 0,
             false,
         ),
         item(
@@ -223,7 +257,7 @@ pub(crate) fn build_block_menu_items(
             Some("Alt+Shift+Down"),
             BlockMenuAction::MoveDown,
             false,
-            doc.block_subtree_end(idx) >= doc.blocks().len(),
+            doc.block_subtree_end(path) >= list_len,
             false,
         ),
         item(
@@ -243,6 +277,72 @@ pub(crate) fn build_block_menu_items(
             false,
         ),
     ];
+    if textual {
+        items.insert(
+            1,
+            item(
+                "Alignment",
+                None,
+                BlockMenuAction::AlignParent,
+                false,
+                false,
+                false,
+            ),
+        );
+    }
+    if colorable {
+        let at = if textual { 2 } else { 1 };
+        items.insert(
+            at,
+            item(
+                "Text color",
+                None,
+                BlockMenuAction::TextColorParent,
+                false,
+                false,
+                false,
+            ),
+        );
+        items.insert(
+            at + 1,
+            item(
+                "Highlight",
+                None,
+                BlockMenuAction::HighlightParent,
+                false,
+                false,
+                false,
+            ),
+        );
+    }
+    if textual {
+        let at = if colorable { 4 } else { 2 };
+        items.insert(
+            at,
+            item(
+                "Font",
+                None,
+                BlockMenuAction::FontParent,
+                false,
+                false,
+                false,
+            ),
+        );
+    }
+    {
+        let col_at = 1 + textual as usize + if colorable { 2 } else { 0 } + textual as usize;
+        items.insert(
+            col_at,
+            item(
+                "Column",
+                None,
+                BlockMenuAction::ColumnParent,
+                false,
+                false,
+                false,
+            ),
+        );
+    }
     if block.kind == BlockKind::Todo {
         items.push(item(
             if block.checked {
@@ -730,14 +830,15 @@ impl App {
             }
         };
         let cursor = self.doc.cursor();
-        let block = &self.doc.blocks()[cursor.block_index];
-        let kind_label = if block.kind == BlockKind::Code {
+        let block = self.doc.block_at_cursor_path(&cursor);
+        let kind_label = if block.is_some_and(|b| b.kind == BlockKind::Code) {
+            let block = block.unwrap();
             match &block.language {
                 Some(lang) => format!("Code · {lang}"),
                 None => "Code".to_string(),
             }
         } else {
-            block.kind.display_name().to_string()
+            block.map(|b| b.kind.display_name().to_string()).unwrap_or_default()
         };
         StatusView {
             left: format!("{words} words · {chars} characters · {kind_label}"),
@@ -1021,10 +1122,9 @@ impl App {
         let (anchor_x, anchor_y) = self
             .renderer
             .as_ref()
-            .and_then(|r| r.gutter_rect_for(menu.block_index))
+            .and_then(|r| r.gutter_rect_for(&renderer::path_from_cursor(&menu.block_path)))
             .map(|(x, y, w, _h)| (x + w + 6.0, y))
             .unwrap_or((0.0, 0.0));
-        let current_kind = self.doc.blocks().get(menu.block_index).map(|b| b.kind);
         let (sel_y, sub_sel_y, hover_p, sub_hover_p) = {
             let (lx, ly) = self.logical_mouse_pos();
             let hit = self
@@ -1041,7 +1141,7 @@ impl App {
             menu.sub_sel_spring.retarget_sel(menu.sub_selected as f32);
             let main_keys: Vec<usize> = (0..menu.items.len()).collect();
             let hover_p = apply_index_hover_springs(&mut menu.hover_anims, hovered, &main_keys);
-            let sub_keys: Vec<usize> = (0..TURN_INTO_KINDS.len()).collect();
+            let sub_keys: Vec<usize> = (0..menu.sub_items.len()).collect();
             let sub_hover_p =
                 apply_index_hover_springs(&mut menu.sub_hover_anims, sub_hovered, &sub_keys);
             (
@@ -1060,7 +1160,15 @@ impl App {
                 shortcut: item.shortcut.map(str::to_string),
                 danger: item.danger,
                 disabled: item.disabled,
-                has_submenu: item.action == BlockMenuAction::TurnIntoParent,
+                has_submenu: matches!(
+                    item.action,
+                    BlockMenuAction::TurnIntoParent
+                        | BlockMenuAction::AlignParent
+                        | BlockMenuAction::TextColorParent
+                        | BlockMenuAction::HighlightParent
+                        | BlockMenuAction::FontParent
+                        | BlockMenuAction::ColumnParent
+                ),
                 separator_before: item.separator_before,
             })
             .collect::<Vec<_>>();
@@ -1070,16 +1178,17 @@ impl App {
                     .max(28.0);
             let visible = (((avail_h - 12.0) / 28.0) as usize)
                 .max(1)
-                .min(TURN_INTO_KINDS.len());
-            let start = center_window_start(menu.sub_selected, TURN_INTO_KINDS.len(), visible);
+                .min(menu.sub_items.len());
+            let start = center_window_start(menu.sub_selected, menu.sub_items.len(), visible);
             Some(BlockSubmenuView {
                 start,
                 visible,
-                items: TURN_INTO_KINDS
+                items: menu
+                    .sub_items
                     .iter()
-                    .map(|(kind, label)| BlockSubmenuRowView {
-                        label: (*label).to_string(),
-                        checked: Some(*kind) == current_kind,
+                    .map(|item| BlockSubmenuRowView {
+                        label: item.label.clone(),
+                        checked: item.checked,
                     })
                     .collect(),
                 selected: menu.sub_selected,
@@ -1090,7 +1199,12 @@ impl App {
         } else {
             None
         };
-        let version = ((menu.block_index as u64) << 40)
+        let version = ({
+            let p = renderer::path_from_cursor(&menu.block_path);
+            ((p.top as u64) << 40)
+                ^ ((p.column.map_or(0xFFFF, |c| c as u64)) << 32)
+                ^ ((p.index as u64) << 24)
+        })
             ^ ((menu.selected as u64) << 32)
             ^ ((menu.sub_open as u64) << 31)
             ^ ((menu.sub_selected as u64) << 24)
@@ -1113,6 +1227,37 @@ impl App {
             submenu,
             version,
             hover_p,
+        })
+    }
+
+    /// Page header view (cover + centered title + tags row) for
+    /// the renderer; hidden while a database/settings page is up.
+    pub(crate) fn header_view(&self) -> Option<renderer::HeaderView> {
+        if self.database.is_some() || self.settings_open {
+            return None;
+        }
+        let (lx, ly) = self.logical_mouse_pos();
+        let (hover_cover, hover_title) = self.renderer.as_ref().map_or((false, false), |r| {
+            (r.point_in_cover_band(lx, ly), r.point_in_title_zone(lx, ly))
+        });
+        Some(renderer::HeaderView {
+            title: self.page_title.clone(),
+            title_edit: self
+                .title_edit
+                .as_ref()
+                .map(|e| (e.buffer.clone(), e.caret)),
+            tags: self.page_tags.clone(),
+            cover_id: self.cover_id.clone(),
+            cover_trim: self.cover_trim,
+            focal_x: self.cover_focal_x,
+            focal_y: self.cover_focal_y,
+            zoom: self.cover_zoom,
+            cover_anim: self.cover_anim.value,
+            hover_alpha: self.cover_hover_alpha.value,
+            caret_offset: self.title_caret_offset,
+            hover_cover,
+            hover_title,
+            dragging_cover: self.cover_drag.is_some(),
         })
     }
 
@@ -1143,7 +1288,22 @@ impl App {
             format!("Tags · {}", self.page_tags.join(", "))
         };
         all.push(("meta:tags".to_owned(), tags_label, None, 0));
+        let cover_label = if self.cover_id.is_some() {
+            "Cover · Change image".to_owned()
+        } else {
+            "Cover · Add image".to_owned()
+        };
+        all.push(("meta:cover".to_owned(), cover_label, Some("image-plus"), 0));
         for (key, value) in &self.page_meta {
+            // Cover state and hidden keys are not free-form properties.
+            if key.starts_with('_')
+                || matches!(
+                    key.as_str(),
+                    "cover" | "cover_x" | "cover_y" | "cover_zoom" | "cover_trim_v2"
+                )
+            {
+                continue;
+            }
             let shown = match value {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
@@ -1307,8 +1467,14 @@ impl App {
         );
         let query_start = state.query_start + 2;
         let cursor = self.doc.cursor();
-        let query = if cursor.block_index == state.block_index {
-            let text = self.doc.blocks()[cursor.block_index].plain_text();
+        let query = if cursor.block_index == state.block_path.block_index
+            && cursor.column == state.block_path.column
+        {
+            let text = self
+                .doc
+                .block_at_cursor_path(&state.block_path)
+                .map(|b| b.plain_text())
+                .unwrap_or_default();
             text.get(query_start..cursor.byte_offset.min(text.len()))
                 .unwrap_or("")
                 .trim_end_matches(']')
@@ -1367,7 +1533,7 @@ impl App {
 
     pub(crate) fn slash_view(&mut self) -> Option<renderer::SlashView> {
         if let Some(state) = &mut self.slash_menu {
-            refresh_slash_filter(state);
+            refresh_slash_filter(state, self.doc.cursor().column.is_some());
         }
         let state = self.slash_menu.as_ref()?;
         let filtered = &state.filtered;
@@ -1456,36 +1622,57 @@ mod block_menu_tests {
     #[test]
     fn menu_items_kind_specific_rows() {
         let doc = test_doc();
-        let para = build_block_menu_items(&doc, 0, &std::collections::HashSet::new());
+        let para = build_block_menu_items(&doc, &editor_core::Cursor::new(0, 0), &std::collections::HashSet::new());
         assert!(para.iter().all(|i| i.label != "Mark complete"));
         assert!(para.iter().all(|i| i.label != "Collapse"));
 
-        let todo = build_block_menu_items(&doc, 1, &std::collections::HashSet::new());
+        let todo = build_block_menu_items(&doc, &editor_core::Cursor::new(1, 0), &std::collections::HashSet::new());
         assert!(todo.iter().any(|i| i.label == "Mark complete"));
 
-        let toggle = build_block_menu_items(&doc, 2, &std::collections::HashSet::new());
+        let toggle = build_block_menu_items(&doc, &editor_core::Cursor::new(2, 0), &std::collections::HashSet::new());
         assert!(toggle.iter().any(|i| i.label == "Expand"));
     }
 
     #[test]
     fn menu_items_boundary_disables_and_danger_delete() {
         let doc = test_doc();
-        let first = build_block_menu_items(&doc, 0, &std::collections::HashSet::new());
+        let first = build_block_menu_items(&doc, &editor_core::Cursor::new(0, 0), &std::collections::HashSet::new());
         let up = first.iter().find(|i| i.label == "Move up").unwrap();
         assert!(up.disabled);
         let down = first.iter().find(|i| i.label == "Move down").unwrap();
         assert!(!down.disabled);
 
-        let last = build_block_menu_items(&doc, 4, &std::collections::HashSet::new());
+        let last = build_block_menu_items(&doc, &editor_core::Cursor::new(4, 0), &std::collections::HashSet::new());
         let down = last.iter().find(|i| i.label == "Move down").unwrap();
         assert!(down.disabled);
 
         // Toggle at 2 has subtree ending at 4 (child at 3): still
         // movable down (past "last"), so not disabled.
-        let toggle = build_block_menu_items(&doc, 2, &std::collections::HashSet::new());
+        let toggle = build_block_menu_items(&doc, &editor_core::Cursor::new(2, 0), &std::collections::HashSet::new());
         let down = toggle.iter().find(|i| i.label == "Move down").unwrap();
         assert!(!down.disabled);
 
+        // Format submenus: present on paragraphs, absent on code.
+        let labels: Vec<&str> = first.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Alignment"), "{labels:?}");
+        assert!(labels.contains(&"Text color"), "{labels:?}");
+        assert!(labels.contains(&"Highlight"), "{labels:?}");
+        assert!(labels.contains(&"Font"), "{labels:?}");
+        let code_doc = Document::from_blocks(vec![
+            Block::new(BlockKind::Code, "fn main() {}"),
+            Block::new(BlockKind::Math, "x^2"),
+            Block::new(BlockKind::Table, ""),
+        ]);
+        let code_items = build_block_menu_items(&code_doc, &editor_core::Cursor::new(0, 0), &std::collections::HashSet::new());
+        let code_labels: Vec<&str> = code_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(!code_labels.contains(&"Alignment"), "{code_labels:?}");
+        assert!(!code_labels.contains(&"Text color"), "{code_labels:?}");
+        assert!(!code_labels.contains(&"Font"), "{code_labels:?}");
+        // Math/Table: color + highlight only.
+        let math_items = build_block_menu_items(&code_doc, &editor_core::Cursor::new(1, 0), &std::collections::HashSet::new());
+        let math_labels: Vec<&str> = math_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(math_labels.contains(&"Text color"), "{math_labels:?}");
+        assert!(!math_labels.contains(&"Alignment"), "{math_labels:?}");
         let delete = first.iter().find(|i| i.label == "Delete").unwrap();
         assert!(delete.danger);
         assert!(delete.separator_before);

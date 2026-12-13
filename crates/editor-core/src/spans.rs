@@ -139,7 +139,12 @@ pub(crate) fn split_content(
         } else if pos >= offset {
             right.push(span.clone());
         } else {
-            let local = offset - pos;
+            // Floor to a char boundary: stale/non-boundary offsets
+            // must never panic span slicing.
+            let mut local = offset - pos;
+            while local > 0 && !span.text.is_char_boundary(local) {
+                local -= 1;
+            }
             let mut a = span.clone();
             let mut b = span.clone();
             a.text = span.text[..local].to_owned();
@@ -162,8 +167,14 @@ pub(crate) fn content_text_range(content: &[InlineSpan], start: usize, end: usiz
     for span in content {
         let span_end = pos + span.text.len();
         if span_end > start && pos < end {
-            let local_start = start.saturating_sub(pos);
-            let local_end = end.min(span_end) - pos;
+            let mut local_start = start.saturating_sub(pos);
+            let mut local_end = end.min(span_end) - pos;
+            while local_start > 0 && !span.text.is_char_boundary(local_start) {
+                local_start -= 1;
+            }
+            while local_end < span.text.len() && !span.text.is_char_boundary(local_end) {
+                local_end += 1;
+            }
             out.push_str(&span.text[local_start..local_end]);
         }
         pos = span_end;
@@ -175,6 +186,34 @@ pub(crate) fn content_text_range(content: &[InlineSpan], start: usize, end: usiz
 }
 
 pub(crate) fn delete_content_range(content: &mut Vec<InlineSpan>, range: std::ops::Range<usize>) {
+    if range.start >= range.end {
+        return;
+    }
+    // Clamp to content bounds + char boundaries (stale offsets
+    // from remapped cursors must not panic the drain/split below).
+    let total: usize = content.iter().map(|s| s.text.len()).sum();
+    let mut range = range.start.min(total)..range.end.min(total);
+    {
+        let mut pos = 0usize;
+        for span in content.iter() {
+            let span_end = pos + span.text.len();
+            if range.start > pos && range.start < span_end {
+                let mut s = range.start - pos;
+                while s > 0 && !span.text.is_char_boundary(s) {
+                    s -= 1;
+                }
+                range.start = pos + s;
+            }
+            if range.end > pos && range.end < span_end {
+                let mut e = range.end - pos;
+                while e < span.text.len() && !span.text.is_char_boundary(e) {
+                    e += 1;
+                }
+                range.end = pos + e;
+            }
+            pos = span_end;
+        }
+    }
     if range.start >= range.end {
         return;
     }
@@ -231,7 +270,11 @@ pub(crate) fn insert_into_content(
     for span in content.iter_mut() {
         let span_end = pos + span.text.len();
         if offset <= span_end {
-            span.text.insert_str(offset - pos, text);
+            let mut local = offset - pos;
+            while local > 0 && !span.text.is_char_boundary(local) {
+                local -= 1;
+            }
+            span.text.insert_str(local, text);
             return;
         }
         pos = span_end;
@@ -277,7 +320,7 @@ pub(crate) fn apply_op_to_range(
     op: MarkOp,
 ) {
     let (left, rest) = split_content(content, range.start);
-    let (mut mid, right) = split_content(&rest, range.end - range.start);
+    let (mut mid, right) = split_content(&rest, range.end.saturating_sub(range.start));
     for span in &mut mid {
         match &op {
             MarkOp::Simple(mark) => match mark {

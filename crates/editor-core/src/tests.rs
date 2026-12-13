@@ -36,9 +36,7 @@ fn split_and_merge() {
     assert_eq!(texts(&doc), ["hel", "lo"]);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 1,
-            byte_offset: 0
+        Cursor { block_index: 1, column: None, byte_offset: 0
         }
     );
     doc.backspace();
@@ -97,9 +95,7 @@ fn selection_extend_replace_and_text() {
     assert!(!doc.has_selection());
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 0,
-            byte_offset: 3
+        Cursor { block_index: 0, column: None, byte_offset: 3
         }
     );
 }
@@ -124,9 +120,7 @@ fn set_cursor_clamps_to_boundary() {
     doc.set_cursor(99, 99);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 0,
-            byte_offset: 2
+        Cursor { block_index: 0, column: None, byte_offset: 2
         }
     );
     doc.set_cursor(0, 1);
@@ -175,7 +169,7 @@ fn undo_byte_cap_counts_table_cells() {
     // reporting ~96 bytes each. The byte cap must now engage
     // well below the 200-step cap.
     let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "x")]);
-    assert!(doc.set_block_kind_at(0, BlockKind::Table));
+    assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Table));
     doc.blocks[0].table.as_mut().unwrap().rows[0][0] =
         vec![InlineSpan::new("y".repeat(1024 * 1024))];
     for _ in 0..250 {
@@ -198,9 +192,7 @@ fn undo_split_and_paste_multiline() {
     assert_eq!(texts(&doc), ["ax", "yb"]);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 1,
-            byte_offset: 1
+        Cursor { block_index: 1, column: None, byte_offset: 1
         }
     );
     assert!(doc.undo());
@@ -232,7 +224,7 @@ fn markdown_shortcuts_convert_blocks() {
     type_str(&mut doc, "- [ ] buy milk");
     assert_eq!(doc.blocks()[0].kind, BlockKind::Todo);
     assert!(!doc.blocks()[0].checked);
-    doc.toggle_checked(0);
+    doc.toggle_checked(&Cursor::new(0, 0));
     assert!(doc.blocks()[0].checked);
 
     let mut doc = Document::new();
@@ -267,7 +259,7 @@ fn enter_semantics_by_kind() {
     // Todo -> new unchecked todo.
     let mut doc = Document::new();
     type_str(&mut doc, "- [ ] task");
-    doc.toggle_checked(0);
+    doc.toggle_checked(&Cursor::new(0, 0));
     doc.press_enter();
     assert_eq!(doc.blocks()[1].kind, BlockKind::Todo);
     assert!(!doc.blocks()[1].checked);
@@ -371,6 +363,25 @@ fn parse_inline_markdown_nested_and_link() {
 }
 
 #[test]
+fn parse_inline_invalid_openers_do_not_block_later_valid() {
+    // A bad first link (whitespace in URL) is emitted literally,
+    // and a later valid link on the same line still parses.
+    let spans = parse_inline_markdown("[a](bad url) [b](https://example.com)");
+    let link = spans.iter().find(|s| s.text == "b").unwrap();
+    assert_eq!(link.link.as_deref(), Some("https://example.com"));
+    // Repeated invalid openers before one valid closer: the valid
+    // math span still forms (and openers revalidate against the
+    // position index instead of rescanning the tail each time).
+    let spans = parse_inline_markdown("[[[[ $ $ $x$");
+    assert!(spans.iter().any(|s| s.math && s.text == "x"));
+    // Outer link whose URL is valid wins over the broken tail.
+    let spans = parse_inline_markdown("[a [b](https://example.com)](bad url)");
+    assert!(spans
+        .iter()
+        .any(|s| s.link.as_deref() == Some("https://example.com")));
+}
+
+#[test]
 fn media_block_enter_and_backspace() {
     let mut block = Block::new(BlockKind::Image, "");
     block.attachment_id = Some("att-1".to_string());
@@ -402,9 +413,7 @@ fn code_enter_exits_at_end_and_newlines_mid_block() {
     assert_eq!(doc.blocks().len(), 2);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 1,
-            byte_offset: 0
+        Cursor { block_index: 1, column: None, byte_offset: 0
         }
     );
 
@@ -526,9 +535,7 @@ fn block_reorder_duplicate_delete() {
     assert_eq!(texts(&doc), ["one", "three", "two"]);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 0,
-            byte_offset: 3
+        Cursor { block_index: 0, column: None, byte_offset: 3
         }
     );
 
@@ -658,9 +665,7 @@ fn arrow_collapses_selection_to_edge() {
     doc.move_left(false);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 0,
-            byte_offset: 1
+        Cursor { block_index: 0, column: None, byte_offset: 1
         }
     );
     assert!(!doc.has_selection());
@@ -691,18 +696,14 @@ fn word_jump_crosses_block_boundaries() {
     doc.move_word_left(false);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 0,
-            byte_offset: "first ".len()
+        Cursor { block_index: 0, column: None, byte_offset: "first ".len()
         }
     );
     doc.set_cursor(0, "first block".len());
     doc.move_word_right(false);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 1,
-            byte_offset: "second".len()
+        Cursor { block_index: 1, column: None, byte_offset: "second".len()
         }
     );
 }
@@ -719,17 +720,13 @@ fn block_jump_moves() {
     doc.move_block_down(false);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 1,
-            byte_offset: 3
+        Cursor { block_index: 1, column: None, byte_offset: 3
         }
     );
     doc.move_block_up(false);
     assert_eq!(
         doc.cursor(),
-        Cursor {
-            block_index: 1,
-            byte_offset: 0
+        Cursor { block_index: 1, column: None, byte_offset: 0
         }
     );
     doc.move_block_up(false);
@@ -809,32 +806,28 @@ fn move_block_to_reorders_and_follows_caret() {
     ]);
     // caret on "c"; move it to the top
     doc.place_cursor(
-        Cursor {
-            block_index: 2,
-            byte_offset: 1,
+        Cursor { block_index: 2, column: None, byte_offset: 1,
         },
         false,
     );
-    assert!(doc.move_block_to(2, 0));
+    assert!(doc.move_block_to(&Cursor::new(2, 0), &Cursor::new(0, 0)));
     assert_eq!(texts(&doc), ["c", "a", "b", "d"]);
     assert_eq!(doc.cursor().block_index, 0);
     // move "c" (now first) to the end
-    assert!(doc.move_block_to(0, 4));
+    assert!(doc.move_block_to(&Cursor::new(0, 0), &Cursor::new(4, 0)));
     assert_eq!(texts(&doc), ["a", "b", "d", "c"]);
     assert_eq!(doc.cursor().block_index, 3);
     // no-op: drop onto itself
-    assert!(!doc.move_block_to(3, 3));
-    assert!(!doc.move_block_to(3, 4));
+    assert!(!doc.move_block_to(&Cursor::new(3, 0), &Cursor::new(3, 0)));
+    assert!(!doc.move_block_to(&Cursor::new(3, 0), &Cursor::new(4, 0)));
     assert_eq!(texts(&doc), ["a", "b", "d", "c"]);
     // caret on another block shifts correctly
     doc.place_cursor(
-        Cursor {
-            block_index: 0,
-            byte_offset: 0,
+        Cursor { block_index: 0, column: None, byte_offset: 0,
         },
         false,
     );
-    assert!(doc.move_block_to(3, 0));
+    assert!(doc.move_block_to(&Cursor::new(3, 0), &Cursor::new(0, 0)));
     assert_eq!(texts(&doc), ["c", "a", "b", "d"]);
     assert_eq!(doc.cursor().block_index, 1);
 }
@@ -854,11 +847,11 @@ fn move_block_to_moves_toggle_subtree_and_coalesces_undo() {
         c2,
         Block::new(BlockKind::Paragraph, "bottom"),
     ]);
-    assert_eq!(doc.block_subtree_end(1), 4);
-    assert!(doc.move_block_to(1, 0));
+    assert_eq!(doc.block_subtree_end(&Cursor::new(1, 0)), 4);
+    assert!(doc.move_block_to(&Cursor::new(1, 0), &Cursor::new(0, 0)));
     assert_eq!(texts(&doc), ["parent", "child1", "child2", "top", "bottom"]);
     // second live-drag step back down coalesces into the same undo unit
-    assert!(doc.move_block_to(0, 5));
+    assert!(doc.move_block_to(&Cursor::new(0, 0), &Cursor::new(5, 0)));
     assert_eq!(texts(&doc), ["top", "bottom", "parent", "child1", "child2"]);
     assert!(doc.undo());
     assert_eq!(
@@ -876,7 +869,7 @@ fn restore_block_order_reverts_drag() {
         Block::new(BlockKind::Paragraph, "c"),
     ]);
     let ids: Vec<String> = doc.blocks().iter().map(|b| b.id.clone()).collect();
-    assert!(doc.move_block_to(0, 3));
+    assert!(doc.move_block_to(&Cursor::new(0, 0), &Cursor::new(3, 0)));
     assert_eq!(texts(&doc), ["b", "c", "a"]);
     doc.restore_block_order(&ids);
     assert_eq!(texts(&doc), ["a", "b", "c"]);
@@ -889,11 +882,11 @@ fn duplicate_and_delete_at() {
         Block::new(BlockKind::Paragraph, "other"),
     ]);
     doc.blocks[0].checked = true;
-    assert!(doc.duplicate_at(0));
+    assert!(doc.duplicate_at(&Cursor::new(0, 0)));
     assert_eq!(texts(&doc), ["task", "task", "other"]);
     assert!(!doc.blocks[1].checked, "todos copy unchecked");
     assert_eq!(doc.cursor().block_index, 1);
-    assert!(doc.delete_at(0));
+    assert!(doc.delete_at(&Cursor::new(0, 0)));
     assert_eq!(texts(&doc), ["task", "other"]);
 }
 
@@ -903,13 +896,13 @@ fn set_block_kind_at_converts_and_divider_adds_paragraph() {
         Block::new(BlockKind::Paragraph, "hello"),
         Block::new(BlockKind::Paragraph, "world"),
     ]);
-    assert!(doc.set_block_kind_at(0, BlockKind::Heading1));
+    assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Heading1));
     assert_eq!(doc.blocks[0].kind, BlockKind::Heading1);
     assert_eq!(texts(&doc), ["hello", "world"]);
-    assert!(doc.set_block_kind_at(1, BlockKind::Divider));
+    assert!(doc.set_block_kind_at(&Cursor::new(1, 0), BlockKind::Divider));
     assert_eq!(doc.blocks[1].kind, BlockKind::Divider);
     assert_eq!(doc.blocks[2].kind, BlockKind::Paragraph);
-    assert!(doc.set_block_kind_at(0, BlockKind::Table));
+    assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Table));
     assert!(doc.blocks[0].table.is_some());
     assert!(doc.blocks[0].content.is_empty());
 }
@@ -920,7 +913,7 @@ fn select_block_at_selects_whole_block() {
         Block::new(BlockKind::Paragraph, "hello"),
         Block::new(BlockKind::Paragraph, "world!"),
     ]);
-    doc.select_block_at(1);
+    doc.select_block_at(&Cursor::new(1, 0));
     assert_eq!(doc.selected_text(), "world!");
 }
 
@@ -999,7 +992,7 @@ fn wiki_and_inline_math_markdown_roundtrip() {
 fn typed_inline_math_converts_and_currency_does_not() {
     let mut doc = Document::new();
     type_str(&mut doc, "costs $5 and $10 then $x^2$ done");
-    assert!(doc.convert_inline_math_in_block(0));
+    assert!(doc.convert_inline_math_in_block(&Cursor::new(0, 0)));
     let block = &doc.blocks()[0];
     let math: Vec<&InlineSpan> = block.content.iter().filter(|s| s.math).collect();
     assert_eq!(math.len(), 1);
@@ -1016,7 +1009,7 @@ fn replace_range_with_link_span() {
     let start = doc.cursor().byte_offset - "[[Quant".len();
     let mut span = InlineSpan::new("Quantum");
     span.link = Some(LinkTarget::Page("PAGE1".into()).href());
-    assert!(doc.replace_block_range_with_span(0, start, doc.cursor().byte_offset, span));
+    assert!(doc.replace_block_range_with_span(&Cursor::new(0, 0), start, doc.cursor().byte_offset, span));
     assert_eq!(doc.blocks()[0].plain_text(), "go to Quantum");
     assert_eq!(
         doc.blocks()[0].content[1].link_target(),
@@ -1039,4 +1032,349 @@ fn equation_numbers_and_labels() {
     assert_eq!(doc.blocks()[2].equation_label().as_deref(), Some("eq:prod"));
     // Export carries the label for label-only blocks.
     assert!(block_to_markdown(&doc.blocks()[0]).contains("\\label{sum}"));
+}
+
+#[test]
+fn block_format_setters_apply_to_all_spans() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "hello world");
+    assert!(doc.set_block_align_at(&Cursor::new(0, 0), BlockAlign::Center));
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Center);
+    assert!(!doc.set_block_align_at(&Cursor::new(0, 0), BlockAlign::Center));
+    assert!(doc.set_block_font_at(&Cursor::new(0, 0), Some("IBM Plex Sans".into())));
+    assert_eq!(doc.blocks()[0].font.as_deref(), Some("IBM Plex Sans"));
+    assert!(doc.set_block_text_color(&Cursor::new(0, 0), Some(NamedColor::Red)));
+    assert!(doc.blocks()[0].all_spans().iter().all(|s| s.color == Some(NamedColor::Red)));
+    assert!(doc.set_block_highlight(&Cursor::new(0, 0), Some(NamedColor::Yellow)));
+    assert!(doc.blocks()[0].all_spans().iter().all(|s| s.highlight == Some(NamedColor::Yellow)));
+    assert!(doc.set_block_text_color(&Cursor::new(0, 0), None));
+    assert!(doc.blocks()[0].all_spans().iter().all(|s| s.color.is_none()));
+    // Split: the new block starts from defaults (Left + global
+    // font); the original keeps its formatting, and text moved
+    // into the new block keeps its inline span styles.
+    doc.set_cursor(0, 5);
+    doc.split_block();
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Center);
+    assert_eq!(doc.blocks()[0].font.as_deref(), Some("IBM Plex Sans"));
+    assert_eq!(doc.blocks()[1].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[1].font, None);
+    assert!(doc.blocks()[1].all_spans().iter().all(|s| s.highlight == Some(NamedColor::Yellow)));
+    // Align names round-trip.
+    for a in [BlockAlign::Left, BlockAlign::Center, BlockAlign::Right, BlockAlign::Justify] {
+        assert_eq!(BlockAlign::from_name(a.name()), Some(a));
+    }
+}
+
+#[test]
+fn enter_new_block_and_emptying_reset_block_format() {
+    // Enter at end of a formatted block: new block gets defaults,
+    // original keeps its formatting.
+    let mut doc = Document::new();
+    type_str(&mut doc, "centered");
+    doc.set_block_align_at(&Cursor::new(0, 0), BlockAlign::Center);
+    doc.set_block_font_at(&Cursor::new(0, 0), Some("Charter".into()));
+    doc.press_enter();
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Center);
+    assert_eq!(doc.blocks()[1].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[1].font, None);
+
+    // Backspace-to-empty resets align/font on the emptied block.
+    type_str(&mut doc, "x");
+    doc.set_block_align_at(&Cursor::new(1, 0), BlockAlign::Right);
+    doc.set_block_font_at(&Cursor::new(1, 0), Some("Charter".into()));
+    doc.backspace();
+    assert_eq!(doc.blocks()[1].plain_text(), "");
+    assert_eq!(doc.blocks()[1].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[1].font, None);
+    // Undo restores text and formatting together.
+    doc.undo();
+    assert_eq!(doc.blocks()[1].plain_text(), "x");
+    assert_eq!(doc.blocks()[1].align, BlockAlign::Right);
+    assert_eq!(doc.blocks()[1].font.as_deref(), Some("Charter"));
+
+    // Select-all + delete also resets.
+    doc.select_all();
+    assert!(doc.delete_selection());
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[0].font, None);
+}
+
+#[test]
+fn backspace_conversion_and_merge_format_rules() {
+    // Backspace at start of a heading converts to paragraph and
+    // drops align/font.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Heading1, "Title")]);
+    doc.set_block_align_at(&Cursor::new(0, 0), BlockAlign::Center);
+    doc.set_block_font_at(&Cursor::new(0, 0), Some("Charter".into()));
+    doc.set_cursor(0, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[0].font, None);
+
+    // Merge (Backspace at start of B into A): A keeps its
+    // align/font; B's text keeps its span colors.
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "A"),
+        Block::new(BlockKind::Paragraph, "B"),
+    ]);
+    doc.set_block_text_color(&Cursor::new(1, 0), Some(NamedColor::Red));
+    doc.set_block_align_at(&Cursor::new(1, 0), BlockAlign::Right);
+    doc.set_block_font_at(&Cursor::new(1, 0), Some("Charter".into()));
+    doc.set_cursor(1, 0);
+    doc.backspace();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].plain_text(), "AB");
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[0].font, None);
+    assert!(doc.blocks()[0].all_spans().iter().any(|s| s.color == Some(NamedColor::Red)));
+}
+
+#[test]
+fn columns_create_split_and_backspace_jump() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "left");
+    assert!(doc.create_columns(2));
+    assert_eq!(doc.blocks().len(), 1);
+    let container = &doc.blocks()[0];
+    assert_eq!(container.kind, BlockKind::Columns);
+    let cols = container.columns.as_ref().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].blocks()[0].plain_text(), "left");
+    assert_eq!(cols[1].blocks()[0].plain_text(), "");
+    assert_eq!(container.column_weights, vec![1.0, 1.0]);
+    // Cursor is inside column 0.
+    assert_eq!(doc.cursor().column, Some((0, 0)));
+
+    // Enter splits inside the same column.
+    doc.press_enter();
+    // (cursor was at end of "left" -> split keeps "left", new empty below in col 0)
+    let cols = doc.blocks()[0].columns.as_ref().unwrap();
+    assert_eq!(cols[0].blocks().len(), 2);
+    assert_eq!(cols[1].blocks().len(), 1);
+
+    // Type in column 1, then Backspace at its start jumps (no merge)
+    // to the end of column 0's last block.
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+            column: Some((0, 1)),
+        },
+        false,
+    );
+    type_str(&mut doc, "right");
+    doc.set_cursor(0, 0);
+    // set_cursor went top-level; re-place into column 1 start.
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+            column: Some((0, 1)),
+        },
+        false,
+    );
+    doc.backspace();
+    assert_eq!(doc.cursor().column, Some((0, 0)));
+    // Column 1 text preserved (jump, not merge/delete).
+    let cols = doc.blocks()[0].columns.as_ref().unwrap();
+    assert_eq!(cols[1].blocks()[0].plain_text(), "right");
+}
+
+#[test]
+fn columns_move_remove_and_ungroup() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "a");
+    assert!(doc.create_columns(2));
+    // Put text in column 1.
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+            column: Some((0, 1)),
+        },
+        false,
+    );
+    type_str(&mut doc, "b");
+
+    // Move col0's "a" into column 1 (append): col0 empties and is
+    // removed by normalization, container dissolves to one column.
+    let from = Cursor {
+        block_index: 0,
+        byte_offset: 0,
+        column: Some((0, 0)),
+    };
+    let to = Cursor {
+        block_index: 1,
+        byte_offset: 0,
+        column: Some((0, 1)),
+    };
+    assert!(doc.move_block_to(&from, &to));
+    // One column left -> dissolved into top-level blocks in order.
+    assert_eq!(texts(&doc), ["b", "a"]);
+
+    // Remove-column appends blocks to the left neighbour.
+    let mut doc = Document::new();
+    type_str(&mut doc, "x");
+    assert!(doc.create_columns(3));
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+            column: Some((0, 1)),
+        },
+        false,
+    );
+    type_str(&mut doc, "y");
+    let mid = Cursor {
+        block_index: 0,
+        byte_offset: 0,
+        column: Some((0, 1)),
+    };
+    assert!(doc.remove_column(&mid));
+    let cols = doc.blocks()[0].columns.as_ref().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].blocks()[0].plain_text(), "x");
+    assert_eq!(cols[1].blocks()[0].plain_text(), "");
+    // "y" appended to left neighbour (col 0) as its second block.
+    assert_eq!(cols[0].blocks()[1].plain_text(), "y");
+
+    // Ungroup splices all columns in reading order.
+    let inside = Cursor {
+        block_index: 0,
+        byte_offset: 0,
+        column: Some((0, 0)),
+    };
+    assert!(doc.ungroup_columns(&inside));
+    assert!(doc.blocks().iter().all(|b| b.kind != BlockKind::Columns));
+    assert_eq!(texts(&doc), ["x", "y", ""]);
+}
+
+#[test]
+fn columns_turn_into_and_weights_undo() {
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "body")]);
+    let p = Cursor::new(0, 0);
+    assert!(doc.set_block_kind_at(&p, BlockKind::Columns));
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Columns);
+    assert_eq!(doc.blocks()[0].columns.as_ref().unwrap().len(), 2);
+    // Nested wrap refused inside a column.
+    let inner = Cursor {
+        block_index: 0,
+        byte_offset: 0,
+        column: Some((0, 0)),
+    };
+    assert!(!doc.set_block_kind_at(&inner, BlockKind::Columns));
+    // Resize is one undo step.
+    doc.begin_column_resize();
+    doc.set_column_weights(0, vec![2.0, 1.0]);
+    assert_eq!(doc.blocks()[0].column_weights, vec![2.0, 1.0]);
+    doc.undo();
+    assert_eq!(doc.blocks()[0].column_weights, vec![1.0, 1.0]);
+    // Exact-count stepper: grow with empties, shrink appends blocks.
+    let inner = Cursor {
+        block_index: 0,
+        byte_offset: 0,
+        column: Some((0, 0)),
+    };
+    assert!(doc.set_column_count(&inner, 4));
+    assert_eq!(doc.blocks()[0].columns.as_ref().unwrap().len(), 4);
+    assert_eq!(doc.blocks()[0].column_weights.len(), 4);
+    assert!(doc.set_column_count(&inner, 2));
+    assert_eq!(doc.blocks()[0].columns.as_ref().unwrap().len(), 2);
+    assert!(!doc.set_column_count(&inner, 2));
+}
+
+#[test]
+fn set_block_kind_same_kind_noop_and_container_splice() {
+    // Same-kind Turn into is a no-op (false), never a wipe.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "hello")]);
+    assert!(!doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Paragraph));
+    assert_eq!(texts(&doc), ["hello"]);
+    assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Table));
+    assert!(doc.set_table_cell(
+        &Cursor::new(0, 0),
+        0,
+        0,
+        vec![InlineSpan::new("cell")],
+    ));
+    assert!(!doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Table));
+    let cell_text: String = doc.blocks()[0].table.as_ref().unwrap().rows[0][0]
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+    assert_eq!(cell_text, "cell");
+
+    // Converting a container splices its children back into the
+    // parent list instead of dropping them.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "body")]);
+    assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Columns));
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+            column: Some((0, 1)),
+        },
+        false,
+    );
+    assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Paragraph));
+    assert!(doc.blocks().iter().all(|b| b.kind != BlockKind::Columns));
+    assert_eq!(texts(&doc), ["body", ""]);
+    // The caret (was inside the removed container) is clamped to
+    // a real block.
+    assert!(doc.block_at_cursor_path(&doc.cursor()).is_some());
+}
+
+#[test]
+fn columns_backspace_merge_keeps_placeholder_column() {
+    // "above" top block + 2-col group whose col0 has one block.
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "above")]);
+    doc.set_cursor(0, 5);
+    doc.split_block();
+    type_str(&mut doc, "left");
+    assert!(doc.create_columns(2));
+    // Cursor is in col0 after "left"; go to its start and Backspace:
+    // merges into "above" but column 0 survives with a placeholder.
+    doc.place_cursor(
+        Cursor {
+            block_index: 0,
+            byte_offset: 0,
+            column: Some((1, 0)),
+        },
+        false,
+    );
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].plain_text(), "aboveleft");
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Columns);
+    let cols = doc.blocks()[1].columns.as_ref().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].blocks().len(), 1);
+    assert_eq!(cols[0].blocks()[0].plain_text(), "");
+}
+
+#[test]
+fn columns_delete_forward_merges_down_symmetrically() {
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "above")]);
+    doc.set_cursor(0, 5);
+    doc.split_block();
+    type_str(&mut doc, "left");
+    assert!(doc.create_columns(2));
+    // Caret at end of "above" (top-level block above the group):
+    // Delete pulls col0's first block up into it.
+    doc.place_cursor(Cursor::new(0, 5), false);
+    doc.delete_forward();
+    assert_eq!(doc.blocks()[0].plain_text(), "aboveleft");
+    let cols = doc.blocks()[1].columns.as_ref().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].blocks()[0].plain_text(), "");
+}
+
+#[test]
+fn resized_weights_clamps_to_min() {
+    let w = Document::resized_weights(&[1.0, 1.0, 1.0], 0, 0.5, 0.2);
+    assert_eq!(w, vec![1.5, 0.5, 1.0]);
+    // Dragging past the limit clamps at min_weight.
+    let w = Document::resized_weights(&[1.0, 1.0], 0, 5.0, 0.25);
+    assert_eq!(w, vec![1.75, 0.25]);
+    let w = Document::resized_weights(&[1.0, 1.0], 0, -5.0, 0.25);
+    assert_eq!(w, vec![0.25, 1.75]);
 }

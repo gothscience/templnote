@@ -133,7 +133,12 @@ pub fn move_to_system_trash_at(path: &Path, trash_dir: &Path) -> Result<PathBuf>
     // First free slot: name, name.1, name.2, ...
     let mut dest_name = name.clone();
     let mut counter = 0u32;
-    while files_dir.join(&dest_name).exists() || info_dir.join(format!("{dest_name}.trashinfo")).exists() {
+    while files_dir.join(&dest_name).symlink_metadata().is_ok()
+        || info_dir
+            .join(format!("{dest_name}.trashinfo"))
+            .symlink_metadata()
+            .is_ok()
+    {
         counter += 1;
         dest_name = format!("{name}.{counter}");
     }
@@ -332,6 +337,10 @@ CREATE TABLE blocks (
     table_data TEXT,
     callout_kind TEXT NOT NULL DEFAULT 'note',
     collapsed INTEGER NOT NULL DEFAULT 0,
+    align TEXT NOT NULL DEFAULT 'left',
+    font TEXT,
+    column_idx INTEGER NOT NULL DEFAULT 0,
+    column_weights TEXT,
     content_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -402,6 +411,16 @@ ALTER TABLE blocks ADD COLUMN callout_kind TEXT NOT NULL DEFAULT 'note';
 ALTER TABLE blocks ADD COLUMN collapsed INTEGER NOT NULL DEFAULT 0;
 ";
 
+const MIGRATION_V5_TO_V6: &str = "
+ALTER TABLE blocks ADD COLUMN align TEXT NOT NULL DEFAULT 'left';
+ALTER TABLE blocks ADD COLUMN font TEXT;
+";
+
+const MIGRATION_V6_TO_V7: &str = "
+ALTER TABLE blocks ADD COLUMN column_idx INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE blocks ADD COLUMN column_weights TEXT;
+";
+
 const MIGRATION_V4_TO_V5: &str = "
 CREATE TABLE IF NOT EXISTS page_meta (
     page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
@@ -434,6 +453,30 @@ CREATE INDEX idx_attachments_sha256 ON attachments(sha256);
 impl Workspace {
     pub fn open(path: &Path) -> Result<Self> {
         let db_path = resolve_workspace_db(path);
+        // Refuse a symlinked database file: opening it read-write
+        // would run migrations/WAL writes into the link target
+        // outside the library (crafted extracts). The scanner
+        // skips symlinks, so legitimate libraries never need this.
+        if db_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlinked workspace file: {}", db_path.display()),
+            )));
+        }
+        // Unlink symlinked SQLite sidecars so WAL writes cannot
+        // escape through a planted link; SQLite recreates them.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let side = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+            if side
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_file(&side);
+            }
+        }
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -451,6 +494,29 @@ impl Workspace {
         Ok(workspace)
     }
 
+    /// Opens an existing workspace read-only: no migrations, no WAL
+    /// writes (used for link hover previews of other files, which
+    /// must never mutate the target — the file may be foreign or
+    /// read-only media). Fails when the file does not exist.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let db_path = resolve_workspace_db(path);
+        if db_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlinked workspace file: {}", db_path.display()),
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA query_only=ON;")?;
+        Ok(Self { conn, db_path })
+    }
+
     fn migrate(&mut self) -> Result<()> {
         let version: i64 = self
             .conn
@@ -459,7 +525,7 @@ impl Workspace {
             0 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(SCHEMA_V3)?;
-                tx.pragma_update(None, "user_version", 5)?;
+                tx.pragma_update(None, "user_version", 7)?;
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('created_at', ?1)",
                     params![now_ms().to_string()],
@@ -473,7 +539,9 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V2_TO_V3)?;
                 tx.execute_batch(MIGRATION_V3_TO_V4)?;
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
-                tx.pragma_update(None, "user_version", 5)?;
+                tx.execute_batch(MIGRATION_V5_TO_V6)?;
+                tx.execute_batch(MIGRATION_V6_TO_V7)?;
+                tx.pragma_update(None, "user_version", 7)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -482,7 +550,9 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V2_TO_V3)?;
                 tx.execute_batch(MIGRATION_V3_TO_V4)?;
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
-                tx.pragma_update(None, "user_version", 5)?;
+                tx.execute_batch(MIGRATION_V5_TO_V6)?;
+                tx.execute_batch(MIGRATION_V6_TO_V7)?;
+                tx.pragma_update(None, "user_version", 7)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -490,18 +560,37 @@ impl Workspace {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V3_TO_V4)?;
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
-                tx.pragma_update(None, "user_version", 5)?;
+                tx.execute_batch(MIGRATION_V5_TO_V6)?;
+                tx.execute_batch(MIGRATION_V6_TO_V7)?;
+                tx.pragma_update(None, "user_version", 7)?;
                 tx.commit()?;
                 Ok(())
             }
             4 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
-                tx.pragma_update(None, "user_version", 5)?;
+                tx.execute_batch(MIGRATION_V5_TO_V6)?;
+                tx.execute_batch(MIGRATION_V6_TO_V7)?;
+                tx.pragma_update(None, "user_version", 7)?;
                 tx.commit()?;
                 Ok(())
             }
-            5 => Ok(()),
+            5 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(MIGRATION_V5_TO_V6)?;
+                tx.execute_batch(MIGRATION_V6_TO_V7)?;
+                tx.pragma_update(None, "user_version", 7)?;
+                tx.commit()?;
+                Ok(())
+            }
+            6 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(MIGRATION_V6_TO_V7)?;
+                tx.pragma_update(None, "user_version", 7)?;
+                tx.commit()?;
+                Ok(())
+            }
+            7 => Ok(()),
             other => Err(StorageError::UnsupportedSchema(other)),
         }
     }
@@ -602,7 +691,8 @@ impl Workspace {
     pub fn get_blocks(&self, page_id: &str) -> Result<Vec<BlockDto>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, level, checked, language, content_json, attachment_id,
-                    table_data, callout_kind, collapsed
+                    table_data, callout_kind, collapsed, align, font,
+                    parent_block_id, column_idx, column_weights
              FROM blocks WHERE page_id = ?1 ORDER BY pos ASC",
         )?;
         let rows = stmt.query_map(params![page_id], |row| {
@@ -620,6 +710,11 @@ impl Workspace {
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, i64>(9)? != 0,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, Option<String>>(14)?,
             ))
         })?;
         let mut blocks = Vec::new();
@@ -637,6 +732,11 @@ impl Workspace {
                 table_data,
                 callout_kind,
                 collapsed,
+                align,
+                font,
+                parent_id,
+                column_idx,
+                column_weights_json,
             ) = match row {
                 Ok(r) => r,
                 Err(e) => {
@@ -661,6 +761,10 @@ impl Workspace {
                 },
                 None => None,
             };
+            let column_weights: Vec<f32> = column_weights_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
             blocks.push(BlockDto {
                 id,
                 kind,
@@ -671,17 +775,67 @@ impl Workspace {
                 table,
                 callout: Some(callout_kind),
                 collapsed,
+                align,
+                font,
+                parent_id,
+                column: column_idx.max(0) as u32,
+                columns: None,
+                column_weights,
                 content,
             });
         }
-        Ok(blocks)
+        // Assemble Columns containers: children (rows with
+        // parent_block_id set) group by column_idx under their
+        // container, preserving pos order within each column.
+        let mut tops: Vec<BlockDto> = Vec::new();
+        let mut children: std::collections::HashMap<String, Vec<BlockDto>> =
+            std::collections::HashMap::new();
+        for dto in blocks {
+            match &dto.parent_id {
+                Some(parent) => children.entry(parent.clone()).or_default().push(dto),
+                None => tops.push(dto),
+            }
+        }
+        for top in &mut tops {
+            if top.kind == "columns" {
+                let kids = children.remove(&top.id).unwrap_or_default();
+                let mut by_col: std::collections::BTreeMap<u32, Vec<BlockDto>> =
+                    std::collections::BTreeMap::new();
+                for kid in kids {
+                    by_col.entry(kid.column).or_default().push(kid);
+                }
+                top.columns = Some(by_col.into_values().collect());
+            }
+        }
+        // Anything left in the children map never found its
+        // container (missing row, or parent is not a Columns
+        // block) — those rows are dropped from the tree.
+        let orphan_count: usize = children.values().map(|v| v.len()).sum();
+        if orphan_count > 0 {
+            eprintln!(
+                "Skipping {orphan_count} orphaned column child row(s) on page {page_id} (parent container missing)"
+            );
+        }
+        Ok(tops)
     }
 
     pub fn get_block(&self, page_id: &str, block_id: &str) -> Result<Option<BlockDto>> {
-        Ok(self
-            .get_blocks(page_id)?
-            .into_iter()
-            .find(|b| b.id == block_id))
+        fn find(dtos: &[BlockDto], id: &str) -> Option<BlockDto> {
+            for dto in dtos {
+                if dto.id == id {
+                    return Some(dto.clone());
+                }
+                if let Some(cols) = &dto.columns {
+                    for col in cols {
+                        if let Some(found) = find(col, id) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Ok(find(&self.get_blocks(page_id)?, block_id))
     }
 
     pub fn page_revision(&self, page_id: &str) -> Result<Option<u64>> {
@@ -722,7 +876,43 @@ impl Workspace {
         {
             return Err(StorageError::RevisionConflict { expected, actual });
         }
-        for block in blocks {
+        // Flatten the DTO tree: top-level rows (parent NULL,
+        // pos = top index * 1024) plus Columns children
+        // (parent = container id, column = column index,
+        // pos = index within the column * 1024).
+        let mut flat: Vec<(&BlockDto, Option<String>, u32, f64)> = Vec::new();
+        for (i, top) in blocks.iter().enumerate() {
+            flat.push((top, None, 0, i as f64 * 1024.0));
+            if let Some(cols) = &top.columns {
+                for (c, col) in cols.iter().enumerate() {
+                    for (j, child) in col.iter().enumerate() {
+                        // Depth is capped at one container level:
+                        // deeper DTO nesting would silently lose
+                        // its grandchildren on the next load.
+                        if child.columns.is_some() {
+                            return Err(StorageError::InvalidBlockType(
+                                "nested columns".to_owned(),
+                            ));
+                        }
+                        flat.push((child, Some(top.id.clone()), c as u32, j as f64 * 1024.0));
+                    }
+                }
+            }
+        }
+        // Persist the SANITIZED form (level clamps, kind-gated
+        // fields, table normalization), not the raw input DTOs.
+        let flat: Vec<(BlockDto, Option<String>, u32, f64)> = flat
+            .iter()
+            .map(|(dto, parent_id, column, pos)| {
+                Ok((
+                    crate::block_to_dto(&dto.to_block()?),
+                    parent_id.clone(),
+                    *column,
+                    *pos,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (block, _, _, _) in &flat {
             if let Some(attachment_id) = &block.attachment_id {
                 let exists: Option<i64> = tx
                     .query_row(
@@ -742,16 +932,20 @@ impl Workspace {
             let mut stmt = tx.prepare(
                 "INSERT INTO blocks (id, page_id, parent_block_id, pos, kind, level,
                                      checked, language, attachment_id, table_data,
-                                     callout_kind, collapsed, content_json, created_at, updated_at)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                                     callout_kind, collapsed, align, font, column_idx, column_weights, content_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
             )?;
-            for (i, block) in blocks.iter().enumerate() {
-                // Validate the DTO before it reaches disk.
-                let _ = block.to_block()?;
+            for (block, parent_id, column, pos) in &flat {
+                let weights_json = if block.column_weights.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&block.column_weights)?)
+                };
                 stmt.execute(params![
                     block.id,
                     page_id,
-                    i as f64 * 1024.0,
+                    parent_id,
+                    pos,
                     block.kind,
                     block.level as i64,
                     i64::from(block.checked),
@@ -764,6 +958,10 @@ impl Workspace {
                         .transpose()?,
                     block.callout.as_deref().unwrap_or("note"),
                     i64::from(block.collapsed),
+                    block.align.as_deref().unwrap_or("left"),
+                    block.font,
+                    *column as i64,
+                    weights_json,
                     serde_json::to_string(&block.content)?,
                     now,
                 ])?;
@@ -833,8 +1031,8 @@ impl Workspace {
             let mut stmt = tx.prepare(
                 "INSERT INTO blocks (id, page_id, parent_block_id, pos, kind, level,
                                      checked, language, attachment_id, table_data,
-                                     callout_kind, collapsed, content_json, created_at, updated_at)
-                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+                                     callout_kind, collapsed, align, font, column_idx, column_weights, content_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
                  ON CONFLICT(id) DO UPDATE SET
                    page_id = excluded.page_id,
                    parent_block_id = excluded.parent_block_id,
@@ -847,14 +1045,27 @@ impl Workspace {
                    table_data = excluded.table_data,
                    callout_kind = excluded.callout_kind,
                    collapsed = excluded.collapsed,
+                   align = excluded.align,
+                   font = excluded.font,
+                   column_idx = excluded.column_idx,
+                   column_weights = excluded.column_weights,
                    content_json = excluded.content_json,
                    updated_at = excluded.updated_at",
             )?;
             for upsert in upserts {
-                let block = &upsert.block;
+                let mut sanitized = crate::block_to_dto(&upsert.block.to_block()?);
+                sanitized.parent_id = upsert.block.parent_id.clone();
+                sanitized.column = upsert.block.column;
+                let block = &sanitized;
+                let weights_json = if block.column_weights.is_empty() {
+                    None
+                } else {
+                    Some(serde_json::to_string(&block.column_weights)?)
+                };
                 stmt.execute(params![
                     block.id,
                     page_id,
+                    block.parent_id,
                     upsert.pos,
                     block.kind,
                     block.level as i64,
@@ -868,6 +1079,10 @@ impl Workspace {
                         .transpose()?,
                     block.callout.as_deref().unwrap_or("note"),
                     i64::from(block.collapsed),
+                    block.align.as_deref().unwrap_or("left"),
+                    block.font,
+                    block.column as i64,
+                    weights_json,
                     serde_json::to_string(&block.content)?,
                     now,
                 ])?;
@@ -1159,6 +1374,49 @@ impl Workspace {
         Ok(())
     }
 
+    /// Writes several meta keys in a single transaction (cover
+    /// state persists on every wheel tick while zooming; one
+    /// commit per batch instead of one per key).
+    pub fn set_page_meta_batch(
+        &mut self,
+        page_id: &str,
+        entries: &[(String, serde_json::Value)],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO page_meta (page_id, property_id, value_json)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(page_id, property_id)
+                 DO UPDATE SET value_json = excluded.value_json",
+            )?;
+            for (key, value) in entries {
+                let key = key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![page_id, key, serde_json::to_string(value)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes several meta keys in a single transaction.
+    pub fn delete_page_meta_batch(&mut self, page_id: &str, keys: &[&str]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM page_meta WHERE page_id = ?1 AND property_id = ?2",
+            )?;
+            for key in keys {
+                stmt.execute(params![page_id, key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_page_tags(&self, page_id: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT tag FROM page_tags WHERE page_id = ?1 ORDER BY tag COLLATE NOCASE",
@@ -1249,8 +1507,10 @@ impl Workspace {
 
     /// Renames a page without bumping its content revision.
     pub fn rename_page(&mut self, page_id: &str, title: &str) -> Result<bool> {
+        // Bump the revision so external-change detection (GUI
+        // watcher, MCP optimistic concurrency) sees the rename.
         let changed = self.conn.execute(
-            "UPDATE pages SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE pages SET title = ?1, updated_at = ?2, revision = revision + 1 WHERE id = ?3",
             params![title, now_ms(), page_id],
         )?;
         Ok(changed > 0)
@@ -1411,6 +1671,19 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
     if summaries.is_empty() {
         return Ok(0);
     }
+    // Resource caps: a crafted legacy DB must not be able to
+    // force unbounded memory/disk use during migration.
+    const MAX_LEGACY_PAGES: usize = 100_000;
+    const MAX_LEGACY_ATTACHMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    if summaries.len() > MAX_LEGACY_PAGES {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "legacy workspace has {} pages (cap {MAX_LEGACY_PAGES})",
+                summaries.len()
+            ),
+        )));
+    }
     let mut all_pages: std::collections::HashMap<String, PageData> =
         std::collections::HashMap::new();
     for summary in &summaries {
@@ -1418,13 +1691,10 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
             all_pages.insert(page.id.clone(), page);
         }
     }
-    let mut attachments: std::collections::HashMap<String, AttachmentData> =
-        std::collections::HashMap::new();
-    for summary in src.list_attachments()? {
-        if let Some(data) = src.get_attachment(&summary.id)? {
-            attachments.insert(summary.id.clone(), data);
-        }
-    }
+    // Attachments stream on demand below (per referenced id),
+    // never preloaded whole — a crafted legacy DB could otherwise
+    // force every blob into memory at once.
+    let mut attachment_bytes: u64 = 0;
     std::fs::create_dir_all(dest_dir)?;
     let slug = |title: &str| -> String {
         let slug: String = title
@@ -1469,12 +1739,13 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
         }
     }
     let mut created = 0usize;
+    let mut written_pages = 0usize;
     for root_id in &roots {
         let root = &all_pages[root_id];
         let stem = slug(&root.title);
         let mut dest = dest_dir.join(format!("{stem}.templ"));
         let mut counter = 2u32;
-        while dest.exists() {
+        while dest.symlink_metadata().is_ok() {
             dest = dest_dir.join(format!("{stem}-{counter}.templ"));
             counter += 1;
         }
@@ -1495,6 +1766,7 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
             }
             order.push(old_id);
         }
+        written_pages += order.len();
         for old_id in &order {
             let old_page = &all_pages[old_id];
             let new_parent = old_page.parent_id.as_ref().and_then(|p| id_map.get(p));
@@ -1508,7 +1780,15 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
                 if let Some(old_att) = &block.attachment_id {
                     if let Some(new_att) = att_map.get(old_att) {
                         block.attachment_id = Some(new_att.clone());
-                    } else if let Some(data) = attachments.get(old_att) {
+                    } else if let Some(data) = src.get_attachment(old_att)? {
+                        attachment_bytes =
+                            attachment_bytes.saturating_add(data.data.len() as u64);
+                        if attachment_bytes > MAX_LEGACY_ATTACHMENT_BYTES {
+                            return Err(StorageError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "legacy workspace attachments exceed migration byte cap",
+                            )));
+                        }
                         let summary = dst.add_attachment(&data.filename, &data.mime, &data.data)?;
                         att_map.insert(old_att.clone(), summary.id.clone());
                         block.attachment_id = Some(summary.id);
@@ -1544,6 +1824,17 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
             }
         }
         created += 1;
+    }
+    // Verify before the caller deletes the legacy source: every
+    // source page must have been written exactly once.
+    if written_pages != all_pages.len() {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "legacy migration wrote {written_pages} of {} pages; refusing to delete source",
+                all_pages.len()
+            ),
+        )));
     }
     Ok(created)
 }

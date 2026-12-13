@@ -8,7 +8,9 @@
 //! The workspace defaults to ~/Documents/Templnote (see templnote-storage).
 
 use base64::Engine;
-use editor_core::{BlockKind, CalloutKind, NamedColor, generate_id, parse_inline_markdown};
+use editor_core::{
+    BlockAlign, BlockKind, CalloutKind, NamedColor, generate_id, parse_inline_markdown,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, Read as _, Write};
@@ -110,9 +112,19 @@ fn main() {
         let Some(id) = message.get("id").cloned().filter(|v| !v.is_null()) else {
             continue;
         };
+        if let Some(idv) = message.get("id")
+            && !matches!(idv, Value::Number(_) | Value::String(_) | Value::Null)
+        {
+            let _ = write_response(
+                &mut stdout,
+                Value::Null,
+                Err((-32600, "invalid request: id must be a scalar".to_string())),
+            );
+            continue;
+        }
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let response = handle(&mut workspace, method, &params);
+        let params = message.get("params").unwrap_or(&Value::Null);
+        let response = handle(&mut workspace, method, params);
         if write_response(&mut stdout, id, response).is_err() {
             break;
         }
@@ -183,14 +195,12 @@ fn call_tool(workspace: &mut Workspace, params: &Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return tool_error("tools/call missing string params.name".to_string());
     };
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let empty_args = json!({});
+    let args = params.get("arguments").unwrap_or(&empty_args);
     if !args.is_object() {
         return tool_error("params.arguments must be an object".to_string());
     }
-    match dispatch(workspace, name, &args) {
+    match dispatch(workspace, name, args) {
         Ok(payload) => tool_result(payload),
         Err(message) => tool_error(message),
     }
@@ -210,8 +220,14 @@ fn resolve_page_id(workspace: &mut Workspace, args: &Value) -> ToolResult<String
         .map_err(|e| e.to_string())
 }
 
-fn expected_revision(args: &Value) -> Option<u64> {
-    args.get("revision").and_then(Value::as_u64)
+fn expected_revision(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| "revision must be a non-negative integer".to_string()),
+    }
 }
 
 fn require_string<'a>(args: &'a Value, key: &str) -> ToolResult2<'a> {
@@ -411,6 +427,147 @@ fn load_blocks(workspace: &Workspace, page_id: &str) -> ToolResult<Vec<BlockDto>
     workspace.get_blocks(page_id).map_err(|e| e.to_string())
 }
 
+/// Finds a DTO by id anywhere in the tree (top level or inside
+/// any column of a Columns block).
+fn find_dto_mut<'a>(dtos: &'a mut [BlockDto], id: &str) -> Option<&'a mut BlockDto> {
+    for block in dtos {
+        if block.id == id {
+            return Some(block);
+        }
+        if let Some(cols) = &mut block.columns {
+            for col in cols {
+                if let Some(found) = find_dto_mut(col, id) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Removes a DTO by id from wherever it lives in the tree.
+fn remove_dto(dtos: &mut Vec<BlockDto>, id: &str) -> Option<BlockDto> {
+    if let Some(i) = dtos.iter().position(|b| b.id == id) {
+        return Some(dtos.remove(i));
+    }
+    for block in dtos {
+        if let Some(cols) = &mut block.columns {
+            for col in cols {
+                if let Some(found) = remove_dto(col, id) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inserts `block` immediately after `after_id` in whichever list
+/// (top level or a column) contains it. On failure the block is
+/// handed back in `Err` (no clones are made while searching).
+fn insert_after_dto(
+    dtos: &mut Vec<BlockDto>,
+    after_id: &str,
+    block: BlockDto,
+) -> Result<(), Box<BlockDto>> {
+    if let Some(i) = dtos.iter().position(|b| b.id == after_id) {
+        dtos.insert(i + 1, block);
+        return Ok(());
+    }
+    let mut block = block;
+    for b in dtos {
+        if let Some(cols) = &mut b.columns {
+            for col in cols.iter_mut() {
+                match insert_after_dto(col, after_id, block) {
+                    Ok(()) => return Ok(()),
+                    Err(returned) => block = *returned,
+                }
+            }
+        }
+    }
+    Err(Box::new(block))
+}
+
+/// Total block count of a DTO tree (columns children included).
+fn dto_tree_count(dtos: &[BlockDto]) -> usize {
+    dtos.iter()
+        .map(|b| {
+            1 + b.columns
+                .as_ref()
+                .map(|cols| cols.iter().map(|c| dto_tree_count(c)).sum::<usize>())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+/// Total content bytes of a DTO tree (segment + table-cell text).
+fn dto_tree_bytes(dtos: &[BlockDto]) -> usize {
+    dtos.iter()
+        .map(|b| {
+            let mut n: usize = b.content.iter().map(|s| s.text.len()).sum();
+            if let Some(table) = &b.table {
+                for row in &table.rows {
+                    for cell in row {
+                        n += cell.iter().map(|s| s.text.len()).sum::<usize>();
+                    }
+                }
+            }
+            n += b.columns
+                .as_ref()
+                .map(|cols| cols.iter().map(|c| dto_tree_bytes(c)).sum::<usize>())
+                .unwrap_or(0);
+            n
+        })
+        .sum()
+}
+
+/// Single-pass recursive removal of every id in `set`.
+fn retain_dtos(dtos: &mut Vec<BlockDto>, set: &std::collections::HashSet<String>) {
+    dtos.retain(|b| !set.contains(&b.id));
+    for b in dtos.iter_mut() {
+        if let Some(cols) = &mut b.columns {
+            for col in cols.iter_mut() {
+                retain_dtos(col, set);
+            }
+        }
+    }
+}
+
+fn dto_exists(dtos: &[BlockDto], id: &str) -> bool {
+    dtos.iter().any(|b| {
+        b.id == id
+            || b.columns
+                .as_ref()
+                .is_some_and(|cols| cols.iter().any(|c| dto_exists(c, id)))
+    })
+}
+
+/// Parses a `columns` input value: array of per-column block-input
+/// arrays. Nested Columns inside a column are rejected.
+fn parse_columns_input(value: &Value) -> Result<Vec<Vec<BlockDto>>, String> {
+    let cols = value
+        .as_array()
+        .ok_or("columns must be an array of column arrays")?;
+    if cols.len() > 5 {
+        return Err("at most 5 columns per group".to_string());
+    }
+    let mut out = Vec::with_capacity(cols.len());
+    for col in cols {
+        let items = col
+            .as_array()
+            .ok_or("each column must be an array of block inputs")?;
+        if items.len() > 1000 {
+            return Err("at most 1000 blocks per column".to_string());
+        }
+        let mut blocks = Vec::with_capacity(items.len());
+        for item in items {
+            blocks.push(block_dto_from_input_depth(item, 1)?);
+        }
+        out.push(blocks);
+    }
+    Ok(out)
+}
+
 fn save_blocks(
     workspace: &mut Workspace,
     page_id: &str,
@@ -418,7 +575,7 @@ fn save_blocks(
     args: &Value,
 ) -> ToolResult<u64> {
     workspace
-        .save_blocks(page_id, blocks, expected_revision(args))
+        .save_blocks(page_id, blocks, expected_revision(args)?)
         .map_err(|e| e.to_string())
 }
 
@@ -438,19 +595,38 @@ fn insert_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     for input in inputs {
         new_blocks.push(block_dto_from_input(input)?);
     }
+    // Cumulative budgets across the whole nested tree (the
+    // per-field caps alone allow ~1000 columns x 1000 children).
+    if dto_tree_count(&new_blocks) > 10_000 {
+        return Err("insert exceeds 10000 total blocks (including column children)".to_string());
+    }
+    if dto_tree_bytes(&new_blocks) > 64 * 1024 * 1024 {
+        return Err("insert exceeds 64 MiB total content".to_string());
+    }
     let mut blocks = load_blocks(workspace, &page_id)?;
-    let insert_at = match args.get("after_block_id") {
-        None | Some(Value::Null) => 0,
-        Some(Value::String(after_id)) => blocks
-            .iter()
-            .position(|b| &b.id == after_id)
-            .map(|i| i + 1)
-            .ok_or_else(|| format!("after_block_id not found: {after_id}"))?,
-        Some(_) => return Err("after_block_id must be a string or null".to_string()),
-    };
     let inserted_ids: Vec<String> = new_blocks.iter().map(|b| b.id.clone()).collect();
-    for (offset, block) in new_blocks.into_iter().enumerate() {
-        blocks.insert(insert_at + offset, block);
+    match args.get("after_block_id") {
+        None | Some(Value::Null) => {
+            for (offset, block) in new_blocks.into_iter().enumerate() {
+                blocks.insert(offset, block);
+            }
+        }
+        Some(Value::String(after_id)) => {
+            if !dto_exists(&blocks, after_id) {
+                return Err(format!("after_block_id not found: {after_id}"));
+            }
+            let mut prev = after_id.clone();
+            for block in new_blocks {
+                let next_prev = block.id.clone();
+                match insert_after_dto(&mut blocks, &prev, block) {
+                    Ok(()) => prev = next_prev,
+                    Err(_) => {
+                        return Err(format!("after_block_id not found: {prev}"));
+                    }
+                }
+            }
+        }
+        Some(_) => return Err("after_block_id must be a string or null".to_string()),
     }
     let revision = save_blocks(workspace, &page_id, &blocks, args)?;
     Ok(json!({
@@ -464,7 +640,7 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     let page_id = resolve_page_id(workspace, args)?;
     let block_id = require_string(args, "block_id")?.to_owned();
     let mut blocks = load_blocks(workspace, &page_id)?;
-    let Some(block) = blocks.iter_mut().find(|b| b.id == block_id) else {
+    let Some(block) = find_dto_mut(&mut blocks, &block_id) else {
         return Err(format!("block not found: {block_id}"));
     };
     if let Some(content) = args.get("content") {
@@ -472,14 +648,17 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     }
     if let Some(type_name) = args.get("type") {
         let type_name = type_name.as_str().ok_or("type must be a string")?;
-        let level =
-            args.get("level")
-                .and_then(Value::as_u64)
-                .unwrap_or(if block.kind == "heading" {
-                    u64::from(block.level)
+        let level = match args.get("level") {
+            Some(v) => u32::try_from(v.as_u64().ok_or("level must be a non-negative integer")?)
+                .map_err(|_| "level out of range".to_string())?,
+            None => {
+                if block.kind == "heading" {
+                    block.level
                 } else {
                     1
-                }) as u32;
+                }
+            }
+        };
         let kind = BlockKind::from_name(type_name, level)
             .ok_or_else(|| format!("invalid block type: {type_name}"))?;
         block.kind = kind.name().to_owned();
@@ -488,9 +667,12 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         }
     }
     if let Some(level) = args.get("level") {
-        let level = level
-            .as_u64()
-            .ok_or("level must be a non-negative integer")? as u32;
+        let level = u32::try_from(
+            level
+                .as_u64()
+                .ok_or("level must be a non-negative integer")?,
+        )
+        .map_err(|_| "level out of range".to_string())?;
         if block.kind == "heading" && !(1..=6).contains(&level) {
             return Err("heading level must be 1..=6".to_string());
         }
@@ -523,6 +705,23 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
             )
         };
     }
+    if let Some(align) = args.get("align") {
+        block.align = if align.is_null() {
+            None
+        } else {
+            let name = align.as_str().ok_or("align must be a string or null")?;
+            let parsed = BlockAlign::from_name(name)
+                .ok_or_else(|| format!("invalid alignment: {name}"))?;
+            Some(parsed.name().to_owned())
+        };
+    }
+    if let Some(font) = args.get("font") {
+        block.font = if font.is_null() {
+            None
+        } else {
+            Some(font.as_str().ok_or("font must be a string or null")?.to_owned())
+        };
+    }
     if args.get("table").is_some() || args.get("rows").is_some() {
         block.table = Some(parse_table_input(args)?);
         if args.get("type").is_none() {
@@ -537,6 +736,24 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     }
     if let Some(collapsed) = args.get("collapsed") {
         block.collapsed = collapsed.as_bool().ok_or("collapsed must be a boolean")?;
+    }
+    if let Some(cols) = args.get("columns") {
+        block.columns = Some(parse_columns_input(cols)?);
+        block.kind = "columns".to_string();
+    }
+    if let Some(weights) = args.get("column_weights") {
+        let arr = weights
+            .as_array()
+            .ok_or("column_weights must be an array of numbers")?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for w in arr {
+            let w = w.as_f64().ok_or("column_weights must be numbers")?;
+            if !w.is_finite() || w <= 0.0 {
+                return Err("column_weights must be positive finite numbers".to_string());
+            }
+            parsed.push(w as f32);
+        }
+        block.column_weights = parsed;
     }
     // Normalize fields that only apply to specific kinds.
     if block.kind == "divider" {
@@ -557,6 +774,10 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     if !matches!(block.kind.as_str(), "image" | "audio" | "video" | "file") {
         block.attachment_id = None;
     }
+    if block.kind != "columns" {
+        block.columns = None;
+        block.column_weights.clear();
+    }
     let updated = block.clone();
     let revision = save_blocks(workspace, &page_id, &blocks, args)?;
     Ok(json!({
@@ -572,6 +793,9 @@ fn delete_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         .get("block_ids")
         .and_then(Value::as_array)
         .ok_or("missing required array argument: block_ids")?;
+    if ids.len() > 1000 {
+        return Err("at most 1000 block_ids per delete_blocks call".to_string());
+    }
     let mut to_delete: HashSet<String> = HashSet::new();
     for id in ids {
         let id = id.as_str().ok_or("block_ids must contain only strings")?;
@@ -579,11 +803,11 @@ fn delete_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     }
     let mut blocks = load_blocks(workspace, &page_id)?;
     for id in &to_delete {
-        if !blocks.iter().any(|b| &b.id == id) {
+        if !dto_exists(&blocks, id) {
             return Err(format!("block not found: {id}"));
         }
     }
-    blocks.retain(|b| !to_delete.contains(&b.id));
+    retain_dtos(&mut blocks, &to_delete);
     let revision = save_blocks(workspace, &page_id, &blocks, args)?;
     let mut deleted: Vec<String> = to_delete.into_iter().collect();
     deleted.sort();
@@ -598,25 +822,23 @@ fn move_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     let page_id = resolve_page_id(workspace, args)?;
     let block_id = require_string(args, "block_id")?.to_owned();
     let mut blocks = load_blocks(workspace, &page_id)?;
-    let Some(old_index) = blocks.iter().position(|b| b.id == block_id) else {
+    let Some(block) = remove_dto(&mut blocks, &block_id) else {
         return Err(format!("block not found: {block_id}"));
     };
-    let block = blocks.remove(old_index);
-    let insert_at = match args.get("after_block_id") {
-        None | Some(Value::Null) => 0,
+    match args.get("after_block_id") {
+        None | Some(Value::Null) => {
+            blocks.insert(0, block);
+        }
         Some(Value::String(after_id)) => {
             if after_id == &block_id {
                 return Err("cannot move a block after itself".to_string());
             }
-            blocks
-                .iter()
-                .position(|b| &b.id == after_id)
-                .map(|i| i + 1)
-                .ok_or_else(|| format!("after_block_id not found: {after_id}"))?
+            if insert_after_dto(&mut blocks, after_id, block).is_err() {
+                return Err(format!("after_block_id not found: {after_id}"));
+            }
         }
         Some(_) => return Err("after_block_id must be a string or null".to_string()),
-    };
-    blocks.insert(insert_at, block);
+    }
     let revision = save_blocks(workspace, &page_id, &blocks, args)?;
     Ok(json!({
         "page_id": page_id,
@@ -626,17 +848,59 @@ fn move_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
 }
 
 fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
+    block_dto_from_input_depth(input, 0)
+}
+
+fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, String> {
     let input = input.as_object().ok_or("each block must be an object")?;
     let type_name = input
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("paragraph");
-    let level = input
-        .get("level")
-        .and_then(Value::as_u64)
-        .unwrap_or(if type_name == "heading" { 1 } else { 0 }) as u32;
+    let level = match input.get("level") {
+        Some(v) => u32::try_from(v.as_u64().ok_or("level must be a non-negative integer")?)
+            .map_err(|_| "level out of range".to_string())?,
+        None => {
+            if type_name == "heading" {
+                1
+            } else {
+                0
+            }
+        }
+    };
     let kind = BlockKind::from_name(type_name, level)
         .ok_or_else(|| format!("invalid block type: {type_name}"))?;
+    if kind == BlockKind::Columns && depth > 0 {
+        return Err("columns cannot nest inside a column".to_string());
+    }
+    let (columns, column_weights) = if kind == BlockKind::Columns {
+        let cols = match input.get("columns") {
+            Some(v) if !v.is_null() => parse_columns_input(v)?,
+            _ => Vec::new(),
+        };
+        let weights = match input.get("column_weights") {
+            Some(v) if !v.is_null() => {
+                let arr = v
+                    .as_array()
+                    .ok_or("column_weights must be an array of numbers")?;
+                let mut parsed = Vec::with_capacity(arr.len());
+                for w in arr {
+                    let w = w.as_f64().ok_or("column_weights must be numbers")?;
+                    if !w.is_finite() || w <= 0.0 {
+                        return Err(
+                            "column_weights must be positive finite numbers".to_string()
+                        );
+                    }
+                    parsed.push(w as f32);
+                }
+                parsed
+            }
+            _ => vec![1.0; cols.len()],
+        };
+        (Some(cols), weights)
+    } else {
+        (None, Vec::new())
+    };
     let checked = input
         .get("checked")
         .and_then(Value::as_bool)
@@ -651,6 +915,9 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
             if matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram)
                 && let Some(text) = content.as_str()
             {
+                if text.len() > 1024 * 1024 {
+                    return Err("source content exceeds 1 MiB limit".to_string());
+                }
                 // Source blocks keep their text verbatim (no Markdown
                 // interpretation of e.g. TeX or diagram source).
                 vec![SegmentDto {
@@ -690,6 +957,22 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
         .get("collapsed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let align = match input.get("align") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let name = v.as_str().ok_or("align must be a string")?;
+            Some(
+                BlockAlign::from_name(name)
+                    .ok_or_else(|| format!("invalid alignment: {name}"))?
+                    .name()
+                    .to_owned(),
+            )
+        }
+    };
+    let font = match input.get("font") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().ok_or("font must be a string")?.to_owned()),
+    };
     Ok(BlockDto {
         id: generate_id(),
         kind: kind.name().to_owned(),
@@ -706,6 +989,8 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
         table,
         callout,
         collapsed,
+        align,
+        font,
         attachment_id: if matches!(
             kind,
             BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File
@@ -714,6 +999,10 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
         } else {
             None
         },
+        parent_id: None,
+        column: 0,
+        columns,
+        column_weights,
         content: if kind == BlockKind::Divider {
             Vec::new()
         } else {
@@ -909,8 +1198,12 @@ fn block_input_schema() -> Value {
             "callout": {"type": "string", "enum": ["note", "tip", "important", "warning", "caution"],
                         "description": "Callout blocks only: alert variant (default note)."},
             "collapsed": {"type": "boolean", "description": "Toggle blocks only."},
+            "columns": {"type": "array", "description": "Columns blocks only: one array of block inputs per column (max 5, no nesting).", "items": {"type": "array"}},
+            "column_weights": {"type": "array", "description": "Columns blocks only: positive relative widths per column.", "items": {"type": "number"}},
             "checked": {"type": "boolean", "description": "Todo blocks only."},
             "language": {"type": "string", "description": "Code blocks only, e.g. \"rust\"."},
+            "align": {"type": "string", "enum": ["left", "center", "right", "justify"], "description": "Paragraph alignment (default left)."},
+            "font": {"type": "string", "description": "Per-block font family override, e.g. \"Charter\"."},
             "attachment_id": {"type": "string", "description": "Media blocks only: attachment ID from add_attachment/list_attachments."},
             "content": {
                 "description": "Extended Markdown string, or an array of formatted segments.",
@@ -986,6 +1279,8 @@ fn tool_definitions() -> Vec<Value> {
                     "level": {"type": "integer", "minimum": 0},
                     "checked": {"type": "boolean"},
                     "language": {"type": ["string", "null"]},
+                    "align": {"type": ["string", "null"], "enum": ["left", "center", "right", "justify", null]},
+                    "font": {"type": ["string", "null"]},
                     "attachment_id": {"type": ["string", "null"]},
                     "content": block_schema["properties"]["content"].clone(),
                 },

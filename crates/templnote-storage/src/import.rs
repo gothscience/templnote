@@ -4,7 +4,64 @@ use super::{BlockDto, Result, SegmentDto, StorageError, TableDataDto, Workspace}
 use editor_core::generate_id;
 use std::path::{Path, PathBuf};
 
+/// Parses Markdown into canonical DTOs, expanding `<!-- columns:N
+/// -->` marker groups (from column export) into Columns blocks
+/// with one child list per column.
 pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
+    let mut out: Vec<BlockDto> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<!-- columns:") {
+        out.extend(parse_markdown_inner(&rest[..start]));
+        let after = &rest[start + "<!-- columns:".len()..];
+        let Some(gt) = after.find("-->") else {
+            out.extend(parse_markdown_inner(&rest[start..]));
+            return out;
+        };
+        let count: usize = after[..gt]
+            .trim()
+            .trim_end_matches(':')
+            .parse()
+            .unwrap_or(2);
+        let body_and_rest = &after[gt + 3..];
+        let Some(end) = body_and_rest.find("<!-- /columns -->") else {
+            out.extend(parse_markdown_inner(&rest[start..]));
+            return out;
+        };
+        let body = &body_and_rest[..end];
+        let count = count.clamp(2, 5);
+        let mut cols: Vec<Vec<BlockDto>> = body
+            .split("<!-- column -->")
+            .map(parse_markdown_inner)
+            .collect();
+        while cols.len() < count {
+            cols.push(Vec::new());
+        }
+        cols.truncate(count);
+        out.push(BlockDto {
+            id: generate_id(),
+            kind: "columns".into(),
+            level: 0,
+            checked: false,
+            language: None,
+            attachment_id: None,
+            table: None,
+            callout: None,
+            collapsed: false,
+            align: None,
+            font: None,
+            parent_id: None,
+            column: 0,
+            columns: Some(cols),
+            column_weights: vec![1.0; count],
+            content: Vec::new(),
+        });
+        rest = &body_and_rest[end + "<!-- /columns -->".len()..];
+    }
+    out.extend(parse_markdown_inner(rest));
+    out
+}
+
+fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
     fn make(
         kind: &str,
         level: u32,
@@ -22,6 +79,12 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
             table: None,
             callout: None,
             collapsed: false,
+            align: None,
+            font: None,
+            parent_id: None,
+            column: 0,
+            columns: None,
+            column_weights: Vec::new(),
             content: match content {
                 Some(text) => editor_core::parse_inline_markdown(text)
                     .iter()
@@ -46,6 +109,12 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
             table: None,
             callout: None,
             collapsed: false,
+            align: None,
+            font: None,
+            parent_id: None,
+            column: 0,
+            columns: None,
+            column_weights: Vec::new(),
             content: if text.is_empty() {
                 Vec::new()
             } else {
@@ -87,6 +156,12 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
                     table: None,
                     callout: None,
                     collapsed: false,
+                    align: None,
+                    font: None,
+                    parent_id: None,
+                    column: 0,
+                    columns: None,
+                    column_weights: Vec::new(),
                     content: if body.is_empty() {
                         Vec::new()
                     } else {
@@ -190,16 +265,22 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
         } else if let Some(rest) = numbered_rest(content) {
             blocks.push(make("numbered_list_item", level, false, None, Some(rest)));
         } else if content.contains('|')
+            && content.matches('|').count() <= 66
             && lines_iter
                 .peek()
                 .and_then(|n| delimiter_alignments(n))
-                .is_some_and(|a| !a.is_empty() && split_pipe_row(content).len() == a.len())
+                .is_some_and(|a| {
+                    !a.is_empty() && a.len() <= 64 && split_pipe_row(content).len() == a.len()
+                })
         {
             let align = delimiter_alignments(lines_iter.peek().unwrap()).unwrap();
             lines_iter.next(); // consume delimiter row
             let cols = align.len();
             let mut rows: Vec<Vec<String>> = vec![split_pipe_row(content)];
             while let Some(nl) = lines_iter.peek() {
+                if rows.len() >= 512 {
+                    break;
+                }
                 let t = nl.trim();
                 if t.is_empty() || !t.contains('|') {
                     break;
@@ -235,6 +316,12 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
                 }),
                 callout: None,
                 collapsed: false,
+                align: None,
+                font: None,
+                parent_id: None,
+                column: 0,
+                columns: None,
+                column_weights: Vec::new(),
                 content: Vec::new(),
             });
         } else {
@@ -256,6 +343,12 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
             table: None,
             callout: None,
             collapsed: false,
+            align: None,
+            font: None,
+            parent_id: None,
+            column: 0,
+            columns: None,
+            column_weights: Vec::new(),
             content: if lines.is_empty() {
                 Vec::new()
             } else {
@@ -299,6 +392,9 @@ fn split_pipe_row(line: &str) -> Vec<String> {
 /// Parses a table delimiter row (`| :--- | ---: |`) into alignment
 /// names, or None when the line is not a valid delimiter row.
 fn delimiter_alignments(line: &str) -> Option<Vec<String>> {
+    if line.matches('|').count() > 66 {
+        return None;
+    }
     if !line.contains('-') {
         return None;
     }
@@ -331,8 +427,9 @@ fn callout_variant(content: &str) -> Option<(&'static str, &str)> {
     for variant in ["note", "warning", "tip", "important", "caution"] {
         let prefix = format!("> [!{variant}] ");
         if let Some(rest) = content.strip_prefix(&prefix) {
-            let leaked: &'static str = Box::leak(variant.to_string().into_boxed_str());
-            return Some((leaked, rest));
+            // `variant` is already a &'static str literal — return
+            // it directly instead of leaking a boxed copy per call.
+            return Some((variant, rest));
         }
     }
     None
@@ -390,7 +487,7 @@ pub fn import_markdown_file(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dest_dir)?;
     let mut dest = dest_dir.join(format!("{stem}.templ"));
     let mut counter = 2u32;
-    while dest.exists() {
+    while dest.symlink_metadata().is_ok() {
         dest = dest_dir.join(format!("{stem}-{counter}.templ"));
         counter += 1;
     }

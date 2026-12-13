@@ -13,7 +13,7 @@ mod settings;
 
 use settings::{
     EDITOR_SIZE_LADDER, PersistedSettings, ZOOM_LADDER, clamp_panel_width, clamp_zoom,
-    load_settings, open_url, save_settings, snap_editor_size,
+    executable_extension_denied, load_settings, open_url, save_settings, snap_editor_size,
 };
 
 use editor_core::{
@@ -23,7 +23,8 @@ use editor_core::{
 use renderer::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, PanelSide, Renderer, RightPanelView, SIDEBAR_ROW_H, SettingsView,
+    FontDropdownView, HeaderHit, PanelSide, Renderer, RightPanelView, SIDEBAR_ROW_H,
+    SettingsView,
     SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView, TableFocusView,
     ToolbarAction, ToolbarView,
 };
@@ -367,6 +368,7 @@ enum SlashAction {
     Callout(CalloutKind),
     Media(BlockKind),
     Database,
+    Columns(u8),
 }
 
 struct SlashCommand {
@@ -511,6 +513,26 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
         aliases: &["table", "database view"],
         action: SlashAction::Database,
     },
+    SlashCommand {
+        name: "Columns · 2",
+        aliases: &["columns", "columns 2", "layout", "side by side"],
+        action: SlashAction::Columns(2),
+    },
+    SlashCommand {
+        name: "Columns · 3",
+        aliases: &["columns 3"],
+        action: SlashAction::Columns(3),
+    },
+    SlashCommand {
+        name: "Columns · 4",
+        aliases: &["columns 4"],
+        action: SlashAction::Columns(4),
+    },
+    SlashCommand {
+        name: "Columns · 5",
+        aliases: &["columns 5"],
+        action: SlashAction::Columns(5),
+    },
 ];
 
 fn fuzzy_score(text: &str, query: &str) -> Option<i32> {
@@ -546,10 +568,11 @@ fn fuzzy_score(text: &str, query: &str) -> Option<i32> {
     Some(score)
 }
 
-fn slash_filtered_commands(query: &str) -> Vec<usize> {
+fn slash_filtered_commands(query: &str, in_column: bool) -> Vec<usize> {
     let mut scored: Vec<(i32, usize)> = SLASH_COMMANDS
         .iter()
         .enumerate()
+        .filter(|(_, cmd)| !(in_column && matches!(cmd.action, SlashAction::Database)))
         .filter_map(|(i, cmd)| {
             let mut best: Option<i32> = None;
             for candidate in std::iter::once(cmd.name).chain(cmd.aliases.iter().copied()) {
@@ -568,9 +591,9 @@ fn slash_filtered_commands(query: &str) -> Vec<usize> {
 /// (called from the view builder and key handler; the fuzzy
 /// filter itself allocates per candidate, so it must not run
 /// per frame).
-fn refresh_slash_filter(state: &mut SlashState) {
+fn refresh_slash_filter(state: &mut SlashState, in_column: bool) {
     if state.filtered_query != state.query {
-        state.filtered = slash_filtered_commands(&state.query);
+        state.filtered = slash_filtered_commands(&state.query, in_column);
         state.filtered_query = state.query.clone();
     }
 }
@@ -579,6 +602,13 @@ fn refresh_slash_filter(state: &mut SlashState) {
 enum BlockMenuAction {
     /// "Turn into" parent row: opens the kind submenu.
     TurnIntoParent,
+    /// Format submenus (alignment / text color / highlight / font).
+    AlignParent,
+    TextColorParent,
+    HighlightParent,
+    FontParent,
+    /// Column submenu (move/add/remove columns, ungroup).
+    ColumnParent,
     Duplicate,
     Delete,
     MoveUp,
@@ -601,14 +631,39 @@ struct BlockMenuItem {
     separator_before: bool,
 }
 
+/// One row of a block-menu submenu (dynamic per submenu kind).
+#[derive(Debug, Clone)]
+struct SubmenuItem {
+    label: String,
+    checked: bool,
+    action: SubmenuAction,
+}
+
+#[derive(Debug, Clone)]
+enum SubmenuAction {
+    TurnInto(BlockKind),
+    Align(editor_core::BlockAlign),
+    TextColor(Option<editor_core::NamedColor>),
+    Highlight(Option<editor_core::NamedColor>),
+    Font(Option<String>),
+    MoveToColumn(usize),
+    SetColumnCount(usize),
+    AddColumnLeft,
+    AddColumnRight,
+    RemoveColumn,
+    UngroupColumns,
+}
+
 struct BlockMenuState {
-    block_index: usize,
+    block_path: Cursor,
     items: Vec<BlockMenuItem>,
     selected: usize,
     alpha_spring: Spring,
     y_spring: Spring,
     sel_spring: Spring,
     sub_open: bool,
+    /// Dynamic rows for the currently open submenu.
+    sub_items: Vec<SubmenuItem>,
     sub_selected: usize,
     sub_alpha_spring: Spring,
     sub_sel_spring: Spring,
@@ -621,18 +676,39 @@ struct BlockMenuState {
 /// In-progress gutter drag (press captured on a block's gutter icon;
 /// becomes a drag past a small movement threshold, else a click
 /// that opens the context menu on release).
+/// In-progress cover drag (pointer captured on the cover band;
+/// pans the image within its range). Persisted on release.
+struct CoverDrag {
+    start_x: f32,
+    start_y: f32,
+    start_focal_x: f32,
+    start_focal_y: f32,
+}
+
+/// Inline page-name editing state (header title).
+#[derive(Debug, Clone)]
+struct TitleEditState {
+    buffer: String,
+    caret: usize,
+}
+
 struct GutterDrag {
-    block_index: usize,
+    block_path: Cursor,
+    start_x: f32,
+    grab_offset_x: f32,
     start_y: f32,
     dragging: bool,
-    /// Block id order at drag start (Esc cancel restores it).
-    snapshot_ids: Vec<String>,
-    /// (id, screen top) for every block at drag start (cancel
-    /// glide-back deltas).
-    snapshot_tops: Vec<(String, f32)>,
     /// Mouse y minus the dragged block's screen top at drag start
     /// (float-follow anchor).
     grab_offset: f32,
+}
+
+/// In-progress column separator resize drag.
+struct ColumnResizeDrag {
+    top: usize,
+    boundary: usize,
+    start_x: f32,
+    start_weights: Vec<f32>,
 }
 
 /// A `[[…]]` page-link candidate (resolved page for insertion).
@@ -647,8 +723,8 @@ struct WikiCandidate {
 /// document text itself (the doc holds `[[query`, the popup mirrors
 /// results) so Enter replaces the range with a real link span.
 struct LinkPopupState {
-    /// Block the `[[` started in.
-    block_index: usize,
+    /// Block the `[[` started in (full path, columns-aware).
+    block_path: Cursor,
     /// Byte offset of the first `[` in that block's plain text.
     query_start: usize,
     results: Vec<WikiCandidate>,
@@ -795,6 +871,16 @@ struct App {
     /// Bounded hover-preview content cache (href → lines/broken);
     /// broken results are never cached. Cleared on inspector refresh.
     preview_cache: HashMap<String, (Vec<String>, bool)>,
+    /// Wiki title resolution cache (trimmed/lowercased title →
+    /// candidate; None = known missing, so repeated hovers and
+    /// broken-link checks don't rescan every page title).
+    /// Cleared on inspector refresh.
+    wiki_title_cache: HashMap<String, Option<WikiCandidate>>,
+    /// Debounced cover-state persist (wheel zoom fires per tick).
+    cover_persist_deadline: Option<Instant>,
+    /// Heading paths cached by document revision (outline panel
+    /// rebuilds per frame; the scan is O(blocks) without this).
+    heading_cache: std::cell::RefCell<Option<(u64, Vec<Cursor>)>>,
     link_version_counter: u64,
     /// Blocks forced to source view (Math/Diagram rendered-preview
     /// toggle); the cursor block always shows source while editing.
@@ -804,6 +890,23 @@ struct App {
     page_tags: Vec<String>,
     /// (favorite, archived) of the current page.
     page_flags: (bool, bool),
+    /// Page cover (attachment id + focal point + zoom), stored in
+    /// page meta; band height animates via `cover_anim`.
+    cover_id: Option<String>,
+    cover_trim: Option<[f32; 4]>,
+    cover_focal_x: f32,
+    cover_focal_y: f32,
+    cover_zoom: f32,
+    cover_anim: Spring,
+    /// Hover-chrome fade for cover buttons/ghosts/hint.
+    cover_hover_alpha: Spring,
+    cover_drag: Option<CoverDrag>,
+    /// Inline page-name editing in the header.
+    title_edit: Option<TitleEditState>,
+    /// Title-edit caret glide (mirrors the document caret springs).
+    title_caret_anim: Option<(Spring, Spring)>,
+    last_title_caret_pos: Option<(f32, f32)>,
+    title_caret_offset: (f32, f32),
     /// Backlinks to the current page from the library index.
     page_backlinks: Vec<LinkRef>,
     /// Broken internal links in the current page (hrefs, for the
@@ -815,16 +918,19 @@ struct App {
     meta_edit: Option<MetaEditState>,
     block_menu: Option<BlockMenuState>,
     gutter_drag: Option<GutterDrag>,
-    hover_gutter_block: Option<usize>,
+    column_resize: Option<ColumnResizeDrag>,
+    hover_gutter_block: Option<renderer::BlockPath>,
     /// Whether the pointer is currently over the window (cleared
     /// on leave/blur so no stale gutter icon lingers).
     pointer_inside: bool,
     /// Per-block gutter icon fade springs (hover in/out).
-    gutter_hover_anims: std::collections::HashMap<usize, Spring>,
+    gutter_hover_anims: std::collections::HashMap<renderer::BlockPath, Spring>,
     /// Live-reorder glide springs by block id (FLIP offsets).
     block_glides: std::collections::HashMap<String, Spring>,
     /// Spring tracking the dragged block's floating top edge.
     drag_float: Option<Spring>,
+    drag_float_x: Option<Spring>,
+    cursor_ew_resize: bool,
     slash_version_counter: u64,
     database: Option<DatabaseState>,
     table_focus: Option<(usize, usize, usize)>,
@@ -922,9 +1028,45 @@ fn block_fingerprint(block: &Block, pos: usize) -> u64 {
     block.level.hash(&mut hasher);
     block.checked.hash(&mut hasher);
     block.language.hash(&mut hasher);
+    block.align.hash(&mut hasher);
+    block.font.hash(&mut hasher);
     block.attachment_id.hash(&mut hasher);
+    block.callout_kind.name().hash(&mut hasher);
+    block.collapsed.hash(&mut hasher);
     for span in &block.content {
         span.hash(&mut hasher);
+    }
+    // Table grids live outside `content`: without these, cell
+    // edits fingerprint as unchanged and the incremental autosave
+    // would silently drop them.
+    if let Some(table) = &block.table {
+        for align in &table.align {
+            align.name().hash(&mut hasher);
+        }
+        for row in &table.rows {
+            row.len().hash(&mut hasher);
+            for cell in row {
+                for span in cell {
+                    span.hash(&mut hasher);
+                }
+            }
+        }
+    }
+    // Columns: weights + every child block recursively (the
+    // incremental diff only fingerprints top-level blocks, but
+    // column docs always full-save — the hash still needs to
+    // distinguish nested edits for safety).
+    for w in &block.column_weights {
+        w.to_bits().hash(&mut hasher);
+    }
+    if let Some(cols) = &block.columns {
+        cols.len().hash(&mut hasher);
+        for (ci, doc) in cols.iter().enumerate() {
+            ci.hash(&mut hasher);
+            for (j, child) in doc.blocks().iter().enumerate() {
+                block_fingerprint(child, j).hash(&mut hasher);
+            }
+        }
     }
     hasher.finish()
 }
@@ -1045,10 +1187,16 @@ impl Drop for VideoPlayer {
 
 fn probe_video_dimensions(path: &Path) -> (u32, u32) {
     let fallback = (640, 360);
-    let Ok(output) = Command::new("ffprobe")
+    // Bounded probe: protocol whitelist (local file only, no
+    // network/pipe tricks from crafted containers), stdin closed,
+    // and a hard timeout so a pathological file cannot hang the
+    // UI thread inside ffprobe forever.
+    let mut child = match Command::new("ffprobe")
         .args([
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file",
             "-select_streams",
             "v:0",
             "-show_entries",
@@ -1057,11 +1205,34 @@ fn probe_video_dimensions(path: &Path) -> (u32, u32) {
             "csv=p=0",
         ])
         .arg(path)
-        .output()
-    else {
-        return fallback;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return fallback,
     };
-    let text = String::from_utf8_lossy(&output.stdout);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return fallback;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return fallback,
+        }
+    }
+    let mut text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut text);
+    }
+    let text = text.as_str();
     let Some(first) = text.lines().next() else {
         return fallback;
     };
@@ -1137,6 +1308,33 @@ impl App {
             }
             if spring.settled(0.5) {
                 self.scroll_spring = None;
+            }
+        }
+        // Cover band growth + hover-chrome fade. Hover is sampled
+        // from last frame's header rects (renderer hit fields).
+        self.cover_anim.step(dt);
+        {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hover = self.cover_drag.is_some()
+                || self.renderer.as_ref().is_some_and(|r| {
+                    r.point_in_cover_band(lx, ly) || r.point_in_title_zone(lx, ly)
+                });
+            self.cover_hover_alpha
+                .retarget(if hover { 1.0 } else { 0.0 });
+        }
+        self.cover_hover_alpha.step(dt);
+        // Title-edit caret glide (offset only, like the doc caret).
+        if let Some((sx, sy)) = &mut self.title_caret_anim
+            && let Some(pos) = self.last_title_caret_pos
+        {
+            sx.retarget(pos.0);
+            sy.retarget(pos.1);
+            sx.step(dt);
+            sy.step(dt);
+            self.title_caret_offset = (sx.value - pos.0, sy.value - pos.1);
+            if sx.settled(0.5) && sy.settled(0.5) {
+                self.title_caret_anim = None;
+                self.title_caret_offset = (0.0, 0.0);
             }
         }
         for anim in [&mut self.left_panel_anim, &mut self.right_panel_anim] {
@@ -1251,6 +1449,9 @@ impl App {
             !sp.settled(0.5)
         });
         if let Some(f) = &mut self.drag_float {
+            f.step(dt);
+        }
+        if let Some(f) = &mut self.drag_float_x {
             f.step(dt);
         }
         if let Some(spring) = &mut self.settings_sel_spring {
@@ -1370,8 +1571,45 @@ impl App {
         self.last_caret_pos = Some(pos);
     }
 
+    /// Same glide sampling for the header title-edit caret.
+    pub(crate) fn sample_title_caret_after_render(&mut self) {
+        if self.title_edit.is_none() {
+            self.clear_title_caret_anim();
+            return;
+        }
+        let Some((px, py, _ph)) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.title_caret_screen_pos())
+        else {
+            return;
+        };
+        let pos = (px, py);
+        if let Some(prev) = self.last_title_caret_pos {
+            let dist = ((pos.0 - prev.0).powi(2) + (pos.1 - prev.1).powi(2)).sqrt();
+            if dist > 2.0 {
+                match &mut self.title_caret_anim {
+                    Some((sx, sy)) => {
+                        sx.retarget(pos.0);
+                        sy.retarget(pos.1);
+                    }
+                    None => {
+                        self.title_caret_anim = Some((
+                            Spring::new(prev.0, pos.0, 550.0, 46.0),
+                            Spring::new(prev.1, pos.1, 550.0, 46.0),
+                        ));
+                    }
+                }
+            }
+        }
+        self.last_title_caret_pos = Some(pos);
+    }
+
     fn animations_active(&self) -> bool {
         if self.caret_anim.is_some()
+            || self.title_caret_anim.is_some()
+            || !self.cover_anim.settled(0.001)
+            || !self.cover_hover_alpha.settled(0.001)
             || self.scroll_spring.is_some()
             || !self.row_anims.is_empty()
             || !self.departing_rows.is_empty()
@@ -1458,6 +1696,7 @@ impl App {
             || self.gutter_hover_anims.values().any(|s| !s.settled(0.001))
             || !self.block_glides.is_empty()
             || self.drag_float.is_some_and(|f| !f.settled(0.5))
+            || self.drag_float_x.is_some_and(|f| !f.settled(0.5))
             // Held gutter drags keep frames flowing for edge
             // autoscroll even when every spring has settled.
             || self.gutter_drag.as_ref().is_some_and(|d| d.dragging)
@@ -1713,15 +1952,7 @@ impl ApplicationHandler for App {
                         if let Some(renderer) = &mut self.renderer {
                             renderer.set_ime_preedit(None);
                         }
-                        if self.panel_focus == PanelFocus::Editor
-                            && !self.database_focused
-                            && !text.is_empty()
-                        {
-                            self.doc.insert_str(&text);
-                            self.after_text_insert();
-                            self.desired_column = None;
-                            self.caret_after = true;
-                        }
+                        self.route_ime_commit(&text);
                     }
                 }
                 self.request_redraw();
@@ -1811,8 +2042,18 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                     return;
                 }
+                if self.column_resize.is_some() {
+                    self.handle_column_resize_motion(lx);
+                    self.request_redraw();
+                    return;
+                }
                 if self.gutter_drag.is_some() {
-                    self.handle_gutter_motion(ly);
+                    self.handle_gutter_motion(lx, ly);
+                    self.request_redraw();
+                    return;
+                }
+                if self.cover_drag.is_some() {
+                    self.handle_cover_motion(lx, ly);
                     self.request_redraw();
                     return;
                 }
@@ -1831,14 +2072,41 @@ impl ApplicationHandler for App {
                 if self.update_gutter_hover() {
                     self.request_redraw();
                 }
+                // Separator hover: ew-resize cursor affordance.
+                {
+                    let over_sep = self.column_resize.is_some()
+                        || self
+                            .renderer
+                            .as_ref()
+                            .is_some_and(|r| r.separator_at_point(lx, ly).is_some());
+                    if over_sep != self.cursor_ew_resize {
+                        self.cursor_ew_resize = over_sep;
+                        if let Some(window) = &self.window {
+                            window.set_cursor(if over_sep {
+                                winit::window::CursorIcon::EwResize
+                            } else {
+                                winit::window::CursorIcon::Default
+                            });
+                        }
+                    }
+                }
                 // Bool/link hover preview card follows the pointer.
                 if self.update_link_preview(lx, ly) {
                     self.request_redraw();
                 }
                 // Panel row hover (icon swap) needs a redraw on move;
                 // so does popup hover (wash follows the mouse rows).
+                // Cover/title-zone hover fades the header chrome in.
                 if self.left_panel.open
                     || self.right_panel.open
+                    || self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| {
+                        r.point_in_cover_band(lx, ly)
+                            || r.point_in_title_zone(lx, ly)
+                            || r.separator_at_point(lx, ly).is_some()
+                    })
                     || self.switcher.is_some()
                     || self.slash_menu.is_some()
                     || self.link_popup.is_some()
@@ -1863,6 +2131,18 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.handle_gutter_release();
+                self.column_resize = None;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_resizing(false);
+                    renderer.set_resize_at_limit(false);
+                }
+                if self.cursor_ew_resize {
+                    self.cursor_ew_resize = false;
+                    if let Some(window) = &self.window {
+                        window.set_cursor(winit::window::CursorIcon::Default);
+                    }
+                }
+                self.finish_cover_drag();
                 self.dragging = false;
                 self.dragging_blur = false;
                 self.dragging_scrollbar = None;
@@ -1901,6 +2181,8 @@ impl ApplicationHandler for App {
                     };
                     let zoom = if up { self.zoom_up() } else { self.zoom_down() };
                     self.apply_zoom(zoom);
+                } else if self.handle_cover_wheel(delta) {
+                    // Wheel over the cover band zoomed the cover.
                 } else if self.queue_panel_scroll_at_pointer(delta) {
                     // Wheel was over a side panel: panel scrolled.
                 } else {
@@ -1954,6 +2236,15 @@ impl ApplicationHandler for App {
                 let emoji = self.emoji_view();
                 let block_menu = self.block_menu_view();
                 let table_focus = self.table_focus_view();
+                let header = self.header_view();
+                let column_hover = if let Some(drag) = &self.column_resize {
+                    Some((drag.top, drag.boundary))
+                } else {
+                    let (lx, ly) = self.logical_mouse_pos();
+                    self.renderer
+                        .as_ref()
+                        .and_then(|r| r.separator_at_point(lx, ly))
+                };
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_after(self.caret_after);
                     renderer.set_source_blocks(&self.source_blocks);
@@ -1973,9 +2264,12 @@ impl ApplicationHandler for App {
                         block_menu.as_ref(),
                         &status,
                         table_focus.as_ref(),
+                        header.as_ref(),
+                        column_hover,
                     );
                 }
                 self.sample_caret_after_render();
+                self.sample_title_caret_after_render();
                 if let (Some(window), Some(renderer)) = (&self.window, &self.renderer)
                     && let Some((cx, cy, ch)) = renderer.caret_screen_pos(self.doc.cursor())
                 {
@@ -2194,11 +2488,26 @@ fn main() {
         link_popup: None,
         link_preview: None,
         preview_cache: HashMap::new(),
+        wiki_title_cache: HashMap::new(),
+        cover_persist_deadline: None,
+        heading_cache: std::cell::RefCell::new(None),
         link_version_counter: 0,
         source_blocks: HashSet::new(),
         page_meta: std::collections::BTreeMap::new(),
         page_tags: Vec::new(),
         page_flags: (false, false),
+        cover_id: None,
+        cover_trim: None,
+        cover_focal_x: 0.5,
+        cover_focal_y: 0.5,
+        cover_zoom: 1.0,
+        cover_anim: Spring::sel(0.0),
+        cover_hover_alpha: Spring::sel(0.0),
+        cover_drag: None,
+        title_edit: None,
+        title_caret_anim: None,
+        last_title_caret_pos: None,
+        title_caret_offset: (0.0, 0.0),
         page_backlinks: Vec::new(),
         broken_link_hrefs: HashSet::new(),
         broken_links_all: Vec::new(),
@@ -2206,11 +2515,14 @@ fn main() {
         meta_edit: None,
         block_menu: None,
         gutter_drag: None,
+        column_resize: None,
         hover_gutter_block: None,
         pointer_inside: false,
         gutter_hover_anims: std::collections::HashMap::new(),
         block_glides: std::collections::HashMap::new(),
         drag_float: None,
+        drag_float_x: None,
+        cursor_ew_resize: false,
         slash_version_counter: 0,
         database: None,
         table_focus: None,

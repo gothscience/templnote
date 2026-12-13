@@ -216,21 +216,60 @@ impl App {
         self.switch_to_page(&next_id);
     }
 
+    /// Flattened (block, parent container id, column, pos-in-list)
+    /// entries in reading order — the unit of incremental saves.
+    /// Column children save incrementally just like top-level
+    /// blocks (previously any document containing columns took a
+    /// full rewrite of every block on each autosave).
+    pub(crate) fn flat_save_entries(doc: &Document) -> Vec<(&Block, Option<String>, u32, usize)> {
+        let mut out = Vec::new();
+        for (pos, block) in doc.blocks().iter().enumerate() {
+            out.push((block, None, 0, pos));
+            if block.kind == BlockKind::Columns
+                && let Some(cols) = &block.columns
+            {
+                for (ci, col) in cols.iter().enumerate() {
+                    for (j, child) in col.blocks().iter().enumerate() {
+                        out.push((child, Some(block.id.clone()), ci as u32, j));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn flat_fingerprint(
+        block: &Block,
+        pos: usize,
+        parent: &Option<String>,
+        column: u32,
+    ) -> u64 {
+        use std::hash::Hash;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        block_fingerprint(block, pos).hash(&mut hasher);
+        parent.hash(&mut hasher);
+        column.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Rebaselines the incremental-save state from the current doc.
     pub(crate) fn reset_saved_blocks(&mut self) {
-        self.last_saved_blocks = self
-            .doc
-            .blocks()
-            .iter()
-            .enumerate()
-            .map(|(pos, block)| {
+        self.last_saved_blocks = Self::flat_save_entries(&self.doc)
+            .into_iter()
+            .map(|(block, parent, column, pos)| {
+                let mut dto = block_to_dto(block);
+                dto.parent_id = parent.clone();
+                dto.column = column;
                 (
                     block.id.clone(),
-                    (block_fingerprint(block, pos), block_to_dto(block)),
+                    (Self::flat_fingerprint(block, pos, &parent, column), dto),
                 )
             })
             .collect();
-        self.last_saved_order = self.doc.blocks().iter().map(|b| b.id.clone()).collect();
+        self.last_saved_order = Self::flat_save_entries(&self.doc)
+            .iter()
+            .map(|(b, _, _, _)| b.id.clone())
+            .collect();
     }
 
     /// Computes upserts/deletions against the last-saved state without
@@ -241,20 +280,23 @@ impl App {
     ) -> (Vec<BlockUpsert>, Vec<String>, SavedBlocks, Vec<String>) {
         let mut old_map = std::mem::take(&mut self.last_saved_blocks);
         let mut new_map: SavedBlocks = HashMap::new();
-        let mut order = Vec::with_capacity(self.doc.blocks().len());
+        let entries = Self::flat_save_entries(&self.doc);
+        let mut order = Vec::with_capacity(entries.len());
         let mut upserts = Vec::new();
-        for (pos, block) in self.doc.blocks().iter().enumerate() {
+        for (block, parent, column, pos) in &entries {
             order.push(block.id.clone());
-            let fp = block_fingerprint(block, pos);
+            let fp = Self::flat_fingerprint(block, *pos, parent, *column);
             let unchanged = matches!(old_map.get(&block.id), Some((old_fp, _)) if *old_fp == fp);
             if unchanged {
                 let (_, dto) = old_map.remove(&block.id).expect("checked above");
                 new_map.insert(block.id.clone(), (fp, dto));
             } else {
-                let dto = block_to_dto(block);
+                let mut dto = block_to_dto(block);
+                dto.parent_id = parent.clone();
+                dto.column = *column;
                 upserts.push(BlockUpsert {
                     block: dto.clone(),
-                    pos: pos as f64 * 1024.0,
+                    pos: *pos as f64 * 1024.0,
                 });
                 new_map.insert(block.id.clone(), (fp, dto));
             }
@@ -269,6 +311,15 @@ impl App {
     }
 
     pub(crate) fn switch_to_page(&mut self, page_id: &str) -> bool {
+        // Flush any debounced cover persist for the outgoing page
+        // before its meta reloads.
+        self.flush_cover_persist();
+        // Title-edit gate: switching away commits a non-blank
+        // rename (blank = cancel) instead of silently dropping
+        // the edit when the header state resets below.
+        if self.title_edit.is_some() && self.page_id.as_deref() != Some(page_id) {
+            self.commit_title_edit();
+        }
         self.remember_page_view();
         let entry_prev = self.current_entry();
         let loaded = match &self.storage {
@@ -305,6 +356,36 @@ impl App {
                 self.audio_player = None;
                 self.audio_playing = None;
                 self.database_focused = false;
+                // Header state resets per page; refresh_inspector
+                // reloads cover meta and snaps the band animation.
+                self.title_edit = None;
+                // Transient editors/popups belong to the old page:
+                // cancel them outright (never commit into the new
+                // document, never leave a stale buffer behind).
+                self.table_edit = None;
+                self.table_focus = None;
+                self.meta_edit = None;
+                self.sidebar_edit = None;
+                self.link_popup = None;
+                self.heading_cache.borrow_mut().take();
+                self.cover_drag = None;
+                self.cover_anim = Spring::sel(0.0);
+                // In-flight drags/resizes belong to the old page:
+                // drop every one so their motion handlers cannot
+                // mutate the new document.
+                self.column_resize = None;
+                self.gutter_drag = None;
+                self.drag_float = None;
+                self.drag_float_x = None;
+                self.dragging = false;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.set_drag_preview(None);
+                    renderer.set_drag_x_offset(0.0);
+                    renderer.set_drag_gutter(None);
+                    renderer.set_resizing(false);
+                    renderer.set_resize_at_limit(false);
+                    renderer.end_drag_capture();
+                }
                 self.refresh_database_state();
                 self.refresh_inspector();
                 if let Some(window) = &self.window {
@@ -566,6 +647,12 @@ impl App {
         if self.storage.is_none() {
             return;
         }
+        if self
+            .cover_persist_deadline
+            .is_some_and(|d| force || Instant::now() >= d)
+        {
+            self.flush_cover_persist();
+        }
         // External-edit detection is throttled: a SQLite revision query
         // on every redraw (every keystroke/video frame) is wasteful;
         // 500ms latency on external reloads is imperceptible here.
@@ -586,8 +673,18 @@ impl App {
             if let Some(db_revision) = db_revision
                 && db_revision != self.page_revision
             {
-                eprintln!("Page changed externally (revision {db_revision}); reloading");
-                self.reload_from_storage();
+                if self.doc.revision() != self.saved_doc_revision {
+                    // Pending local edits must not be discarded by
+                    // an external reload: adopt the external
+                    // revision as the expected one so the debounced
+                    // save below flushes the local state (an
+                    // incremental save only touches blocks changed
+                    // locally, preserving external edits elsewhere).
+                    self.page_revision = db_revision;
+                } else {
+                    eprintln!("Page changed externally (revision {db_revision}); reloading");
+                    self.reload_from_storage();
+                }
             }
         }
         if self.doc.revision() == self.saved_doc_revision {
@@ -626,29 +723,9 @@ impl App {
                 self.last_saved_blocks = new_saved;
                 self.last_saved_order = new_order;
                 self.save_deadline = None;
-                // Auto-title from the first block's text.
-                let derived: String = self
-                    .doc
-                    .blocks()
-                    .first()
-                    .map(|block| block.plain_text())
-                    .unwrap_or_default()
-                    .trim()
-                    .chars()
-                    .take(48)
-                    .collect();
-                if !derived.is_empty() && derived != self.page_title {
-                    let renamed = match &mut self.storage {
-                        Some(storage) => storage.rename_page(&page_id, &derived),
-                        None => Ok(false),
-                    };
-                    if renamed.is_ok() {
-                        self.page_title = derived.clone();
-                        if let Some(window) = &self.window {
-                            window.set_title(&format!("Mini GPU Editor — {derived}"));
-                        }
-                    }
-                }
+                // The page title is independent metadata (header /
+                // sidebar renames, daily-note dates): saving content
+                // never renames the page from the first block.
                 // Link targets may have changed with this save:
                 // refresh broken-link styling/backlinks (the index
                 // thread reindexes the file separately).
@@ -675,7 +752,7 @@ impl App {
             return;
         }
         let path = daily_dir.join(format!("{date}.templ"));
-        if !path.exists() {
+        if path.symlink_metadata().is_err() {
             match templnote_storage::Workspace::open(&path) {
                 Ok(mut ws) => match ws.ensure_default_page() {
                     Ok(page) => {

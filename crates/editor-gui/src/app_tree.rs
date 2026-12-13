@@ -176,16 +176,16 @@ impl App {
                 if name.starts_with('.') {
                     continue;
                 }
-                // Never descend into symlinked directories: a
-                // planted link would pull folders from outside
-                // the library into the tree (canonical visited
-                // tracking only prevents cycles, not escapes).
-                let is_symlink_dir = path
+                // Never follow symlinks (dirs or files): a planted
+                // link would pull content from outside the library
+                // into the tree (canonical visited tracking only
+                // prevents cycles, not escapes), matching the
+                // storage scanner which skips all symlinks.
+                let is_symlink = path
                     .symlink_metadata()
                     .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-                    && path.is_dir();
-                if is_symlink_dir {
+                    .unwrap_or(false);
+                if is_symlink {
                     continue;
                 }
                 if path.is_dir() {
@@ -402,15 +402,8 @@ impl App {
             PanelSide::Right => self.right_panel.item,
         };
         if item == Some(PanelItem::Outline) {
-            let block_idx: usize = self
-                .selected_node
-                .as_ref()?
-                .strip_prefix("outline:")?
-                .parse()
-                .ok()?;
-            self.heading_block_indices()
-                .iter()
-                .position(|&b| b == block_idx)
+            let path = Self::outline_path_from_node(self.selected_node.as_ref()?)?;
+            self.heading_block_indices().iter().position(|&b| b == path)
         } else if matches!(item, Some(PanelItem::Properties | PanelItem::Backlinks)) {
             let item = item.unwrap();
             let selected = self.selected_node.as_ref()?;
@@ -987,6 +980,10 @@ impl App {
             TreeKind::Folder(path) => {
                 if let Some(parent) = path.parent() {
                     let new_path = parent.join(&name);
+                    if new_path != path && new_path.symlink_metadata().is_ok() {
+                        eprintln!("Refusing folder rename onto existing path: {name:?}");
+                        return;
+                    }
                     match std::fs::rename(&path, &new_path) {
                         Ok(()) => self.remap_expanded_prefix(&path, &new_path),
                         Err(e) => eprintln!("Failed to rename folder {}: {e}", path.display()),
@@ -1000,7 +997,11 @@ impl App {
                     } else {
                         format!("{name}.templ")
                     };
-                    let new_path = parent.join(new_name);
+                    let new_path = parent.join(&new_name);
+                    if new_path != path && new_path.symlink_metadata().is_ok() {
+                        eprintln!("Refusing file rename onto existing path: {new_name:?}");
+                        return;
+                    }
                     match std::fs::rename(&path, &new_path) {
                         Ok(()) => self.remap_expanded_prefix(&path, &new_path),
                         Err(e) => eprintln!("Failed to rename file {}: {e}", path.display()),
@@ -1015,22 +1016,19 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| s.db_path() == file.as_path());
                 if is_current_file {
-                    if let Some(storage) = &mut self.storage {
-                        let result = storage.rename_page(&page_id, &name);
-                        if let Err(e) = result {
-                            eprintln!("rename_page failed: {e}");
-                        }
-                    }
-                    if self.page_id.as_deref() == Some(page_id.as_str()) {
-                        self.page_title = name.clone();
-                        if let Some(window) = &self.window {
-                            window.set_title(&format!("Mini GPU Editor — {name}"));
-                        }
-                    }
+                    // Same propagation as the in-page title edit:
+                    // index refresh + .templ file rename included.
+                    self.apply_page_rename_everywhere(&page_id, &name);
                 } else if let Ok(mut ws) = Workspace::open(&file)
                     && let Err(e) = ws.rename_page(&page_id, &name)
                 {
                     eprintln!("Failed to rename page {page_id}: {e}");
+                } else if let Some(index) = &mut self.index
+                    && let Err(e) = index.refresh_file(&file)
+                {
+                    // Reflect the new name in the explorer now,
+                    // not on the background indexer's next pass.
+                    eprintln!("refresh_file failed: {e}");
                 }
             }
         }

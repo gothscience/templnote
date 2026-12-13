@@ -101,11 +101,38 @@ impl App {
             .collect()
     }
 
-    pub(crate) fn resolve_wiki_title(&self, title: &str) -> Option<WikiCandidate> {
+    pub(crate) fn resolve_wiki_title(&mut self, title: &str) -> Option<WikiCandidate> {
         let needle = title.trim().to_lowercase();
-        self.wiki_candidates("", usize::MAX)
+        if let Some(cached) = self.wiki_title_cache.get(&needle) {
+            return cached.clone();
+        }
+        let found = self
+            .wiki_candidates("", usize::MAX)
             .into_iter()
-            .find(|c| c.title.trim().to_lowercase() == needle)
+            .find(|c| c.title.trim().to_lowercase() == needle);
+        // Cache misses too (negative cache): broken-link hovers
+        // for a missing title otherwise rescan the whole library
+        // title list on every hover. Bounded like preview_cache.
+        if self.wiki_title_cache.len() > 256 {
+            self.wiki_title_cache.clear();
+        }
+        self.wiki_title_cache
+            .insert(needle, found.clone());
+        found
+    }
+
+    /// True when `path` canonicalizes inside the library root.
+    /// Index rows come from the on-disk index DB: a crafted index
+    /// must not be able to aim link navigation/previews at files
+    /// outside the library (which would then be opened/migrated).
+    pub(crate) fn file_inside_library(&self, path: &Path) -> bool {
+        let Some(lib) = self.library_dir.as_ref() else {
+            return false;
+        };
+        let (Ok(canon_lib), Ok(canon_path)) = (lib.canonicalize(), path.canonicalize()) else {
+            return false;
+        };
+        canon_path.starts_with(&canon_lib)
     }
 
     /// Opens the `[[` popup when the caret just typed `[[`, or
@@ -114,22 +141,33 @@ impl App {
     pub(crate) fn sync_link_popup(&mut self) {
         let cursor = self.doc.cursor();
         if self.link_popup.is_some() {
-            let (block_index, query_start) = {
+            let (block_path, query_start) = {
                 let state = self.link_popup.as_ref().unwrap();
-                (state.block_index, state.query_start)
+                (state.block_path, state.query_start)
             };
             if state_is_closing(self) {
                 return;
             }
-            let valid = cursor.block_index == block_index
+            let valid = cursor.block_index == block_path.block_index
+                && cursor.column == block_path.column
                 && cursor.byte_offset >= query_start + 2
-                && self.doc.blocks().get(block_index).is_some();
+                && self.doc.block_at_cursor_path(&block_path).is_some();
             if !valid {
                 self.close_link_popup();
                 return;
             }
-            let text = self.doc.blocks()[block_index].plain_text();
-            let typed = &text[query_start..cursor.byte_offset.min(text.len())];
+            let text = self
+                .doc
+                .block_at_cursor_path(&block_path)
+                .map(|b| b.plain_text())
+                .unwrap_or_default();
+            // `get` (not indexing): a stale query_start/caret from
+            // a remapped cursor must close the popup, never panic
+            // on a non-boundary or inverted range.
+            let Some(typed) = text.get(query_start..cursor.byte_offset.min(text.len())) else {
+                self.close_link_popup();
+                return;
+            };
             if typed.contains('\n') {
                 self.close_link_popup();
                 return;
@@ -168,7 +206,9 @@ impl App {
         if self.doc.has_selection() || cursor.byte_offset < 2 {
             return;
         }
-        let block = &self.doc.blocks()[cursor.block_index];
+        let Some(block) = self.doc.block_at_cursor_path(&cursor) else {
+            return;
+        };
         if matches!(
             block.kind,
             BlockKind::Code
@@ -184,14 +224,16 @@ impl App {
             return;
         }
         let text = block.plain_text();
-        let upto = &text[..cursor.byte_offset.min(text.len())];
+        let upto = text
+            .get(..cursor.byte_offset.min(text.len()))
+            .unwrap_or("");
         if !upto.ends_with("[[") {
             return;
         }
         self.link_version_counter += 1;
         let version = self.link_version_counter;
         self.link_popup = Some(LinkPopupState {
-            block_index: cursor.block_index,
+            block_path: cursor,
             query_start: cursor.byte_offset - 2,
             results: self.wiki_candidates("", 8),
             selected: 0,
@@ -211,11 +253,11 @@ impl App {
         query_start: usize,
         query_end: usize,
     ) {
-        let block_index = self.doc.cursor().block_index;
+        let path = self.doc.cursor();
         let mut span = editor_core::InlineSpan::new(candidate.title.clone());
         span.link = Some(LinkTarget::Page(candidate.page_id.clone()).href());
         self.doc
-            .replace_block_range_with_span(block_index, query_start, query_end, span);
+            .replace_block_range_with_span(&path, query_start, query_end, span);
         self.close_link_popup();
     }
 
@@ -308,8 +350,8 @@ impl App {
     /// then the `[[` popup opens/syncs. Called after character
     /// input, space, backspace and paste.
     pub(crate) fn after_text_insert(&mut self) {
-        let block_index = self.doc.cursor().block_index;
-        self.doc.convert_inline_math_in_block(block_index);
+        let path = self.doc.cursor();
+        self.doc.convert_inline_math_in_block(&path);
         self.sync_link_popup();
     }
 
@@ -325,10 +367,18 @@ impl App {
     ) -> bool {
         let file = PathBuf::from(file_path);
         let current = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
-        if current.as_deref() != Some(file.as_path()) && !file.as_os_str().is_empty()
-            && !self.open_storage_at(file) {
+        if current.as_deref() != Some(file.as_path()) && !file.as_os_str().is_empty() {
+            // Containment: link targets resolve through the index,
+            // whose rows are disk data — refuse files outside the
+            // library root instead of opening/migrating them.
+            if !self.file_inside_library(&file) {
+                eprintln!("Refusing link navigation outside the library: {file_path}");
                 return false;
             }
+            if !self.open_storage_at(file) {
+                return false;
+            }
+        }
         if !self.switch_to_page(page_id) {
             return false;
         }
@@ -336,9 +386,7 @@ impl App {
             && let Some(idx) = self.doc.blocks().iter().position(|b| b.id == block_id)
         {
             self.doc.place_cursor(
-                Cursor {
-                    block_index: idx,
-                    byte_offset: 0,
+                Cursor { block_index: idx, column: None, byte_offset: 0,
                 },
                 false,
             );
@@ -385,9 +433,7 @@ impl App {
                 && let Some(idx) = self.doc.blocks().iter().position(|b| b.id == block_id)
             {
                 self.doc.place_cursor(
-                    Cursor {
-                        block_index: idx,
-                        byte_offset: 0,
+                    Cursor { block_index: idx, column: None, byte_offset: 0,
                     },
                     false,
                 );
@@ -436,7 +482,7 @@ impl App {
         result
     }
 
-    fn link_preview_content_uncached(&self, href: &str) -> (Vec<String>, bool) {
+    fn link_preview_content_uncached(&mut self, href: &str) -> (Vec<String>, bool) {
         let target = LinkTarget::parse(href);
         match &target {
             LinkTarget::External(url) => (vec![url.clone()], false),
@@ -494,10 +540,14 @@ impl App {
                     self.storage
                         .as_ref()
                         .and_then(|s| s.get_page(&page_id).ok().flatten())
-                } else {
-                    Workspace::open(&file)
+                } else if self.file_inside_library(&file) {
+                    // Read-only: a hover preview must never run
+                    // migrations/WAL writes on the target file.
+                    Workspace::open_read_only(&file)
                         .ok()
                         .and_then(|ws| ws.get_page(&page_id).ok().flatten())
+                } else {
+                    None
                 };
                 match page {
                     Some(page) => {
@@ -597,10 +647,18 @@ impl App {
     pub(crate) fn refresh_inspector(&mut self) {
         // Preview snippets may now be stale (target edited/deleted).
         self.preview_cache.clear();
+        self.wiki_title_cache.clear();
         let Some(page_id) = self.page_id.clone() else {
             self.page_meta.clear();
             self.page_tags.clear();
             self.page_flags = (false, false);
+            self.cover_id = None;
+            self.cover_trim = None;
+            self.cover_focal_x = 0.5;
+            self.cover_focal_y = 0.5;
+            self.cover_zoom = 1.0;
+            self.cover_anim = Spring::sel(0.0);
+            self.title_edit = None;
             self.page_backlinks.clear();
             self.broken_link_hrefs.clear();
             return;
@@ -614,6 +672,7 @@ impl App {
                 .flatten()
                 .unwrap_or((false, false));
         }
+        self.load_cover_state();
         if let Some(index) = &self.index {
             self.page_backlinks = index.backlinks_to(&page_id).unwrap_or_default();
             self.broken_links_all = index.broken_links().unwrap_or_default();
@@ -723,6 +782,10 @@ impl App {
             self.inspector_version += 1;
             self.sidebar_version += 1;
             self.right_version += 1;
+            return;
+        }
+        if node_id == "meta:cover" {
+            self.pick_cover_image();
             return;
         }
         let key = if node_id == "meta:tags" {
@@ -874,9 +937,390 @@ impl App {
         }
     }
 
+    // ----- page cover + header title -----
+
+    /// Syncs cover state from page meta (called on inspector
+    /// refresh). Untrusted values are clamped; the band animation
+    /// snaps only when cover presence changes (page switches reset
+    /// it beforehand in `switch_to_page`).
+    pub(crate) fn load_cover_state(&mut self) {
+        let get_f = |meta: &std::collections::BTreeMap<String, serde_json::Value>, k: &str| {
+            meta.get(k).and_then(|v| v.as_f64())
+        };
+        self.cover_id = self
+            .page_meta
+            .get("cover")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .filter(|s| !s.is_empty());
+        self.cover_focal_x = get_f(&self.page_meta, "cover_x").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+        self.cover_focal_y = get_f(&self.page_meta, "cover_y").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+        self.cover_zoom = get_f(&self.page_meta, "cover_zoom").unwrap_or(1.0).clamp(1.0, 4.0) as f32;
+        self.cover_trim = self
+            .page_meta
+            .get("cover_trim_v2")
+            .and_then(|v| v.as_array())
+            .and_then(|a| {
+                if a.len() == 4 {
+                    Some([
+                        a[0].as_f64()?.clamp(0.0, 1.0) as f32,
+                        a[1].as_f64()?.clamp(0.0, 1.0) as f32,
+                        a[2].as_f64()?.clamp(0.0, 1.0) as f32,
+                        a[3].as_f64()?.clamp(0.0, 1.0) as f32,
+                    ])
+                } else {
+                    None
+                }
+            })
+            .filter(|t| t[2] > t[0] && t[3] > t[1] && *t != [0.0, 0.0, 1.0, 1.0]);
+        let target = if self.cover_id.is_some() { 1.0 } else { 0.0 };
+        if self.cover_anim.target != target {
+            self.cover_anim = Spring::sel(target);
+        }
+        // First sight of this cover: measure transparent borders
+        // once and persist the trim (no-op when already stored).
+        self.ensure_cover_trim();
+    }
+
+    /// Writes cover state back to page meta (or deletes the keys
+    /// when the page has no cover). Attachment bytes stay in the
+    /// store on remove — other pages may reference the same id.
+    /// Schedules a debounced cover persist (wheel zoom fires a
+    /// persist per tick; 300 ms of quiet coalesces them into one
+    /// batched meta transaction). Flushed by `sync_storage`, on
+    /// page switch, and on quit.
+    pub(crate) fn persist_cover(&mut self) {
+        self.cover_persist_deadline = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    /// Writes any pending debounced cover state immediately.
+    pub(crate) fn flush_cover_persist(&mut self) {
+        if self.cover_persist_deadline.take().is_some() {
+            self.persist_cover_now();
+        }
+    }
+
+    pub(crate) fn persist_cover_now(&mut self) {
+        self.cover_persist_deadline = None;
+        let Some(page_id) = self.page_id.clone() else {
+            return;
+        };
+        let Some(storage) = &mut self.storage else {
+            return;
+        };
+        match &self.cover_id {
+            Some(id) => {
+                let trim = self.cover_trim.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+                let entries = vec![
+                    ("cover".to_owned(), serde_json::json!(id)),
+                    ("cover_x".to_owned(), serde_json::json!(self.cover_focal_x)),
+                    ("cover_y".to_owned(), serde_json::json!(self.cover_focal_y)),
+                    ("cover_zoom".to_owned(), serde_json::json!(self.cover_zoom)),
+                    (
+                        "cover_trim_v2".to_owned(),
+                        serde_json::json!([trim[0], trim[1], trim[2], trim[3]]),
+                    ),
+                ];
+                let _ = storage.set_page_meta_batch(&page_id, &entries);
+                // Drop the pre-v2 trim key (looser alpha threshold).
+                let _ = storage.delete_page_meta(&page_id, "cover_trim");
+            }
+            None => {
+                let _ = storage.delete_page_meta_batch(
+                    &page_id,
+                    &[
+                        "cover",
+                        "cover_x",
+                        "cover_y",
+                        "cover_zoom",
+                        "cover_trim",
+                        "cover_trim_v2",
+                    ],
+                );
+            }
+        }
+        self.inspector_version += 1;
+    }
+
+    /// Drops title-caret glide state (edit ended or page switched).
+    pub(crate) fn clear_title_caret_anim(&mut self) {
+        self.title_caret_anim = None;
+        self.last_title_caret_pos = None;
+        self.title_caret_offset = (0.0, 0.0);
+    }
+
+    /// Starts inline editing of the page name in the header.
+    pub(crate) fn begin_title_edit(&mut self) {
+        if self.title_edit.is_some() {
+            return;
+        }
+        let buffer = self.page_title.clone();
+        let caret = buffer.len();
+        self.clear_title_caret_anim();
+        self.title_edit = Some(TitleEditState { buffer, caret });
+    }
+
+    /// Commits the header title edit: renames the page (storage +
+    /// sidebar tree + window title) if the name actually changed.
+    pub(crate) fn commit_title_edit(&mut self) {
+        let Some(edit) = self.title_edit.take() else {
+            return;
+        };
+        let name = edit.buffer.trim().to_owned();
+        if name.is_empty() || name == self.page_title {
+            return;
+        }
+        if name.contains('/')
+            || name.contains('\\')
+            || name.chars().any(|c| c.is_control())
+        {
+            eprintln!("Refusing invalid page name: {name:?}");
+            return;
+        }
+        let Some(page_id) = self.page_id.clone() else {
+            return;
+        };
+        self.apply_page_rename_everywhere(&page_id, &name);
+    }
+
+    /// Renames a page in the currently open file and propagates it
+    /// everywhere immediately: DB title, window title (when it's
+    /// the open page), a synchronous index refresh (sidebar tree,
+    /// switcher/search, backlink labels read the index — the
+    /// background indexer would otherwise lag ~1s), a rebuild of
+    /// the library tree + inspector, and the `.templ` file itself
+    /// renamed to match the title (sanitized, collision-suffixed,
+    /// with rollback if the reopen fails).
+    pub(crate) fn apply_page_rename_everywhere(&mut self, page_id: &str, name: &str) {
+        let Some(old_path) = self.storage.as_ref().map(|s| s.db_path().to_path_buf()) else {
+            return;
+        };
+        if let Some(storage) = &mut self.storage
+            && let Err(e) = storage.rename_page(page_id, name)
+        {
+            eprintln!("rename_page failed: {e}");
+            return;
+        }
+        // rename_page bumps the stored revision; refresh our
+        // known revision so the next autosave doesn't conflict.
+        if self.page_id.as_deref() == Some(page_id)
+            && let Some(storage) = &self.storage
+            && let Ok(Some(rev)) = storage.page_revision(page_id)
+        {
+            self.page_revision = rev;
+        }
+        if self.page_id.as_deref() == Some(page_id) {
+            self.page_title = name.to_owned();
+            if let Some(window) = &self.window {
+                window.set_title(&format!("Mini GPU Editor — {name}"));
+            }
+        }
+        // Synchronous reindex so every index-backed surface shows
+        // the new name now, not on the watcher's next pass.
+        if let Some(index) = &mut self.index
+            && let Err(e) = index.refresh_file(&old_path)
+        {
+            eprintln!("refresh_file failed: {e}");
+        }
+        // Rename the .templ file to match (always, per user choice;
+        // multi-page files follow the latest rename).
+        if let Some(stem) = title_file_stem(name)
+            && old_path.file_stem().and_then(|s| s.to_str()) != Some(stem.as_str())
+            && let Some(dir) = old_path.parent()
+        {
+            let new_path = unique_templ_path(dir, &stem, &old_path);
+            if new_path != old_path {
+                self.rename_open_file(&old_path, &new_path);
+            }
+        }
+        self.rebuild_library_tree();
+        self.refresh_inspector();
+    }
+
+    /// Closes the workspace, renames the DB file trio
+    /// (`.templ`/`-wal`/`-shm`), reopens at the new path, remaps
+    /// saved page views, and rekeys the index. Rolls back (rename
+    /// back + reopen) if the new path fails to open.
+    fn rename_open_file(&mut self, old_path: &Path, new_path: &Path) {
+        fn sidecar(p: &Path, suffix: &str) -> PathBuf {
+            PathBuf::from(format!("{}{suffix}", p.to_string_lossy()))
+        }
+        self.storage = None;
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut failed = false;
+        for suffix in ["", "-wal", "-shm"] {
+            let from = sidecar(old_path, suffix);
+            if from.exists() {
+                let to = sidecar(new_path, suffix);
+                match std::fs::rename(&from, &to) {
+                    Ok(()) => moved.push((from, to)),
+                    Err(e) => {
+                        eprintln!("Failed to rename cover file {}: {e}", from.display());
+                        failed = true;
+                    }
+                }
+            }
+        }
+        if !failed
+            && let Ok(ws) = Workspace::open(new_path)
+        {
+            self.storage = Some(ws);
+            // Remap saved views from the old path to the new one.
+            let stale: Vec<(PathBuf, String)> = self
+                .page_views
+                .keys()
+                .filter(|(p, _)| p == old_path)
+                .cloned()
+                .collect();
+            for (p, id) in stale {
+                if let Some(v) = self.page_views.remove(&(p, id.clone())) {
+                    self.page_views.insert((new_path.to_path_buf(), id), v);
+                }
+            }
+            for key in self.page_view_order.iter_mut().filter(|(p, _)| p == old_path) {
+                key.0 = new_path.to_path_buf();
+            }
+            // Back/forward history entries reference the file too.
+            for entry in self
+                .history_back
+                .iter_mut()
+                .chain(self.history_forward.iter_mut())
+                .chain(self.pending_history_prev.iter_mut())
+            {
+                if entry.file == old_path {
+                    entry.file = new_path.to_path_buf();
+                }
+            }
+            if let Some(index) = &mut self.index {
+                let _ = index.remove_file(old_path);
+                if let Err(e) = index.refresh_file(new_path) {
+                    eprintln!("refresh_file failed: {e}");
+                }
+            }
+            return;
+        }
+        // Roll back: move everything back and reopen the old path.
+        eprintln!(
+            "Failed to reopen renamed file {}; rolling back",
+            new_path.display()
+        );
+        for (from, to) in moved.iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
+        if let Ok(ws) = Workspace::open(old_path) {
+            self.storage = Some(ws);
+        }
+        if let Some(index) = &mut self.index
+            && let Err(e) = index.refresh_file(old_path)
+        {
+            eprintln!("refresh_file failed: {e}");
+        }
+    }
+
+    /// Inline page-name editing keys (modal, like sidebar rename).
+    pub(crate) fn handle_title_edit_key(&mut self, logical_key: Key) {
+        // Ctrl/Super letters are shortcuts, not title text:
+        // swallow them instead of inserting the letter.
+        if matches!(logical_key, Key::Character(_))
+            && (self.modifiers.control_key() || self.modifiers.super_key())
+        {
+            return;
+        }
+        fn prev_boundary(s: &str, i: usize) -> usize {
+            if i == 0 {
+                return 0;
+            }
+            let mut j = i - 1;
+            while j > 0 && !s.is_char_boundary(j) {
+                j -= 1;
+            }
+            j
+        }
+        fn next_boundary(s: &str, i: usize) -> usize {
+            if i >= s.len() {
+                return s.len();
+            }
+            let mut j = i + 1;
+            while j < s.len() && !s.is_char_boundary(j) {
+                j += 1;
+            }
+            j
+        }
+        match logical_key {
+            // Enter on a blank title does nothing (stay editing);
+            // Esc cancels. A blank name is never committed.
+            Key::Named(NamedKey::Enter) => {
+                let blank = self
+                    .title_edit
+                    .as_ref()
+                    .is_some_and(|e| e.buffer.trim().is_empty());
+                if !blank {
+                    self.commit_title_edit();
+                }
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.title_edit = None;
+                self.clear_title_caret_anim();
+            }
+            // Space arrives as NamedKey::Space, not Character.
+            Key::Named(NamedKey::Space) => {
+                if let Some(edit) = &mut self.title_edit {
+                    edit.buffer.insert(edit.caret, ' ');
+                    edit.caret += 1;
+                }
+            }
+            Key::Named(NamedKey::Backspace) => {
+                if let Some(edit) = &mut self.title_edit {
+                    let from = prev_boundary(&edit.buffer, edit.caret);
+                    edit.buffer.replace_range(from..edit.caret, "");
+                    edit.caret = from;
+                }
+            }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(edit) = &mut self.title_edit {
+                    let to = next_boundary(&edit.buffer, edit.caret);
+                    edit.buffer.replace_range(edit.caret..to, "");
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(edit) = &mut self.title_edit {
+                    edit.caret = prev_boundary(&edit.buffer, edit.caret);
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(edit) = &mut self.title_edit {
+                    edit.caret = next_boundary(&edit.buffer, edit.caret);
+                }
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(edit) = &mut self.title_edit {
+                    edit.caret = 0;
+                }
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(edit) = &mut self.title_edit {
+                    edit.caret = edit.buffer.len();
+                }
+            }
+            Key::Character(s) => {
+                if let Some(edit) = &mut self.title_edit {
+                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
+                    edit.buffer.insert_str(edit.caret, &text);
+                    edit.caret += text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Inline property editing keys (modal, like sidebar rename):
     /// Enter commits, Esc cancels (both fade the edit out).
     pub(crate) fn handle_meta_edit_key(&mut self, logical_key: Key) {
+        if matches!(logical_key, Key::Character(_))
+            && (self.modifiers.control_key() || self.modifiers.super_key())
+        {
+            return;
+        }
         // While the close fade runs, keys are done: Enter has
         // already committed, Esc just drops the state.
         if self
@@ -906,6 +1350,15 @@ impl App {
             Key::Named(NamedKey::Backspace) => {
                 if let Some(edit) = &mut self.meta_edit {
                     edit.buffer.pop();
+                }
+                self.inspector_version += 1;
+                self.sidebar_version += 1;
+                self.right_version += 1;
+            }
+            // Space arrives as NamedKey::Space, not Character.
+            Key::Named(NamedKey::Space) => {
+                if let Some(edit) = &mut self.meta_edit {
+                    edit.buffer.push(' ');
                 }
                 self.inspector_version += 1;
                 self.sidebar_version += 1;
@@ -975,6 +1428,59 @@ fn state_is_closing(app: &App) -> bool {
     app.link_popup.as_ref().is_some_and(|s| s.closing)
 }
 
+/// Sanitizes a page title into a safe `.templ` file stem: a
+/// single path component with separators/control chars blanked,
+/// trimmed (including trailing dots/spaces), capped at 80 chars.
+/// `None` when nothing usable remains.
+fn title_file_stem(title: &str) -> Option<String> {
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = cleaned.trim().trim_end_matches(['.', ' ']).trim();
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return None;
+    }
+    let capped: String = stem.chars().take(80).collect();
+    let capped = capped.trim_end_matches(['.', ' ']).trim();
+    if capped.is_empty() {
+        None
+    } else {
+        Some(capped.to_owned())
+    }
+}
+
+/// First free `<stem>.templ` path in `dir` (`<stem> 2.templ`, … on
+/// collision, considering `-wal`/`-shm` sidecars as taken too).
+/// Returns `current` itself when it already matches the stem.
+fn unique_templ_path(dir: &Path, stem: &str, current: &Path) -> PathBuf {
+    let mut candidate = dir.join(format!("{stem}.templ"));
+    if candidate == current {
+        return candidate;
+    }
+    let mut n = 2u32;
+    loop {
+        let taken = candidate.symlink_metadata().is_ok()
+            || PathBuf::from(format!("{}-wal", candidate.to_string_lossy()))
+                .symlink_metadata()
+                .is_ok()
+            || PathBuf::from(format!("{}-shm", candidate.to_string_lossy()))
+                .symlink_metadata()
+                .is_ok();
+        if !taken {
+            return candidate;
+        }
+        candidate = dir.join(format!("{stem} {n}.templ"));
+        n += 1;
+    }
+}
+
 /// Property values typed in the inspector: JSON scalars parse as
 /// JSON, everything else is a plain string.
 fn parse_meta_value(text: &str) -> serde_json::Value {
@@ -987,4 +1493,50 @@ fn parse_meta_value(text: &str) -> serde_json::Value {
         return v;
     }
     serde_json::Value::String(text.to_owned())
+}
+
+#[cfg(test)]
+mod rename_file_tests {
+    use super::{title_file_stem, unique_templ_path};
+    use std::path::PathBuf;
+
+    #[test]
+    fn stem_sanitizes() {
+        assert_eq!(title_file_stem("Research Notes").as_deref(), Some("Research Notes"));
+        assert_eq!(title_file_stem("2026-12-13").as_deref(), Some("2026-12-13"));
+        assert_eq!(title_file_stem("a/b\\c").as_deref(), Some("a b c"));
+        assert_eq!(title_file_stem("  padded  ").as_deref(), Some("padded"));
+        assert_eq!(title_file_stem("name...").as_deref(), Some("name"));
+        assert_eq!(title_file_stem("..."), None);
+        assert_eq!(title_file_stem(".."), None);
+        assert_eq!(title_file_stem("   "), None);
+        assert_eq!(title_file_stem(""), None);
+        assert_eq!(title_file_stem("a\tb").as_deref(), Some("a b"));
+        let long = "x".repeat(100);
+        assert_eq!(title_file_stem(&long).map(|s| s.len()), Some(80));
+    }
+
+    #[test]
+    fn unique_path_suffixes_on_collision() {
+        let dir = std::env::temp_dir();
+        let stem = format!("templnote-stem-test-{}", std::process::id());
+        let current = dir.join("current.templ");
+        let first = unique_templ_path(&dir, &stem, &current);
+        assert_eq!(first, dir.join(format!("{stem}.templ")));
+        // Occupy the first candidate (and a sidecar-only twin).
+        std::fs::write(&first, b"x").unwrap();
+        let second = unique_templ_path(&dir, &stem, &current);
+        assert_eq!(second, dir.join(format!("{stem} 2.templ")));
+        std::fs::write(
+            PathBuf::from(format!("{}-wal", second.to_string_lossy())),
+            b"x",
+        )
+        .unwrap();
+        let third = unique_templ_path(&dir, &stem, &current);
+        assert_eq!(third, dir.join(format!("{stem} 3.templ")));
+        // Already-current path returns itself unchanged.
+        assert_eq!(unique_templ_path(&dir, &stem, &first), first);
+        std::fs::remove_file(&first).ok();
+        std::fs::remove_file(PathBuf::from(format!("{}-wal", second.to_string_lossy()))).ok();
+    }
 }

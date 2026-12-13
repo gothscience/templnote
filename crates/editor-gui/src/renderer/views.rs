@@ -11,6 +11,51 @@ pub enum ToolbarAction {
     Search,
 }
 
+/// Page header above the document blocks: full-surface-width cover
+/// band, the centered page name (larger than H1), and a centered
+/// tags row. Cover height animates via `cover_anim` (0..=1 spring),
+/// so adding/removing a cover pushes content down / glides it up.
+pub struct HeaderView {
+    /// Stored page title ("" renders as muted "Untitled").
+    pub title: String,
+    /// Live inline-edit buffer + caret byte offset, when editing.
+    pub title_edit: Option<(String, usize)>,
+    pub tags: Vec<String>,
+    /// Cover attachment id, with focal point (0..=1) and zoom (>=1).
+    pub cover_id: Option<String>,
+    /// Transparent-border trim rect as fractions of the image
+    /// ([x0, y0, x1, y1]); cover-fit frames this content rect so
+    /// transparent margins never show as gaps. None = full image.
+    pub cover_trim: Option<[f32; 4]>,
+    pub focal_x: f32,
+    pub focal_y: f32,
+    pub zoom: f32,
+    /// Cover band height animation progress (0..=1).
+    pub cover_anim: f32,
+    /// Hover-chrome fade (0..=1): buttons/ghosts/hint alpha.
+    pub hover_alpha: f32,
+    /// Glide offset for the inline-edit caret (spring-animated,
+    /// mirroring the document caret).
+    pub caret_offset: (f32, f32),
+    /// Pointer is over the cover band (enables drag/zoom affordances).
+    pub hover_cover: bool,
+    /// Pointer is over the title zone (enables add-cover/add-tag ghosts).
+    pub hover_title: bool,
+    pub dragging_cover: bool,
+}
+
+/// A hit on the page header (cover band, its buttons, title, tags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderHit {
+    ChangeCover,
+    RemoveCover,
+    AddCover,
+    AddTag,
+    Tag(usize),
+    Title,
+    CoverBand,
+}
+
 /// Bottom status bar content (word count, block kind, zoom, ...).
 pub struct StatusView {
     pub left: String,

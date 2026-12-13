@@ -2,6 +2,38 @@
 
 use super::*;
 
+/// Bounding rect (fractions of width/height) of pixels with
+/// alpha >= 250 — the fully opaque content of an RGBA image.
+/// Semi-transparent edge ramps (soft shadow/alpha falloff at
+/// screenshot borders) are excluded: stretched across the band
+/// they would otherwise read as dark strips at the edges. Fully
+/// opaque (or fully transparent) images report the full rect.
+fn transparent_trim(img: &image::RgbaImage) -> [f32; 4] {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    let (mut min_x, mut min_y) = (w, h);
+    let (mut max_x, mut max_y) = (0u32, 0u32);
+    for (x, y, p) in img.enumerate_pixels() {
+        if p[3] >= 250 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if min_x > max_x {
+        return [0.0, 0.0, 1.0, 1.0];
+    }
+    [
+        min_x as f32 / w as f32,
+        min_y as f32 / h as f32,
+        (max_x + 1) as f32 / w as f32,
+        (max_y + 1) as f32 / h as f32,
+    ]
+}
+
 /// Stages `data` in a uniquely-named temp file created with
 /// `create_new` (O_EXCL): predictable names in the shared temp
 /// dir would let a local attacker pre-plant a symlink and have
@@ -59,10 +91,13 @@ impl App {
         // Attachments referenced by the current page (everything else
         // is pruned from the renderer below).
         let mut keep: HashSet<String> = HashSet::new();
-        for block in self.doc.blocks() {
+        for block in self.doc.flat_blocks() {
             if let Some(att_id) = &block.attachment_id {
                 keep.insert(att_id.clone());
             }
+        }
+        if let Some(cover_id) = &self.cover_id {
+            keep.insert(cover_id.clone());
         }
         // Stream attachments one at a time: fetch, hand to the
         // renderer (whose pending-bytes budget then applies),
@@ -73,7 +108,7 @@ impl App {
             renderer.prune_media(&keep);
         }
         let mut seen: HashSet<String> = HashSet::new();
-        for block in self.doc.blocks() {
+        for block in self.doc.flat_blocks() {
             let Some(att_id) = &block.attachment_id else {
                 continue;
             };
@@ -108,6 +143,211 @@ impl App {
                 renderer.set_media_label(att_id, &filename);
             }
         }
+        // The cover band renders like an image attachment.
+        if let Some(cover_id) = self.cover_id.clone()
+            && !seen.contains(&cover_id)
+            && !self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.has_media(&cover_id))
+            && let Ok(Some(data)) = storage.get_attachment(&cover_id)
+            && let Some(renderer) = &mut self.renderer
+        {
+            renderer.set_media_bytes(cover_id, data.filename.clone(), data.data);
+        }
+    }
+
+    // ----- page cover -----
+
+    /// Cover band height: always based on the full editor width
+    /// (the band spans edge to edge; panels draw over its sides).
+    fn cover_band_height(&self) -> f32 {
+        renderer::cover_band_height(self.logical_window_width())
+    }
+
+    /// Keeps the viewport content steady while the cover band
+    /// grows/shrinks: shift scroll by the height delta so the
+    /// caret's block doesn't jump (only when already scrolled).
+    fn adjust_scroll_for_cover(&mut self, delta: f32) {
+        if let Some(renderer) = &mut self.renderer {
+            let cur = renderer.scroll_offset();
+            if cur > 0.0 {
+                renderer.set_scroll((cur + delta).clamp(0.0, renderer.max_scroll()));
+            }
+        }
+    }
+
+    /// Picks a cover image (file dialog → attachment → page meta).
+    /// A first cover springs the band open, pushing content down;
+    /// changing an existing cover crossfades in place.
+    pub(crate) fn pick_cover_image(&mut self) {
+        let Some(path) = pick_file_dialog("Choose cover image", None) else {
+            return;
+        };
+        let Some((kind, id)) = self.ingest_media_path(&path) else {
+            return;
+        };
+        if kind != BlockKind::Image {
+            eprintln!("Cover must be an image: {}", path.display());
+            return;
+        }
+        let is_new = self.cover_id.is_none();
+        self.cover_id = Some(id);
+        self.cover_trim = None;
+        self.cover_focal_x = 0.5;
+        self.cover_focal_y = 0.5;
+        self.cover_zoom = 1.0;
+        self.persist_cover_now();
+        // Measure this image's transparent borders (if any) so
+        // cover-fit frames the content and fills the band.
+        self.page_meta.remove("cover_trim_v2");
+        self.ensure_cover_trim();
+        if is_new {
+            self.adjust_scroll_for_cover(self.cover_band_height());
+            self.cover_anim.retarget(1.0);
+        }
+        self.refresh_media_cache();
+        self.request_redraw();
+    }
+
+    /// Removes the cover: band springs closed, content glides up.
+    /// Attachment bytes stay in the store (dedupe-shared ids).
+    pub(crate) fn remove_cover(&mut self) {
+        if self.cover_id.is_none() {
+            return;
+        }
+        self.cover_id = None;
+        self.cover_focal_x = 0.5;
+        self.cover_focal_y = 0.5;
+        self.cover_zoom = 1.0;
+        self.cover_drag = None;
+        self.persist_cover_now();
+        self.adjust_scroll_for_cover(-self.cover_band_height());
+        self.cover_anim.retarget(0.0);
+        self.refresh_media_cache();
+        self.request_redraw();
+    }
+
+    /// Drag-pan on the cover band: the image follows the pointer,
+    /// clamped so the band always stays covered. Persisted on
+    /// release (`finish_cover_drag`).
+    pub(crate) fn handle_cover_motion(&mut self, lx: f32, ly: f32) {
+        let Some(drag) = &self.cover_drag else {
+            return;
+        };
+        let (dx, dy, sfx, sfy) = (lx - drag.start_x, ly - drag.start_y, drag.start_focal_x, drag.start_focal_y);
+        let (range_x, range_y) = self
+            .renderer
+            .as_ref()
+            .map_or((0.0, 0.0), |r| r.cover_ranges());
+        if range_x > 0.0 {
+            self.cover_focal_x = (sfx - dx / range_x).clamp(0.0, 1.0);
+        }
+        if range_y > 0.0 {
+            self.cover_focal_y = (sfy - dy / range_y).clamp(0.0, 1.0);
+        }
+    }
+
+    pub(crate) fn finish_cover_drag(&mut self) {
+        if self.cover_drag.take().is_some() {
+            self.persist_cover_now();
+            self.request_redraw();
+        }
+    }
+
+    /// Wheel over the cover zooms (anchored at the pointer),
+    /// clamped to 1x..4x — never out past cover-fit. Returns true
+    /// when the wheel event was consumed by the cover.
+    pub(crate) fn handle_cover_wheel(&mut self, delta: MouseScrollDelta) -> bool {
+        if self.cover_id.is_none() {
+            return false;
+        }
+        let (lx, ly) = self.logical_mouse_pos();
+        let dy = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
+        };
+        if dy == 0.0 {
+            return false;
+        }
+        let new_zoom = (self.cover_zoom * (dy * 0.18).exp()).clamp(1.0, 4.0);
+        if (new_zoom - self.cover_zoom).abs() < 1e-4 {
+            // At the zoom limit: still consume the wheel event so
+            // the page doesn't scroll away under the cursor.
+            return self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.point_in_cover_band(lx, ly));
+        }
+        let anchor = {
+            let Some(renderer) = &self.renderer else {
+                return false;
+            };
+            if !renderer.point_in_cover_band(lx, ly) {
+                return false;
+            }
+            renderer.cover_zoom_anchor(
+                lx,
+                ly,
+                self.cover_focal_x,
+                self.cover_focal_y,
+                self.cover_zoom,
+                new_zoom,
+            )
+        };
+        if let Some((fx, fy)) = anchor {
+            self.cover_focal_x = fx;
+            self.cover_focal_y = fy;
+        }
+        self.cover_zoom = new_zoom;
+        self.persist_cover();
+        true
+    }
+
+    /// Computes (once per cover) the transparent-border trim rect
+    /// and persists it, so cover-fit frames the visible content —
+    /// screenshots with transparent margins fill the band instead
+    /// of showing surface-colored gaps at the sides. Opaque images
+    /// get the full-rect sentinel (no trim, no re-scan on reload).
+    pub(crate) fn ensure_cover_trim(&mut self) {
+        let Some(id) = self.cover_id.clone() else {
+            self.cover_trim = None;
+            return;
+        };
+        if self.page_meta.contains_key("cover_trim_v2") {
+            return;
+        }
+        let Some(data) = self.storage.as_ref().and_then(|s| {
+            s.get_attachment(&id).ok().flatten().map(|a| a.data)
+        }) else {
+            return;
+        };
+        // Same decompression-bomb guard as the renderer decode.
+        let dims = image::ImageReader::new(std::io::Cursor::new(&data))
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.into_dimensions().ok());
+        let Some((w, h)) = dims else {
+            return;
+        };
+        if w > 8192 || h > 8192 || (w as u64) * (h as u64) > 32_000_000 {
+            return;
+        }
+        let Ok(img) = image::load_from_memory(&data) else {
+            return;
+        };
+        let trim = transparent_trim(&img.to_rgba8());
+        self.cover_trim = if trim == [0.0, 0.0, 1.0, 1.0] {
+            None
+        } else {
+            Some(trim)
+        };
+        let sentinel = self.cover_trim.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        self.page_meta.insert(
+            "cover_trim_v2".to_owned(),
+            serde_json::json!([sentinel[0], sentinel[1], sentinel[2], sentinel[3]]),
+        );
+        self.persist_cover();
     }
 
     pub(crate) fn toggle_audio(&mut self, attachment_id: &str) {
@@ -202,7 +442,15 @@ impl App {
         };
         let (width, height) = probe_video_dimensions(&temp_path);
         let mut child = match Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .args([
+                "-hide_banner",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
             .arg(&temp_path)
             .args([
                 "-vf",
@@ -333,7 +581,7 @@ impl App {
         let Ok(Some(data)) = storage.get_attachment(attachment_id) else {
             return;
         };
-        let safe_name: String = data
+        let mut safe_name: String = data
             .filename
             .chars()
             .take(64)
@@ -351,7 +599,21 @@ impl App {
         if let Some(old) = self.last_external_temp.take() {
             let _ = std::fs::remove_file(old);
         }
-        let Some(path) = stage_temp_file(&format!("templnote-open-{safe_name}"), "", &data.data)
+        // Executable/script extensions (e.g. a crafted `.desktop`
+        // or `.sh` attachment) are stripped and the staged copy
+        // gets a `.bin` suffix so the system opener cannot run it.
+        let suffix = if executable_extension_denied(Path::new(&data.filename)) {
+            if let Some(dot) = safe_name.rfind('.')
+                && dot > 0
+            {
+                safe_name.truncate(dot);
+            }
+            ".bin"
+        } else {
+            ""
+        };
+        let Some(path) =
+            stage_temp_file(&format!("templnote-open-{safe_name}"), suffix, &data.data)
         else {
             return;
         };
@@ -474,5 +736,33 @@ impl App {
         if let Some(path) = pick_file_dialog("Insert Media", None) {
             self.handle_media_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::transparent_trim;
+
+    #[test]
+    fn trim_finds_content_bounds() {
+        // 8x6 image, opaque content only in x 2..6, y 1..5.
+        let mut img = image::RgbaImage::new(8, 6);
+        for y in 1..5 {
+            for x in 2..6 {
+                img.put_pixel(x, y, image::Rgba([200, 100, 50, 255]));
+            }
+        }
+        // Faint alpha at the old border does not count as content.
+        img.put_pixel(0, 0, image::Rgba([0, 0, 0, 8]));
+        // Semi-transparent edge-ramp pixels (alpha 200) are also
+        // excluded — they stretch into dark strips at band edges.
+        img.put_pixel(1, 2, image::Rgba([0, 0, 0, 200]));
+        assert_eq!(transparent_trim(&img), [0.25, 1.0 / 6.0, 0.75, 5.0 / 6.0]);
+        // Fully opaque -> full rect.
+        let full = image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255]));
+        assert_eq!(transparent_trim(&full), [0.0, 0.0, 1.0, 1.0]);
+        // Fully transparent -> full rect (fallback, no trim).
+        let empty = image::RgbaImage::new(4, 4);
+        assert_eq!(transparent_trim(&empty), [0.0, 0.0, 1.0, 1.0]);
     }
 }

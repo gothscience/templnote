@@ -101,6 +101,27 @@ pub struct PersistedSettings {
     pub theme_preset: String,
 }
 
+/// Extensions that must never reach the system opener as-is: a
+/// crafted attachment/library file named e.g. `x.desktop` or
+/// `run.sh` would otherwise execute or install on open. Staged
+/// copies get a `.bin` suffix instead; in-place library files
+/// are refused outright.
+pub(crate) fn executable_extension_denied(path: &Path) -> bool {
+    const DENIED: &[&str] = &[
+        "desktop", "sh", "bash", "zsh", "fish", "csh", "ksh", "ps1", "bat", "cmd", "com",
+        "exe", "msi", "scr", "pif", "jar", "war", "app", "workflow", "dmg", "pkg", "deb",
+        "rpm", "run", "py", "pl", "rb", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta",
+        "reg", "lnk", "url", "gadget", "sct", "ins", "isp", "mde", "msc", "msp", "mst",
+        "vb",
+    ];
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    DENIED.contains(&ext.as_str())
+}
+
 /// Opens a link URL with the system opener (http/https/mailto only).
 pub(crate) fn open_url(url: &str) {
     // Scheme allowlist (case-sensitive: fails closed) plus

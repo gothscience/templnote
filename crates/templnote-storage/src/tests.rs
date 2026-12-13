@@ -31,6 +31,12 @@ fn create_save_load_roundtrip() {
             table: None,
             callout: None,
             collapsed: false,
+            align: None,
+            font: None,
+            parent_id: None,
+            column: 0,
+            columns: None,
+            column_weights: Vec::new(),
             content: vec![SegmentDto {
                 text: "Trip plan".into(),
                 ..Default::default()
@@ -46,6 +52,12 @@ fn create_save_load_roundtrip() {
             table: None,
             callout: None,
             collapsed: false,
+            align: None,
+            font: None,
+            parent_id: None,
+            column: 0,
+            columns: None,
+            column_weights: Vec::new(),
             content: vec![
                 SegmentDto {
                     text: "Book ".into(),
@@ -93,6 +105,12 @@ fn apply_block_changes_upserts_and_deletes() {
         table: None,
         callout: None,
         collapsed: false,
+        align: None,
+        font: None,
+        parent_id: None,
+        column: 0,
+        columns: None,
+        column_weights: Vec::new(),
         content: vec![SegmentDto {
             text: text.into(),
             ..Default::default()
@@ -488,6 +506,59 @@ fn table_align_amplification_is_truncated() {
 }
 
 #[test]
+fn block_align_and_font_roundtrip() {
+    let (mut ws, dir) = temp_workspace();
+    let page = ws.create_page("Formatted").unwrap();
+    let dtos = vec![BlockDto {
+        id: generate_id(),
+        kind: "paragraph".into(),
+        level: 0,
+        checked: false,
+        language: None,
+        attachment_id: None,
+        table: None,
+        callout: None,
+        collapsed: false,
+        align: Some("center".into()),
+        font: Some("Charter".into()),
+        parent_id: None,
+        column: 0,
+        columns: None,
+        column_weights: Vec::new(),
+        content: vec![SegmentDto {
+            text: "centered".into(),
+            color: Some("red".to_string()),
+            highlight: Some("yellow".to_string()),
+            ..Default::default()
+        }],
+    }];
+    ws.save_blocks(&page.id, &dtos, Some(1)).unwrap();
+    let (_, doc, _) = ws.load_document(&page.id).unwrap().unwrap();
+    assert_eq!(doc.blocks()[0].align, editor_core::BlockAlign::Center);
+    assert_eq!(doc.blocks()[0].font.as_deref(), Some("Charter"));
+    assert_eq!(doc.blocks()[0].content[0].color, Some(NamedColor::Red));
+    assert_eq!(
+        doc.blocks()[0].content[0].highlight,
+        Some(NamedColor::Yellow)
+    );
+    // Incremental path (apply_block_changes) persists them too.
+    let mut block = doc.blocks()[0].clone();
+    block.align = editor_core::BlockAlign::Justify;
+    block.font = None;
+    let rev = ws.page_revision(&page.id).unwrap().unwrap();
+    let upserts = vec![BlockUpsert {
+        block: crate::block_to_dto(&block),
+        pos: 0.0,
+    }];
+    ws.apply_block_changes(&page.id, &upserts, &[], Some(rev))
+        .unwrap();
+    let (_, doc2, _) = ws.load_document(&page.id).unwrap().unwrap();
+    assert_eq!(doc2.blocks()[0].align, editor_core::BlockAlign::Justify);
+    assert_eq!(doc2.blocks()[0].font, None);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn page_meta_tags_and_flags_roundtrip() {
     let (mut ws, dir) = temp_workspace();
     let page = ws.create_page("Paper").unwrap();
@@ -537,6 +608,12 @@ fn math_label_and_inline_math_roundtrip_through_storage() {
         table: None,
         callout: None,
         collapsed: false,
+        align: None,
+        font: None,
+        parent_id: None,
+        column: 0,
+        columns: None,
+        column_weights: Vec::new(),
         content: vec![SegmentDto {
             text: "i\\hbar x".into(),
             math: true,
@@ -591,6 +668,12 @@ fn library_index_tracks_links_backlinks_and_broken() {
         table: None,
         callout: None,
         collapsed: false,
+        align: None,
+        font: None,
+        parent_id: None,
+        column: 0,
+        columns: None,
+        column_weights: Vec::new(),
         content: vec![
             seg("target page", &format!("page:{}", target.id)),
             seg("wiki works", "wiki:Quantum Computing"),
@@ -670,7 +753,7 @@ fn schema_v4_file_migrates_to_v5_page_meta() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
     ws.set_page_tags("P1", &["legacy".to_string()]).unwrap();
     assert_eq!(ws.list_page_tags("P1").unwrap(), vec!["legacy".to_string()]);
     ws.set_page_meta("P1", "status", &serde_json::json!("draft"))
@@ -815,5 +898,75 @@ fn index_remove_tree_and_file_purge_search() {
     index.remove_file(&dir.join("root.templ")).unwrap();
     assert!(index.list_pages().unwrap().is_empty());
     assert!(index.search_global("", 10).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn columns_roundtrip_and_markdown_markers() {
+    let (mut ws, dir) = temp_workspace();
+    let page = ws.create_page("Cols").unwrap();
+    let seg = |text: &str| SegmentDto {
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    let para = |text: &str| BlockDto {
+        id: generate_id(),
+        kind: "paragraph".into(),
+        level: 0,
+        checked: false,
+        language: None,
+        attachment_id: None,
+        table: None,
+        callout: None,
+        collapsed: false,
+        align: None,
+        font: None,
+        parent_id: None,
+        column: 0,
+        columns: None,
+        column_weights: Vec::new(),
+        content: vec![seg(text)],
+    };
+    let container = BlockDto {
+        id: generate_id(),
+        kind: "columns".into(),
+        level: 0,
+        checked: false,
+        language: None,
+        attachment_id: None,
+        table: None,
+        callout: None,
+        collapsed: false,
+        align: None,
+        font: None,
+        parent_id: None,
+        column: 0,
+        columns: Some(vec![vec![para("left")], vec![para("right1"), para("right2")]]),
+        column_weights: vec![2.0, 1.0],
+        content: Vec::new(),
+    };
+    ws.save_blocks(&page.id, &[para("before"), container, para("after")], Some(1))
+        .unwrap();
+    let (_, doc, _) = ws.load_document(&page.id).unwrap().unwrap();
+    assert_eq!(doc.blocks().len(), 3);
+    let cols = doc.blocks()[1].columns.as_ref().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].blocks()[0].plain_text(), "left");
+    assert_eq!(cols[1].blocks().len(), 2);
+    assert_eq!(cols[1].blocks()[1].plain_text(), "right2");
+    assert_eq!(doc.blocks()[1].column_weights, vec![2.0, 1.0]);
+    // Markdown export -> import round-trips the grouping.
+    let md = doc
+        .blocks()
+        .iter()
+        .map(editor_core::block_to_markdown)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(md.contains("<!-- columns:2 -->"), "{md}");
+    let back = parse_markdown_document(&md);
+    let container = back.iter().find(|b| b.kind == "columns").unwrap();
+    let cols = container.columns.as_ref().unwrap();
+    assert_eq!(cols[0][0].plain_text(), "left");
+    assert_eq!(cols[1].len(), 2);
     std::fs::remove_dir_all(dir).ok();
 }

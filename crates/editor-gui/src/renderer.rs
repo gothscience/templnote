@@ -25,7 +25,8 @@ use highlight::highlight_code_spans;
 pub use views::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, LinkPopupView, LinkPreviewView, PanelSide, RightPanelView, SettingsView,
+    FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView, PanelSide,
+    RightPanelView, SettingsView,
     SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView, SwitcherView,
     TableFocusView, ToolbarAction, ToolbarView,
 };
@@ -522,7 +523,8 @@ fn block_margins(kind: BlockKind) -> (f32, f32) {
         | BlockKind::Image
         | BlockKind::Audio
         | BlockKind::Video
-        | BlockKind::File => (16.0, 16.0),
+        | BlockKind::File
+        | BlockKind::Columns => (16.0, 16.0),
         BlockKind::Divider => (26.0, 26.0),
         BlockKind::Footnote => (4.0, 4.0),
         BlockKind::Paragraph => (6.0, 6.0),
@@ -596,10 +598,15 @@ fn attrs_for_span<'a>(
     editor_font: &'a str,
     code_font: &'a str,
     light: bool,
+    font_override: Option<&'a str>,
 ) -> Attrs<'a> {
     // Inline math sets in the serif editor face, italic — like
     // textbook math, even in a code block's neighbourhood.
-    let family = if span.math {
+    let family = if span.code {
+        Family::Name(code_font)
+    } else if let Some(f) = font_override {
+        Family::Name(f)
+    } else if span.math {
         Family::Name(editor_font)
     } else if span.code
         || matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram)
@@ -709,6 +716,11 @@ fn range_rects(
     rects
 }
 
+/// Header shaping-cache keys (title/chip/label buffers).
+type TitleCacheKey = (String, u32, u32, bool, bool, String);
+type ChipCacheKey = (String, u32, bool, String);
+type LabelCacheKey = (String, u32, String, (u8, u8, u8, u8));
+
 /// A shaped block buffer kept between frames, keyed by block id. Reused
 /// when the block's text and the wrap width haven't changed.
 struct CachedBuffer {
@@ -718,9 +730,26 @@ struct CachedBuffer {
 }
 
 /// Cheap allocation-free cache key for a block's display spans.
-fn spans_signature(kind: BlockKind, spans: &[InlineSpan], max_width: f32) -> u64 {
+fn cosmic_align(align: editor_core::BlockAlign) -> glyphon::cosmic_text::Align {
+    match align {
+        editor_core::BlockAlign::Left => glyphon::cosmic_text::Align::Left,
+        editor_core::BlockAlign::Center => glyphon::cosmic_text::Align::Center,
+        editor_core::BlockAlign::Right => glyphon::cosmic_text::Align::Right,
+        editor_core::BlockAlign::Justify => glyphon::cosmic_text::Align::Justified,
+    }
+}
+
+fn spans_signature(
+    kind: BlockKind,
+    spans: &[InlineSpan],
+    max_width: f32,
+    align: editor_core::BlockAlign,
+    font: Option<&str>,
+) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     kind.hash(&mut hasher);
+    align.hash(&mut hasher);
+    font.hash(&mut hasher);
     max_width.to_bits().hash(&mut hasher);
     for span in spans {
         span.hash(&mut hasher);
@@ -729,7 +758,95 @@ fn spans_signature(kind: BlockKind, spans: &[InlineSpan], max_width: f32) -> u64
 }
 
 /// One block's position before scrolling is applied, during a frame.
+/// Identity of a laid-out block: top-level index, optional
+/// column index inside a Columns container, and index within
+/// its list (top-level index when `column` is None).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BlockPath {
+    pub(crate) top: usize,
+    pub(crate) column: Option<usize>,
+    pub(crate) index: usize,
+}
+
+/// Gutter-drag drop resolution (see `drag_target_at_point`).
+#[derive(Debug, Clone, Copy)]
+pub enum DragTarget {
+    /// Insert before this path (index may equal list length to append).
+    Before(Cursor),
+    /// Pair the dragged block with `target` into a new 2-column
+    /// group (`side` -1 = dragged left of target, +1 = right).
+    NewColumn { target: Cursor, side: i32 },
+}
+
+/// Live gutter-drag drop preview (set by the app each motion).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DragPreview {
+    Before(BlockPath),
+    NewColumn(BlockPath, i32),
+}
+
+/// Screen-space column group rect for drag targeting.
+struct GroupRectScreen {
+    top_index: usize,
+    x0: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    /// (x, width, column, is_empty_placeholder_column)
+    tracks: Vec<(f32, f32, usize, bool)>,
+}
+
+pub(crate) fn path_from_cursor(cursor: &Cursor) -> BlockPath {
+    match cursor.column {
+        Some((top, col)) => BlockPath {
+            top,
+            column: Some(col),
+            index: cursor.block_index,
+        },
+        None => BlockPath {
+            top: cursor.block_index,
+            column: None,
+            index: cursor.block_index,
+        },
+    }
+}
+
+pub(crate) fn cursor_from_path(path: BlockPath, byte_offset: usize) -> Cursor {
+    Cursor {
+        block_index: path.index,
+        byte_offset,
+        column: path.column.map(|c| (path.top, c)),
+    }
+}
+
+/// Column separator geometry (unscrolled coordinates).
+struct SeparatorGeom {
+    x: f32,
+    top: f32,
+    height: f32,
+    top_index: usize,
+    boundary: usize,
+}
+
+/// Column group rect + track layout (unscrolled coordinates),
+/// for drag-target hit testing.
+struct GroupRect {
+    top_index: usize,
+    x0: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    /// (x, width, column, is_empty_placeholder_column)
+    tracks: Vec<(f32, f32, usize, bool)>,
+}
+
 struct LaidOutBlock {
+    path: BlockPath,
+    prefix_icon: Option<&'static str>,
+    /// Track/column width this block was shaped at.
+    width: f32,
+    /// Content-left x of the track (before indent).
+    track_left: f32,
     buffer: Rc<Buffer>,
     base_top: f32,
     /// Top of the caption/text buffer (below any media).
@@ -755,7 +872,7 @@ struct LaidOutBlock {
 /// One visual (possibly wrapped) line within a block.
 #[derive(Clone, Copy)]
 struct VisualLine {
-    block_index: usize,
+    path: BlockPath,
     line_top: f32,
     line_height: f32,
 }
@@ -763,7 +880,10 @@ struct VisualLine {
 /// Where one block landed in the most recent frame (screen coordinates,
 /// i.e. after scrolling), used for hit-testing and visual navigation.
 struct FrameBlock {
-    block_index: usize,
+    path: BlockPath,
+    /// Track/column width the block was shaped at.
+    width: f32,
+    track_left: f32,
     top: f32,
     height: f32,
     line_height: f32,
@@ -812,6 +932,11 @@ struct SceneKey {
     /// must invalidate the cached scene or offsets freeze).
     glide_tick: u64,
     flash_tick: u64,
+    /// Hash of the page-header view (title/tags/cover state);
+    /// changes while the cover spring animates or is dragged.
+    header_tick: u64,
+    /// Hovered/dragged column separator (top index, boundary).
+    column_tick: u64,
     selection: Option<(Cursor, Cursor)>,
     scroll_bits: u32,
     width: u32,
@@ -1079,6 +1204,73 @@ fn create_quad_pipeline(
     })
 }
 
+/// Vertical fade quad pipeline (cover bottom fade into the
+/// surface), driven by fade.wgsl. Same instance layout as quads.
+fn create_fade_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    globals_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Fade Shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("fade.wgsl").into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Fade Pipeline Layout"),
+        bind_group_layouts: &[Some(globals_layout)],
+        immediate_size: 0,
+    });
+    let vertex_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<QuadInstance>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+        ],
+    })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Fade Pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &vertex_buffers,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// Fullscreen textured-triangle blit of the cached scene texture.
 fn create_blit_pipeline(
     device: &wgpu::Device,
@@ -1318,12 +1510,144 @@ type PopupRects = (
     Option<(f32, f32, f32, f32)>,
 );
 
+/// Cover band height for a given editor-surface width: ~24% of
+/// the width, clamped so narrow windows stay modest and wide
+/// ones don't become a billboard.
+pub(crate) fn cover_band_height(surface_w: f32) -> f32 {
+    (surface_w * 0.24).clamp(150.0, 300.0)
+}
+
+/// UV window into the cover image for the given band/focal/zoom,
+/// plus the draggable pixel ranges per axis. The image is scaled
+/// to cover the band (overflow cropped by the band edges), then
+/// zoomed (>= 1, never out past fit); the focal point (0..=1)
+/// positions the visible window within the remaining range.
+/// `parallax_px` shifts the window up in image space (the image
+/// visually lags the scroll), clamped to the available range.
+#[allow(clippy::too_many_arguments)]
+fn cover_uv_rect(
+    img_w: f32,
+    img_h: f32,
+    band_w: f32,
+    band_h: f32,
+    focal_x: f32,
+    focal_y: f32,
+    zoom: f32,
+    parallax_px: f32,
+) -> ([f32; 2], [f32; 2], f32, f32) {
+    let (img_w, img_h) = (img_w.max(1.0), img_h.max(1.0));
+    let s0 = (band_w / img_w).max(band_h / img_h);
+    let s = s0 * zoom.max(1.0);
+    let vw = band_w / s;
+    let vh = band_h / s;
+    let range_x = (img_w - vw).max(0.0);
+    let range_y = (img_h - vh).max(0.0);
+    let left = (focal_x.clamp(0.0, 1.0) * range_x).clamp(0.0, range_x);
+    let top = (focal_y.clamp(0.0, 1.0) * range_y - parallax_px / s).clamp(0.0, range_y);
+    (
+        [left / img_w, top / img_h],
+        [vw / img_w, vh / img_h],
+        range_x * s,
+        range_y * s,
+    )
+}
+
+/// `cover_uv_rect` over a transparent-border-trimmed sub-rect of
+/// the image (fractions [x0, y0, x1, y1]): the trimmed content is
+/// what cover-fits the band, so transparent margins in the source
+/// image never show as gaps. Ranges stay in band pixels.
+#[allow(clippy::too_many_arguments)]
+fn cover_uv_rect_trimmed(
+    img_w: f32,
+    img_h: f32,
+    trim: Option<[f32; 4]>,
+    band_w: f32,
+    band_h: f32,
+    focal_x: f32,
+    focal_y: f32,
+    zoom: f32,
+    parallax_px: f32,
+) -> ([f32; 2], [f32; 2], f32, f32) {
+    let Some(t) = trim else {
+        return cover_uv_rect(img_w, img_h, band_w, band_h, focal_x, focal_y, zoom, parallax_px);
+    };
+    let tw = ((t[2] - t[0]).clamp(0.001, 1.0)) * img_w;
+    let th = ((t[3] - t[1]).clamp(0.001, 1.0)) * img_h;
+    let (off, scale, range_x, range_y) =
+        cover_uv_rect(tw, th, band_w, band_h, focal_x, focal_y, zoom, parallax_px);
+    (
+        [
+            t[0] + off[0] * (tw / img_w.max(1.0)),
+            t[1] + off[1] * (th / img_h.max(1.0)),
+        ],
+        [
+            scale[0] * (tw / img_w.max(1.0)),
+            scale[1] * (th / img_h.max(1.0)),
+        ],
+        range_x,
+        range_y,
+    )
+}
+
+/// Focal point that keeps the image point under the cursor fixed
+/// when zooming from `z0` to `z1` (cursor in band pixels).
+#[allow(clippy::too_many_arguments)]
+fn cover_zoom_anchor_focal(
+    img_w: f32,
+    img_h: f32,
+    band_w: f32,
+    band_h: f32,
+    focal_x: f32,
+    focal_y: f32,
+    z0: f32,
+    z1: f32,
+    cursor_x: f32,
+    cursor_y: f32,
+) -> (f32, f32) {
+    let (img_w, img_h) = (img_w.max(1.0), img_h.max(1.0));
+    let s0 = (band_w / img_w).max(band_h / img_h);
+    let convert = |focal: f32, img: f32, band: f32, z_old: f32, z_new: f32, cur: f32| {
+        let s_old = s0 * z_old.max(1.0);
+        let s_new = s0 * z_new.max(1.0);
+        let vw_old = band / s_old;
+        let range_old = (img - vw_old).max(0.0);
+        let img_point = focal.clamp(0.0, 1.0) * range_old + cur / s_old;
+        let vw_new = band / s_new;
+        let range_new = (img - vw_new).max(0.0);
+        if range_new <= 0.0 {
+            return focal;
+        }
+        ((img_point - cur / s_new) / range_new).clamp(0.0, 1.0)
+    };
+    (
+        convert(focal_x, img_w, band_w, z0, z1, cursor_x),
+        convert(focal_y, img_h, band_h, z0, z1, cursor_y),
+    )
+}
+
 /// Inputs for `layout_document` (shared geometry computed by `render`).
-struct LayoutCtx {
+struct LayoutCtx<'a> {
     base_x: f32,
     column_width: f32,
     content_top: f32,
     show_doc: bool,
+    header: Option<&'a HeaderView>,
+    /// Editor surface (center pane) geometry: the cover band spans
+    /// this width edge to edge.
+    surface_left: f32,
+    surface_width: f32,
+    /// Real document cursor for active-block detection (child
+    /// column layouts receive the parent document's cursor).
+    active_cursor: Option<Cursor>,
+    /// (container top index, column) when laying out a child
+    /// column document recursively.
+    path_prefix: Option<(usize, usize)>,
+    /// Shared equation numbers (computed once for the whole
+    /// document in reading order; child layouts reuse them).
+    equation_numbers: Option<&'a std::collections::HashMap<String, usize>>,
+    /// Shared shaped-buffer id set across recursive column
+    /// layouts (top-level layout retains against the union).
+    shaped_ids: Option<&'a std::cell::RefCell<std::collections::HashSet<String>>>,
 }
 
 /// Outputs of `layout_document` consumed by the decoration/text passes.
@@ -1337,34 +1661,67 @@ struct LayoutOutput {
     caret_height: f32,
     /// Lucide icon per block (callout/todo prefixes), parallel to laid_out.
     prefix_icons: Vec<Option<&'static str>>,
+    /// Page header geometry (unscrolled document coordinates).
+    header: Option<HeaderLayout>,
+    /// Final y cursor (document bottom, unscrolled).
+    end_y: f32,
+    separators: Vec<SeparatorGeom>,
+    group_rects: Vec<GroupRect>,
     scroll: f32,
     view_top: f32,
     view_bottom: f32,
 }
 
-/// Vendored Lucide icon SVGs (ISC — see assets/icons/LICENSE).
-/// Maps a screen y to a document insertion index given the
-/// visible block bands `(doc_index, top, height)` in document
-/// order: the top half of a block inserts before it, the bottom
-/// half after it. Used for gutter drag live-reorder targets.
-fn drag_insert_from_bands(bands: &[(usize, f32, f32)], y: f32) -> usize {
-    if bands.is_empty() {
-        return 0;
-    }
-    let pos = bands.partition_point(|&(_, top, _)| top <= y);
-    if pos == 0 {
-        return bands[0].0;
-    }
-    let (idx, top, height) = bands[pos - 1];
-    if y < top + height * 0.5 {
-        idx
-    } else if pos < bands.len() {
-        bands[pos].0
-    } else {
-        idx + 1
-    }
+/// Page-header geometry in unscrolled document coordinates,
+/// produced by `layout_document` and drawn by `render`.
+struct HeaderLayout {
+    /// Total header height (cover + title + tags + gaps).
+    height: f32,
+    cover: Option<CoverGeom>,
+    title_buffer: Rc<Buffer>,
+    title_top: f32,
+    title_height: f32,
+    tags: Vec<TagGeom>,
+    /// Reserved row above the title (unscrolled top, height) that
+    /// hosts the "Add cover" ghost pill when there's no cover.
+    cover_ghost_row: Option<(f32, f32)>,
+    /// Reserved row below the title (unscrolled top, height) that
+    /// hosts the "Add tag" ghost pill when there are no tags.
+    /// The space is always reserved so pills never overlap the
+    /// toolbar above or the first block below.
+    tag_ghost_row: Option<(f32, f32)>,
+    /// Unscrolled bottom of the tags area (title-zone extent).
+    tags_bottom: f32,
 }
 
+struct CoverGeom {
+    /// Draw rect: always the full editor width (0..window width),
+    /// drawn under the side panels.
+    x0: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    /// Visible surface rect (between panels) for hit-testing and
+    /// button placement.
+    vis_x0: f32,
+    vis_width: f32,
+    img_w: f32,
+    img_h: f32,
+    uv_offset: [f32; 2],
+    uv_scale: [f32; 2],
+    range_x: f32,
+    range_y: f32,
+}
+
+struct TagGeom {
+    buffer: Rc<Buffer>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Vendored Lucide icon SVGs (ISC — see assets/icons/LICENSE).
 fn icon_svg(name: &str) -> Option<&'static str> {
     Some(match name {
         "panel-left" => include_str!("../assets/icons/panel-left.svg"),
@@ -1388,6 +1745,10 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         "table" => include_str!("../assets/icons/table.svg"),
         "search" => include_str!("../assets/icons/search.svg"),
         "trash-2" => include_str!("../assets/icons/trash-2.svg"),
+        "image-plus" => include_str!("../assets/icons/image-plus.svg"),
+        "refresh-ccw" => include_str!("../assets/icons/refresh-ccw.svg"),
+        "move" => include_str!("../assets/icons/move.svg"),
+        "plus" => include_str!("../assets/icons/plus.svg"),
         "grip-vertical" => include_str!("../assets/icons/grip-vertical.svg"),
         "check" => include_str!("../assets/icons/check.svg"),
         _ => return None,
@@ -1410,10 +1771,38 @@ pub struct Renderer {
     overlay_text_renderer: TextRenderer,
     viewport: Viewport,
     quad_pipeline: wgpu::RenderPipeline,
+    fade_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     buffer_cache: HashMap<String, CachedBuffer>,
+    /// Rendered math/diagram preview texts keyed by
+    /// (block id, source hash, is_math): layout re-renders every
+    /// visible inactive preview block per frame otherwise.
+    preview_text_cache: HashMap<(String, u64, bool), String>,
     prefix_cache: HashMap<(String, u32, u32), Rc<Buffer>>,
+    /// Page-header shaping caches (title + tag chips + button labels).
+    title_cache: Option<(TitleCacheKey, Rc<Buffer>)>,
+    last_title_buffer: Option<Rc<Buffer>>,
+    last_title_origin_screen: Option<(f32, f32)>,
+    last_title_caret_screen: Option<(f32, f32, f32)>,
+    chip_cache: HashMap<ChipCacheKey, Rc<Buffer>>,
+    label_cache: HashMap<LabelCacheKey, Rc<Buffer>>,
+    /// Header hit rects in SCREEN coordinates, rebuilt every render.
+    last_cover_band_screen: Option<(f32, f32, f32, f32)>,
+    last_cover_ranges: (f32, f32),
+    last_cover_geom: Option<(f32, f32, f32, f32, f32, f32)>,
+    last_cover_buttons: Vec<(f32, f32, f32, f32, HeaderHit)>,
+    last_title_rect_screen: Option<(f32, f32, f32, f32)>,
+    last_title_zone_screen: Option<(f32, f32, f32, f32)>,
+    last_tag_hits_screen: Vec<(f32, f32, f32, f32, usize)>,
+    last_add_cover_screen: Option<(f32, f32, f32, f32)>,
+    last_add_tag_screen: Option<(f32, f32, f32, f32)>,
+    last_separator_hits_screen: Vec<(f32, f32, f32, f32, usize, usize)>,
+    drag_preview: Option<DragPreview>,
+    drag_x_offset: f32,
+    resizing: bool,
+    resize_at_limit: bool,
+    last_group_hits_screen: Vec<GroupRectScreen>,
     quad_buffer: Option<wgpu::Buffer>,
     quad_capacity: usize,
     caret_buffer: Option<wgpu::Buffer>,
@@ -1431,17 +1820,16 @@ pub struct Renderer {
     media_capacity: usize,
     scene_epoch: u64,
     last_sidebar_hits: Vec<(f32, f32, f32, f32, String)>,
-    last_gutter_hits: Vec<(f32, f32, f32, f32, usize)>,
+    last_gutter_hits: Vec<(f32, f32, f32, f32, BlockPath)>,
     last_block_menu_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_block_submenu_hits: Vec<(f32, f32, f32, f32, usize)>,
     #[allow(clippy::type_complexity)]
     last_block_menu_panels: (Option<(f32, f32, f32, f32)>, Option<(f32, f32, f32, f32)>),
     /// Reused scratch for drag-target band collection (avoids a
     /// fresh allocation per motion event while dragging).
-    drag_bands_scratch: Vec<(usize, f32, f32)>,
     /// Block whose gutter drag icon is shown (mouse hover).
     /// (block, alpha) gutter-icon fade values from hover springs.
-    gutter_alphas: Vec<(usize, f32)>,
+    gutter_alphas: Vec<(BlockPath, f32)>,
     /// Per-block visual glide offsets (FLIP drag animation).
     block_glide_offsets: std::collections::HashMap<String, f32>,
     /// GPU drag layer: captured copy of the dragged block's last
@@ -1463,7 +1851,7 @@ pub struct Renderer {
     drag_instance_buffer: Option<wgpu::Buffer>,
     drag_shadow_buffer: Option<wgpu::Buffer>,
     /// Block currently being gutter-dragged (highlight + icon).
-    drag_gutter_block: Option<usize>,
+    drag_gutter_block: Option<BlockPath>,
     /// Document column left edge from the last frame (gutter x).
     last_base_x: f32,
     last_column_width: f32,
@@ -1491,7 +1879,7 @@ pub struct Renderer {
     /// Latest table focus/edit view (for caret computation).
     last_table_focus: Option<TableFocusView>,
     /// (x, y, w, h, block_index) toggle chevron hit rects (screen coords).
-    last_toggle_hits: Vec<(f32, f32, f32, f32, usize)>,
+    last_toggle_hits: Vec<(f32, f32, f32, f32, BlockPath)>,
     /// Edit-caret positions from the last layout: (block,row,col) -> (x,y,h) unscrolled.
     table_carets: HashMap<(usize, usize, usize), (f32, f32, f32)>,
     /// (x, y, w, h) of the settings page in the center panel.
@@ -1538,9 +1926,9 @@ pub struct Renderer {
     /// Transient caret-slide offset (logical px), (0,0) when idle.
     caret_offset: (f32, f32),
     /// Previous caret block's plain text, for insert-flash diffing.
-    prev_active_block: Option<(usize, String)>,
+    prev_active_block: Option<(BlockPath, String)>,
     /// Recent-edit highlight: (block idx, byte start, byte end, at).
-    insert_flash: Option<(usize, usize, usize, Instant)>,
+    insert_flash: Option<(BlockPath, usize, usize, Instant)>,
     scroll_offset: f32,
     content_height: f32,
     /// Display scale factor from the OS (1.0, 1.25, 2.0, ...).
@@ -1763,6 +2151,7 @@ impl Renderer {
         let (globals_buffer, globals_layout, globals_bind_group) =
             create_globals(&device, width, height);
         let quad_pipeline = create_quad_pipeline(&device, config.format, &globals_layout);
+        let fade_pipeline = create_fade_pipeline(&device, config.format, &globals_layout);
         let (blit_pipeline, blit_layout, blit_sampler) =
             create_blit_pipeline(&device, config.format);
         let media_pipeline =
@@ -1813,10 +2202,33 @@ impl Renderer {
             overlay_text_renderer,
             viewport,
             quad_pipeline,
+            fade_pipeline,
             globals_buffer,
             globals_bind_group,
             buffer_cache: HashMap::new(),
+            preview_text_cache: HashMap::new(),
             prefix_cache: HashMap::new(),
+            title_cache: None,
+            last_title_buffer: None,
+            last_title_origin_screen: None,
+            last_title_caret_screen: None,
+            chip_cache: HashMap::new(),
+            label_cache: HashMap::new(),
+            last_cover_band_screen: None,
+            last_cover_ranges: (0.0, 0.0),
+            last_cover_geom: None,
+            last_cover_buttons: Vec::new(),
+            last_title_rect_screen: None,
+            last_title_zone_screen: None,
+            last_tag_hits_screen: Vec::new(),
+            last_add_cover_screen: None,
+            last_add_tag_screen: None,
+            last_separator_hits_screen: Vec::new(),
+            drag_preview: None,
+            drag_x_offset: 0.0,
+            resizing: false,
+            resize_at_limit: false,
+            last_group_hits_screen: Vec::new(),
             quad_buffer: None,
             quad_capacity: 0,
             caret_buffer: None,
@@ -1838,7 +2250,6 @@ impl Renderer {
             last_block_menu_hits: Vec::new(),
             last_block_submenu_hits: Vec::new(),
             last_block_menu_panels: (None, None),
-            drag_bands_scratch: Vec::new(),
             gutter_alphas: Vec::new(),
             block_glide_offsets: std::collections::HashMap::new(),
             drag_texture: None,
@@ -1961,6 +2372,9 @@ impl Renderer {
         self.code_font = code.to_string();
         self.buffer_cache.clear();
         self.prefix_cache.clear();
+        self.title_cache = None;
+        self.chip_cache.clear();
+        self.label_cache.clear();
         self.scene_epoch += 1;
     }
 
@@ -2018,6 +2432,38 @@ impl Renderer {
     /// Sets the transient caret-slide offset (logical px).
     pub fn set_caret_offset(&mut self, offset: (f32, f32)) {
         self.caret_offset = offset;
+    }
+
+    fn cached_math_preview(&mut self, block_id: &str, src: &str) -> String {
+        use std::hash::Hash;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut hasher);
+        let key = (block_id.to_owned(), hasher.finish(), true);
+        if let Some(v) = self.preview_text_cache.get(&key) {
+            return v.clone();
+        }
+        let rendered = editor_core::render_math_preview(src);
+        if self.preview_text_cache.len() > 256 {
+            self.preview_text_cache.clear();
+        }
+        self.preview_text_cache.insert(key, rendered.clone());
+        rendered
+    }
+
+    fn cached_diagram_preview(&mut self, block_id: &str, src: &str) -> String {
+        use std::hash::Hash;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        src.hash(&mut hasher);
+        let key = (block_id.to_owned(), hasher.finish(), false);
+        if let Some(v) = self.preview_text_cache.get(&key) {
+            return v.clone();
+        }
+        let rendered = editor_core::render_diagram_preview(src);
+        if self.preview_text_cache.len() > 256 {
+            self.preview_text_cache.clear();
+        }
+        self.preview_text_cache.insert(key, rendered.clone());
+        rendered
     }
 
     /// Sets the page-crossfade alpha for the blit (1.0 = opaque).
@@ -2229,7 +2675,7 @@ impl Renderer {
     /// (block, alpha) gutter-icon fades for this frame (hover
     /// springs from the app layer; the dragged block is forced to
     /// full alpha at draw time).
-    pub fn set_gutter_alphas(&mut self, alphas: Vec<(usize, f32)>) {
+    pub fn set_gutter_alphas(&mut self, alphas: Vec<(BlockPath, f32)>) {
         self.gutter_alphas = alphas;
     }
 
@@ -2246,10 +2692,10 @@ impl Renderer {
         self.drag_capture_active
     }
 
-    /// Whether this doc index is currently hidden from the base
+    /// Whether this block is currently hidden from the base
     /// scene (captured into the GPU drag layer).
-    fn is_drag_hidden(&self, idx: usize) -> bool {
-        self.drag_capture_active && self.drag_gutter_block == Some(idx)
+    fn is_drag_hidden(&self, path: BlockPath) -> bool {
+        self.drag_capture_active && self.drag_gutter_block == Some(path)
     }
 
     /// Copies the block's current rendered pixels from the scene
@@ -2257,7 +2703,7 @@ impl Renderer {
     /// scene. Returns false when no scene/block is available yet
     /// (caller falls back to glide-offset floating). Idempotent
     /// while a capture is active.
-    pub fn begin_drag_capture(&mut self, block_index: usize) -> bool {
+    pub fn begin_drag_capture(&mut self, path: BlockPath) -> bool {
         if self.drag_capture_active {
             return true;
         }
@@ -2266,14 +2712,14 @@ impl Renderer {
         };
         let Some(fb) = self
             .frame_blocks
-            .get(block_index)
-            .filter(|b| b.block_index == block_index && b.height > 0.0)
+            .iter()
+            .find(|b| b.path == path && b.height > 0.0)
         else {
             return false;
         };
         let scale = self.scale;
-        let x0 = (self.last_base_x - 32.0).max(0.0);
-        let x1 = self.last_base_x + self.last_column_width;
+        let x0 = (fb.prefix_left - 36.0).max(0.0);
+        let x1 = fb.prefix_left + fb.width + 36.0;
         let y0 = (fb.top - 2.0).max(0.0);
         let y1 = fb.top + fb.height + 2.0;
         let px = |v: f32| (v * scale).round() as u32;
@@ -2340,7 +2786,7 @@ impl Renderer {
         );
         self.queue.submit(Some(encoder.finish()));
         self.drag_capture_active = true;
-        self.drag_gutter_block = Some(block_index);
+        self.drag_gutter_block = Some(path);
         self.drag_capture_physical = (cw, ch);
         self.drag_capture_logical = (x0, y0, x1 - x0, y1 - y0);
         self.drag_top = y0;
@@ -2361,76 +2807,189 @@ impl Renderer {
     }
 
     /// Block currently being gutter-dragged (highlight + icon).
-    pub fn set_drag_gutter(&mut self, block: Option<usize>) {
+    pub fn set_drag_gutter(&mut self, block: Option<BlockPath>) {
         self.drag_gutter_block = block;
     }
 
-    /// Block index whose gutter icon is under the point, if any.
-    pub fn gutter_at_point(&self, x: f32, y: f32) -> Option<usize> {
-        hit_index(&self.last_gutter_hits, x, y)
+    pub fn set_drag_preview(&mut self, preview: Option<DragPreview>) {
+        self.drag_preview = preview;
+    }
+
+    pub fn set_drag_x_offset(&mut self, offset: f32) {
+        self.drag_x_offset = offset;
+    }
+
+    pub fn set_resizing(&mut self, resizing: bool) {
+        self.resizing = resizing;
+        if !resizing {
+            self.resize_at_limit = false;
+        }
+    }
+
+    pub fn set_resize_at_limit(&mut self, at_limit: bool) {
+        self.resize_at_limit = at_limit;
+    }
+
+    /// Captured drag texture rect (logical x, y, w, h).
+    pub fn drag_capture_rect(&self) -> (f32, f32, f32, f32) {
+        self.drag_capture_logical
+    }
+
+    /// Block whose gutter icon is under the point, if any.
+    pub fn gutter_at_point(&self, x: f32, y: f32) -> Option<BlockPath> {
+        self.last_gutter_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, p)| *p)
     }
 
     /// Screen rect of a block's gutter icon from the last frame.
-    pub fn gutter_rect_for(&self, block_index: usize) -> Option<(f32, f32, f32, f32)> {
+    pub fn gutter_rect_for(&self, path: &BlockPath) -> Option<(f32, f32, f32, f32)> {
         self.last_gutter_hits
             .iter()
-            .find(|(_, _, _, _, idx)| *idx == block_index)
+            .find(|(_, _, _, _, p)| p == path)
             .map(|(x, y, w, h, _)| (*x, *y, *w, *h))
     }
 
     /// Visible block whose screen band contains the point (mouse
     /// must be at/right of the gutter column). Hidden (zero-height)
     /// blocks never match.
-    pub fn block_at_point(&self, x: f32, y: f32) -> Option<usize> {
-        if x < self.last_base_x - 36.0 {
-            return None;
+    /// Visible block whose screen band contains the point
+    /// (columns-aware: among same-band candidates the track
+    /// containing x wins). Hidden (zero-height) blocks never match.
+    pub fn block_at_point(&self, x: f32, y: f32) -> Option<BlockPath> {
+        let candidates: Vec<&FrameBlock> = self
+            .frame_blocks
+            .iter()
+            .filter(|b| b.height > 0.0 && b.top <= y && y < b.top + b.height)
+            .collect();
+        if let Some(hit) = candidates
+            .iter()
+            .copied()
+            .find(|b| x >= b.prefix_left - 36.0 && x < b.prefix_left + b.width + 36.0)
+        {
+            return Some(hit.path);
         }
-        for fb in &self.frame_blocks {
-            if fb.height > 0.0 && fb.top <= y && y < fb.top + fb.height {
-                return Some(fb.block_index);
-            }
-            if fb.top > y {
-                break;
-            }
-        }
-        None
+        candidates.first().map(|b| b.path)
     }
 
-    /// (block_index, screen top) for every laid-out block of the
-    /// last frame, in document order (drag snapshot/cancel math).
-    pub fn frame_block_tops(&self) -> Vec<(usize, f32)> {
-        self.frame_blocks
-            .iter()
-            .map(|b| (b.block_index, b.top))
-            .collect()
-    }
 
     /// (screen top, height) of a block in the last frame.
-    pub fn frame_block_geometry(&self, block_index: usize) -> Option<(f32, f32)> {
+    pub fn frame_block_geometry(&self, path: &BlockPath) -> Option<(f32, f32)> {
         self.frame_blocks
-            .get(block_index)
-            .filter(|b| b.block_index == block_index)
+            .iter()
+            .find(|b| &b.path == path)
             .map(|b| (b.top, b.height))
     }
 
-    /// Insertion index for a gutter drag at screen y, over the
-    /// visible (non-zero-height) block bands of the last frame.
-    pub fn drag_insert_before(&mut self, y: f32) -> Option<usize> {
-        self.drag_bands_scratch.clear();
-        self.drag_bands_scratch.extend(
-            self.frame_blocks
+    /// Drop target for a gutter drag released at (x, y): inside a
+    /// column group it resolves to that column (insert before the
+    /// first block below y, or append); near a plain block's
+    /// left/right edge it proposes pairing into a new column;
+    /// elsewhere it is the flat insertion point.
+    pub fn drag_target_at_point(&self, x: f32, y: f32) -> Option<DragTarget> {
+        if let Some(gr) = self
+            .last_group_hits_screen
+            .iter()
+            .find(|g| x >= g.x0 && x < g.x0 + g.width && y >= g.top && y < g.top + g.height)
+        {
+            let track = gr
+                .tracks
                 .iter()
-                .filter(|fb| fb.height > 0.0)
-                .map(|fb| (fb.block_index, fb.top, fb.height)),
-        );
-        if self.drag_bands_scratch.is_empty() {
-            return None;
+                .find(|(tx, tw, _, _)| x >= *tx && x < *tx + *tw)
+                .or_else(|| {
+                    gr.tracks
+                        .iter()
+                        .min_by_key(|(tx, _, _, _)| (*tx - x).abs() as i64)
+                })?;
+            let col = track.2;
+            let col_blocks: Vec<&FrameBlock> = self
+                .frame_blocks
+                .iter()
+                .filter(|b| b.path.top == gr.top_index && b.path.column == Some(col))
+                .collect();
+            let ins = col_blocks
+                .iter()
+                .position(|b| b.top > y)
+                .map(|i| col_blocks[i].path.index)
+                .unwrap_or_else(|| {
+                    col_blocks.last().map(|b| b.path.index + 1).unwrap_or(0)
+                });
+            return Some(DragTarget::Before(Cursor {
+                block_index: ins,
+                byte_offset: 0,
+                column: Some((gr.top_index, col)),
+            }));
         }
-        Some(drag_insert_from_bands(&self.drag_bands_scratch, y))
+        // Flat fallback with edge-pairing near plain blocks.
+        let mut target: Option<&FrameBlock> = None;
+        for fb in &self.frame_blocks {
+            if fb.height > 0.0 && fb.top <= y && y < fb.top + fb.height {
+                target = Some(fb);
+                break;
+            }
+            if fb.top > y {
+                target = Some(fb);
+                break;
+            }
+        }
+        let fb = target.or_else(|| self.frame_blocks.last())?;
+        if fb.path.column.is_none()
+            && fb.height > 0.0
+            && y >= fb.top
+            && y < fb.top + fb.height
+        {
+            if x < fb.prefix_left + 28.0 {
+                return Some(DragTarget::NewColumn {
+                    target: cursor_from_path(fb.path, 0),
+                    side: -1,
+                });
+            }
+            if x > fb.prefix_left + fb.width - 28.0 {
+                return Some(DragTarget::NewColumn {
+                    target: cursor_from_path(fb.path, 0),
+                    side: 1,
+                });
+            }
+        }
+        // Insert before the first block starting below y (or
+        // append after the last block of its list).
+        let last = self.frame_blocks.last()?;
+        let before = self
+            .frame_blocks
+            .iter()
+            .find(|b| b.top > y)
+            .unwrap_or(last);
+        if before.top > y {
+            Some(DragTarget::Before(cursor_from_path(before.path, 0)))
+        } else {
+            Some(DragTarget::Before(cursor_from_path(
+                BlockPath {
+                    top: before.path.top,
+                    column: before.path.column,
+                    index: before.path.index + 1,
+                },
+                0,
+            )))
+        }
     }
 
-    /// Block-menu hit under the point (submenu rows first, then
-    /// main rows, then either panel body).
+    /// Last frame's text-column width (resize-drag math).
+    pub fn column_width(&self) -> f32 {
+        self.last_column_width
+    }
+
+    /// Column separator under the point: (container top index,
+    /// boundary column index after which the separator sits).
+    pub fn separator_at_point(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        self.last_separator_hits_screen
+            .iter()
+            .find(|(hx, hy, hw, hh, _, _)| {
+                x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh
+            })
+            .map(|(_, _, _, _, top, boundary)| (*top, *boundary))
+    }
+
     pub fn block_menu_at_point(&self, x: f32, y: f32) -> Option<BlockMenuHit> {
         let inside = |x: f32, y: f32, r: &(f32, f32, f32, f32)| {
             x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
@@ -2457,6 +3016,25 @@ impl Renderer {
     /// Sets the IME preedit text to render at the caret.
     pub fn set_ime_preedit(&mut self, preedit: Option<String>) {
         self.ime_preedit = preedit.filter(|s| !s.is_empty());
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.depth_texture = None;
+        self.clamp_scroll();
+        self.surface.configure(&self.device, &self.config);
+        self.queue.write_buffer(
+            &self.globals_buffer,
+            0,
+            bytemuck::bytes_of(&Globals {
+                screen_size: [width as f32, height as f32],
+                _padding: [0.0, 0.0],
+            }),
+        );
     }
 
     pub fn max_scroll(&self) -> f32 {
@@ -2524,35 +3102,41 @@ impl Renderer {
     /// in the last rendered frame.
     pub fn cursor_at_point(&self, x: f32, y: f32) -> Option<Cursor> {
         let frame = self.frame_blocks.first()?;
-        let block = if y < frame.top {
-            frame
+        // Columns share y bands: among blocks whose band contains
+        // y, prefer the one whose track contains x.
+        let mut candidates: Vec<&FrameBlock> = self
+            .frame_blocks
+            .iter()
+            .filter(|b| b.height > 0.0 && y >= b.top && y < b.top + b.height)
+            .collect();
+        let block = if candidates.is_empty() {
+            if y < frame.top {
+                frame
+            } else {
+                self.frame_blocks.last()?
+            }
+        } else if candidates.len() == 1 {
+            candidates[0]
         } else {
-            self.frame_blocks
+            candidates
                 .iter()
-                .find(|b| y >= b.top && y < b.top + b.height)
-                .or_else(|| self.frame_blocks.last())?
+                .copied()
+                .find(|b| x >= b.prefix_left - 36.0 && x < b.prefix_left + b.width + 36.0)
+                .unwrap_or(candidates[0])
         };
+        candidates.clear();
         if block.is_empty {
-            return Some(Cursor {
-                block_index: block.block_index,
-                byte_offset: 0,
-            });
+            return Some(cursor_from_path(block.path, 0));
         }
         if block.media_height > 0.0 && y < block.top + block.media_height {
             // Click on the media itself: caret goes to the caption start.
-            return Some(Cursor {
-                block_index: block.block_index,
-                byte_offset: 0,
-            });
+            return Some(cursor_from_path(block.path, 0));
         }
         let local_x = (x - block.left).max(0.0);
         let local_y = (y - block.top - block.media_height)
             .clamp(0.0, (block.height - block.media_height - 1.0).max(0.0));
         let byte_offset = hit_global_offset(&block.buffer, local_x, local_y).unwrap_or(0);
-        Some(Cursor {
-            block_index: block.block_index,
-            byte_offset,
-        })
+        Some(cursor_from_path(block.path, byte_offset))
     }
 
     /// If the point hits a todo checkbox in the last frame, returns that
@@ -2568,10 +3152,7 @@ impl Renderer {
                 && y >= block.top - 4.0
                 && y < block.top + 36.0
             {
-                return Some(Cursor {
-                    block_index: block.block_index,
-                    byte_offset: 0,
-                });
+                return Some(cursor_from_path(block.path, 0));
             }
         }
         None
@@ -2582,7 +3163,7 @@ impl Renderer {
         let block = self
             .frame_blocks
             .iter()
-            .find(|b| b.block_index == cursor.block_index)?;
+            .find(|b| b.path == path_from_cursor(&cursor))?;
         Some(compute_cursor_pos(
             &block.buffer,
             cursor.byte_offset,
@@ -2593,9 +3174,11 @@ impl Renderer {
 
     fn current_visual_line(&self, cursor: Cursor) -> Option<(usize, f32, f32)> {
         let (cx, cy) = self.cursor_local_pos(cursor)?;
-        let idx = self.frame_lines.iter().position(|line| {
-            line.block_index == cursor.block_index && (line.line_top - cy).abs() < 0.01
-        })?;
+        let path = path_from_cursor(&cursor);
+        let idx = self
+            .frame_lines
+            .iter()
+            .position(|line| line.path == path && (line.line_top - cy).abs() < 0.01)?;
         Some((idx, cx, cy))
     }
 
@@ -2609,115 +3192,94 @@ impl Renderer {
         goal_x: Option<f32>,
     ) -> Option<(Cursor, f32)> {
         let (idx, cx, _) = self.current_visual_line(cursor)?;
-        let lines = &self.frame_lines;
+        let cur_path = path_from_cursor(&cursor);
+        // In a column, vertical movement stays within the column;
+        // at its boundary the flat neighbour (reading order) wins.
+        let in_column = cur_path.column.is_some();
+        let lines: Vec<usize> = self
+            .frame_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| {
+                !in_column
+                    || (l.path.top == cur_path.top && l.path.column == cur_path.column)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let fc = lines.iter().position(|&i| i == idx)?;
         let used_x = goal_x.unwrap_or(cx);
-        let target_idx = (idx as i32 + line_delta).clamp(0, lines.len() as i32 - 1) as usize;
-        let VisualLine {
-            block_index: target_block,
-            line_top: target_top,
-            line_height: target_height,
-        } = lines[target_idx];
-
-        if target_idx == idx {
-            // On the first/last visual line: Up first goes to the line
-            // start (Down: line end); pressing again at that boundary
-            // crosses into the adjacent block.
+        let flat_neighbour = |down: bool| -> Option<Cursor> {
+            let pos = self.frame_blocks.iter().position(|b| b.path == cur_path)?;
+            let nb = if down {
+                self.frame_blocks.get(pos + 1)
+            } else if pos > 0 {
+                self.frame_blocks.get(pos - 1)
+            } else {
+                None
+            }?;
+            let byte = if down {
+                0
+            } else {
+                nb.buffer
+                    .layout_runs()
+                    .last()
+                    .and_then(|r| r.glyphs.last())
+                    .map(|g| g.end)
+                    .unwrap_or(0)
+            };
+            Some(cursor_from_path(nb.path, byte))
+        };
+        let target_fc = (fc as i32 + line_delta).clamp(0, lines.len() as i32 - 1) as usize;
+        if target_fc == fc {
+            // Boundary within the (column) line list: line start/end,
+            // then cross to the flat neighbour block.
+            let line = self.frame_lines[idx];
             let block = self
                 .frame_blocks
                 .iter()
-                .find(|b| b.block_index == target_block)?;
+                .find(|b| b.path == line.path)?;
             if block.is_empty {
-                return Some((
-                    if line_delta < 0 && target_block > 0 {
-                        Cursor {
-                            block_index: target_block - 1,
-                            byte_offset: usize::MAX,
-                        }
-                    } else if line_delta > 0 && target_block + 1 < self.frame_blocks.len() {
-                        Cursor {
-                            block_index: target_block + 1,
-                            byte_offset: 0,
-                        }
-                    } else {
-                        cursor
-                    },
-                    used_x,
-                ));
+                return Some((flat_neighbour(line_delta > 0).unwrap_or(cursor), used_x));
             }
             let offset = if line_delta < 0 {
-                hit_global_offset(&block.buffer, 0.0, target_top)
+                hit_global_offset(&block.buffer, 0.0, line.line_top)
             } else {
-                hit_global_offset(&block.buffer, f32::MAX, target_top + target_height / 2.0)
+                hit_global_offset(
+                    &block.buffer,
+                    f32::MAX,
+                    line.line_top + line.line_height / 2.0,
+                )
             };
             let offset = offset?;
             if offset != cursor.byte_offset {
-                return Some((
-                    Cursor {
-                        block_index: target_block,
-                        byte_offset: offset,
-                    },
-                    used_x,
-                ));
+                return Some((cursor_from_path(line.path, offset), used_x));
             }
-            return Some((
-                if line_delta < 0 && target_block > 0 {
-                    Cursor {
-                        block_index: target_block - 1,
-                        byte_offset: usize::MAX,
-                    }
-                } else if line_delta > 0 && target_block + 1 < self.frame_blocks.len() {
-                    Cursor {
-                        block_index: target_block + 1,
-                        byte_offset: 0,
-                    }
-                } else {
-                    cursor
-                },
-                used_x,
-            ));
+            return Some((flat_neighbour(line_delta > 0).unwrap_or(cursor), used_x));
         }
-
+        let line = self.frame_lines[lines[target_fc]];
         let block = self
             .frame_blocks
             .iter()
-            .find(|b| b.block_index == target_block)?;
+            .find(|b| b.path == line.path)?;
         if block.is_empty {
-            return Some((
-                Cursor {
-                    block_index: target_block,
-                    byte_offset: 0,
-                },
-                used_x,
-            ));
+            return Some((cursor_from_path(line.path, 0), used_x));
         }
-        let local_y = target_top + target_height / 2.0;
+        let local_y = line.line_top + line.line_height / 2.0;
         let byte_offset = hit_global_offset(&block.buffer, used_x, local_y)?;
-        Some((
-            Cursor {
-                block_index: target_block,
-                byte_offset,
-            },
-            used_x,
-        ))
+        Some((cursor_from_path(line.path, byte_offset), used_x))
     }
 
     /// Start (`end == false`) or end of the visual line the cursor is on.
     pub fn visual_line_boundary(&self, cursor: Cursor, end: bool) -> Option<Cursor> {
         let (idx, _, _) = self.current_visual_line(cursor)?;
         let VisualLine {
-            block_index,
+            path,
             line_top,
             line_height,
         } = self.frame_lines[idx];
-        let block = self
-            .frame_blocks
-            .iter()
-            .find(|b| b.block_index == block_index)?;
+        let block = self.frame_blocks.iter().find(|b| b.path == path)?;
         if block.is_empty {
-            return Some(Cursor {
-                block_index,
-                byte_offset: 0,
-            });
+            return Some(cursor_from_path(path, 0));
         }
         // Find this run within the block's layout runs.
         let run = block
@@ -2735,29 +3297,7 @@ impl Renderer {
         } else {
             line_start + run.glyphs.first().unwrap().start
         };
-        Some(Cursor {
-            block_index,
-            byte_offset,
-        })
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.config.width = width;
-        self.config.height = height;
-        self.depth_texture = None;
-        self.clamp_scroll();
-        self.surface.configure(&self.device, &self.config);
-        self.queue.write_buffer(
-            &self.globals_buffer,
-            0,
-            bytemuck::bytes_of(&Globals {
-                screen_size: [width as f32, height as f32],
-                _padding: [0.0, 0.0],
-            }),
-        );
+        Some(cursor_from_path(path, byte_offset))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2776,6 +3316,8 @@ impl Renderer {
         emoji: Option<&EmojiView>,
         block_menu: Option<&BlockMenuView>,
         status: &StatusView,
+        header: Option<&HeaderView>,
+        column_hover: Option<(usize, usize)>,
     ) -> SceneKey {
         SceneKey {
             revision: doc.revision(),
@@ -2838,12 +3380,19 @@ impl Renderer {
             gutter_tick: {
                 // Commutative fold (no clone+sort per frame):
                 // order-independent sum of per-entry hashes.
+                fn path_hash(p: &BlockPath) -> u64 {
+                    let mut h = 0xcbf2_9ce4_8422_2325u64;
+                    for v in [p.top as u64, p.column.map_or(u64::MAX, |c| c as u64), p.index as u64] {
+                        h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                    h
+                }
                 let mut tick = self
                     .drag_gutter_block
-                    .map_or(0, |i| ((i as u64) << 32) | 2048);
-                for (idx, a) in &self.gutter_alphas {
-                    let e = ((*idx as u64) << 32)
-                        ^ ((a.clamp(0.0, 1.0) * 2048.0).round() as u64);
+                    .map_or(0, |p| path_hash(&p) | 2048);
+                for (p, a) in &self.gutter_alphas {
+                    let e = path_hash(p) ^ ((a.clamp(0.0, 1.0) * 2048.0).round() as u64);
                     tick = tick.wrapping_add(e.wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 }
                 tick
@@ -2864,11 +3413,47 @@ impl Renderer {
                 }
                 tick
             },
-            // Changes every millisecond while a flash is live, forcing
-            // full renders so the fade updates; 0 when no flash.
-            flash_tick: self
-                .insert_flash
-                .map_or(0, |(_, _, _, t)| t.elapsed().as_millis() as u64 + 1),
+            column_tick: column_hover
+                .map_or(0, |(top, b)| ((top as u64) << 16) | b as u64),
+            header_tick: {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                use std::hash::Hash;
+                match header {
+                    None => 0u8.hash(&mut hasher),
+                    Some(hv) => {
+                        1u8.hash(&mut hasher);
+                        hv.title.hash(&mut hasher);
+                        hv.title_edit.hash(&mut hasher);
+                        hv.tags.hash(&mut hasher);
+                        hv.cover_id.hash(&mut hasher);
+                        // Quantized so a settled spring (tiny float
+                        // residue) doesn't bust the cache forever.
+                        ((hv.focal_x * 4096.0).round() as i64).hash(&mut hasher);
+                        ((hv.focal_y * 4096.0).round() as i64).hash(&mut hasher);
+                        ((hv.zoom * 4096.0).round() as i64).hash(&mut hasher);
+                        ((hv.cover_anim.clamp(0.0, 1.0) * 512.0).round() as i64)
+                            .hash(&mut hasher);
+                        ((hv.hover_alpha.clamp(0.0, 1.0) * 512.0).round() as i64)
+                            .hash(&mut hasher);
+                        ((hv.caret_offset.0 * 32.0).round() as i64).hash(&mut hasher);
+                        ((hv.caret_offset.1 * 32.0).round() as i64).hash(&mut hasher);
+                        hv.hover_cover.hash(&mut hasher);
+                        hv.hover_title.hash(&mut hasher);
+                        hv.dragging_cover.hash(&mut hasher);
+                    }
+                }
+                hasher.finish()
+            },
+            // Quantized (16ms) while a flash is live so the fade
+            // updates; 0 once expired — an ever-growing elapsed
+            // count would bust the scene cache on every later
+            // frame even though nothing is flashing.
+            flash_tick: if self.insert_flash_active() {
+                self.insert_flash
+                    .map_or(0, |(_, _, _, t)| t.elapsed().as_millis() as u64 / 16 + 1)
+            } else {
+                0
+            },
             selection: doc.selection_range(),
             scroll_bits: self.scroll_offset.to_bits(),
             width: self.config.width,
@@ -2913,6 +3498,105 @@ impl Renderer {
             .iter()
             .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
             .map(|(_, _, _, _, action)| *action)
+    }
+
+    /// Page-header hit test (screen coordinates): buttons and
+    /// ghosts first, then tag chips, title, and the cover band.
+    pub fn header_hit_at_point(&self, x: f32, y: f32) -> Option<HeaderHit> {
+        let inside = |r: &(f32, f32, f32, f32)| {
+            x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+        };
+        if let Some((_, _, _, _, hit)) = self
+            .last_cover_buttons
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+        {
+            return Some(*hit);
+        }
+        if let Some(r) = &self.last_add_cover_screen
+            && inside(r)
+        {
+            return Some(HeaderHit::AddCover);
+        }
+        if let Some(r) = &self.last_add_tag_screen
+            && inside(r)
+        {
+            return Some(HeaderHit::AddTag);
+        }
+        if let Some((_, _, _, _, i)) = self.last_tag_hits_screen.iter().find(|(hx, hy, hw, hh, _)| {
+            x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh
+        }) {
+            return Some(HeaderHit::Tag(*i));
+        }
+        if let Some(r) = &self.last_title_rect_screen
+            && inside(r)
+        {
+            return Some(HeaderHit::Title);
+        }
+        if self.point_in_cover_band(x, y) {
+            return Some(HeaderHit::CoverBand);
+        }
+        None
+    }
+
+    /// Whether the point is inside the visible cover band.
+    pub fn point_in_cover_band(&self, x: f32, y: f32) -> bool {
+        self.last_cover_band_screen.is_some_and(|(bx, by, bw, bh)| {
+            bh > 0.5 && x >= bx && x < bx + bw && y >= by && y < by + bh
+        })
+    }
+
+    /// Whether the point is inside the title zone (title row plus
+    /// the ghost-pill margin above/below it).
+    pub fn point_in_title_zone(&self, x: f32, y: f32) -> bool {
+        self.last_title_zone_screen.is_some_and(|(bx, by, bw, bh)| {
+            x >= bx && x < bx + bw && y >= by && y < by + bh
+        })
+    }
+
+    /// Draggable pixel ranges of the cover image at the current
+    /// zoom (0 on an axis the image exactly fills).
+    pub fn cover_ranges(&self) -> (f32, f32) {
+        self.last_cover_ranges
+    }
+
+    /// Focal point keeping the image point under (x, y) fixed when
+    /// zooming the cover from `z0` to `z1`.
+    pub fn cover_zoom_anchor(
+        &self,
+        x: f32,
+        y: f32,
+        focal_x: f32,
+        focal_y: f32,
+        z0: f32,
+        z1: f32,
+    ) -> Option<(f32, f32)> {
+        let (img_w, img_h, band_w, band_h, bx, by) = self.last_cover_geom?;
+        Some(cover_zoom_anchor_focal(
+            img_w,
+            img_h,
+            band_w,
+            band_h,
+            focal_x,
+            focal_y,
+            z0,
+            z1,
+            x - bx,
+            y - by,
+        ))
+    }
+
+    /// Raw (unoffset) screen position of the title-edit caret.
+    pub fn title_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_title_caret_screen
+    }
+
+    /// Byte offset in the title edit buffer under a screen point
+    /// (click-to-position while editing the page name).
+    pub fn title_caret_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        let buf = self.last_title_buffer.as_ref()?;
+        let (ox, oy) = self.last_title_origin_screen?;
+        hit_global_offset(buf, x - ox, y - oy)
     }
 
     pub fn slash_at_point(&self, x: f32, y: f32) -> Option<usize> {
@@ -3016,13 +3700,14 @@ impl Renderer {
         let block = self
             .frame_blocks
             .iter()
-            .find(|b| b.block_index == cursor.block_index)?;
+            .find(|b| b.path == path_from_cursor(&cursor))?;
         if block.kind == BlockKind::Table {
             if let Some(tf) = &self.last_table_focus
-                && tf.block_index == cursor.block_index
+                && block.path.column.is_none()
+                && tf.block_index == block.path.top
             {
                 if let Some((ex, ey, eh)) =
-                    self.table_carets.get(&(cursor.block_index, tf.row, tf.col))
+                    self.table_carets.get(&(block.path.top, tf.row, tf.col))
                 {
                     return Some((*ex, ey - self.scroll_offset, *eh));
                 }
@@ -3050,23 +3735,25 @@ impl Renderer {
     /// Document table cell (block, row, col) at a point, if any.
     pub fn doc_table_cell_at_point(&self, x: f32, y: f32) -> Option<(usize, usize, usize)> {
         for block in &self.frame_blocks {
-            if block.kind != BlockKind::Table {
+            // Cell editing is top-level only in v1; tables inside
+            // columns render but do not take cell focus.
+            if block.kind != BlockKind::Table || block.path.column.is_some() {
                 continue;
             }
             for (r, c, x1, y1, x2, y2) in &block.table_cells {
                 if x >= *x1 && x < *x2 && y >= *y1 && y < *y2 {
-                    return Some((block.block_index, *r, *c));
+                    return Some((block.path.top, *r, *c));
                 }
             }
         }
         None
     }
 
-    pub fn toggle_at_point(&self, x: f32, y: f32) -> Option<usize> {
+    pub fn toggle_at_point(&self, x: f32, y: f32) -> Option<BlockPath> {
         self.last_toggle_hits
             .iter()
             .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
-            .map(|(_, _, _, _, idx)| *idx)
+            .map(|(_, _, _, _, p)| *p)
     }
 
     /// Window index of the emoji picker cell at a point, if any.
@@ -3260,13 +3947,13 @@ impl Renderer {
     }
 
     fn caret_quad_at(&self, cursor: Cursor) -> Option<QuadInstance> {
-        if self.is_drag_hidden(cursor.block_index) {
+        if self.is_drag_hidden(path_from_cursor(&cursor)) {
             return None;
         }
         let block = self
             .frame_blocks
             .iter()
-            .find(|b| b.block_index == cursor.block_index)?;
+            .find(|b| b.path == path_from_cursor(&cursor))?;
         if block.kind == BlockKind::Table {
             let (x, y, h) = self.caret_screen_pos(cursor)?;
             return Some(QuadInstance {
@@ -3645,9 +4332,9 @@ impl Renderer {
         Some(bind_group)
     }
 
-    /// If the point hits a media block's media area, returns its block
-    /// index, attachment id and kind.
-    pub fn media_at_point(&self, x: f32, y: f32) -> Option<(usize, String, BlockKind)> {
+    /// If the point hits a media block's media area, returns its
+    /// path, attachment id and kind.
+    pub fn media_at_point(&self, x: f32, y: f32) -> Option<(BlockPath, String, BlockKind)> {
         for block in &self.frame_blocks {
             if !matches!(
                 block.kind,
@@ -3665,7 +4352,7 @@ impl Renderer {
                 && y < media_bottom
                 && let Some(id) = &block.attachment_id
             {
-                return Some((block.block_index, id.clone(), block.kind));
+                return Some((block.path, id.clone(), block.kind));
             }
         }
         None
@@ -3741,14 +4428,15 @@ impl Renderer {
         let (cap_w, cap_h) = self.drag_capture_physical;
         let (tex_w, tex_h) = self.drag_texture_cap;
         let s = self.scale;
+        let dx = self.drag_x_offset;
         let shadows = [
             QuadInstance {
-                pos: [(cx - 8.0) * s, (self.drag_top + 10.0) * s],
+                pos: [(cx + dx - 8.0) * s, (self.drag_top + 10.0) * s],
                 size: [(cw + 16.0) * s, (ch + 16.0) * s],
                 color: [0.0, 0.0, 0.0, 0.18],
             },
             QuadInstance {
-                pos: [(cx - 3.0) * s, (self.drag_top + 5.0) * s],
+                pos: [(cx + dx - 3.0) * s, (self.drag_top + 5.0) * s],
                 size: [(cw + 6.0) * s, (ch + 6.0) * s],
                 color: [0.0, 0.0, 0.0, 0.22],
             },
@@ -3765,7 +4453,7 @@ impl Renderer {
         self.queue
             .write_buffer(&shadow_buffer, 0, bytemuck::cast_slice(&shadows));
         let media = MediaQuad {
-            pos: [cx * s, self.drag_top * s],
+            pos: [(cx + dx) * s, self.drag_top * s],
             size: [cw * s, ch * s],
             uv_offset: [0.0, 0.0],
             uv_scale: [
@@ -3851,6 +4539,273 @@ impl Renderer {
         w
     }
 
+    /// Centered page-title buffer (cached): the stored page name,
+    /// always larger than H1, or the live inline-edit buffer.
+    fn title_buffer(&mut self, text: &str, column_width: f32, placeholder: bool) -> Rc<Buffer> {
+        let body_px = self.body_px();
+        let title_px = (body_px * 2.25).max(body_px * 1.82 * 1.08).min(68.0);
+        let key = (
+            text.to_owned(),
+            title_px.to_bits(),
+            column_width.to_bits(),
+            self.theme.light,
+            placeholder,
+            self.editor_font.clone(),
+        );
+        if let Some((cached_key, buf)) = &self.title_cache
+            && *cached_key == key
+        {
+            return buf.clone();
+        }
+        let color = if placeholder {
+            doc_faint_color_for(self.theme.light)
+        } else {
+            doc_color_for(self.theme.light)
+        };
+        let mut buf = Buffer::new(
+            &mut self.font_system,
+            Metrics::new(title_px, title_px * 1.18),
+        );
+        buf.set_size(Some(column_width), None);
+        buf.set_text(
+            text,
+            &Attrs::new()
+                .family(Family::Name(&self.editor_font))
+                .color(color)
+                .weight(Weight::SEMIBOLD),
+            Shaping::Advanced,
+            Some(glyphon::cosmic_text::Align::Center),
+        );
+        buf.shape_until_scroll(&mut self.font_system, false);
+        let rc = Rc::new(buf);
+        self.title_cache = Some((key, rc.clone()));
+        rc
+    }
+
+    /// Small cached label buffer (button/hint text).
+    fn label_buffer(&mut self, text: &str, size: f32, color: Color, font: &str) -> Rc<Buffer> {
+        let key = (
+            text.to_owned(),
+            size.to_bits(),
+            font.to_owned(),
+            (color.r(), color.g(), color.b(), color.a()),
+        );
+        if let Some(buf) = self.label_cache.get(&key) {
+            return buf.clone();
+        }
+        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.3));
+        buf.set_size(None, None);
+        buf.set_text(
+            text,
+            &Attrs::new().family(Family::Name(font)).color(color),
+            Shaping::Advanced,
+            None,
+        );
+        buf.shape_until_scroll(&mut self.font_system, false);
+        let rc = Rc::new(buf);
+        if self.label_cache.len() > 256 {
+            self.label_cache.clear();
+        }
+        self.label_cache.insert(key, rc.clone());
+        rc
+    }
+
+    /// Tag chip buffer ("#tag", natural width), cached.
+    fn chip_buffer(&mut self, tag: &str) -> Rc<Buffer> {
+        let size = (self.body_px() * 0.60).clamp(11.0, 16.0);
+        let key = (
+            tag.to_owned(),
+            size.to_bits(),
+            self.theme.light,
+            self.editor_font.clone(),
+        );
+        if let Some(buf) = self.chip_cache.get(&key) {
+            return buf.clone();
+        }
+        let font = self.editor_font.clone();
+        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(size, size * 1.3));
+        buf.set_size(None, None);
+        buf.set_text(
+            &format!("#{tag}"),
+            &Attrs::new()
+                .family(Family::Name(&font))
+                .color(doc_color_for(self.theme.light)),
+            Shaping::Advanced,
+            None,
+        );
+        buf.shape_until_scroll(&mut self.font_system, false);
+        let rc = Rc::new(buf);
+        if self.chip_cache.len() > 512 {
+            self.chip_cache.clear();
+        }
+        self.chip_cache.insert(key, rc.clone());
+        rc
+    }
+
+    /// Computes the page-header geometry (cover band + centered
+    /// title + tags row) in unscrolled document coordinates. The
+    /// cover band height follows the animation spring, so content
+    /// below glides down/up as it opens/closes.
+    fn layout_header(
+        &mut self,
+        hv: &HeaderView,
+        base_x: f32,
+        column_width: f32,
+        surface_left: f32,
+        surface_width: f32,
+    ) -> Option<HeaderLayout> {
+        // The band always spans the full editor width; panels
+        // draw over its edges, hit-testing uses the visible part.
+        let band_w_full = self.logical_width();
+        let band_h_full = cover_band_height(band_w_full);
+        let cover_anim_h = if hv.cover_id.is_some() {
+            band_h_full * hv.cover_anim.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut y = TOOLBAR_H + cover_anim_h;
+        let cover = hv.cover_id.as_ref().and_then(|id| {
+            // Media textures decode lazily on first draw; request
+            // it here so the band geometry exists on frame one.
+            if !self.media_textures.contains_key(id) {
+                self.image_texture(id);
+            }
+            self.media_textures.get(id).map(|tex| {
+                let (img_w, img_h) = (tex.width as f32, tex.height as f32);
+                // Subtle parallax: the image lags the scroll by
+                // 22% of it, within whatever range zoom leaves.
+                let parallax = (self.scroll_offset * 0.22).clamp(0.0, band_h_full * 0.5);
+                let (uv_offset, uv_scale, range_x, range_y) = cover_uv_rect_trimmed(
+                    img_w,
+                    img_h,
+                    hv.cover_trim,
+                    band_w_full,
+                    band_h_full,
+                    hv.focal_x,
+                    hv.focal_y,
+                    hv.zoom,
+                    parallax,
+                );
+                // Zoom-anchor math operates in trimmed-image space
+                // (focal/zoom are relative to the content rect).
+                let (geom_w, geom_h) = match hv.cover_trim {
+                    Some(t) => (
+                        ((t[2] - t[0]).clamp(0.001, 1.0) * img_w).max(1.0),
+                        ((t[3] - t[1]).clamp(0.001, 1.0) * img_h).max(1.0),
+                    ),
+                    None => (img_w, img_h),
+                };
+                CoverGeom {
+                    x0: 0.0,
+                    top: TOOLBAR_H,
+                    width: band_w_full,
+                    height: cover_anim_h,
+                    vis_x0: surface_left,
+                    vis_width: surface_width,
+                    img_w: geom_w,
+                    img_h: geom_h,
+                    uv_offset,
+                    uv_scale,
+                    range_x,
+                    range_y,
+                }
+            })
+        });
+        // Dedicated row above the title for the "Add cover" ghost
+        // pill (only when there is no cover band above it): the
+        // space is always reserved so the pill never clips into
+        // the toolbar and hovering causes no layout shift.
+        let has_cover = hv.cover_id.is_some();
+        let cover_ghost_row = if has_cover { None } else { Some((y, 36.0)) };
+        y += if has_cover { 26.0 } else { 36.0 };
+        let (title_text, placeholder) = match &hv.title_edit {
+            // Blank edit: show the placeholder so the caret anchors
+            // at its centered start instead of the buffer's left edge.
+            Some((buf, _)) if buf.is_empty() => ("Untitled".to_owned(), true),
+            Some((buf, _)) => (buf.clone(), false),
+            None if hv.title.trim().is_empty() => ("Untitled".to_owned(), true),
+            None => (hv.title.clone(), false),
+        };
+        let title_buffer = self.title_buffer(&title_text, column_width, placeholder);
+        let title_height: f32 = title_buffer
+            .layout_runs()
+            .map(|r| r.line_height)
+            .sum::<f32>()
+            .max(1.0);
+        let title_top = y;
+        y += title_height;
+        // Tags row: centered chips, wrapping within the measure.
+        // The row's space is always reserved (28px when empty, for
+        // the "Add tag" ghost pill) so it never overlaps the first
+        // block below.
+        let mut tags: Vec<TagGeom> = Vec::new();
+        y += 12.0;
+        let tags_top = y;
+        let mut tag_ghost_row = None;
+        if !hv.tags.is_empty() {
+            let chip_h = 26.0f32;
+            let mut rows: Vec<Vec<(Rc<Buffer>, f32)>> = Vec::new();
+            let mut row: Vec<(Rc<Buffer>, f32)> = Vec::new();
+            let mut row_w = 0.0f32;
+            for tag in &hv.tags {
+                let buf = self.chip_buffer(tag);
+                let text_w = buf
+                    .layout_runs()
+                    .next()
+                    .map(|r| r.line_w)
+                    .unwrap_or(40.0);
+                let w = text_w + 20.0;
+                if !row.is_empty() && row_w + 8.0 + w > column_width {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = 0.0;
+                }
+                if !row.is_empty() {
+                    row_w += 8.0;
+                }
+                row.push((buf, w));
+                row_w += w;
+            }
+            if !row.is_empty() {
+                rows.push(row);
+            }
+            let rows_h = rows.len() as f32 * chip_h + (rows.len().saturating_sub(1) as f32) * 6.0;
+            let mut ry = y;
+            for row in rows {
+                let total: f32 = row.iter().map(|(_, w)| *w).sum::<f32>()
+                    + (row.len().saturating_sub(1) as f32) * 8.0;
+                let mut cx = base_x + ((column_width - total) / 2.0).max(0.0);
+                for (buf, w) in row {
+                    tags.push(TagGeom {
+                        buffer: buf,
+                        x: cx,
+                        y: ry,
+                        w,
+                        h: chip_h,
+                    });
+                    cx += w + 8.0;
+                }
+                ry += chip_h + 6.0;
+            }
+            y += rows_h;
+        } else {
+            tag_ghost_row = Some((tags_top, 28.0));
+            y += 28.0;
+        }
+        let tags_bottom = y;
+        y += 18.0;
+        Some(HeaderLayout {
+            height: y - TOOLBAR_H,
+            cover,
+            title_buffer,
+            title_top,
+            title_height,
+            tags,
+            cover_ghost_row,
+            tag_ghost_row,
+            tags_bottom,
+        })
+    }
+
     fn layout_document(&mut self, doc: &Document, ctx: &LayoutCtx) -> LayoutOutput {
         let base_x = ctx.base_x;
         let column_width = ctx.column_width;
@@ -3858,6 +4813,8 @@ impl Renderer {
         let show_doc = ctx.show_doc;
         let cursor = doc.cursor();
         let mut laid_out: Vec<LaidOutBlock> = Vec::with_capacity(doc.blocks().len());
+        let mut separators: Vec<SeparatorGeom> = Vec::new();
+        let mut group_rects: Vec<GroupRect> = Vec::new();
         // (buffer, left, unscrolled top) for bullet/number/todo prefixes.
         let mut prefix_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
         let mut table_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
@@ -3888,13 +4845,45 @@ impl Renderer {
         let shape_top = self.scroll_offset - SHAPE_MARGIN_BEFORE;
         let shape_bottom = self.scroll_offset + self.view_height() + SHAPE_MARGIN_AFTER;
         let mut shaped_ids: HashSet<String> = HashSet::new();
+        let shaped_cell_local = std::cell::RefCell::new(std::collections::HashSet::new());
+        let shaped_cell = ctx.shaped_ids.unwrap_or(&shaped_cell_local);
         // Equation numbers by block id for rendered Math labels.
-        let equation_numbers = doc.equation_numbers();
+        let owned_equation_numbers;
+        let equation_numbers: &std::collections::HashMap<String, usize> =
+            match ctx.equation_numbers {
+                Some(m) => m,
+                None => {
+                    owned_equation_numbers = doc.equation_numbers();
+                    &owned_equation_numbers
+                }
+            };
+        // Page header (cover + title + tags) sits above the blocks;
+        // blocks start below it. Its height animates with the
+        // cover spring, pushing content down / gliding it up.
+        let header_layout: Option<HeaderLayout> = if ctx.show_doc {
+            ctx.header.and_then(|hv| {
+                self.layout_header(hv, base_x, column_width, ctx.surface_left, ctx.surface_width)
+            })
+        } else {
+            None
+        };
+        if let Some(hl) = &header_layout {
+            y_cursor = TOOLBAR_H + hl.height;
+            caret_pos = (base_x, y_cursor);
+        }
 
         // 1. Get a shaped Buffer per block (cached by id + signature +
         //    width) and stack them vertically at unscrolled positions.
         for (idx, block) in doc.blocks().iter().enumerate() {
-            let is_active = idx == cursor.block_index;
+            let cur_path = BlockPath {
+                top: ctx.path_prefix.map(|(t, _)| t).unwrap_or(idx),
+                column: ctx.path_prefix.map(|(_, c)| c),
+                index: idx,
+            };
+            let is_active = match ctx.active_cursor {
+                Some(real) => path_from_cursor(&real) == cur_path,
+                None => idx == cursor.block_index,
+            };
             // Rendered preview (Math/Diagram) unless the block is
             // being edited (source shows under the caret) or the
             // user toggled this block back to source.
@@ -3917,6 +4906,10 @@ impl Renderer {
                 numbered_counters.clear();
                 prefix_icons.push(None);
                 laid_out.push(LaidOutBlock {
+                path: cur_path,
+                prefix_icon: None,
+                width: column_width,
+                track_left: base_x,
                     buffer: empty_buffer.clone(),
                     base_top: y_cursor,
                     buffer_top: y_cursor,
@@ -3951,6 +4944,119 @@ impl Renderer {
                 );
             }
 
+            if block.kind == BlockKind::Columns {
+                numbered_counters.clear();
+                prefix_icons.push(None);
+                let group_top = y_cursor;
+                let empty_cols: Vec<Document> = Vec::new();
+                let cols_docs = block.columns.as_ref().unwrap_or(&empty_cols);
+                let n = cols_docs.len().max(1);
+                let mut weights: Vec<f32> = block
+                    .column_weights
+                    .iter()
+                    .map(|w| if w.is_finite() && *w > 0.0 { *w } else { 1.0 })
+                    .collect();
+                weights.truncate(n);
+                while weights.len() < n {
+                    weights.push(1.0);
+                }
+                let sum: f32 = weights.iter().sum::<f32>().max(0.001);
+                let sep_w = 1.0f32;
+                let avail = (column_width - sep_w * (n - 1) as f32).max(100.0);
+                let mut track_x = base_x;
+                let mut tracks: Vec<(f32, f32, usize, bool)> = Vec::new();
+                let mut col_heights: Vec<f32> = Vec::new();
+                let mut group_h = 0.0f32;
+                for (c, child_doc) in cols_docs.iter().enumerate() {
+                    let tw = avail * weights[c] / sum;
+                    let pad_l = if c > 0 { 12.0 } else { 0.0 };
+                    let pad_r = if c + 1 < n { 12.0 } else { 0.0 };
+                    let child_ctx = LayoutCtx {
+                        base_x: track_x + pad_l,
+                        column_width: (tw - pad_l - pad_r).max(40.0),
+                        content_top: group_top,
+                        show_doc: true,
+                        header: None,
+                        surface_left: ctx.surface_left,
+                        surface_width: ctx.surface_width,
+                        active_cursor: ctx.active_cursor,
+                        path_prefix: Some((idx, c)),
+                        equation_numbers: Some(equation_numbers),
+                        shaped_ids: Some(shaped_cell),
+                    };
+                    let parent_carets = std::mem::take(&mut self.table_carets);
+                    let out = self.layout_document(child_doc, &child_ctx);
+                    let child_carets = std::mem::take(&mut self.table_carets);
+                    self.table_carets = parent_carets;
+                    for ((_, r, cc), v) in child_carets {
+                        self.table_carets.insert((idx, r, cc), v);
+                    }
+                    group_h = group_h.max(out.end_y - group_top);
+                    col_heights.push(out.end_y - group_top);
+                    for mut lb in out.laid_out {
+                        let inner = lb.path.index;
+                        lb.prefix_icon = out.prefix_icons.get(inner).copied().flatten();
+                        lb.path.top = idx;
+                        lb.path.column = Some(c);
+                        laid_out.push(lb);
+                    }
+                    prefix_buffers.extend(out.prefix_buffers);
+                    table_buffers.extend(out.table_buffers);
+                    code_labels.extend(out.code_labels);
+                    let is_empty_col = child_doc.blocks().len() == 1
+                        && child_doc.blocks()[0].kind == BlockKind::Paragraph
+                        && child_doc.blocks()[0].is_text_empty();
+                    tracks.push((track_x, tw, c, is_empty_col));
+                    track_x += tw + sep_w;
+                }
+                for (b, pair) in tracks.windows(2).enumerate() {
+                    // The edge only spans where BOTH neighbours
+                    // have content — no dangling line past the
+                    // shorter column's end.
+                    let h = col_heights[b].min(col_heights[b + 1]);
+                    separators.push(SeparatorGeom {
+                        x: pair[0].0 + pair[0].1,
+                        top: group_top,
+                        height: h,
+                        top_index: idx,
+                        boundary: b,
+                    });
+                }
+                group_rects.push(GroupRect {
+                    top_index: idx,
+                    x0: base_x,
+                    top: group_top,
+                    width: column_width,
+                    height: group_h,
+                    tracks,
+                });
+                laid_out.push(LaidOutBlock {
+                    path: cur_path,
+                    prefix_icon: None,
+                    width: column_width,
+                    track_left: base_x,
+                    buffer: empty_buffer.clone(),
+                    base_top: group_top,
+                    buffer_top: group_top,
+                    height: group_h,
+                    line_height: 30.0,
+                    media_height: 0.0,
+                    media_width: 0.0,
+                    media_texture: None,
+                    attachment_id: None,
+                    is_empty: true,
+                    kind: block.kind,
+                    left: base_x,
+                    prefix_left: base_x,
+                    table_cells: Vec::new(),
+                    table_col_widths: Vec::new(),
+                    table_row_heights: Vec::new(),
+                });
+                y_cursor = group_top + group_h;
+                prev_visible = Some((BlockKind::Table, 0));
+                continue;
+            }
+
             if block.kind == BlockKind::Table {
                 numbered_counters.clear();
                 prefix_icons.push(None);
@@ -3971,6 +5077,10 @@ impl Renderer {
                     is_active || (y_cursor + est_table_h >= shape_top && y_cursor <= shape_bottom);
                 if !table_in_band {
                     laid_out.push(LaidOutBlock {
+                path: cur_path,
+                prefix_icon: None,
+                width: column_width,
+                track_left: base_x,
                         buffer: empty_buffer.clone(),
                         base_top: y_cursor + glide,
                         buffer_top: y_cursor + glide,
@@ -4058,7 +5168,7 @@ impl Renderer {
                             base_spans
                         };
                         let cell_w = (col_w - 16.0).max(20.0);
-                        let signature = spans_signature(BlockKind::Paragraph, spans, cell_w);
+                        let signature = spans_signature(BlockKind::Paragraph, spans, cell_w, block.align, block.font.as_deref());
                         let cache_key = format!("{}:table:{r}:{c}", block.id);
                         let buffer: Rc<Buffer> = match self.buffer_cache.get(&cache_key) {
                             Some(cached)
@@ -4076,6 +5186,7 @@ impl Renderer {
                                     &self.editor_font,
                                     &self.code_font,
                                 self.theme.light,
+                                block.font.as_deref(),
                                 );
                                 let rich: Vec<(String, Attrs)> = spans
                                     .iter()
@@ -4087,6 +5198,7 @@ impl Renderer {
                                             &self.editor_font,
                                             &self.code_font,
                                         self.theme.light,
+                                        block.font.as_deref(),
                                         );
                                         if r == 0 {
                                             a = a.weight(Weight::BOLD);
@@ -4098,7 +5210,7 @@ impl Renderer {
                                     rich.iter().map(|(t, a)| (t.as_str(), a.clone())),
                                     &default_attrs,
                                     Shaping::Advanced,
-                                    None,
+                                    Some(cosmic_align(block.align)),
                                 );
                                 buf.shape_until_scroll(&mut self.font_system, false);
                                 let rc = Rc::new(buf);
@@ -4139,7 +5251,7 @@ impl Renderer {
                             CellAlign::Center => cell_x + ((col_w - text_w) / 2.0).max(8.0),
                             CellAlign::Right => cell_x + (col_w - 8.0 - text_w).max(8.0),
                         };
-                        if !self.is_drag_hidden(idx) {
+                        if !self.is_drag_hidden(cur_path) {
                             table_buffers.push((buffer.clone(), text_x, top));
                         }
                         cells.push((
@@ -4184,6 +5296,10 @@ impl Renderer {
                 dummy.set_size(Some(column_width), None);
                 dummy.shape_until_scroll(&mut self.font_system, false);
                 laid_out.push(LaidOutBlock {
+                path: cur_path,
+                prefix_icon: None,
+                width: column_width,
+                track_left: base_x,
                     buffer: Rc::new(dummy),
                     base_top: y_cursor + glide,
                     buffer_top: y_cursor + glide,
@@ -4339,6 +5455,10 @@ impl Renderer {
                     skip_below_level = Some(block.level);
                 }
                 laid_out.push(LaidOutBlock {
+                path: cur_path,
+                prefix_icon: None,
+                width: column_width,
+                track_left: base_x,
                     buffer: empty_buffer.clone(),
                     base_top: y_cursor + glide,
                     buffer_top: y_cursor + media_offset + glide,
@@ -4417,11 +5537,11 @@ impl Renderer {
                 // untouched and returns when the block activates.
                 let plain = block.plain_text();
                 let mut span = if block.kind == BlockKind::Math {
-                    let mut s = InlineSpan::new(editor_core::render_math_preview(&plain));
+                    let mut s = InlineSpan::new(self.cached_math_preview(&block.id, &plain));
                     s.math = true;
                     s
                 } else {
-                    InlineSpan::new(editor_core::render_diagram_preview(&plain))
+                    InlineSpan::new(self.cached_diagram_preview(&block.id, &plain))
                 };
                 if span.text.is_empty() {
                     span.text = plain;
@@ -4440,13 +5560,23 @@ impl Renderer {
                 // Inactive blocks: typeset inline math and paint
                 // broken internal links red. The active block keeps
                 // source spans so caret offsets stay exact.
+                let mut rendered_math: Vec<Option<String>> =
+                    Vec::with_capacity(block.content.len());
+                for span in &block.content {
+                    rendered_math.push(if span.math {
+                        Some(self.cached_math_preview(&block.id, &span.text))
+                    } else {
+                        None
+                    });
+                }
                 owned_spans = block
                     .content
                     .iter()
-                    .map(|span| {
+                    .zip(rendered_math)
+                    .map(|(span, rendered)| {
                         let mut s = span.clone();
-                        if s.math {
-                            s.text = editor_core::render_math_preview(&s.text);
+                        if let Some(r) = rendered {
+                            s.text = r;
                         }
                         if s.link
                             .as_ref()
@@ -4478,7 +5608,7 @@ impl Renderer {
             } else {
                 display_spans
             };
-            let signature = spans_signature(block.kind, display_spans, max_width);
+            let signature = spans_signature(block.kind, display_spans, max_width, block.align, block.font.as_deref());
 
             let buffer: Rc<Buffer> = match self.buffer_cache.get(&block.id) {
                 Some(cached) if cached.signature == signature && cached.max_width == max_width => {
@@ -4494,6 +5624,7 @@ impl Renderer {
                         &self.editor_font,
                         &self.code_font,
                     self.theme.light,
+                    block.font.as_deref(),
                     );
                     let highlighted;
                     let effective_spans: &[InlineSpan] = if block.kind == BlockKind::Code
@@ -4516,12 +5647,13 @@ impl Renderer {
                                     &self.editor_font,
                                     &self.code_font,
                                 self.theme.light,
+                                block.font.as_deref(),
                                 ),
                             )
                         }),
                         &default_attrs,
                         Shaping::Advanced,
-                        None,
+                        Some(cosmic_align(block.align)),
                     );
                     buf.shape_until_scroll(&mut self.font_system, false);
                     let rc = Rc::new(buf);
@@ -4538,7 +5670,7 @@ impl Renderer {
             };
 
             if show_doc
-                && !self.is_drag_hidden(idx)
+                && !self.is_drag_hidden(cur_path)
                 && let Some(prefix) = &prefix_text
             {
                 let key = (
@@ -4569,7 +5701,7 @@ impl Renderer {
             }
 
             if show_doc
-                && !self.is_drag_hidden(idx)
+                && !self.is_drag_hidden(cur_path)
                 && matches!(
                     block.kind,
                     BlockKind::Code | BlockKind::Math | BlockKind::Diagram
@@ -4640,14 +5772,14 @@ impl Renderer {
                     .iter()
                     .map(|span| span.text.as_str())
                     .collect();
-                if let Some((prev_idx, prev_text)) = &self.prev_active_block
-                    && *prev_idx == idx
+                if let Some((prev_path, prev_text)) = &self.prev_active_block
+                    && *prev_path == cur_path
                     && *prev_text != new_text
                 {
                     self.insert_flash =
-                        flash_range(prev_text, &new_text).map(|(a, b)| (idx, a, b, Instant::now()));
+                        flash_range(prev_text, &new_text).map(|(a, b)| (cur_path, a, b, Instant::now()));
                 }
-                self.prev_active_block = Some((idx, new_text));
+                self.prev_active_block = Some((cur_path, new_text));
                 let (cx, cy) = compute_cursor_pos(
                     &buffer,
                     cursor.byte_offset,
@@ -4684,6 +5816,10 @@ impl Renderer {
             };
 
             laid_out.push(LaidOutBlock {
+                path: cur_path,
+                prefix_icon: None,
+                width: column_width,
+                track_left: base_x,
                 buffer,
                 base_top: y_cursor + glide,
                 buffer_top: buffer_base_top + glide,
@@ -4710,30 +5846,59 @@ impl Renderer {
 
         // Bound the shaped-buffer cache to this layout's shape
         // band; buffers for blocks scrolled far away are dropped
-        // and re-shaped when they return.
-        self.buffer_cache.retain(|id, _| {
-            shaped_ids.contains(id.as_str())
-                || id
-                    .split(':')
-                    .next()
-                    .is_some_and(|owner| shaped_ids.contains(owner))
-        });
+        // and re-shaped when they return. Child layouts merge
+        // their ids into the shared cell instead of retaining
+        // (which would evict the parent's earlier shapes).
+        if ctx.path_prefix.is_none() {
+            let mut all = shaped_ids;
+            all.extend(shaped_cell.borrow().iter().cloned());
+            self.buffer_cache.retain(|id, _| {
+                all.contains(id.as_str())
+                    || id
+                        .split(':')
+                        .next()
+                        .is_some_and(|owner| all.contains(owner))
+            });
+        } else {
+            shaped_cell.borrow_mut().extend(shaped_ids.iter().cloned());
+        }
         if self.prefix_cache.len() > 1024 {
             self.prefix_cache.clear();
         }
         // Gaps are added before blocks, so `y_cursor` already ends
         // exactly at the last visible block's bottom.
+        // Grouped-cursor caret: child layouts can't know the real
+        // cursor, so resolve it here from the matched laid-out block.
+        if let Some(real) = ctx.active_cursor
+            && real.column.is_some()
+            && let Some(lb) = laid_out.iter().find(|l| l.path == path_from_cursor(&real))
+        {
+            let (cx, cy) = compute_cursor_pos(
+                &lb.buffer,
+                real.byte_offset,
+                lb.is_empty,
+                self.caret_after,
+            );
+            caret_pos = (lb.left + cx, lb.buffer_top + cy);
+            caret_height = lb.line_height;
+        }
+
         self.content_height = y_cursor + MARGIN_TOP;
-        self.ensure_caret_visible(caret_pos.1, caret_height);
+        if ctx.path_prefix.is_none() {
+            self.ensure_caret_visible(caret_pos.1, caret_height);
+        }
         let scroll = self.scroll_offset;
 
         // Remember this frame's layout (screen coordinates) for
         // hit-testing and visual-line navigation.
+        if ctx.path_prefix.is_none() {
         self.frame_blocks = laid_out
             .iter()
-            .enumerate()
-            .map(|(idx, block)| FrameBlock {
-                block_index: idx,
+            .filter(|block| block.kind != BlockKind::Columns)
+            .map(|block| FrameBlock {
+                path: block.path,
+                width: block.width,
+                track_left: block.track_left,
                 top: block.base_top - scroll,
                 height: block.height,
                 line_height: block.line_height,
@@ -4757,7 +5922,7 @@ impl Renderer {
         for block in &self.frame_blocks {
             if block.kind == BlockKind::Table {
                 self.frame_lines.push(VisualLine {
-                    block_index: block.block_index,
+                    path: block.path,
                     line_top: 0.0,
                     line_height: block.height,
                 });
@@ -4765,18 +5930,31 @@ impl Renderer {
             }
             for run in block.buffer.layout_runs() {
                 self.frame_lines.push(VisualLine {
-                    block_index: block.block_index,
+                    path: block.path,
                     line_top: run.line_top,
                     line_height: run.line_height,
                 });
             }
+        }
         }
         // Viewport band (with margin) for culling decorations and text
         // areas of off-screen blocks.
         let view_top = scroll - 240.0;
         let view_bottom = scroll + self.view_height() + 240.0;
 
+        // Prefix icons for top-level entries come from the
+        // parallel vec built during the loop (child entries were
+        // assigned during Columns recursion).
+        for lb in laid_out.iter_mut() {
+            if lb.path.column.is_none() {
+                lb.prefix_icon = prefix_icons.get(lb.path.top).copied().flatten();
+            }
+        }
+
         LayoutOutput {
+            end_y: y_cursor,
+            separators,
+            group_rects,
             laid_out,
             prefix_buffers,
             table_buffers,
@@ -4784,6 +5962,7 @@ impl Renderer {
             caret_pos,
             caret_height,
             prefix_icons,
+            header: header_layout,
             scroll,
             view_top,
             view_bottom,
@@ -4975,7 +6154,7 @@ impl Renderer {
         settings: Option<&SettingsView>,
         emoji: Option<&EmojiView>,
         block_menu: Option<&BlockMenuView>,
-        prefix_icons: &[Option<&'static str>],
+        _prefix_icons: &[Option<&'static str>],
         table_focus: Option<&TableFocusView>,
         base_x: f32,
         column_width: f32,
@@ -5316,12 +6495,16 @@ impl Renderer {
             });
         }
         if show_doc {
-            for (idx, laid_out) in laid_out.iter().enumerate() {
+            for laid_out in laid_out.iter() {
                 // Gutter: drag icon slot left of the column (hover /
                 // while dragging), hit rect for press handling, and
                 // a highlight wash behind the dragged block.
                 if laid_out.height > 0.0 {
-                    let gutter_x = base_x - 28.0;
+                    let gutter_x = if laid_out.path.column.is_some() {
+                        laid_out.prefix_left - 28.0
+                    } else {
+                        base_x - 28.0
+                    };
                     // Center the 16px icon on the FIRST LINE's line
                     // box (per-block line height): headings, code
                     // and paragraphs each align to their own first
@@ -5336,25 +6519,27 @@ impl Renderer {
                         && laid_out.base_top <= view_bottom
                     {
                         self.last_gutter_hits
-                            .push((gutter_x - 2.0, gutter_y - 2.0, 28.0, 22.0, idx));
+                            .push((gutter_x - 2.0, gutter_y - 2.0, 28.0, 22.0, laid_out.path));
                     }
-                    if self.drag_gutter_block == Some(idx) && !self.is_drag_hidden(idx) {
+                    if self.drag_gutter_block == Some(laid_out.path)
+                        && !self.is_drag_hidden(laid_out.path)
+                    {
                         quads.push(QuadInstance {
-                            pos: [base_x - 32.0, laid_out.base_top - scroll],
-                            size: [column_width + 32.0, laid_out.height],
+                            pos: [gutter_x - 4.0, laid_out.base_top - scroll],
+                            size: [laid_out.width + 32.0, laid_out.height],
                             color: self.editor_palette.drag_wash,
                         });
                     }
-                    let gutter_alpha = if self.drag_gutter_block == Some(idx) {
+                    let gutter_alpha = if self.drag_gutter_block == Some(laid_out.path) {
                         1.0
                     } else {
                         self.gutter_alphas
                             .iter()
-                            .find(|(b, _)| *b == idx)
+                            .find(|(b, _)| *b == laid_out.path)
                             .map(|(_, a)| *a)
                             .unwrap_or(0.0)
                     };
-                    if gutter_alpha > 0.001 && !self.is_drag_hidden(idx) {
+                    if gutter_alpha > 0.001 && !self.is_drag_hidden(laid_out.path) {
                         self.push_icon(
                             "grip-vertical",
                             &self.theme.icon.clone(),
@@ -5370,13 +6555,13 @@ impl Renderer {
                     // laid-out rect with an `[idx] Kind · W×H` label
                     // (collected here, drawn in the text pass).
                     if self.debug_borders
-                        && !self.is_drag_hidden(idx)
+                        && !self.is_drag_hidden(laid_out.path)
                         && laid_out.base_top + laid_out.height >= view_top
                         && laid_out.base_top <= view_bottom
                     {
                         let x = laid_out.prefix_left;
                         let y = laid_out.base_top - scroll;
-                        let w = (base_x + column_width - x).max(0.0);
+                        let w = (laid_out.track_left + laid_out.width - x).max(0.0);
                         let h = laid_out.height;
                         let color = [0.95, 0.55, 0.25, 0.85];
                         for (pos, size) in [
@@ -5390,7 +6575,10 @@ impl Renderer {
                         let label_y = (y - 15.0).max(TOOLBAR_H + 2.0);
                         let label = format!(
                             "[{}] {} · {}×{}",
-                            idx,
+                            match laid_out.path.column {
+                                None => laid_out.path.top.to_string(),
+                                Some(c) => format!("{}.{}:{}", laid_out.path.top, c, laid_out.path.index),
+                            },
                             kind_display_name(laid_out.kind),
                             w.round() as i64,
                             h.round() as i64
@@ -5408,7 +6596,7 @@ impl Renderer {
                         self.last_debug_labels.push((x, label_y, label));
                     }
                 }
-                if self.is_drag_hidden(idx) {
+                if self.is_drag_hidden(laid_out.path) {
                     // Captured into the GPU drag layer; skip all base
                     // decorations/text for this block this frame.
                     continue;
@@ -5420,8 +6608,8 @@ impl Renderer {
                 let top_screen = laid_out.buffer_top - scroll;
                 if laid_out.kind == BlockKind::Table {
                     let top = laid_out.base_top - scroll;
-                    let grid_x = base_x;
-                    let grid_w = column_width;
+                    let grid_x = laid_out.track_left;
+                    let grid_w = laid_out.width;
                     let total_h: f32 = laid_out.table_row_heights.iter().sum();
                     if let Some(h0) = laid_out.table_row_heights.first() {
                         quads.push(QuadInstance {
@@ -5460,7 +6648,8 @@ impl Renderer {
                         color: sep,
                     });
                     if let Some(tf) = table_focus
-                        && tf.block_index == idx
+                        && laid_out.path.column.is_none()
+                        && tf.block_index == laid_out.path.top
                         && let Some(cell) = laid_out
                             .table_cells
                             .iter()
@@ -5497,9 +6686,9 @@ impl Renderer {
                 ) {
                     // Tinted panel behind the whole code block (with a
                     // slightly lighter 1px border), spanning the column.
-                    let bg_x = laid_out.prefix_left - 10.0;
+                    let bg_x = (laid_out.prefix_left - 10.0).max(laid_out.track_left);
                     let bg_top = laid_out.base_top - scroll - 6.0;
-                    let bg_w = (base_x + column_width + 10.0 - bg_x).max(0.0);
+                    let bg_w = (laid_out.track_left + laid_out.width - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
                     let (panel_a, panel_b) = match laid_out.kind {
                         BlockKind::Math => self.editor_palette.math_panel,
@@ -5519,12 +6708,16 @@ impl Renderer {
                 }
                 if laid_out.kind == BlockKind::Callout {
                     // Tinted panel + accent bar, like code but warmer.
-                    let bg_x = laid_out.prefix_left - 8.0;
+                    let bg_x = (laid_out.prefix_left - 8.0).max(laid_out.track_left);
                     let bg_top = laid_out.base_top - scroll - 6.0;
-                    let bg_w = (base_x + column_width + 8.0 - bg_x).max(0.0);
+                    let bg_w = (laid_out.track_left + laid_out.width - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
+                    let callout_kind = doc
+                        .block_at_path(laid_out.path.top, laid_out.path.column, laid_out.path.index)
+                        .map(|b| b.callout_kind)
+                        .unwrap_or_default();
                     let (callout_bg, callout_accent) =
-                        self.editor_palette.callout_colors(doc.blocks()[idx].callout_kind);
+                        self.editor_palette.callout_colors(callout_kind);
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
                         size: [bg_w, bg_h],
@@ -5542,7 +6735,7 @@ impl Renderer {
                             laid_out.prefix_left,
                             top_screen + laid_out.height / 2.0 - 1.0,
                         ],
-                        size: [(base_x + column_width - laid_out.prefix_left).max(0.0), 2.0],
+                        size: [(laid_out.track_left + laid_out.width - laid_out.prefix_left).max(0.0), 2.0],
                         color: self.editor_palette.divider,
                     });
                 }
@@ -5569,10 +6762,10 @@ impl Renderer {
                         top_screen,
                         24.0,
                         laid_out.line_height.max(24.0),
-                        idx,
+                        laid_out.path,
                     ));
                 }
-                if let Some(icon) = prefix_icons.get(idx).copied().flatten() {
+                if let Some(icon) = laid_out.prefix_icon {
                     self.push_icon(
                         icon,
                         &self.theme.icon.clone(),
@@ -5598,7 +6791,11 @@ impl Renderer {
                 }
                 // Segment decorations.
                 let mut seg_pos = 0usize;
-                for span in &doc.blocks()[idx].content {
+                for span in doc
+                    .block_at_path(laid_out.path.top, laid_out.path.column, laid_out.path.index)
+                    .map(|b| b.content.as_slice())
+                    .unwrap_or(&[])
+                {
                     let seg_end = seg_pos + span.text.len();
                     let needs_bg = span.highlight.is_some() || span.code;
                     if needs_bg || span.underline || span.strikethrough || span.link.is_some() {
@@ -5658,83 +6855,90 @@ impl Renderer {
                 }
             }
             if let Some((sel_start, sel_end)) = doc.selection_range() {
-                for idx in sel_start.block_index..=sel_end.block_index.min(laid_out.len() - 1) {
-                    if laid_out[idx].base_top + laid_out[idx].height < view_top
-                        || laid_out[idx].base_top > view_bottom
-                    {
-                        continue;
-                    }
-                    let next_base_top = laid_out.get(idx + 1).map(|b| b.base_top);
-                    let laid_out = &laid_out[idx];
-                    // (`usize::MAX` simply clamps to each run's last glyph.)
-                    let seg_start = if idx == sel_start.block_index {
-                        sel_start.byte_offset
-                    } else {
-                        0
-                    };
-                    let seg_end = if idx == sel_end.block_index {
-                        sel_end.byte_offset
-                    } else {
-                        usize::MAX
-                    };
-                    let top_screen = laid_out.buffer_top - scroll;
-                    for (x, y, w, h) in range_rects(
-                        &laid_out.buffer,
-                        seg_start,
-                        seg_end,
-                        top_screen,
-                        laid_out.left,
-                    ) {
-                        quads.push(QuadInstance {
-                            pos: [x, y],
-                            size: [w, h],
-                            color: self.editor_palette.selection,
-                        });
-                    }
-                    // Bridge the inter-block gap when the selection
-                    // continues into the next block.
-                    if idx < sel_end.block_index
-                        && let Some(next_top) = next_base_top
-                    {
-                        let gap_top = laid_out.base_top + laid_out.height - scroll;
-                        let gap_h = (next_top - scroll - gap_top).max(0.0);
-                        if gap_h > 0.0 {
-                            let w = laid_out
-                                .buffer
-                                .layout_runs()
-                                .last()
-                                .map(|run| run.line_w)
-                                .unwrap_or(0.0);
-                            if w > 0.0 {
-                                quads.push(QuadInstance {
-                                    pos: [laid_out.left, gap_top],
-                                    size: [w, gap_h],
-                                    color: self.editor_palette.selection,
-                                });
+                let paths = doc.flat_paths();
+                let start_path = path_from_cursor(&sel_start);
+                let end_path = path_from_cursor(&sel_end);
+                let sp = paths
+                    .iter()
+                    .position(|p| path_from_cursor(p) == start_path);
+                let ep = paths.iter().position(|p| path_from_cursor(p) == end_path);
+                if let (Some(sp), Some(ep)) = (sp, ep) {
+                    for fp in sp..=ep {
+                        let want = path_from_cursor(&paths[fp]);
+                        let Some(lidx) = laid_out.iter().position(|l| l.path == want) else {
+                            continue;
+                        };
+                        let lb = &laid_out[lidx];
+                        if lb.base_top + lb.height < view_top || lb.base_top > view_bottom {
+                            continue;
+                        }
+                        // (`usize::MAX` simply clamps to each run's last glyph.)
+                        let seg_start = if fp == sp { sel_start.byte_offset } else { 0 };
+                        let seg_end = if fp == ep {
+                            sel_end.byte_offset
+                        } else {
+                            usize::MAX
+                        };
+                        let top_screen = lb.buffer_top - scroll;
+                        for (x, y, w, h) in range_rects(
+                            &lb.buffer,
+                            seg_start,
+                            seg_end,
+                            top_screen,
+                            lb.left,
+                        ) {
+                            quads.push(QuadInstance {
+                                pos: [x, y],
+                                size: [w, h],
+                                color: self.editor_palette.selection,
+                            });
+                        }
+                        // Bridge the inter-block gap when the selection
+                        // continues into the next block of the same track.
+                        if fp < ep
+                            && let Some(nb) = laid_out
+                                .get(lidx + 1)
+                                .filter(|n| n.path == path_from_cursor(&paths[fp + 1]))
+                        {
+                            let gap_top = lb.base_top + lb.height - scroll;
+                            let gap_h = (nb.base_top - scroll - gap_top).max(0.0);
+                            if gap_h > 0.0 {
+                                let w = lb
+                                    .buffer
+                                    .layout_runs()
+                                    .last()
+                                    .map(|run| run.line_w)
+                                    .unwrap_or(0.0);
+                                if w > 0.0 {
+                                    quads.push(QuadInstance {
+                                        pos: [lb.left, gap_top],
+                                        size: [w, gap_h],
+                                        color: self.editor_palette.selection,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
             // Recent-edit flash highlight (fades over 300ms).
-            if let Some((fidx, fa, fb, fstart)) = self.insert_flash
-                && fidx < laid_out.len()
-            {
+            if let Some((fpath, fa, fb, fstart)) = self.insert_flash {
                 let elapsed = fstart.elapsed().as_secs_f32();
-                if elapsed < 0.3 {
-                    let block = &laid_out[fidx];
-                    if block.base_top + block.height >= view_top && block.base_top <= view_bottom {
-                        let alpha = (1.0 - elapsed / 0.3) * 0.3;
-                        let top_screen = block.buffer_top - scroll;
-                        for (x, y, w, h) in
-                            range_rects(&block.buffer, fa, fb, top_screen, block.left)
-                        {
-                            quads.push(QuadInstance {
-                                pos: [x, y + 1.0],
-                                size: [w, (h - 2.0).max(0.0)],
-                                color: self.editor_palette.flash4(alpha),
-                            });
-                        }
+                if elapsed < 0.3
+                    && let Some(block) = laid_out.iter().find(|l| l.path == fpath)
+                    && block.base_top + block.height >= view_top
+                    && block.base_top <= view_bottom
+                {
+                    let alpha = (1.0 - elapsed / 0.3) * 0.3;
+                    let top_screen = block.buffer_top - scroll;
+                    for (x, y, w, h) in
+                        range_rects(&block.buffer, fa, fb, top_screen, block.left)
+                    {
+                        quads.push(QuadInstance {
+                            pos: [x, y + 1.0],
+                            size: [w, (h - 2.0).max(0.0)],
+                            color: self.editor_palette.flash4(alpha),
+                        });
                     }
                 }
             }
@@ -6390,6 +7594,8 @@ impl Renderer {
         block_menu: Option<&BlockMenuView>,
         status: &StatusView,
         table_focus: Option<&TableFocusView>,
+        header: Option<&HeaderView>,
+        column_hover: Option<(usize, usize)>,
     ) {
         if self.backdrop.poll(&self.device, &self.queue) {
             self.scene_epoch += 1;
@@ -6403,6 +7609,12 @@ impl Renderer {
         let show_doc = database.is_none() && settings.is_none();
         let sidebar_width = if sidebar.open { sidebar.width } else { 0.0 };
         let right_width = if right.open { right.width } else { 0.0 };
+        if self
+            .insert_flash
+            .is_some_and(|(_, _, _, t)| t.elapsed().as_secs_f32() >= 0.3)
+        {
+            self.insert_flash = None;
+        }
         // Fast path: the scene is unchanged since the last full render
         // (same revision/selection/scroll/size/views), so just blit the
         // cached scene texture and draw the caret where it is now.
@@ -6420,6 +7632,8 @@ impl Renderer {
             emoji,
             block_menu,
             status,
+            header,
+            column_hover,
         );
         if self.scene_texture.is_some()
             && self.scene_key == Some(key.clone())
@@ -6452,7 +7666,7 @@ impl Renderer {
         );
 
         // Drop cached buffers for blocks that no longer exist.
-        let live_ids: HashSet<&str> = doc.blocks().iter().map(|b| b.id.as_str()).collect();
+        let live_ids: HashSet<&str> = doc.flat_blocks().iter().map(|b| b.id.as_str()).collect();
         self.buffer_cache.retain(|id, _| {
             // Plain block buffers are keyed by block id; table-cell
             // buffers by "<id>:table:<row>:<col>".
@@ -6470,6 +7684,13 @@ impl Renderer {
                 column_width,
                 content_top,
                 show_doc,
+                header,
+                surface_left: sidebar_width,
+                surface_width: (self.logical_width() - sidebar_width - right_width).max(0.0),
+                active_cursor: Some(doc.cursor()),
+                path_prefix: None,
+                equation_numbers: None,
+                shaped_ids: None,
             },
         );
         let laid_out = layout.laid_out;
@@ -6480,6 +7701,9 @@ impl Renderer {
         let caret_height = layout.caret_height;
         let prefix_icons = layout.prefix_icons;
         let scroll = layout.scroll;
+        let header_layout = layout.header;
+        let separators = layout.separators;
+        let group_rects = layout.group_rects;
         let view_top = layout.view_top;
         let view_bottom = layout.view_bottom;
 
@@ -6493,6 +7717,10 @@ impl Renderer {
         let mut overlay_media_instances: Vec<MediaQuad> = Vec::new();
         let mut overlay_media_draws: Vec<(String, usize)> = Vec::new();
         let mut shadow_quads: Vec<QuadInstance> = Vec::new();
+        let mut fade_instances: Vec<QuadInstance> = Vec::new();
+        let mut cover_instance_idx: Option<usize> = None;
+        let mut cover_att_id: Option<String> = None;
+        let mut cover_vis_rect: Option<(f32, f32, f32, f32)> = None;
         self.last_link_hits.clear();
         let table_focus_arg = self.last_table_focus.clone();
         let (
@@ -6610,6 +7838,458 @@ impl Renderer {
         // in the present pass below.
 
         // Layout is logical; GPU quads are physical.
+        let mut extra_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
+
+        // Column separators: 1px edges between tracks (widened +
+        // accented on hover/drag), plus group rects for drag-drop
+        // targeting. Screen rects are stored for hit-testing.
+        self.last_separator_hits_screen.clear();
+        self.last_group_hits_screen.clear();
+        if show_doc {
+            for gr in &group_rects {
+                self.last_group_hits_screen.push(GroupRectScreen {
+                    top_index: gr.top_index,
+                    x0: gr.x0,
+                    top: gr.top - scroll,
+                    width: gr.width,
+                    height: gr.height,
+                    tracks: gr.tracks.clone(),
+                });
+            }
+            // Empty columns get a faint "+" affordance (they are
+            // otherwise invisible blank track space).
+            for gr in &group_rects {
+                for (tx, tw, _, is_empty) in &gr.tracks {
+                    if *is_empty {
+                        self.push_icon(
+                            "plus",
+                            "#8a8f98",
+                            tx + tw / 2.0 - 8.0,
+                            gr.top - scroll + 24.0,
+                            16.0,
+                            0.4,
+                            &mut media_instances,
+                            &mut media_draws,
+                        );
+                    }
+                }
+            }
+            let ui_font = self.ui_font.clone();
+            let chip_bounds = TextBounds {
+                left: 0,
+                top: 0,
+                right: self.logical_width() as i32,
+                bottom: self.logical_height() as i32,
+            };
+            for sep in &separators {
+                let sy = sep.top - scroll;
+                if sy + sep.height < TOOLBAR_H || sy > self.logical_height() {
+                    continue;
+                }
+                let hovered = column_hover == Some((sep.top_index, sep.boundary));
+                let wdt = if hovered { 3.0 } else { 1.0 };
+                let sep_color = if hovered && self.resizing && self.resize_at_limit {
+                    self.editor_palette.flash4(1.0)
+                } else if hovered {
+                    self.editor_palette.selection
+                } else {
+                    self.editor_palette.divider
+                };
+                quads.push(QuadInstance {
+                    pos: [sep.x - (wdt - 1.0) / 2.0, sy],
+                    size: [wdt, sep.height],
+                    color: sep_color,
+                });
+                self.last_separator_hits_screen.push((
+                    sep.x - 5.0,
+                    sy,
+                    10.0,
+                    sep.height,
+                    sep.top_index,
+                    sep.boundary,
+                ));
+                // Hover/drag chip: resize hint, or live widths while dragging.
+                if hovered {
+                    let label = if self.resizing {
+                        self.last_group_hits_screen
+                            .iter()
+                            .find(|g| g.top_index == sep.top_index)
+                            .map(|g| {
+                                let l = g.tracks.get(sep.boundary).map(|t| t.1).unwrap_or(0.0);
+                                let r = g
+                                    .tracks
+                                    .get(sep.boundary + 1)
+                                    .map(|t| t.1)
+                                    .unwrap_or(0.0);
+                                format!("{}px · {}px", l.round() as i64, r.round() as i64)
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        "Drag to resize · Double-click to equalize".to_owned()
+                    };
+                    let buf = self.label_buffer(&label, 12.5, Color::rgb(255, 255, 255), &ui_font);
+                    let tw = buf
+                        .layout_runs()
+                        .next()
+                        .map(|r| r.line_w)
+                        .unwrap_or(120.0);
+                    let chip_w = tw + 20.0;
+                    let chip_x = (sep.x - chip_w / 2.0)
+                        .clamp(4.0, (self.logical_width() - chip_w - 4.0).max(4.0));
+                    let chip_y = sy + 8.0;
+                    quads.push(QuadInstance {
+                        pos: [chip_x, chip_y],
+                        size: [chip_w, 28.0],
+                        color: [0.04, 0.04, 0.04, 0.82],
+                    });
+                    extra_specs.push((
+                        buf,
+                        chip_x + 10.0,
+                        chip_y + 6.0,
+                        chip_bounds,
+                        Color::rgb(255, 255, 255),
+                    ));
+                }
+            }
+            // Gutter-drag drop preview: target-column wash +
+            // insertion bar (or edge bar for column pairing).
+            if let Some(preview) = self.drag_preview {
+                match preview {
+                    DragPreview::Before(path) => {
+                        if let Some(col) = path.column
+                            && let Some(gr) = self
+                                .last_group_hits_screen
+                                .iter()
+                                .find(|g| g.top_index == path.top)
+                            && let Some((tx, tw, _, _)) =
+                                gr.tracks.iter().find(|(_, _, c, _)| *c == col)
+                        {
+                            let mut wash = self.editor_palette.drag_wash;
+                            wash[3] *= 0.6;
+                            quads.push(QuadInstance {
+                                pos: [*tx, gr.top],
+                                size: [*tw, gr.height],
+                                color: wash,
+                            });
+                        }
+                        let fb = self
+                            .frame_blocks
+                            .iter()
+                            .find(|b| b.path == path)
+                            .or_else(|| {
+                                self.frame_blocks.iter().rev().find(|b| {
+                                    b.path.top == path.top && b.path.column == path.column
+                                })
+                            });
+                        if let Some(fb) = fb {
+                            let y = if fb.path == path {
+                                fb.top
+                            } else {
+                                fb.top + fb.height
+                            };
+                            quads.push(QuadInstance {
+                                pos: [fb.track_left, y - 1.0],
+                                size: [fb.width, 2.5],
+                                color: self.editor_palette.selection,
+                            });
+                        }
+                    }
+                    DragPreview::NewColumn(target, side) => {
+                        if let Some(fb) =
+                            self.frame_blocks.iter().find(|b| b.path == target)
+                        {
+                            let x = if side < 0 {
+                                fb.track_left - 6.0
+                            } else {
+                                fb.track_left + fb.width + 6.0
+                            };
+                            quads.push(QuadInstance {
+                                pos: [x, fb.top],
+                                size: [2.5, fb.height],
+                                color: self.editor_palette.selection,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Page header: cover band, centered title, tags row, and
+        // hover chrome (buttons/ghosts/hint). Hit rects are stored
+        // in screen coordinates for the app layer.
+        self.last_cover_band_screen = None;
+        self.last_title_buffer = None;
+        self.last_title_origin_screen = None;
+        self.last_title_caret_screen = None;
+        self.last_cover_geom = None;
+        self.last_cover_ranges = (0.0, 0.0);
+        self.last_cover_buttons.clear();
+        self.last_title_rect_screen = None;
+        self.last_title_zone_screen = None;
+        self.last_tag_hits_screen.clear();
+        self.last_add_cover_screen = None;
+        self.last_add_tag_screen = None;
+        if let (Some(hl), Some(hv)) = (&header_layout, header) {
+            let full_bounds = TextBounds {
+                left: 0,
+                top: 0,
+                right: self.logical_width() as i32,
+                bottom: self.logical_height() as i32,
+            };
+            let white = Color::rgb(255, 255, 255);
+            let ui_font = self.ui_font.clone();
+            let alpha = hv.hover_alpha.clamp(0.0, 1.0);
+            // Cover band (animated height; full surface width).
+            if let Some(cov) = &hl.cover {
+                let screen_top = cov.top - scroll;
+                if cov.height > 0.5
+                    && let Some(cover_id) = &hv.cover_id
+                    && self.media_textures.contains_key(cover_id)
+                {
+                    media_instances.push(MediaQuad {
+                        pos: [cov.x0, screen_top],
+                        size: [cov.width, cov.height],
+                        uv_offset: cov.uv_offset,
+                        uv_scale: cov.uv_scale,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                    });
+                    media_draws.push((cover_id.clone(), media_instances.len() - 1));
+                    cover_instance_idx = Some(media_instances.len() - 1);
+                    cover_vis_rect = Some((cov.vis_x0, screen_top, cov.vis_width, cov.height));
+                    cover_att_id = Some(cover_id.clone());
+                    // GPU bottom fade into the surface color
+                    // (per-pixel smoothstep + dither; drawn right
+                    // after the cover, under panels/text).
+                    let surf = self.theme.editor_surface();
+                    fade_instances.push(QuadInstance {
+                        pos: [cov.x0, screen_top],
+                        size: [cov.width, cov.height],
+                        color: [surf[0], surf[1], surf[2], 0.55],
+                    });
+                }
+                self.last_cover_band_screen =
+                    Some((cov.vis_x0, screen_top, cov.vis_width, cov.height));
+                self.last_cover_geom = Some((
+                    cov.img_w,
+                    cov.img_h,
+                    cov.width,
+                    cov.height,
+                    cov.x0,
+                    screen_top,
+                ));
+                self.last_cover_ranges = (cov.range_x, cov.range_y);
+                // Hover buttons: Change / Remove, top-right.
+                if alpha > 0.02 && cov.height > 40.0 {
+                    let btn_h = 30.0f32;
+                    let btn_y = screen_top + 12.0;
+                    let label_w = |this: &mut Self, label: &str| {
+                        let buf = this.label_buffer(label, 12.5, white, &ui_font);
+                        let tw = buf
+                            .layout_runs()
+                            .next()
+                            .map(|r| r.line_w)
+                            .unwrap_or(40.0);
+                        (buf, tw + 16.0 + 6.0 + 22.0)
+                    };
+                    let (change_buf, change_w) = label_w(self, "Change");
+                    let (remove_buf, remove_w) = label_w(self, "Remove");
+                    let right_edge = cov.vis_x0 + cov.vis_width - 12.0;
+                    let remove_x = right_edge - remove_w;
+                    let change_x = remove_x - 8.0 - change_w;
+                    for (buf, icon, bx, bw, hit) in [
+                        (change_buf, "refresh-ccw", change_x, change_w, HeaderHit::ChangeCover),
+                        (remove_buf, "trash-2", remove_x, remove_w, HeaderHit::RemoveCover),
+                    ] {
+                        quads.push(QuadInstance {
+                            pos: [bx, btn_y],
+                            size: [bw, btn_h],
+                            color: [0.04, 0.04, 0.04, 0.72 * alpha],
+                        });
+                        self.push_icon(
+                            icon,
+                            "#ffffff",
+                            bx + 11.0,
+                            btn_y + (btn_h - 16.0) / 2.0,
+                            16.0,
+                            alpha,
+                            &mut media_instances,
+                            &mut media_draws,
+                        );
+                        extra_specs.push((
+                            buf,
+                            bx + 33.0,
+                            btn_y + (btn_h - 16.25) / 2.0,
+                            full_bounds,
+                            white,
+                        ));
+                        if alpha > 0.3 {
+                            self.last_cover_buttons
+                                .push((bx, btn_y, bw, btn_h, hit));
+                        }
+                    }
+                }
+            }
+            // Title (centered buffer already shaped with Center align).
+            let title_screen_top = hl.title_top - scroll;
+            extra_specs.push((
+                hl.title_buffer.clone(),
+                base_x,
+                title_screen_top,
+                full_bounds,
+                doc_color_for(self.theme.light),
+            ));
+            self.last_title_rect_screen = Some((
+                base_x,
+                title_screen_top,
+                column_width,
+                hl.title_height,
+            ));
+            let zone_top = hl
+                .cover_ghost_row
+                .map(|(t, _)| t)
+                .unwrap_or(hl.title_top);
+            let zone_bottom = hl.tags_bottom;
+            self.last_title_zone_screen = Some((
+                base_x,
+                zone_top - scroll,
+                column_width,
+                zone_bottom - zone_top,
+            ));
+            // Inline-edit caret over the title text (glides via the
+            // app-sampled offset, mirroring the document caret).
+            self.last_title_buffer = Some(hl.title_buffer.clone());
+            self.last_title_origin_screen = Some((base_x, title_screen_top));
+            if let Some((_, caret)) = &hv.title_edit {
+                let (cx, cy) = compute_cursor_pos(&hl.title_buffer, *caret, false, true);
+                let caret_h = hl
+                    .title_buffer
+                    .layout_runs()
+                    .next()
+                    .map(|r| r.line_height)
+                    .unwrap_or(24.0);
+                let raw_x = base_x + cx;
+                let raw_y = title_screen_top + cy;
+                self.last_title_caret_screen = Some((raw_x, raw_y, caret_h));
+                quads.push(QuadInstance {
+                    pos: [raw_x - 1.0 + hv.caret_offset.0, raw_y + hv.caret_offset.1],
+                    size: [2.0, caret_h],
+                    color: self.editor_palette.caret,
+                });
+            }
+            // Ghost pills (add cover / add tag) on title-zone hover.
+            let faint_rgb = if self.theme.light {
+                DOC_TEXT_FAINT_LIGHT
+            } else {
+                DOC_TEXT_FAINT
+            };
+            let faint = doc_faint_color_for(self.theme.light);
+            let ghost = |this: &mut Self,
+                         extra_specs: &mut Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)>,
+                         quads: &mut Vec<QuadInstance>,
+                         media_instances: &mut Vec<MediaQuad>,
+                         media_draws: &mut Vec<(String, usize)>,
+                         label: &str,
+                         icon: &str,
+                         cy: f32|
+             -> (f32, f32, f32, f32) {
+                let buf = this.label_buffer(label, 12.5, faint, &ui_font);
+                let tw = buf
+                    .layout_runs()
+                    .next()
+                    .map(|r| r.line_w)
+                    .unwrap_or(60.0);
+                let w = tw + 16.0 + 6.0 + 22.0;
+                let x = base_x + (column_width - w) / 2.0;
+                quads.push(QuadInstance {
+                    pos: [x, cy],
+                    size: [w, 28.0],
+                    color: [
+                        faint_rgb.0 as f32 / 255.0,
+                        faint_rgb.1 as f32 / 255.0,
+                        faint_rgb.2 as f32 / 255.0,
+                        0.12 * alpha,
+                    ],
+                });
+                this.push_icon(
+                    icon,
+                    "#8a8f98",
+                    x + 11.0,
+                    cy + 6.0,
+                    16.0,
+                    alpha,
+                    media_instances,
+                    media_draws,
+                );
+                extra_specs.push((buf, x + 33.0, cy + 6.0, full_bounds, faint));
+                (x, cy, w, 28.0)
+            };
+            if hv.cover_id.is_none() && hv.hover_title && alpha > 0.02 {
+                // Centered in the reserved ghost row above the title.
+                let gy = hl
+                    .cover_ghost_row
+                    .map(|(t, h)| t - scroll + (h - 28.0) / 2.0)
+                    .unwrap_or(title_screen_top - 36.0);
+                self.last_add_cover_screen = Some(ghost(
+                    self,
+                    &mut extra_specs,
+                    &mut quads,
+                    &mut media_instances,
+                    &mut media_draws,
+                    "Add cover",
+                    "image-plus",
+                    gy,
+                ));
+            }
+            if hv.tags.is_empty() && hv.hover_title && alpha > 0.02 {
+                // Centered in the reserved tags row below the title.
+                let gy = hl
+                    .tag_ghost_row
+                    .map(|(t, h)| t - scroll + (h - 28.0) / 2.0)
+                    .unwrap_or(title_screen_top + hl.title_height + 10.0);
+                self.last_add_tag_screen = Some(ghost(
+                    self,
+                    &mut extra_specs,
+                    &mut quads,
+                    &mut media_instances,
+                    &mut media_draws,
+                    "Add tag",
+                    "plus",
+                    gy,
+                ));
+            }
+            // Tag chips: neutral wash + centered text.
+            for (i, tag) in hl.tags.iter().enumerate() {
+                let sy = tag.y - scroll;
+                quads.push(QuadInstance {
+                    pos: [tag.x, sy],
+                    size: [tag.w, tag.h],
+                    color: self.editor_palette.code_span_bg,
+                });
+                let text_w = tag
+                    .buffer
+                    .layout_runs()
+                    .next()
+                    .map(|r| r.line_w)
+                    .unwrap_or(0.0);
+                let line_h = tag
+                    .buffer
+                    .layout_runs()
+                    .next()
+                    .map(|r| r.line_height)
+                    .unwrap_or(16.0);
+                extra_specs.push((
+                    tag.buffer.clone(),
+                    tag.x + (tag.w - text_w) / 2.0,
+                    sy + (tag.h - line_h) / 2.0,
+                    full_bounds,
+                    doc_color_for(self.theme.light),
+                ));
+                self.last_tag_hits_screen
+                    .push((tag.x, sy, tag.w, tag.h, i));
+            }
+        }
+
+
         if self.scale != 1.0 {
             for quad in &mut quads {
                 quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
@@ -6618,6 +8298,10 @@ impl Renderer {
             for media in &mut media_instances {
                 media.pos = [media.pos[0] * self.scale, media.pos[1] * self.scale];
                 media.size = [media.size[0] * self.scale, media.size[1] * self.scale];
+            }
+            for quad in &mut fade_instances {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
             }
             for quad in &mut overlay_quads {
                 quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
@@ -6675,6 +8359,21 @@ impl Renderer {
             self.queue
                 .write_buffer(buffer, 0, bytemuck::cast_slice(&media_instances));
             self.media_buffer.clone()
+        };
+
+        // Cover bottom-fade instances (drawn right after the cover
+        // quad, before panels/text; see the scene pass below).
+        let fade_buffer = if fade_instances.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Cover Fade Buffer"),
+                        contents: bytemuck::cast_slice(&fade_instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
         };
 
         // Overlay (search palette) buffers, composited above the
@@ -6738,13 +8437,12 @@ impl Renderer {
         let mut text_areas: Vec<TextArea> = if show_doc {
             let mut areas: Vec<TextArea> = laid_out
                 .iter()
-                .enumerate()
-                .filter(|(idx, block)| {
+                .filter(|block| {
                     block.base_top + block.height >= view_top
                         && block.base_top <= view_bottom
-                        && !self.is_drag_hidden(*idx)
+                        && !self.is_drag_hidden(block.path)
                 })
-                .map(|(_idx, block)| TextArea {
+                .map(|block| TextArea {
                     buffer: &block.buffer,
                     left: block.left * self.scale,
                     top: (block.buffer_top - scroll) * self.scale,
@@ -6806,7 +8504,6 @@ impl Renderer {
         };
         // Extra ephemeral buffers (table cells, sidebar rows, switcher
         // rows): collect them (behind Rc) first, then build TextAreas.
-        let mut extra_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
         let mut overlay_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
 
         if let Some(db) = database
@@ -7693,7 +9390,10 @@ impl Renderer {
 
         // IME preedit text at the caret (not part of the document).
         if show_doc && let Some(preedit) = &self.ime_preedit {
-            let kind = doc.blocks()[doc.cursor().block_index].kind;
+            let kind = doc
+                .block_at_cursor_path(&doc.cursor())
+                .map(|b| b.kind)
+                .unwrap_or(BlockKind::Paragraph);
             let preedit_metrics = metrics_for(kind, self.body_px(), self.code_px());
             let mut buf = Buffer::new(&mut self.font_system, preedit_metrics);
             buf.set_size(None, None);
@@ -7860,6 +9560,43 @@ impl Renderer {
                 pass.draw(0..6, 0..quads.len() as u32);
             }
 
+            // Cover image + bottom fade: drawn after panels/
+            // toolbar quads but scissored to the visible surface
+            // rect, so the full-width band never paints over the
+            // side panels (and reframes seamlessly as they toggle).
+            if let (Some(cover_idx), Some(media_buffer), Some(att_id), Some(vis)) = (
+                cover_instance_idx,
+                &media_buffer_handle,
+                &cover_att_id,
+                cover_vis_rect,
+            ) && let Some(bind_group) = self.media_bind_group(att_id)
+            {
+                let stride = std::mem::size_of::<MediaQuad>() as u64;
+                let sx = (vis.0 * self.scale).max(0.0) as u32;
+                let sy = (vis.1 * self.scale).max(0.0) as u32;
+                let sw = ((vis.2 * self.scale).round() as u32).min(self.config.width.saturating_sub(sx));
+                let sh = (((vis.1 + vis.3) * self.scale) - sy as f32).max(0.0) as u32;
+                let sh = sh.min(self.config.height.saturating_sub(sy));
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.set_pipeline(&self.media_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_bind_group(1, &self.globals_bind_group, &[]);
+                pass.set_vertex_buffer(
+                    0,
+                    media_buffer.slice(
+                        (cover_idx as u64 * stride)..((cover_idx as u64 + 1) * stride),
+                    ),
+                );
+                pass.draw(0..6, 0..1);
+                if let Some(fade_buffer) = &fade_buffer {
+                    pass.set_pipeline(&self.fade_pipeline);
+                    pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                    pass.set_vertex_buffer(0, fade_buffer.slice(..));
+                    pass.draw(0..6, 0..fade_instances.len() as u32);
+                }
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+            }
+
             if let Err(e) = self
                 .text_renderer
                 .render(&self.atlas, &self.viewport, &mut pass)
@@ -7872,6 +9609,10 @@ impl Renderer {
             if let Some(media_buffer) = &media_buffer_handle {
                 let stride = std::mem::size_of::<MediaQuad>() as u64;
                 for (att_id, instance_idx) in &media_draws {
+                    // The cover already drew above (under panels).
+                    if Some(*instance_idx) == cover_instance_idx {
+                        continue;
+                    }
                     let Some(bind_group) = self.media_bind_group(att_id) else {
                         continue;
                     };
@@ -8024,6 +9765,8 @@ impl Renderer {
             emoji,
             block_menu,
             status,
+            header,
+            column_hover,
         ));
         self.note_frame(true);
         self.atlas.trim();
@@ -8094,6 +9837,13 @@ mod multiline_tests {
             "file-text",
             "database",
             "table",
+            "image-plus",
+            "refresh-ccw",
+            "move",
+            "plus",
+            "trash-2",
+            "grip-vertical",
+            "check",
         ] {
             let svg = icon_svg(name).expect("svg");
             let tree = usvg::Tree::from_str(svg, &usvg::Options::default());
@@ -8131,8 +9881,6 @@ mod multiline_tests {
 
 #[cfg(test)]
 mod gutter_tests {
-    use super::drag_insert_from_bands;
-
     #[test]
     fn clamped_sel_slide_never_enters_neighbour_row() {
         use super::clamped_sel_slide;
@@ -8148,24 +9896,6 @@ mod gutter_tests {
         assert_eq!(clamped_sel_slide(1.0, 0, 0), 0.0);
     }
 
-    #[test]
-    fn drag_insert_top_and_bottom_halves() {
-        let bands = [(0, 0.0, 30.0), (1, 40.0, 30.0), (2, 80.0, 30.0)];
-        assert_eq!(drag_insert_from_bands(&bands, 5.0), 0);
-        assert_eq!(drag_insert_from_bands(&bands, 25.0), 1);
-        assert_eq!(drag_insert_from_bands(&bands, 45.0), 1);
-        assert_eq!(drag_insert_from_bands(&bands, 65.0), 2);
-    }
-
-    #[test]
-    fn drag_insert_clamps_to_ends_and_skips_hidden() {
-        // Document indices skip hidden blocks (2..5 hidden here).
-        let bands = [(2, 0.0, 30.0), (5, 40.0, 30.0)];
-        assert_eq!(drag_insert_from_bands(&bands, -10.0), 2);
-        assert_eq!(drag_insert_from_bands(&bands, 25.0), 5);
-        assert_eq!(drag_insert_from_bands(&bands, 500.0), 6);
-        assert_eq!(drag_insert_from_bands(&[], 10.0), 0);
-    }
 }
 
 #[cfg(test)]
@@ -8267,5 +9997,99 @@ mod gap_tests {
         // Scale multiplies through (font-size tracking).
         assert_eq!(gap_between(BlockKind::Paragraph, 0, BlockKind::Heading1, 0, 1.5), 51.0);
         assert_eq!(gap_between(BlockKind::BulletList, 0, BlockKind::BulletList, 0, 2.0), 4.0);
+    }
+}
+
+#[cfg(test)]
+mod cover_tests {
+    use super::{
+        cover_band_height, cover_uv_rect, cover_uv_rect_trimmed, cover_zoom_anchor_focal,
+    };
+
+    #[test]
+    fn band_height_clamps() {
+        assert_eq!(cover_band_height(400.0), 150.0);
+        assert_eq!(cover_band_height(2000.0), 300.0);
+        assert!((cover_band_height(1000.0) - 240.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn uv_window_covers_band_and_pans() {
+        // 1600x900 image in a 1200x288 band at fit: width-limited
+        // scale 0.75, visible height 384px of the 900.
+        let (off, scale, range_x, range_y) =
+            cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 1.0, 0.0);
+        assert!(range_x.abs() < 0.01, "width exactly fills: {range_x}");
+        assert!((range_y - (900.0 - 384.0) * 0.75).abs() < 0.5);
+        assert!(off[1] > 0.28 && off[1] < 0.30, "centered vertically: {}", off[1]);
+        assert!((scale[0] - 1.0).abs() < 0.01);
+        // Focal extremes pin the window to the edges.
+        let (off0, _, _, _) = cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.0, 1.0, 0.0);
+        let (off1, _, _, _) = cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 1.0, 1.0, 0.0);
+        assert!(off0[1].abs() < 0.001);
+        assert!((off1[1] + scale[1] - 1.0).abs() < 0.001);
+        // Zoom 2 shrinks the window on both axes.
+        let (_, scale2, rx2, _) =
+            cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 2.0, 0.0);
+        assert!((scale2[0] - 0.5).abs() < 0.01);
+        assert!(rx2 > 0.0);
+        // Parallax shifts the window up but never out of range.
+        let (offp, _, _, _) =
+            cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 1.0, 10_000.0);
+        assert!(offp[1] <= off[1] + 0.001 && offp[1] >= 0.0);
+    }
+
+    #[test]
+    fn zoom_anchor_keeps_cursor_image_point() {
+        // Zooming 1x -> 2x anchored at band point (300, 100) must
+        // keep the same image point under the cursor.
+        let (img_w, img_h, band_w, band_h): (f32, f32, f32, f32) =
+            (1600.0, 900.0, 1200.0, 288.0);
+        let s0 = (band_w / img_w).max(band_h / img_h);
+        let point_at = |fx: f32, fy: f32, zoom: f32, cx: f32, cy: f32| {
+            let s = s0 * zoom;
+            let vw = band_w / s;
+            let vh = band_h / s;
+            (
+                fx.clamp(0.0, 1.0) * (img_w - vw).max(0.0) + cx / s,
+                fy.clamp(0.0, 1.0) * (img_h - vh).max(0.0) + cy / s,
+            )
+        };
+        let before = point_at(0.5, 0.5, 1.0, 300.0, 100.0);
+        let (fx, fy) =
+            cover_zoom_anchor_focal(img_w, img_h, band_w, band_h, 0.5, 0.5, 1.0, 2.0, 300.0, 100.0);
+        let after = point_at(fx, fy, 2.0, 300.0, 100.0);
+        assert!((before.0 - after.0).abs() < 0.5, "{before:?} vs {after:?}");
+        assert!((before.1 - after.1).abs() < 0.5, "{before:?} vs {after:?}");
+        // Anchoring at the band center with centered focal keeps
+        // the focal at center.
+        let (cx, cy) =
+            cover_zoom_anchor_focal(img_w, img_h, band_w, band_h, 0.5, 0.5, 1.0, 3.0, 600.0, 144.0);
+        assert!((cx - 0.5).abs() < 0.01 && (cy - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn trimmed_uv_frames_content_not_margins() {
+        // 1455x963 image with ~64px transparent side margins:
+        // trim [0.044, 0, 0.956, 1]. At fit zoom the visible
+        // window must start at/after the content edge (no
+        // transparent pixels sampled at the band's left edge).
+        let trim = [64.0 / 1455.0, 0.0, 1391.0 / 1455.0, 1.0];
+        let (off, scale, _, _) =
+            cover_uv_rect_trimmed(1455.0, 963.0, Some(trim), 1920.0, 300.0, 0.5, 0.5, 1.0, 0.0);
+        assert!(off[0] >= trim[0] - 0.001, "left edge in content: {}", off[0]);
+        assert!(
+            off[0] + scale[0] <= trim[2] + 0.001,
+            "right edge in content: {}",
+            off[0] + scale[0]
+        );
+        // Without trim the window includes the margins.
+        let (off_full, _, _, _) =
+            cover_uv_rect(1455.0, 963.0, 1920.0, 300.0, 0.5, 0.5, 1.0, 0.0);
+        assert!(off_full[0] < trim[0], "untrimmed starts in margin");
+        // None trim == plain cover_uv_rect.
+        let a = cover_uv_rect_trimmed(800.0, 600.0, None, 1200.0, 300.0, 0.3, 0.7, 1.5, 0.0);
+        let b = cover_uv_rect(800.0, 600.0, 1200.0, 300.0, 0.3, 0.7, 1.5, 0.0);
+        assert_eq!(a, b);
     }
 }
