@@ -62,23 +62,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let band = pow(max(sin(in.uv.x * 18.0 + t * 10.0), 0.0), 3.0);
         col += u.band.rgb * band * u.band.a;
     }
-    return vec4<f32>(col, 1.0);
+    // Dither: hides 8-bit gradient banding at blur resolutions.
+    var p3 = fract(vec3<f32>(in.clip_pos.xy, 0.0).xyx * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    let dither = (fract((p3.x + p3.y) * p3.z) - 0.5) * (1.5 / 255.0);
+    return vec4<f32>(col + vec3<f32>(dither), 1.0);
 }
 "#;
 
-const BLUR_SHADER: &str = r#"
-struct BlurU {
-    dir: vec2<f32>,
-    _p0: f32,
-    _p1: f32,
-    _p2: f32,
-    _p3: f32,
-    _p4: f32,
-    _p5: f32,
+const KAWASE_SHADER: &str = r#"
+struct KawaseU {
+    texel: vec2<f32>,
+    spread: f32,
+    mode: f32,
 }
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-@group(0) @binding(2) var<uniform> u: BlurU;
+@group(0) @binding(2) var<uniform> u: KawaseU;
 
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -99,12 +99,23 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
 }
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    var sum = textureSample(tex, samp, in.uv).rgb * 0.227027;
-    sum += textureSample(tex, samp, in.uv + u.dir * 1.3846).rgb * 0.3162162;
-    sum += textureSample(tex, samp, in.uv - u.dir * 1.3846).rgb * 0.3162162;
-    sum += textureSample(tex, samp, in.uv + u.dir * 3.2308).rgb * 0.0702703;
-    sum += textureSample(tex, samp, in.uv - u.dir * 3.2308).rgb * 0.0702703;
-    return vec4<f32>(sum, 1.0);
+    // Dual-Kawase tent taps: 4 diagonal samples. Down passes take
+    // the plain average (area-covering at growing offsets); up
+    // passes weight the center in (bilinear-ish reconstruction).
+    // Repeated down/up across a halving pyramid gives a smooth
+    // Gaussian-like blur with no texel-lattice resonance, unlike
+    // separable taps repeated on one grid.
+    let o = u.texel * u.spread;
+    let uv = in.uv;
+    let a = textureSample(tex, samp, uv + vec2<f32>(-o.x, -o.y)).rgb;
+    let b = textureSample(tex, samp, uv + vec2<f32>(o.x, -o.y)).rgb;
+    let c = textureSample(tex, samp, uv + vec2<f32>(-o.x, o.y)).rgb;
+    let d = textureSample(tex, samp, uv + vec2<f32>(o.x, o.y)).rgb;
+    var col = (a + b + c + d) * 0.25;
+    if (u.mode > 0.5) {
+        col = mix(textureSample(tex, samp, uv).rgb, col, 0.75);
+    }
+    return vec4<f32>(col, 1.0);
 }
 "#;
 
@@ -113,6 +124,7 @@ struct Globals {
     screen_size: vec2<f32>,
     transition: f32,
     _pad: f32,
+    texel_size: vec2<f32>,
 }
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -143,17 +155,38 @@ fn vs_main(in: VsIn, @builtin(vertex_index) vid: u32) -> VsOut {
     out.color = in.color;
     return out;
 }
+fn frost_sample(t: texture_2d<f32>, s: sampler, uv: vec2<f32>) -> vec3<f32> {
+    // 4-tap tent filter: at half/quarter blur resolution this
+    // averages neighbouring texels, dissolving the texel grid
+    // that plain bilinear magnification would show as squares.
+    let e = globals.texel_size * 0.5;
+    let a = textureSample(t, s, uv + vec2<f32>(-e.x, -e.y)).rgb;
+    let b = textureSample(t, s, uv + vec2<f32>(e.x, -e.y)).rgb;
+    let c = textureSample(t, s, uv + vec2<f32>(-e.x, e.y)).rgb;
+    let d = textureSample(t, s, uv + vec2<f32>(e.x, e.y)).rgb;
+    return (a + b + c + d) * 0.25;
+}
+
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let bg = textureSample(tex, samp, in.uv).rgb;
+    let bg = frost_sample(tex, samp, in.uv);
     // Frosted glass: the blurred backdrop as-is (no dark tint),
     // crossfading from the previous background during transitions.
     // The quad alpha is the output alpha (blended by the pipeline):
     // static chrome quads push 1.0, popup windows push their current
     // fade alpha so closing animations melt into the scene instead
     // of leaving an opaque rectangle that snaps away at removal.
-    let prev = textureSample(prev_tex, samp, in.uv).rgb;
-    return vec4<f32>(mix(prev, bg, globals.transition), in.color.a);
+    let prev = frost_sample(prev_tex, samp, in.uv);
+    // Tiny per-pixel dither breaks up residual texel banding.
+    let dither = (hash12(in.clip_pos.xy) - 0.5) * (1.5 / 255.0);
+    let col = mix(prev, bg, globals.transition) + vec3<f32>(dither);
+    return vec4<f32>(col, in.color.a);
 }
 "#;
 
@@ -174,9 +207,16 @@ struct BgUniforms {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct BlurUniforms {
-    dir: [f32; 2],
-    _p: [f32; 6],
+struct KawaseUniforms {
+    texel: [f32; 2],
+    spread: f32,
+    mode: f32,
+}
+
+/// Pyramid depth from the Settings blur level (0 = copy-ish,
+/// 1 = full 5-level dual-Kawase).
+fn kawase_level_count(level: f32) -> usize {
+    (1.0 + (level.clamp(0.0, 1.0) * 4.0).round()).clamp(1.0, 5.0) as usize
 }
 
 #[repr(C)]
@@ -185,6 +225,7 @@ struct FrostGlobals {
     screen_size: [f32; 2],
     transition: f32,
     _pad: f32,
+    texel_size: [f32; 2],
 }
 
 const TRANSITION_DUR: std::time::Duration = std::time::Duration::from_millis(450);
@@ -218,12 +259,13 @@ pub struct Backdrop {
     source_dirty: bool,
     transition_start: Option<std::time::Instant>,
     src_q: Option<wgpu::Texture>,
-    blur_a: Option<wgpu::Texture>,
-    blur_b: Option<wgpu::Texture>,
+    blur_levels: Vec<wgpu::Texture>,
+    blur_dims: (u32, u32),
     dims: (u32, u32),
     dirty: bool,
     bg_pipeline: wgpu::RenderPipeline,
-    blur_pipeline: wgpu::RenderPipeline,
+    kawase_pipeline: wgpu::RenderPipeline,
+    kawase_layout: wgpu::BindGroupLayout,
     frost_pipeline: wgpu::RenderPipeline,
     source_layout: wgpu::BindGroupLayout,
     frost_layout: wgpu::BindGroupLayout,
@@ -233,9 +275,8 @@ pub struct Backdrop {
     frost_bind_group: Option<wgpu::BindGroup>,
     /// Quarter-res blurred copy of the rendered scene, for popup
     /// windows that frost over actual document content.
-    scene_blur_a: Option<wgpu::Texture>,
-    scene_blur_b: Option<wgpu::Texture>,
-    scene_blur_dims: (u32, u32),
+    scene_levels: Vec<wgpu::Texture>,
+    scene_dims: (u32, u32),
     scene_frost_globals: wgpu::Buffer,
 }
 
@@ -321,7 +362,9 @@ impl Backdrop {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(16),
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<FrostGlobals>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -375,7 +418,75 @@ impl Backdrop {
                 })
             };
         let bg_pipeline = make_source_pipeline("Backdrop BG", BG_SHADER);
-        let blur_pipeline = make_source_pipeline("Backdrop Blur", BLUR_SHADER);
+        let kawase_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Backdrop Kawase Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<KawaseUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let kawase_pipeline = {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Backdrop Kawase"),
+                source: wgpu::ShaderSource::Wgsl(KAWASE_SHADER.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Backdrop Kawase Pipeline Layout"),
+                bind_group_layouts: &[Some(&kawase_layout)],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Backdrop Kawase Pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         // Frost pipeline: textured quads sampling the blurred bg.
         let frost_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -479,6 +590,7 @@ impl Backdrop {
                 screen_size: [1.0, 1.0],
                 transition: 1.0,
                 _pad: 0.0,
+                texel_size: [1.0, 1.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -488,6 +600,7 @@ impl Backdrop {
                 screen_size: [1.0, 1.0],
                 transition: 1.0,
                 _pad: 0.0,
+                texel_size: [1.0, 1.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -509,12 +622,13 @@ impl Backdrop {
             source_dirty: false,
             transition_start: None,
             src_q: None,
-            blur_a: None,
-            blur_b: None,
+            blur_levels: Vec::new(),
+            blur_dims: (0, 0),
             dims: (0, 0),
             dirty: true,
             bg_pipeline,
-            blur_pipeline,
+            kawase_pipeline,
+            kawase_layout,
             frost_pipeline,
             source_layout,
             frost_layout,
@@ -522,9 +636,8 @@ impl Backdrop {
             uniform_buffer,
             frost_globals,
             frost_bind_group: None,
-            scene_blur_a: None,
-            scene_blur_b: None,
-            scene_blur_dims: (0, 0),
+            scene_levels: Vec::new(),
+            scene_dims: (0, 0),
             scene_frost_globals,
         }
     }
@@ -550,12 +663,91 @@ impl Backdrop {
         self.frost_bind_group.as_ref()
     }
 
-    /// Blurs a rendered source texture (the cached scene) at a
-    /// resolution/tap spacing driven by the Settings blur level
-    /// (0 = sharp full-res copy, 1 = quarter-res heavy frost) and
-    /// returns a frost bind group sampling it, so popup windows
-    /// show the actual content behind them blurred. Uses uniform
-    /// slots 7..=12 (the wallpaper blur chain uses 1..=6).
+    /// One dual-Kawase pass (down or up) at a single pyramid
+    /// level, writing its uniforms into `slot` of the shared
+    /// uniform buffer (256-byte stride; passes are sequential so
+    /// one slot per chain is enough).
+    #[allow(clippy::too_many_arguments)]
+    fn kawase_pass(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        source: &wgpu::Texture,
+        dest_dims: (u32, u32),
+        spread: f32,
+        mode: f32,
+        slot: u64,
+    ) {
+        queue.write_buffer(
+            &self.uniform_buffer,
+            slot * SLOT_STRIDE,
+            bytemuck::bytes_of(&KawaseUniforms {
+                texel: [1.0 / dest_dims.0.max(1) as f32, 1.0 / dest_dims.1.max(1) as f32],
+                spread,
+                mode,
+            }),
+        );
+        let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Kawase Bind Group"),
+            layout: &self.kawase_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view_of(source)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.uniform_buffer,
+                        offset: slot * SLOT_STRIDE,
+                        size: std::num::NonZeroU64::new(std::mem::size_of::<KawaseUniforms>() as u64),
+                    }),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Kawase Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view_of(target),
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.kawase_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Pyramid level dims from a base size: level i is base >> i.
+    fn level_dim(base: (u32, u32), i: usize) -> (u32, u32) {
+        (
+            (base.0 >> i).max(1),
+            (base.1 >> i).max(1),
+        )
+    }
+
+    /// Dual-Kawase blur of a rendered source texture (the cached
+    /// scene): downsample pyramid + upsample reconstruction at a
+    /// resolution driven by the Settings blur level (0 = sharp,
+    /// 1 = heavy frost). Returns a frost bind group sampling the
+    /// reconstructed level 0, so popups show the actual content
+    /// behind them smoothly blurred. Uniform slot 8 throughout
+    /// (the backdrop chain uses slot 1; bg/copy use 0/14).
     pub fn blur_scene(
         &mut self,
         device: &wgpu::Device,
@@ -569,21 +761,24 @@ impl Backdrop {
             return None;
         }
         let level = self.blur_level.clamp(0.0, 1.0);
-        // The Settings blur slider drives both the working
-        // resolution (full-res at 0, quarter-res at 1) and the tap
-        // spacing, so 0 is a sharp copy and 1 is the heavy frost.
-        let frac = 1.0 - 0.75 * level;
+        // Working resolution: full-res at 0, half-res at 1. The
+        // first down pass area-averages the full-res source into
+        // level 0 (anti-aliased), then the pyramid takes over.
+        // Quantized to 1/8 steps so dragging the slider doesn't
+        // realloc the pyramid textures on every tick.
+        let frac = ((1.0 - 0.5 * level) * 8.0).round() / 8.0;
         let qw = ((phys_w as f32 * frac) as u32).max(1);
         let qh = ((phys_h as f32 * frac) as u32).max(1);
-        if self.scene_blur_dims != (qw, qh)
-            || self.scene_blur_a.is_none()
-            || self.scene_blur_b.is_none()
-        {
+        if self.scene_dims != (qw, qh) || self.scene_levels.len() != 5 {
             let usage =
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-            self.scene_blur_a = Some(texture(device, "Scene BlurA", qw, qh, self.format, usage));
-            self.scene_blur_b = Some(texture(device, "Scene BlurB", qw, qh, self.format, usage));
-            self.scene_blur_dims = (qw, qh);
+            self.scene_levels = (0..5)
+                .map(|i| {
+                    let (w, h) = Self::level_dim((qw, qh), i);
+                    texture(device, "Scene Kawase Level", w, h, self.format, usage)
+                })
+                .collect();
+            self.scene_dims = (qw, qh);
         }
         queue.write_buffer(
             &self.scene_frost_globals,
@@ -592,70 +787,56 @@ impl Backdrop {
                 screen_size: [phys_w as f32, phys_h as f32],
                 transition: 1.0,
                 _pad: 0.0,
+                texel_size: [1.0 / qw as f32, 1.0 / qh as f32],
             }),
         );
-        let (a, b) = (self.scene_blur_a.clone()?, self.scene_blur_b.clone()?);
+        let levels: Vec<wgpu::Texture> = self.scene_levels.clone();
+        let n = kawase_level_count(level);
+        let base = 0.5 + level * 1.5;
         let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
-        let bs = level * 9.0 * frac;
-        let hops: [(&wgpu::Texture, &wgpu::Texture, [f32; 2]); 6] = [
-            (&b, source, [bs / qw as f32, 0.0]),
-            (&a, &b, [0.0, bs / qh as f32]),
-            (&b, &a, [bs / qw as f32, 0.0]),
-            (&a, &b, [0.0, bs / qh as f32]),
-            (&b, &a, [bs / qw as f32, 0.0]),
-            (&a, &b, [0.0, bs / qh as f32]),
-        ];
-        for (i, (target, src, dir)) in hops.iter().enumerate() {
-            let slot = 7 + i as u64;
-            queue.write_buffer(
-                &self.uniform_buffer,
-                slot * SLOT_STRIDE,
-                bytemuck::bytes_of(&BlurUniforms {
-                    dir: *dir,
-                    _p: [0.0; 6],
-                }),
+        // Down: source -> L0 (area average at frac res; spread
+        // collapses to a sharp copy at blur level 0), then
+        // L0 -> L1 -> ... with growing offsets.
+        let first_spread = if level <= 0.01 { 0.0 } else { 0.5 };
+        self.kawase_pass(
+            device,
+            queue,
+            encoder,
+            &levels[0],
+            source,
+            (qw, qh),
+            first_spread,
+            0.0,
+            8,
+        );
+        for i in 1..n {
+            let dest = Self::level_dim((qw, qh), i);
+            self.kawase_pass(
+                device,
+                queue,
+                encoder,
+                &levels[i],
+                &levels[i - 1],
+                dest,
+                base * i as f32,
+                0.0,
+                8,
             );
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Scene Blur Bind Group"),
-                layout: &self.source_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view_of(src)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.uniform_buffer,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
-                        }),
-                    },
-                ],
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Scene Blur Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view_of(target),
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &bind_group, &[(slot * SLOT_STRIDE) as u32]);
-            pass.draw(0..3, 0..1);
+        }
+        // Up: deepest level back to L0 with shrinking offsets.
+        for i in (1..n).rev() {
+            let dest = Self::level_dim((qw, qh), i - 1);
+            self.kawase_pass(
+                device,
+                queue,
+                encoder,
+                &levels[i - 1],
+                &levels[i],
+                dest,
+                base * i as f32 * 0.6,
+                1.0,
+                8,
+            );
         }
         Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Scene Frost Bind Group"),
@@ -663,7 +844,7 @@ impl Backdrop {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view_of(&a)),
+                    resource: wgpu::BindingResource::TextureView(&view_of(&levels[0])),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -675,7 +856,7 @@ impl Backdrop {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&view_of(&a)),
+                    resource: wgpu::BindingResource::TextureView(&view_of(&levels[0])),
                 },
             ],
         }))
@@ -813,27 +994,18 @@ impl Backdrop {
         if self.dims == (w, h) && self.src_q.is_some() {
             return;
         }
-        let (qw, qh) = ((w / 4).max(1), (h / 4).max(1));
+        let (qw, qh) = ((w / 2).max(1), (h / 2).max(1));
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         self.prev_tex = Some(texture(device, "Backdrop Prev", qw, qh, self.format, usage));
         self.transition_start = None;
         self.src_q = Some(texture(device, "Backdrop SrcQ", qw, qh, self.format, usage));
-        self.blur_a = Some(texture(
-            device,
-            "Backdrop BlurA",
-            qw,
-            qh,
-            self.format,
-            usage,
-        ));
-        self.blur_b = Some(texture(
-            device,
-            "Backdrop BlurB",
-            qw,
-            qh,
-            self.format,
-            usage,
-        ));
+        self.blur_levels = (1..5)
+            .map(|i| {
+                let (lw, lh) = Self::level_dim((qw, qh), i);
+                texture(device, "Backdrop Kawase Level", lw, lh, self.format, usage)
+            })
+            .collect();
+        self.blur_dims = (qw, qh);
         self.dims = (w, h);
         self.dirty = true;
         self.frost_bind_group = None;
@@ -844,6 +1016,7 @@ impl Backdrop {
                 screen_size: [w as f32, h as f32],
                 transition: 1.0,
                 _pad: 0.0,
+                texel_size: [1.0 / qw as f32, 1.0 / qh as f32],
             }),
         );
     }
@@ -865,8 +1038,8 @@ impl Backdrop {
     }
 
     /// Recomputes the blurred background when dirty (source or size
-    /// changed). Cheap enough to run only on change: a quarter-res
-    /// source pass + separable blur iterations.
+    /// changed). Cheap enough to run only on change: a half-res
+    /// source pass + dual-Kawase pyramid blur.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
@@ -891,6 +1064,7 @@ impl Backdrop {
                     screen_size: [phys_w as f32, phys_h as f32],
                     transition: eased,
                     _pad: 0.0,
+                    texel_size: [2.0 / phys_w as f32, 2.0 / phys_h as f32],
                 }),
             );
             if eased >= 1.0 {
@@ -901,15 +1075,11 @@ impl Backdrop {
             return;
         }
         self.dirty = false;
-        let (Some(src_q), Some(blur_a), Some(blur_b), Some(prev_tex)) = (
-            self.src_q.clone(),
-            self.blur_a.clone(),
-            self.blur_b.clone(),
-            self.prev_tex.clone(),
-        ) else {
+        let (Some(src_q), Some(prev_tex)) = (self.src_q.clone(), self.prev_tex.clone()) else {
             return;
         };
-        let (qw, qh) = ((phys_w / 4).max(1), (phys_h / 4).max(1));
+        let blur_levels: Vec<wgpu::Texture> = self.blur_levels.clone();
+        let (qw, qh) = ((phys_w / 2).max(1), (phys_h / 2).max(1));
         let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
 
         // 0) On a source change, copy the currently displayed
@@ -935,7 +1105,7 @@ impl Backdrop {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view_of(&blur_a)),
+                        resource: wgpu::BindingResource::TextureView(&view_of(&src_q)),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -979,6 +1149,7 @@ impl Backdrop {
                     screen_size: [phys_w as f32, phys_h as f32],
                     transition: 0.0,
                     _pad: 0.0,
+                    texel_size: [2.0 / phys_w as f32, 2.0 / phys_h as f32],
                 }),
             );
         }
@@ -1061,71 +1232,44 @@ impl Backdrop {
             pass.draw(0..3, 0..1);
         }
 
-        // 2) Separable blur ping-pong src_q -> blur_b -> blur_a (x3,
-        //    strong frost). Dynamic-offset slots 1..=6.
-        let mut slot = 1u64;
-        let mut blur_pass = |encoder: &mut wgpu::CommandEncoder,
-                             target: &wgpu::Texture,
-                             source: &wgpu::Texture,
-                             dir: [f32; 2]| {
-            queue.write_buffer(
-                &self.uniform_buffer,
-                slot * SLOT_STRIDE,
-                bytemuck::bytes_of(&BlurUniforms { dir, _p: [0.0; 6] }),
-            );
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Backdrop Blur Bind Group"),
-                layout: &self.source_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view_of(source)),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.uniform_buffer,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
-                        }),
-                    },
-                ],
-            });
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Backdrop Blur Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view_of(target),
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.blur_pipeline);
-            pass.set_bind_group(0, &bind_group, &[(slot * SLOT_STRIDE) as u32]);
-            pass.draw(0..3, 0..1);
-            slot += 1;
-        };
-        // Continuous blur strength: scale the separable tap spacing.
-        let bs = 0.25 + self.blur_level * 2.25;
-        let dx = bs / qw as f32;
-        let dy = bs / qh as f32;
-        // First hop reads the source texture; then ping-pong a<->b.
-        blur_pass(encoder, &blur_b, &src_q, [dx, 0.0]);
-        blur_pass(encoder, &blur_a, &blur_b, [0.0, dy]);
-        for _ in 0..2 {
-            blur_pass(encoder, &blur_b, &blur_a, [dx, 0.0]);
-            blur_pass(encoder, &blur_a, &blur_b, [0.0, dy]);
+        // 2) Dual-Kawase pyramid: src_q (L0) down to the deepest
+        //    level and back up, final result lands in src_q.
+        //    Uniform slot 1 throughout (passes are sequential).
+        {
+            let level = self.blur_level.clamp(0.0, 1.0);
+            let n = kawase_level_count(level);
+            let base = 0.5 + level * 1.5;
+            let (qw, qh) = ((phys_w / 2).max(1), (phys_h / 2).max(1));
+            for i in 1..n {
+                let dest = Self::level_dim((qw, qh), i);
+                let source = if i == 1 { &src_q } else { &blur_levels[i - 2] };
+                self.kawase_pass(
+                    device,
+                    queue,
+                    encoder,
+                    &blur_levels[i - 1],
+                    source,
+                    dest,
+                    base * i as f32,
+                    0.0,
+                    1,
+                );
+            }
+            for i in (1..n).rev() {
+                let dest = Self::level_dim((qw, qh), i - 1);
+                let target = if i == 1 { &src_q } else { &blur_levels[i - 2] };
+                self.kawase_pass(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    &blur_levels[i - 1],
+                    dest,
+                    base * i as f32 * 0.6,
+                    1.0,
+                    1,
+                );
+            }
         }
 
         // 3) Frost bind group over the final blurred texture.
@@ -1135,7 +1279,7 @@ impl Backdrop {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view_of(&blur_a)),
+                    resource: wgpu::BindingResource::TextureView(&view_of(&src_q)),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

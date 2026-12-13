@@ -61,7 +61,6 @@ fn sanitize_def(def: &mut ThemeDef) {
         }
     }
     let p = &mut def.palette;
-    clamp01(&mut p.canvas);
     clamp01(&mut p.panel);
     clamp01(&mut p.panel_dark);
     clamp01(&mut p.raised);
@@ -70,25 +69,7 @@ fn sanitize_def(def: &mut ThemeDef) {
     clamp01(&mut p.hover);
     clamp01(&mut p.sel_soft);
     clamp01(&mut p.sel_soft_dim);
-    clamp01(&mut p.caret);
     clamp01(&mut p.accent);
-    clamp01(&mut p.scroll_track);
-    clamp01(&mut p.scroll_thumb);
-    for pair in [&mut p.code_panel, &mut p.math_panel, &mut p.diagram_panel] {
-        clamp01(&mut pair.0);
-        clamp01(&mut pair.1);
-    }
-    for c in &mut p.callout_bg {
-        clamp01(c);
-    }
-    for c in &mut p.callout_accent {
-        clamp01(c);
-    }
-    clamp01(&mut p.quote_bar);
-    clamp01(&mut p.divider);
-    clamp01(&mut p.bullet);
-    clamp01(&mut p.debug_plate);
-    clamp01(&mut p.code_span_bg);
     if let BgDef::Gradient {
         stops,
         band_color,
@@ -233,20 +214,49 @@ mod tests {
     fn builtin_registry_shape() {
         let reg = registry();
         let ids: Vec<&str> = reg.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, ["sepia", "dusk", "aurora", "ocean", "ember"]);
-        // Exactly one sepia preset (dark palette on a gradient):
-        // the light Sepia and solid Dark presets were removed.
+        assert_eq!(
+            ids,
+            [
+                "sepia", "sepia-light", "dusk", "dusk-light", "aurora", "aurora-light",
+                "ocean", "ocean-light", "ember", "ember-light"
+            ]
+        );
+        // Sepia family: the dark-sepia preset + its light twin,
+        // both on gradient backgrounds; editor surface is the
+        // softened black/white pair.
         let sepias: Vec<_> = reg.iter().filter(|d| d.palette.sepia).collect();
-        assert_eq!(sepias.len(), 1);
+        assert_eq!(sepias.len(), 2);
         assert!(matches!(sepias[0].background, BgDef::Gradient { .. }));
         assert_eq!(sepias[0].id, "sepia");
         assert!(sepias[0].palette.text.0 > 200, "dark-sepia ink should be light");
+        assert!(sepias[1].palette.light);
+        assert!(sepias[1].palette.text.0 < 120, "sepia-light ink should be dark");
         for id in ["dusk", "aurora", "ocean", "ember"] {
             assert!(
                 matches!(find_preset(id).background, BgDef::Gradient { .. }),
                 "{id} should have a gradient background"
             );
             assert!(!find_preset(id).palette.sepia);
+        }
+        // Every light twin: light palette, white editor surface,
+        // gradient background, dark ink fore chrome text.
+        for id in [
+            "sepia-light",
+            "dusk-light",
+            "aurora-light",
+            "ocean-light",
+            "ember-light",
+        ] {
+            let def = find_preset(id);
+            assert!(def.palette.light, "{id}");
+            assert!(def.palette.editor_surface()[0] > 0.9, "{id} surface");
+            assert!(def.palette.text.0 < 120, "{id} ink");
+            assert!(matches!(def.background, BgDef::Gradient { .. }), "{id} bg");
+        }
+        // Every dark preset: black editor surface, light ink.
+        for def in reg.iter().filter(|d| !d.palette.light) {
+            assert!(def.palette.editor_surface()[0] < 0.1, "{} surface", def.id);
+            assert!(def.palette.text.0 > 200, "{} ink", def.id);
         }
         // All palettes distinct.
         for i in 0..reg.len() {

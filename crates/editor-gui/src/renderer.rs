@@ -79,7 +79,9 @@ const TABLE_HEADER_H: f32 = 36.0;
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Theme {
     pub sepia: bool,
-    pub canvas: [f32; 3],
+    /// Light-family preset (white editor surface, dark ink chrome).
+    #[serde(default)]
+    pub light: bool,
     pub panel: [f32; 3],
     pub panel_dark: [f32; 3],
     pub raised: [f32; 3],
@@ -100,32 +102,22 @@ pub struct Theme {
     pub hover: [f32; 3],
     pub sel_soft: [f32; 3],
     pub sel_soft_dim: [f32; 3],
-    pub caret: [f32; 4],
     pub accent: [f32; 3],
-    pub scroll_track: [f32; 3],
-    pub scroll_thumb: [f32; 3],
-    pub code_panel: ([f32; 4], [f32; 4]),
-    pub math_panel: ([f32; 4], [f32; 4]),
-    pub diagram_panel: ([f32; 4], [f32; 4]),
     /// Indexed by CalloutKind order: Note, Tip, Important, Warning, Caution.
-    pub callout_bg: [[f32; 4]; 5],
-    pub callout_accent: [[f32; 4]; 5],
-    pub quote_bar: [f32; 4],
-    pub divider: [f32; 4],
-    pub bullet: [f32; 4],
     pub debug_plate: [f32; 4],
-    pub code_span_bg: [f32; 4],
-    /// Named-color palette (index by NamedColor::ALL order:
-    /// Gray, Brown, Orange, Yellow, Green, Blue, Purple, Pink, Red),
-    /// retuned per theme/gradient preset.
-    pub named: [(u8, u8, u8); 9],
 }
+
+/// The one and only editor-surface pair, identical across ALL
+/// presets: softened near-black for dark presets, softened
+/// soft-white for light presets. Preset hues never reach it.
+pub(crate) const EDITOR_SURFACE_DARK: [f32; 3] = [0.039, 0.039, 0.039];
+pub(crate) const EDITOR_SURFACE_LIGHT: [f32; 3] = [0.980, 0.980, 0.969];
 
 impl Theme {
     pub fn dark() -> Self {
         Self {
             sepia: false,
-            canvas: [0.098, 0.098, 0.098],
+            light: false,
             panel: [0.07, 0.08, 0.1],
             panel_dark: [0.1, 0.11, 0.13],
             raised: [0.04, 0.05, 0.08],
@@ -146,61 +138,24 @@ impl Theme {
             hover: [0.16, 0.17, 0.2],
             sel_soft: [0.16, 0.22, 0.32],
             sel_soft_dim: [0.12, 0.15, 0.2],
-            caret: [0.35, 0.65, 1.0, 1.0],
             accent: [0.35, 0.6, 1.0],
-            scroll_track: [0.16, 0.17, 0.19],
-            scroll_thumb: [0.45, 0.48, 0.55],
-            code_panel: ([0.20, 0.23, 0.30, 1.0], [0.115, 0.135, 0.185, 1.0]),
-            math_panel: ([0.16, 0.12, 0.26, 1.0], [0.09, 0.07, 0.17, 1.0]),
-            diagram_panel: ([0.07, 0.18, 0.19, 1.0], [0.04, 0.11, 0.12, 1.0]),
-            callout_bg: [
-                [0.10, 0.14, 0.20, 1.0],
-                [0.06, 0.16, 0.11, 1.0],
-                [0.16, 0.10, 0.24, 1.0],
-                [0.20, 0.16, 0.06, 1.0],
-                [0.20, 0.08, 0.09, 1.0],
-            ],
-            callout_accent: [
-                [0.30, 0.50, 0.85, 1.0],
-                [0.25, 0.75, 0.45, 1.0],
-                [0.62, 0.42, 0.95, 1.0],
-                [0.90, 0.68, 0.20, 1.0],
-                [0.92, 0.35, 0.35, 1.0],
-            ],
-            quote_bar: [0.4, 0.52, 0.75, 1.0],
-            divider: [0.45, 0.5, 0.6, 1.0],
-            bullet: [0.784, 0.804, 0.843, 1.0],
             debug_plate: [0.07, 0.07, 0.09, 0.88],
-            code_span_bg: [0.16, 0.19, 0.24, 1.0],
-            named: [
-                (140, 148, 160),
-                (175, 120, 85),
-                (235, 140, 60),
-                (240, 200, 60),
-                (90, 200, 120),
-                (95, 155, 250),
-                (180, 125, 250),
-                (245, 130, 180),
-                (240, 95, 95),
-            ],
         }
     }
 
-    pub fn named_rgb(&self, color: NamedColor) -> (u8, u8, u8) {
-        let index = match color {
-            NamedColor::Gray => 0,
-            NamedColor::Brown => 1,
-            NamedColor::Orange => 2,
-            NamedColor::Yellow => 3,
-            NamedColor::Green => 4,
-            NamedColor::Blue => 5,
-            NamedColor::Purple => 6,
-            NamedColor::Pink => 7,
-            NamedColor::Red => 8,
-        };
-        self.named[index]
+    /// The fixed editor surface for this palette's family —
+    /// identical for every preset in the family.
+    pub fn editor_surface(&self) -> [f32; 3] {
+        if self.light {
+            EDITOR_SURFACE_LIGHT
+        } else {
+            EDITOR_SURFACE_DARK
+        }
     }
-
+    pub fn editor_surface4(&self, a: f32) -> [f32; 4] {
+        let s = self.editor_surface();
+        [s[0], s[1], s[2], a]
+    }
     pub fn panel4(&self, a: f32) -> [f32; 4] {
         [self.panel[0], self.panel[1], self.panel[2], a]
     }
@@ -212,9 +167,6 @@ impl Theme {
     }
     pub fn border4(&self, a: f32) -> [f32; 4] {
         [self.border[0], self.border[1], self.border[2], a]
-    }
-    pub fn border_soft4(&self, a: f32) -> [f32; 4] {
-        [self.border[0], self.border[1], self.border[2], 0.75 * a]
     }
     pub fn accent4(&self, a: f32) -> [f32; 4] {
         [self.accent[0], self.accent[1], self.accent[2], a]
@@ -238,22 +190,6 @@ impl Theme {
             a,
         ]
     }
-    pub fn scroll_track4(&self, a: f32) -> [f32; 4] {
-        [
-            self.scroll_track[0],
-            self.scroll_track[1],
-            self.scroll_track[2],
-            a,
-        ]
-    }
-    pub fn scroll_thumb4(&self, a: f32) -> [f32; 4] {
-        [
-            self.scroll_thumb[0],
-            self.scroll_thumb[1],
-            self.scroll_thumb[2],
-            a,
-        ]
-    }
     pub fn hover_color(&self, alpha: f32) -> [f32; 4] {
         [self.hover[0], self.hover[1], self.hover[2], 0.35 * alpha]
     }
@@ -271,28 +207,14 @@ impl Theme {
     pub fn muted_color(&self) -> Color {
         Color::rgb(self.text_muted.0, self.text_muted.1, self.text_muted.2)
     }
-    pub fn faint_color(&self) -> Color {
-        Color::rgb(self.text_faint.0, self.text_faint.1, self.text_faint.2)
-    }
     pub fn link_color(&self) -> Color {
         Color::rgb(self.link.0, self.link.1, self.link.2)
     }
-    pub fn callout_colors(&self, kind: CalloutKind) -> ([f32; 4], [f32; 4]) {
-        let i = match kind {
-            CalloutKind::Note => 0,
-            CalloutKind::Tip => 1,
-            CalloutKind::Important => 2,
-            CalloutKind::Warning => 3,
-            CalloutKind::Caution => 4,
-        };
-        (self.callout_bg[i], self.callout_accent[i])
-    }
     /// Maps the legacy dark-UI text tuples passed by popup text
-    /// call sites onto this theme's roles (identity under Dark).
+    /// call sites onto this theme's roles. Identity for the base
+    /// dark palette (its fields equal the legacy tuples); active
+    /// for Sepia-family and every light preset.
     pub fn remap(&self, rgb: (u8, u8, u8)) -> (u8, u8, u8) {
-        if !self.sepia {
-            return rgb;
-        }
         match rgb {
             (240, 243, 248) => self.text_bright,
             (233, 239, 247) | (235, 240, 248) | (235, 238, 242) => self.text,
@@ -343,6 +265,188 @@ fn hit_string(hits: &[(f32, f32, f32, f32, String)], x: f32, y: f32) -> Option<S
         .map(|h| h.4.clone())
 }
 
+/// Fixed binary palette for everything INSIDE the editor surface
+/// (selection, caret, block panels, callouts, tables, scrollbar):
+/// chosen ONLY by the light/dark surface kind, never by preset
+/// hues. Theme presets color the chrome around the editor; the
+/// writing surface itself is always one of these two sets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EditorPalette {
+    pub selection: [f32; 4],
+    pub caret: [f32; 4],
+    pub flash_rgb: [f32; 3],
+    pub drag_wash: [f32; 4],
+    pub code_panel: ([f32; 4], [f32; 4]),
+    pub math_panel: ([f32; 4], [f32; 4]),
+    pub diagram_panel: ([f32; 4], [f32; 4]),
+    pub callout_bg: [[f32; 4]; 5],
+    pub callout_accent: [[f32; 4]; 5],
+    pub quote_bar: [f32; 4],
+    pub divider: [f32; 4],
+    pub bullet: [f32; 4],
+    pub code_span_bg: [f32; 4],
+    pub table_header: [f32; 4],
+    pub table_sep: [f32; 4],
+    pub table_focus: [f32; 4],
+    pub scroll_track: [f32; 4],
+    pub scroll_thumb: [f32; 4],
+}
+
+impl EditorPalette {
+    pub fn for_light(light: bool) -> Self {
+        if light { EDITOR_LIGHT } else { EDITOR_DARK }
+    }
+    pub fn flash4(&self, a: f32) -> [f32; 4] {
+        [self.flash_rgb[0], self.flash_rgb[1], self.flash_rgb[2], a]
+    }
+    pub fn focus4(&self, a: f32) -> [f32; 4] {
+        [self.table_focus[0], self.table_focus[1], self.table_focus[2], a]
+    }
+    pub fn callout_colors(&self, kind: CalloutKind) -> ([f32; 4], [f32; 4]) {
+        let i = match kind {
+            CalloutKind::Note => 0,
+            CalloutKind::Tip => 1,
+            CalloutKind::Important => 2,
+            CalloutKind::Warning => 3,
+            CalloutKind::Caution => 4,
+        };
+        (self.callout_bg[i], self.callout_accent[i])
+    }
+}
+
+pub(crate) const EDITOR_DARK: EditorPalette = EditorPalette {
+    selection: [0.35, 0.50, 0.80, 0.45],
+    caret: [1.0, 1.0, 1.0, 1.0],
+    flash_rgb: [0.40, 0.60, 0.95],
+    drag_wash: [0.35, 0.50, 0.90, 0.10],
+    code_panel: ([0.20, 0.21, 0.23, 1.0], [0.13, 0.14, 0.16, 1.0]),
+    math_panel: ([0.23, 0.21, 0.25, 1.0], [0.15, 0.14, 0.17, 1.0]),
+    diagram_panel: ([0.18, 0.22, 0.21, 1.0], [0.12, 0.15, 0.14, 1.0]),
+    callout_bg: [
+        [0.10, 0.14, 0.20, 1.0],
+        [0.06, 0.16, 0.11, 1.0],
+        [0.16, 0.10, 0.24, 1.0],
+        [0.20, 0.16, 0.06, 1.0],
+        [0.20, 0.08, 0.09, 1.0],
+    ],
+    callout_accent: [
+        [0.30, 0.50, 0.85, 1.0],
+        [0.25, 0.75, 0.45, 1.0],
+        [0.62, 0.42, 0.95, 1.0],
+        [0.90, 0.68, 0.20, 1.0],
+        [0.92, 0.35, 0.35, 1.0],
+    ],
+    quote_bar: [0.45, 0.52, 0.62, 1.0],
+    divider: [0.45, 0.47, 0.50, 1.0],
+    bullet: [0.75, 0.77, 0.80, 1.0],
+    code_span_bg: [0.18, 0.20, 0.23, 1.0],
+    table_header: [0.15, 0.16, 0.18, 0.95],
+    table_sep: [0.30, 0.32, 0.35, 1.0],
+    table_focus: [0.40, 0.60, 0.95, 1.0],
+    scroll_track: [0.16, 0.17, 0.19, 1.0],
+    scroll_thumb: [0.45, 0.48, 0.55, 1.0],
+};
+
+pub(crate) const EDITOR_LIGHT: EditorPalette = EditorPalette {
+    selection: [0.55, 0.70, 0.95, 0.50],
+    caret: [0.10, 0.10, 0.10, 1.0],
+    flash_rgb: [0.30, 0.50, 0.90],
+    drag_wash: [0.35, 0.50, 0.90, 0.10],
+    code_panel: ([0.90, 0.90, 0.91, 1.0], [0.95, 0.95, 0.96, 1.0]),
+    math_panel: ([0.91, 0.89, 0.92, 1.0], [0.96, 0.95, 0.97, 1.0]),
+    diagram_panel: ([0.89, 0.91, 0.90, 1.0], [0.95, 0.96, 0.95, 1.0]),
+    callout_bg: [
+        [0.87, 0.91, 0.96, 1.0],
+        [0.86, 0.93, 0.89, 1.0],
+        [0.90, 0.87, 0.96, 1.0],
+        [0.96, 0.92, 0.83, 1.0],
+        [0.96, 0.88, 0.86, 1.0],
+    ],
+    callout_accent: [
+        [0.18, 0.40, 0.68, 1.0],
+        [0.16, 0.50, 0.35, 1.0],
+        [0.45, 0.32, 0.75, 1.0],
+        [0.62, 0.45, 0.05, 1.0],
+        [0.72, 0.25, 0.22, 1.0],
+    ],
+    quote_bar: [0.45, 0.52, 0.62, 1.0],
+    divider: [0.72, 0.72, 0.70, 1.0],
+    bullet: [0.45, 0.47, 0.50, 1.0],
+    code_span_bg: [0.90, 0.90, 0.91, 1.0],
+    table_header: [0.93, 0.93, 0.92, 0.95],
+    table_sep: [0.78, 0.78, 0.76, 1.0],
+    table_focus: [0.25, 0.50, 0.85, 1.0],
+    scroll_track: [0.90, 0.90, 0.89, 1.0],
+    scroll_thumb: [0.65, 0.65, 0.63, 1.0],
+};
+
+/// Fixed document-text palette, deliberately INDEPENDENT of the
+/// theme preset's hues: the words on the page render in the same
+/// black/white pair in every preset (near-white ink on the black
+/// editor surface, near-black ink on the white surface; see
+/// DOC_TEXT_LIGHT). Only the surrounding chrome themes.
+pub(crate) const DOC_TEXT: (u8, u8, u8) = (235, 238, 242);
+pub(crate) const DOC_TEXT_FAINT: (u8, u8, u8) = (110, 115, 125);
+
+/// Light-editor counterpart palette: the editor surface is only
+/// ever softened black/white, and document ink is the matching
+/// black/white pair — preset hues never reach document text.
+pub(crate) const DOC_TEXT_LIGHT: (u8, u8, u8) = (26, 26, 26);
+pub(crate) const DOC_TEXT_FAINT_LIGHT: (u8, u8, u8) = (120, 120, 120);
+
+pub(crate) fn doc_color_for(light: bool) -> Color {
+    let c = if light { DOC_TEXT_LIGHT } else { DOC_TEXT };
+    Color::rgb(c.0, c.1, c.2)
+}
+
+pub(crate) fn doc_faint_color_for(light: bool) -> Color {
+    let c = if light {
+        DOC_TEXT_FAINT_LIGHT
+    } else {
+        DOC_TEXT_FAINT
+    };
+    Color::rgb(c.0, c.1, c.2)
+}
+
+/// Named-color ramp for the light (white-surface) editor.
+pub(crate) fn doc_named_rgb_light(color: NamedColor) -> (u8, u8, u8) {
+    match color {
+        NamedColor::Gray => (110, 110, 110),
+        NamedColor::Brown => (150, 90, 40),
+        NamedColor::Orange => (195, 85, 15),
+        NamedColor::Yellow => (160, 120, 0),
+        NamedColor::Green => (70, 110, 20),
+        NamedColor::Blue => (25, 85, 170),
+        NamedColor::Purple => (100, 60, 170),
+        NamedColor::Pink => (185, 40, 85),
+        NamedColor::Red => (190, 40, 35),
+    }
+}
+
+pub(crate) fn doc_named_rgb_for(color: NamedColor, light: bool) -> (u8, u8, u8) {
+    if light {
+        doc_named_rgb_light(color)
+    } else {
+        doc_named_rgb(color)
+    }
+}
+
+/// Document named-color ramp (user-applied colors, highlights,
+/// and code highlighting), fixed across presets.
+pub(crate) fn doc_named_rgb(color: NamedColor) -> (u8, u8, u8) {
+    match color {
+        NamedColor::Gray => (140, 148, 160),
+        NamedColor::Brown => (175, 120, 85),
+        NamedColor::Orange => (235, 140, 60),
+        NamedColor::Yellow => (240, 200, 60),
+        NamedColor::Green => (90, 200, 120),
+        NamedColor::Blue => (95, 155, 250),
+        NamedColor::Purple => (180, 125, 250),
+        NamedColor::Pink => (245, 130, 180),
+        NamedColor::Red => (240, 95, 95),
+    }
+}
+
 fn faded(rgb: (u8, u8, u8), a: f32) -> Color {
     Color::rgba(
         rgb.0,
@@ -352,14 +456,14 @@ fn faded(rgb: (u8, u8, u8), a: f32) -> Color {
     )
 }
 
-fn span_rgb_f32(span: &InlineSpan, theme: &Theme) -> [f32; 4] {
+fn span_rgb_f32(span: &InlineSpan, light: bool) -> [f32; 4] {
     match span.color {
         Some(color) => {
-            let (r, g, b) = theme.named_rgb(color);
+            let (r, g, b) = doc_named_rgb_for(color, light);
             [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
         }
         None => {
-            let t = theme.text;
+            let t = if light { DOC_TEXT_LIGHT } else { DOC_TEXT };
             [t.0 as f32 / 255.0, t.1 as f32 / 255.0, t.2 as f32 / 255.0, 1.0]
         }
     }
@@ -491,7 +595,7 @@ fn attrs_for_span<'a>(
     default_color: Color,
     editor_font: &'a str,
     code_font: &'a str,
-    theme: &Theme,
+    light: bool,
 ) -> Attrs<'a> {
     // Inline math sets in the serif editor face, italic — like
     // textbook math, even in a code block's neighbourhood.
@@ -514,20 +618,33 @@ fn attrs_for_span<'a>(
     } else {
         Style::Normal
     };
+    // Document text colors are preset-independent (see DOC_*).
     let color = match span.color {
         Some(named) => {
-            let (r, g, b) = theme.named_rgb(named);
+            let (r, g, b) = doc_named_rgb_for(named, light);
             Color::rgb(r, g, b)
         }
         None if span.subscript => {
-            let m = theme.text_muted;
-            Color::rgb(m.0, m.1, m.2)
+            if light {
+                Color::rgb(130, 130, 130)
+            } else {
+                Color::rgb(150, 160, 175)
+            }
         }
         None if span.superscript => {
-            let a = theme.accent_rgb;
-            Color::rgb(a.0, a.1, a.2)
+            if light {
+                Color::rgb(25, 85, 170)
+            } else {
+                Color::rgb(120, 180, 255)
+            }
         }
-        None if span.link.is_some() || span.footnote.is_some() => theme.link_color(),
+        None if span.link.is_some() || span.footnote.is_some() => {
+            if light {
+                Color::rgb(25, 85, 170)
+            } else {
+                Color::rgb(95, 155, 250)
+            }
+        }
         None => default_color,
     };
     let mut attrs = Attrs::new()
@@ -1400,6 +1517,9 @@ pub struct Renderer {
     media_tick: u64,
     /// Active color palette (Dark or Sepia paper).
     theme: Theme,
+    /// Fixed binary palette for editor-internal surfaces
+    /// (derived from `theme.light` only; see EditorPalette).
+    editor_palette: EditorPalette,
     /// Selected font families (editor document / UI chrome / code).
     editor_font: String,
     /// Editor body size in points (drives all block metrics).
@@ -1772,6 +1892,7 @@ impl Renderer {
             prev_active_block: None,
             insert_flash: None,
             theme: Theme::dark(),
+            editor_palette: EDITOR_DARK,
             editor_font: "Charter".to_string(),
             editor_size_pt: 11.0,
             frame_interval,
@@ -1945,26 +2066,27 @@ impl Renderer {
     }
 
     pub fn set_snow_theme(&mut self, on: bool) {
-        // Snow is a dark-canvas effect; ignored on light canvases
+        // Snow is a dark-surface effect; ignored on light presets
         // (the dark Sepia preset keeps snow like other dark presets).
-        if on && self.theme.canvas[0] > 0.5 {
+        if on && self.theme.light {
             return;
         }
         self.snow.set_enabled(on);
     }
 
     pub fn snow_active(&self) -> bool {
-        self.snow.active() && self.theme.canvas[0] <= 0.5
+        self.snow.active() && !self.theme.light
     }
 
     /// Switches the color palette to a preset's data-driven
     /// palette (see `themes::registry`). Invalidates the cached
-    /// scene; Sepia presets also force the dark-only snow off.
+    /// scene; light presets also force the dark-only snow off.
     pub fn set_theme_palette(&mut self, theme: Theme) {
         if self.theme != theme {
-            if theme.canvas[0] > 0.5 {
+            if theme.light {
                 self.snow.set_enabled(false);
             }
+            self.editor_palette = EditorPalette::for_light(theme.light);
             self.theme = theme;
             self.scene_epoch += 1;
         }
@@ -3150,7 +3272,7 @@ impl Renderer {
             return Some(QuadInstance {
                 pos: [x + self.caret_offset.0, y + 2.0 + self.caret_offset.1],
                 size: [2.0, (h - 4.0).max(1.0)],
-                color: self.theme.caret,
+                color: self.editor_palette.caret,
             });
         }
         let (cx, cy) = self.cursor_local_pos(cursor)?;
@@ -3160,7 +3282,7 @@ impl Renderer {
                 block.top + cy + 2.0 + self.caret_offset.1,
             ],
             size: [2.0, (block.line_height - 4.0).max(1.0)],
-            color: self.theme.caret,
+            color: self.editor_palette.caret,
         })
     }
 
@@ -3950,10 +4072,10 @@ impl Renderer {
                                 let default_attrs = attrs_for_span(
                                     &InlineSpan::new(""),
                                     BlockKind::Paragraph,
-                                    self.theme.text_color(),
+                                    doc_color_for(self.theme.light),
                                     &self.editor_font,
                                     &self.code_font,
-                                &self.theme,
+                                self.theme.light,
                                 );
                                 let rich: Vec<(String, Attrs)> = spans
                                     .iter()
@@ -3961,10 +4083,10 @@ impl Renderer {
                                         let mut a = attrs_for_span(
                                             span,
                                             BlockKind::Paragraph,
-                                            self.theme.text_color(),
+                                            doc_color_for(self.theme.light),
                                             &self.editor_font,
                                             &self.code_font,
-                                        &self.theme,
+                                        self.theme.light,
                                         );
                                         if r == 0 {
                                             a = a.weight(Weight::BOLD);
@@ -4271,7 +4393,7 @@ impl Renderer {
                 placeholder_span = span;
                 (
                     std::slice::from_ref(&placeholder_span),
-                    self.theme.faint_color(),
+                    doc_faint_color_for(self.theme.light),
                 )
             } else if matches!(
                 block.kind,
@@ -4289,7 +4411,7 @@ impl Renderer {
                         _ => "File".to_owned(),
                     });
                 label_span = InlineSpan::new(label);
-                (std::slice::from_ref(&label_span), self.theme.text_color())
+                (std::slice::from_ref(&label_span), doc_color_for(self.theme.light))
             } else if preview_mode {
                 // View-only rendered preview; the stored source is
                 // untouched and returns when the block activates.
@@ -4305,7 +4427,7 @@ impl Renderer {
                     span.text = plain;
                 }
                 owned_spans = vec![span];
-                (&owned_spans, self.theme.text_color())
+                (&owned_spans, doc_color_for(self.theme.light))
             } else if !is_active
                 && block.content.iter().any(|span| {
                     span.math
@@ -4335,9 +4457,9 @@ impl Renderer {
                         s
                     })
                     .collect();
-                (&owned_spans, self.theme.text_color())
+                (&owned_spans, doc_color_for(self.theme.light))
             } else {
-                (&block.content, self.theme.text_color())
+                (&block.content, doc_color_for(self.theme.light))
             };
             // Cosmic-text emits no layout run for the empty line after a
             // trailing '\n' (Shift+Enter at a block's end), so the block
@@ -4371,7 +4493,7 @@ impl Renderer {
                         default_color,
                         &self.editor_font,
                         &self.code_font,
-                    &self.theme,
+                    self.theme.light,
                     );
                     let highlighted;
                     let effective_spans: &[InlineSpan] = if block.kind == BlockKind::Code
@@ -4393,7 +4515,7 @@ impl Renderer {
                                     default_color,
                                     &self.editor_font,
                                     &self.code_font,
-                                &self.theme,
+                                self.theme.light,
                                 ),
                             )
                         }),
@@ -4433,7 +4555,7 @@ impl Renderer {
                             prefix,
                             &Attrs::new()
                                 .family(Family::Name(&self.ui_font))
-                                .color(self.theme.text_color()),
+                                .color(doc_color_for(self.theme.light)),
                             Shaping::Advanced,
                             None,
                         );
@@ -5177,16 +5299,20 @@ impl Renderer {
                 color: self.theme.border4(1.0),
             });
         }
-        if self.backdrop_on() {
+        {
+            // Editor surface lock: the whole center pane is ALWAYS
+            // solid black (dark presets) or white (light presets) —
+            // gradients/wallpapers only ever show behind the frosted
+            // toolbar/panels/status bar, never behind document text.
             let center_x = if sidebar.open { sidebar.width } else { 0.0 };
             let center_right = self.logical_width() - if right.open { right.width } else { 0.0 };
-            self.pending_frost.push(QuadInstance {
+            quads.push(QuadInstance {
                 pos: [center_x, TOOLBAR_H],
                 size: [
                     (center_right - center_x).max(0.0),
                     (self.logical_height() - TOOLBAR_H - STATUS_H).max(0.0),
                 ],
-                color: self.theme.raised4(1.0),
+                color: self.theme.editor_surface4(1.0),
             });
         }
         if show_doc {
@@ -5216,7 +5342,7 @@ impl Renderer {
                         quads.push(QuadInstance {
                             pos: [base_x - 32.0, laid_out.base_top - scroll],
                             size: [column_width + 32.0, laid_out.height],
-                            color: self.theme.accent4(0.10),
+                            color: self.editor_palette.drag_wash,
                         });
                     }
                     let gutter_alpha = if self.drag_gutter_block == Some(idx) {
@@ -5301,7 +5427,7 @@ impl Renderer {
                         quads.push(QuadInstance {
                             pos: [grid_x, top],
                             size: [grid_w, *h0],
-                            color: self.theme.panel_dark4(0.95),
+                            color: self.editor_palette.table_header,
                         });
                     }
                     let sep = self.theme.border4(1.0);
@@ -5343,7 +5469,7 @@ impl Renderer {
                         let wdt = if tf.editing.is_some() { 3.0 } else { 2.0 };
                         let (fx1, fy1) = (cell.2, cell.3 - scroll);
                         let (fw, fh) = (cell.4 - cell.2, cell.5 - cell.3);
-                        let fc = [0.35, 0.60, 1.0, 1.0];
+                        let fc = self.editor_palette.table_focus;
                         quads.push(QuadInstance {
                             pos: [fx1, fy1],
                             size: [fw, wdt],
@@ -5376,9 +5502,9 @@ impl Renderer {
                     let bg_w = (base_x + column_width + 10.0 - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
                     let (panel_a, panel_b) = match laid_out.kind {
-                        BlockKind::Math => self.theme.math_panel,
-                        BlockKind::Diagram => self.theme.diagram_panel,
-                        _ => self.theme.code_panel,
+                        BlockKind::Math => self.editor_palette.math_panel,
+                        BlockKind::Diagram => self.editor_palette.diagram_panel,
+                        _ => self.editor_palette.code_panel,
                     };
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
@@ -5398,7 +5524,7 @@ impl Renderer {
                     let bg_w = (base_x + column_width + 8.0 - bg_x).max(0.0);
                     let bg_h = laid_out.height + 12.0;
                     let (callout_bg, callout_accent) =
-                        self.theme.callout_colors(doc.blocks()[idx].callout_kind);
+                        self.editor_palette.callout_colors(doc.blocks()[idx].callout_kind);
                     quads.push(QuadInstance {
                         pos: [bg_x, bg_top],
                         size: [bg_w, bg_h],
@@ -5417,14 +5543,14 @@ impl Renderer {
                             top_screen + laid_out.height / 2.0 - 1.0,
                         ],
                         size: [(base_x + column_width - laid_out.prefix_left).max(0.0), 2.0],
-                        color: self.theme.divider,
+                        color: self.editor_palette.divider,
                     });
                 }
                 if laid_out.kind == BlockKind::Quote {
                     quads.push(QuadInstance {
                         pos: [laid_out.prefix_left + 2.0, top_screen],
                         size: [3.0, laid_out.height],
-                        color: self.theme.quote_bar,
+                        color: self.editor_palette.quote_bar,
                     });
                 }
                 if laid_out.kind == BlockKind::BulletList {
@@ -5434,7 +5560,7 @@ impl Renderer {
                             top_screen + (laid_out.line_height - 6.0) / 2.0,
                         ],
                         size: [6.0, 6.0],
-                        color: self.theme.bullet,
+                        color: self.editor_palette.bullet,
                     });
                 }
                 if laid_out.kind == BlockKind::Toggle {
@@ -5478,10 +5604,10 @@ impl Renderer {
                     if needs_bg || span.underline || span.strikethrough || span.link.is_some() {
                         let bg_color = match span.highlight {
                             Some(named) => {
-                                let (r, g, b) = self.theme.named_rgb(named);
+                                let (r, g, b) = doc_named_rgb_for(named, self.theme.light);
                                 Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
                             }
-                            None if span.code => Some(self.theme.code_span_bg),
+                            None if span.code => Some(self.editor_palette.code_span_bg),
                             None => None,
                         };
                         for (x, y, w, h) in range_rects(
@@ -5509,7 +5635,7 @@ impl Renderer {
                                 quads.push(QuadInstance {
                                     pos: [x, y + h - 4.0],
                                     size: [w, 2.5],
-                                    color: span_rgb_f32(span, &self.theme),
+                                    color: span_rgb_f32(span, self.theme.light),
                                 });
                             }
                             if let Some(url) = &span.link {
@@ -5523,7 +5649,7 @@ impl Renderer {
                                 quads.push(QuadInstance {
                                     pos: [x, y + h * 0.55],
                                     size: [w, 2.0],
-                                    color: span_rgb_f32(span, &self.theme),
+                                    color: span_rgb_f32(span, self.theme.light),
                                 });
                             }
                         }
@@ -5562,7 +5688,7 @@ impl Renderer {
                         quads.push(QuadInstance {
                             pos: [x, y],
                             size: [w, h],
-                            color: self.theme.accent4(1.0),
+                            color: self.editor_palette.selection,
                         });
                     }
                     // Bridge the inter-block gap when the selection
@@ -5583,7 +5709,7 @@ impl Renderer {
                                 quads.push(QuadInstance {
                                     pos: [laid_out.left, gap_top],
                                     size: [w, gap_h],
-                                    color: self.theme.accent4(1.0),
+                                    color: self.editor_palette.selection,
                                 });
                             }
                         }
@@ -5606,7 +5732,7 @@ impl Renderer {
                             quads.push(QuadInstance {
                                 pos: [x, y + 1.0],
                                 size: [w, (h - 2.0).max(0.0)],
-                                color: self.theme.accent4(alpha),
+                                color: self.editor_palette.flash4(alpha),
                             });
                         }
                     }
@@ -5626,7 +5752,7 @@ impl Renderer {
             quads.push(QuadInstance {
                 pos: [origin_x, header_y],
                 size: [total_w, TABLE_HEADER_H],
-                color: self.theme.panel_dark4(1.0),
+                color: self.editor_palette.table_header,
             });
             quads.push(QuadInstance {
                 pos: [origin_x, header_y + TABLE_HEADER_H - 1.0],
@@ -5641,7 +5767,7 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [sep_x, header_y],
                     size: [1.0, grid_bottom - header_y],
-                    color: self.theme.border_soft4(1.0),
+                    color: self.editor_palette.table_sep,
                 });
             }
             // Horizontal row separators.
@@ -5650,7 +5776,7 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [origin_x, y],
                     size: [total_w, 1.0],
-                    color: self.theme.border_soft4(1.0),
+                    color: self.editor_palette.table_sep,
                 });
             }
             // Selected-cell border, pinned exactly to the selected
@@ -5675,10 +5801,10 @@ impl Renderer {
                     quads.push(QuadInstance {
                         pos: [cell_x, cell_y],
                         size: [cell_w, TABLE_ROW_H],
-                        color: self.theme.accent4(0.22 * db.editor_alpha),
+                        color: self.editor_palette.focus4(0.22 * db.editor_alpha),
                     });
                 }
-                let border = self.theme.accent4(1.0);
+                let border = self.editor_palette.table_focus;
                 quads.push(QuadInstance {
                     pos: [cell_x, cell_y],
                     size: [cell_w, 3.0],
@@ -6423,12 +6549,12 @@ impl Renderer {
                 quads.push(QuadInstance {
                     pos: [track_x, track_top],
                     size: [track_w, track_h],
-                    color: self.theme.scroll_track4(1.0),
+                    color: self.editor_palette.scroll_track,
                 });
                 quads.push(QuadInstance {
                     pos: [track_x, thumb_y],
                     size: [track_w, thumb_h],
-                    color: self.theme.scroll_thumb4(1.0),
+                    color: self.editor_palette.scroll_thumb,
                 });
                 self.last_scrollbar =
                     Some((track_x, thumb_y, track_w, thumb_h, track_top, track_h));
@@ -6624,7 +6750,7 @@ impl Renderer {
                     top: (block.buffer_top - scroll) * self.scale,
                     scale: self.scale,
                     bounds,
-                    default_color: self.theme.text_color(),
+                    default_color: doc_color_for(self.theme.light),
                     custom_glyphs: &[],
                 })
                 .collect();
@@ -6640,7 +6766,7 @@ impl Renderer {
                         top: (base_top - scroll) * self.scale,
                         scale: self.scale,
                         bounds,
-                        default_color: self.theme.text_color(),
+                        default_color: doc_color_for(self.theme.light),
                         custom_glyphs: &[],
                     }),
             );
@@ -6656,7 +6782,7 @@ impl Renderer {
                         top: (base_top - scroll) * self.scale,
                         scale: self.scale,
                         bounds,
-                        default_color: self.theme.text_color(),
+                        default_color: doc_color_for(self.theme.light),
                         custom_glyphs: &[],
                     }),
             );
@@ -7704,9 +7830,9 @@ impl Renderer {
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: self.theme.canvas[0] as f64,
-                            g: self.theme.canvas[1] as f64,
-                            b: self.theme.canvas[2] as f64,
+                            r: self.theme.editor_surface()[0] as f64,
+                            g: self.theme.editor_surface()[1] as f64,
+                            b: self.theme.editor_surface()[2] as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -7847,7 +7973,7 @@ impl Renderer {
                 caret_pos.1 - scroll + 2.0 + self.caret_offset.1,
             ],
             size: [2.0, (caret_height - 4.0).max(1.0)],
-            color: self.theme.caret,
+            color: self.editor_palette.caret,
         };
         self.write_caret(&caret);
         {
@@ -8058,23 +8184,25 @@ mod theme_tests {
             }
         }
         for def in reg.iter() {
-            // Every remaining preset is a dark-canvas preset
-            // (light Sepia removed; the one Sepia is dark-sepia).
-            assert!(def.palette.text.0 > 200, "dark text too dark: {:?}", def.palette.text);
-            assert!(def.palette.canvas[0] <= 0.5, "canvas too light: {:?}", def.palette.canvas);
+            // Editor surface is ONE shared constant per family —
+            // preset hues never reach it.
+            if def.palette.light {
+                assert_eq!(def.palette.editor_surface(), super::EDITOR_SURFACE_LIGHT, "{} surface", def.id);
+                assert!(def.palette.text.0 < 120, "{} ink", def.id);
+            } else {
+                assert_eq!(def.palette.editor_surface(), super::EDITOR_SURFACE_DARK, "{} surface", def.id);
+                assert!(def.palette.text.0 > 200, "{} ink", def.id);
+            }
         }
-        // Exactly one sepia-family palette.
-        assert_eq!(reg.iter().filter(|d| d.palette.sepia).count(), 1);
-        // Named colors retuned per gradient preset.
-        assert_ne!(
-            find_preset("dusk").palette.named_rgb(NamedColor::Blue),
-            find_preset("ocean").palette.named_rgb(NamedColor::Blue)
-        );
-        // Base dark palette (the pre-preset fallback constructor)
-        // preserved from the original literals.
+        // Sepia family = dark-sepia + its light twin.
+        assert_eq!(reg.iter().filter(|d| d.palette.sepia).count(), 2);
+        // Document palette is FIXED per surface kind (the editor
+        // text palette does not theme with the preset's hues).
+        assert_eq!(super::doc_named_rgb(NamedColor::Blue), (95, 155, 250));
+        assert_eq!(super::doc_named_rgb(NamedColor::Red), (240, 95, 95));
+        assert_eq!(super::DOC_TEXT, (235, 238, 242));
+        assert_eq!(super::doc_named_rgb_for(NamedColor::Blue, true), (25, 85, 170));
         let base_dark = Theme::dark();
-        assert_eq!(base_dark.named_rgb(NamedColor::Blue), (95, 155, 250));
-        assert_eq!(base_dark.named_rgb(NamedColor::Red), (240, 95, 95));
         // Remap is identity under Dark-family palettes, maps under Sepia.
         assert_eq!(base_dark.remap((240, 243, 248)), (240, 243, 248));
         let sepia = &find_preset("sepia").palette;
