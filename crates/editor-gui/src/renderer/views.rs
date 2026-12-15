@@ -20,6 +20,10 @@ pub struct HeaderView {
     pub title: String,
     /// Live inline-edit buffer + caret byte offset, when editing.
     pub title_edit: Option<(String, usize)>,
+    /// Title-edit selection range (byte offsets), if any.
+    pub sel: Option<(usize, usize)>,
+    /// Insert-flash range + alpha factor for the title buffer.
+    pub flash: Option<(usize, usize, f32)>,
     pub tags: Vec<String>,
     /// Cover attachment id, with focal point (0..=1) and zoom (>=1).
     pub cover_id: Option<String>,
@@ -165,6 +169,27 @@ pub struct ToolbarView {
     pub version: u64,
 }
 
+/// Which inline editor a sidebar row's caret belongs to (the
+/// renderer stores their raw positions separately for sampling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowCaretKind {
+    Meta,
+    Rename,
+}
+
+/// Inline-editor caret for a sidebar row: byte offset into the
+/// label plus the current glide offset (0 when settled/absent).
+#[derive(Debug, Clone, Copy)]
+pub struct RowCaret {
+    pub byte: usize,
+    pub offset: (f32, f32),
+    pub kind: RowCaretKind,
+    /// Selection range (byte offsets into the label), if any.
+    pub sel: Option<(usize, usize)>,
+    /// Insert-flash range + alpha factor, if recently typed.
+    pub flash: Option<(usize, usize, f32)>,
+}
+
 pub struct SidebarRowView {
     pub node_id: String,
     pub label: String,
@@ -188,6 +213,9 @@ pub struct SidebarRowView {
     pub hover_p: f32,
     /// Whether this row can be deleted (shows the hover trash icon).
     pub deletable: bool,
+    /// Inline-editor caret (meta property / sidebar rename), if
+    /// this row is currently being edited.
+    pub caret: Option<RowCaret>,
 }
 
 pub struct SidebarView {
@@ -232,6 +260,12 @@ pub struct SwitcherRowView {
 
 pub struct SwitcherView {
     pub query: String,
+    /// Query caret glide offset (0 when settled).
+    pub caret_offset: (f32, f32),
+    /// Query selection range (byte offsets), if any.
+    pub sel: Option<(usize, usize)>,
+    /// Insert-flash range + alpha factor for the query.
+    pub flash: Option<(usize, usize, f32)>,
     pub rows: Vec<SwitcherRowView>,
     /// Absolute selected result index.
     pub selected: usize,
@@ -299,11 +333,23 @@ pub struct TableFocusView {
     pub col: usize,
     /// (text, caret byte offset) while a cell edit is active.
     pub editing: Option<(String, usize)>,
+    /// Cell-edit selection range (byte offsets), if any.
+    pub sel: Option<(usize, usize)>,
+    /// Insert-flash range + alpha factor for the cell buffer.
+    pub flash: Option<(usize, usize, f32)>,
 }
 
 pub struct DatabaseView {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<String>>,
+    /// Formatted cell strings (shared with app state; see
+    /// `DatabaseState::view_rows`).
+    pub rows: std::rc::Rc<Vec<Vec<String>>>,
+    /// Cell-editor caret glide offset (0 when settled).
+    pub caret_offset: (f32, f32),
+    /// Cell-editor selection range (byte offsets), if any.
+    pub sel: Option<(usize, usize)>,
+    /// Insert-flash range + alpha factor for the cell buffer.
+    pub flash: Option<(usize, usize, f32)>,
     pub selected: (usize, usize),
     pub editing: Option<String>,
     pub scroll_x: f32,
@@ -329,6 +375,12 @@ pub const EMOJI_VISIBLE_ROWS: usize = 6;
 /// Emoji picker popup content (visible window of the filtered list).
 pub struct EmojiView {
     pub query: String,
+    /// Query caret glide offset (0 when settled).
+    pub caret_offset: (f32, f32),
+    /// Query selection range (byte offsets), if any.
+    pub sel: Option<(usize, usize)>,
+    /// Insert-flash range + alpha factor for the query.
+    pub flash: Option<(usize, usize, f32)>,
     pub cells: Vec<String>,
     /// Fractional selected cell within the visible window (slides).
     pub sel_frac: f32,

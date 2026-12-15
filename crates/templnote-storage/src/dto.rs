@@ -115,12 +115,12 @@ impl TableDataDto {
             }
             rows.push(out_row);
         }
-        // Truncate `align` to the longest row: entries beyond
-        // the widest row have no cells, and `normalized()` would
-        // otherwise pad every row to `align.len()` — a crafted
-        // file with 500k align strings amplifies ~4 MB of JSON
-        // into gigabytes of empty cells on load.
-        let max_row_len = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        // Truncate `align` to the header row width: entries
+        // beyond it have no cells, and `normalized()` derives
+        // the column count from the header — a crafted file
+        // with 500k align strings must not amplify into
+        // gigabytes of empty cells on load.
+        let max_row_len = rows.first().map(|r| r.len()).unwrap_or(0);
         Ok(TableData {
             align: self
                 .align
@@ -451,9 +451,7 @@ pub struct PageData {
     pub blocks: Vec<BlockDto>,
 }
 
-/// Resolves a user-supplied location to a database file: paths ending
-/// in `.db`/`.templ` are taken as the file itself, anything else is
-/// treated as a directory containing `Untitled.templ`.
+/// Attachment metadata summary (no bytes).
 #[derive(Debug, Clone, Serialize)]
 pub struct AttachmentSummary {
     pub id: String,

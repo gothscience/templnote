@@ -34,13 +34,15 @@ impl App {
             Some(storage) => storage.list_rows(&page_id).unwrap_or_default(),
             None => Vec::new(),
         };
-        let (mut selected, scroll_x, scroll_y, editing, prev_springs, prev_row_count) =
+        let (mut selected, scroll_x, scroll_y, editing, edit_sel, edit_history, prev_springs, prev_row_count) =
             match &self.database {
                 Some(old) if old.page_id == page_id => (
                     old.selected,
                     old.scroll_x,
                     old.scroll_y,
                     old.editing.clone(),
+                    old.edit_sel,
+                    old.edit_history.clone(),
                     (
                         old.sel_row_spring,
                         old.sel_col_spring,
@@ -54,6 +56,8 @@ impl App {
                     0.0,
                     0.0,
                     None,
+                    None,
+                    FieldHistory::default(),
                     (
                         Spring::sel(0.0),
                         Spring::sel(0.0),
@@ -81,13 +85,49 @@ impl App {
         }
         self.db_version_counter += 1;
         let row_count = rows.len();
+        // Formatted grid strings, rebuilt only here (refresh):
+        // the per-frame view builder clones this Rc instead of
+        // reformatting every cell.
+        let view_rows: std::rc::Rc<Vec<Vec<String>>> = std::rc::Rc::new(
+            rows.iter()
+                .map(|row| {
+                    db.schema
+                        .iter()
+                        .map(|property| match property.kind.as_str() {
+                            "title" => row.title.clone(),
+                            "checkbox" => {
+                                if row
+                                    .values
+                                    .get(&property.id)
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    "\u{2611}".to_owned()
+                                } else {
+                                    "\u{2610}".to_owned()
+                                }
+                            }
+                            _ => match row.values.get(&property.id) {
+                                Some(serde_json::Value::String(s)) => s.clone(),
+                                Some(serde_json::Value::Number(n)) => n.to_string(),
+                                Some(serde_json::Value::Bool(b)) => b.to_string(),
+                                _ => String::new(),
+                            },
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
         self.database = Some(DatabaseState {
             database_id: db.id,
             page_id: db.page_id.clone(),
             schema: db.schema,
             rows,
+            view_rows,
             selected,
             editing,
+            edit_sel,
+            edit_history,
             scroll_x,
             scroll_y,
             version: self.db_version_counter,
@@ -154,16 +194,19 @@ impl App {
         }
     }
 
-    pub(crate) fn commit_cell_edit(&mut self) {
+    /// Commits the pending cell edit. Returns false when the
+    /// commit was refused (invalid number/date or missing
+    /// row/property) and the edit is still open.
+    pub(crate) fn commit_cell_edit(&mut self) -> bool {
         let Some(db) = &self.database else {
-            return;
+            return true;
         };
         let Some(editing) = db.editing.clone() else {
-            return;
+            return true;
         };
         let (row_idx, col_idx) = db.selected;
         let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
-            return;
+            return false;
         };
         let row_page = row.page_id.clone();
         let database_id = db.database_id.clone();
@@ -173,7 +216,7 @@ impl App {
                 Ok(n) => serde_json::json!(n),
                 Err(_) => {
                     eprintln!("Invalid number: {editing}");
-                    return;
+                    return false;
                 }
             },
             "date" => {
@@ -182,7 +225,7 @@ impl App {
                     trimmed.len() == 10 && trimmed.chars().all(|c| c.is_ascii_digit() || c == '-');
                 if !valid {
                     eprintln!("Invalid date (expected YYYY-MM-DD): {editing}");
-                    return;
+                    return false;
                 }
                 serde_json::json!(trimmed)
             }
@@ -190,6 +233,7 @@ impl App {
         };
         if let Some(db) = &mut self.database {
             db.editing = None;
+            db.edit_sel = None;
             db.editor_spring.retarget(0.0);
         }
         if let Some(storage) = &mut self.storage
@@ -198,6 +242,7 @@ impl App {
             eprintln!("Failed to save cell value: {e}");
         }
         self.refresh_database_state();
+        true
     }
 
     pub(crate) fn cycle_select_cell(&mut self) {
@@ -272,6 +317,9 @@ impl App {
     }
 
     pub(crate) fn add_database_row(&mut self) {
+        if !self.begin_modal_field() {
+            return;
+        }
         let Some(page_id) = self.database.as_ref().map(|db| db.page_id.clone()) else {
             return;
         };
@@ -291,6 +339,9 @@ impl App {
                         db.row_birth = Some((Instant::now(), db.rows.len() - 1));
                     }
                     db.editing = Some(String::new());
+                    db.edit_sel = None;
+                    db.edit_history = FieldHistory::default();
+                    self.db_glide.clear();
                     db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
                 }
                 self.database_focused = true;
@@ -364,11 +415,147 @@ impl App {
             .as_ref()
             .is_some_and(|db| db.editing.is_some())
         {
+            // Ctrl/Super chords act on the cell editor itself:
+            // select-all, field-local undo/redo, word-left delete
+            // from the end (no caret; forward ops are no-ops).
+            // Other Ctrl letters are swallowed, never inserted.
+            if (self.modifiers.control_key() || self.modifiers.super_key())
+                && matches!(
+                    logical_key,
+                    Key::Character(_)
+                        | Key::Named(
+                            NamedKey::Backspace
+                                | NamedKey::Delete
+                                | NamedKey::ArrowLeft
+                                | NamedKey::ArrowRight
+                        )
+                )
+            {
+                if matches!(logical_key, Key::Named(NamedKey::Backspace)) {
+                    if let Some(db) = &mut self.database
+                        && let Some(editing) = &mut db.editing
+                    {
+                        let from = word_left_offset(editing, editing.len());
+                        if db.edit_sel.is_some() || from < editing.len() {
+                            db.edit_history.record(
+                                editing,
+                                editing.len(),
+                                db.edit_sel.map(|(s, _)| s),
+                                FieldEditKind::Delete,
+                            );
+                            if !take_range_selection(editing, &mut db.edit_sel) {
+                                editing.truncate(from);
+                            }
+                        }
+                    }
+                } else if matches!(logical_key, Key::Named(NamedKey::Delete)) {
+                    if let Some(db) = &mut self.database
+                        && let Some(editing) = &mut db.editing
+                        && db.edit_sel.is_some()
+                    {
+                        db.edit_history.record(
+                            editing,
+                            editing.len(),
+                            db.edit_sel.map(|(s, _)| s),
+                            FieldEditKind::Delete,
+                        );
+                        take_range_selection(editing, &mut db.edit_sel);
+                    }
+                } else if let Key::Character(s) = &logical_key {
+                    let shift = self.modifiers.shift_key();
+                    match s.to_lowercase().as_str() {
+                        "v" => {
+                            let text = single_line(&self.clipboard_text());
+                            if !text.is_empty()
+                                && let Some(db) = &mut self.database
+                                && let Some(editing) = &mut db.editing
+                            {
+                                append_field_insert(
+                                    editing,
+                                    &mut db.edit_sel,
+                                    &mut db.edit_history,
+                                    &text,
+                                );
+                            }
+                        }
+                        "c" => {
+                            let text = self
+                                .database
+                                .as_ref()
+                                .and_then(|db| {
+                                    db.editing
+                                        .as_ref()
+                                        .map(|e| range_selection_text(e, db.edit_sel))
+                                })
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                self.set_clipboard_text(&text);
+                            }
+                        }
+                        "x" => {
+                            let text = self
+                                .database
+                                .as_ref()
+                                .and_then(|db| {
+                                    db.editing
+                                        .as_ref()
+                                        .map(|e| range_selection_text(e, db.edit_sel))
+                                })
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                self.set_clipboard_text(&text);
+                                if let Some(db) = &mut self.database
+                                    && let Some(editing) = &mut db.editing
+                                {
+                                    db.edit_history.record(
+                                        editing,
+                                        editing.len(),
+                                        db.edit_sel.map(|(st, _)| st),
+                                        FieldEditKind::Delete,
+                                    );
+                                    take_range_selection(editing, &mut db.edit_sel);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(db) = &mut self.database
+                                && let Some(editing) = &mut db.editing
+                            {
+                                match s.to_lowercase().as_str() {
+                                    "a" => {
+                                        db.edit_sel = Some((0, editing.len()));
+                                        db.edit_history.break_coalescing();
+                                    }
+                                    "z" | "y" => {
+                                        let mut caret = editing.len();
+                                        let mut anchor = db.edit_sel.map(|(st, _)| st);
+                                        let changed = if s.eq_ignore_ascii_case("z") && !shift {
+                                            db.edit_history.undo(editing, &mut caret, &mut anchor)
+                                        } else {
+                                            db.edit_history.redo(editing, &mut caret, &mut anchor)
+                                        };
+                                        if changed {
+                                            db.edit_sel = anchor
+                                                .map(|st| (st.min(editing.len()), editing.len()));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                self.db_touch();
+                return;
+            }
             match logical_key {
-                Key::Named(NamedKey::Enter) => self.commit_cell_edit(),
+                Key::Named(NamedKey::Enter) => {
+                    self.commit_cell_edit();
+                }
                 Key::Named(NamedKey::Escape) => {
                     if let Some(db) = &mut self.database {
                         db.editing = None;
+                        db.edit_sel = None;
                         db.editor_spring.retarget(0.0);
                     }
                     self.db_touch();
@@ -376,20 +563,49 @@ impl App {
                 Key::Named(NamedKey::Backspace) => {
                     if let Some(db) = &mut self.database
                         && let Some(editing) = &mut db.editing
+                        && (db.edit_sel.is_some() || !editing.is_empty())
                     {
-                        editing.pop();
+                        db.edit_history.record(
+                            editing,
+                            editing.len(),
+                            db.edit_sel.map(|(s, _)| s),
+                            FieldEditKind::Delete,
+                        );
+                        if !take_range_selection(editing, &mut db.edit_sel) {
+                            let from = prev_char_boundary(editing, editing.len());
+                            editing.truncate(from);
+                        }
+                    }
+                    self.db_touch();
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(db) = &mut self.database
+                        && let Some(editing) = &mut db.editing
+                        && db.edit_sel.is_some()
+                    {
+                        db.edit_history.record(
+                            editing,
+                            editing.len(),
+                            db.edit_sel.map(|(s, _)| s),
+                            FieldEditKind::Delete,
+                        );
+                        take_range_selection(editing, &mut db.edit_sel);
                     }
                     self.db_touch();
                 }
                 Key::Named(NamedKey::Tab) => {
-                    self.commit_cell_edit();
-                    self.handle_database_key(Key::Named(NamedKey::Tab));
+                    // Only recurse when the commit actually closed
+                    // the edit; on refusal (invalid number/date)
+                    // stay editing instead of recursing forever.
+                    if self.commit_cell_edit() {
+                        self.handle_database_key(Key::Named(NamedKey::Tab));
+                    }
                 }
                 Key::Named(NamedKey::Space) => {
                     if let Some(db) = &mut self.database
                         && let Some(editing) = &mut db.editing
                     {
-                        editing.push(' ');
+                        append_field_insert(editing, &mut db.edit_sel, &mut db.edit_history, " ");
                     }
                     self.db_touch();
                 }
@@ -397,8 +613,9 @@ impl App {
                     if let Some(db) = &mut self.database
                         && let Some(editing) = &mut db.editing
                     {
-                        for ch in s.chars().filter(|c| !c.is_control()) {
-                            editing.push(ch);
+                        let text: String = s.chars().filter(|c| !c.is_control()).collect();
+                        if !text.is_empty() {
+                            append_field_insert(editing, &mut db.edit_sel, &mut db.edit_history, &text);
                         }
                     }
                     self.db_touch();
@@ -461,9 +678,15 @@ impl App {
                     "checkbox" => self.toggle_checkbox_cell(),
                     "select" => self.cycle_select_cell(),
                     "title" | "text" | "number" | "date" => {
+                        if !self.begin_modal_field() {
+                            return;
+                        }
                         let current = self.db_cell_string(row, col);
                         if let Some(db) = &mut self.database {
                             db.editing = Some(current);
+                            db.edit_sel = None;
+                            db.edit_history = FieldHistory::default();
+                            self.db_glide.clear();
                             db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
                         }
                         self.db_touch();
@@ -499,9 +722,25 @@ impl App {
                         self.refresh_database_state();
                     }
                 } else if matches!(kind.as_str(), "title" | "text" | "number" | "date") {
+                    if !self.begin_modal_field() {
+                        return;
+                    }
+                    let original = self.db_cell_string(row, col);
                     if let Some(db) = &mut self.database {
                         if db.editing.is_none() {
                             db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
+                            db.edit_sel = None;
+                            db.edit_history = FieldHistory::default();
+                            self.db_glide.clear();
+                            // Seed undo with the cell's original
+                            // content so Ctrl+Z can restore it (the
+                            // first typed char is not a separate step).
+                            db.edit_history.record(
+                                &original,
+                                original.len(),
+                                None,
+                                FieldEditKind::Insert,
+                            );
                         }
                         db.editing = Some(s.chars().filter(|c| !c.is_control()).collect());
                     }

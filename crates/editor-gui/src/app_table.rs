@@ -8,6 +8,36 @@
 use super::*;
 
 impl App {
+    /// Mutual exclusion for text-field editors: commits any
+    /// finishing cell edit, then cancels the other fields.
+    /// Returns false only when a database cell commit is refused
+    /// (invalid value) — the caller must not open a new field.
+    pub(crate) fn begin_modal_field(&mut self) -> bool {
+        if self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some())
+        {
+            self.commit_cell_edit();
+            if self
+                .database
+                .as_ref()
+                .is_some_and(|db| db.editing.is_some())
+            {
+                return false;
+            }
+        }
+        if self.table_edit.is_some() {
+            self.commit_table_edit();
+        }
+        if self.title_edit.take().is_some() {
+            self.clear_title_caret_anim();
+        }
+        self.meta_edit = None;
+        self.sidebar_edit = None;
+        true
+    }
+
     pub(crate) fn table_focus_view(&self) -> Option<TableFocusView> {
         let (b, r, c) = match (self.table_focus, &self.table_edit) {
             (Some(f), _) => f,
@@ -23,6 +53,12 @@ impl App {
                 .as_ref()
                 .filter(|e| e.block_index == b)
                 .map(|e| (e.text.clone(), e.caret)),
+            sel: self
+                .table_edit
+                .as_ref()
+                .filter(|e| e.block_index == b)
+                .and_then(|e| sel_range(e.caret, e.anchor)),
+            flash: self.field_flash(FieldKind::Table),
         })
     }
 
@@ -33,6 +69,9 @@ impl App {
     }
 
     pub(crate) fn start_table_edit(&mut self, block_index: usize, row: usize, col: usize) {
+        if !self.begin_modal_field() {
+            return;
+        }
         let (text, original_spans) = self
             .doc
             .blocks()
@@ -54,8 +93,10 @@ impl App {
             row,
             col,
             caret: text.len(),
+            anchor: None,
             text,
             original_spans,
+            history: FieldHistory::default(),
         });
         self.bump_table_scene();
         self.request_redraw();
@@ -158,6 +199,10 @@ impl App {
                 self.start_table_edit(b, r, c);
                 self.handle_table_edit_key(key)
             }
+            Key::Named(NamedKey::Space) => {
+                self.start_table_edit(b, r, c);
+                self.handle_table_edit_key(key)
+            }
             Key::Character(_) if !self.modifiers.control_key() && !self.modifiers.super_key() => {
                 self.start_table_edit(b, r, c);
                 self.handle_table_edit_key(key)
@@ -172,15 +217,168 @@ impl App {
         if self.table_edit.is_none() {
             return false;
         }
-        if self.modifiers.control_key() || self.modifiers.super_key() {
-            return false;
-        }
         let mut edit = self.table_edit.take().unwrap();
         // Centralised grapheme-boundary helpers (editor-core):
         // movement/deletion never split a cluster (ZWJ emoji,
         // combining marks), and the caret is floored into the
         // text so no slicing below can panic on a stale offset.
         edit.caret = grapheme_floor(&edit.text, edit.caret);
+        if self.modifiers.control_key() || self.modifiers.super_key() {
+            let handled = match &key {
+                Key::Character(s) => {
+                    let shift = self.modifiers.shift_key();
+                    match s.to_lowercase().as_str() {
+                        "v" => {
+                            let text = single_line(&self.clipboard_text());
+                            if text.is_empty() {
+                                false
+                            } else {
+                                caret_field_insert(
+                                    &mut edit.text,
+                                    &mut edit.caret,
+                                    &mut edit.anchor,
+                                    &mut edit.history,
+                                    &text,
+                                );
+                                true
+                            }
+                        }
+                        "c" => {
+                            let text = caret_selection_text(&edit.text, edit.caret, edit.anchor);
+                            if text.is_empty() {
+                                false
+                            } else {
+                                self.set_clipboard_text(&text);
+                                true
+                            }
+                        }
+                        "x" => {
+                            let text = caret_selection_text(&edit.text, edit.caret, edit.anchor);
+                            if text.is_empty() {
+                                false
+                            } else {
+                                self.set_clipboard_text(&text);
+                                edit.history.record(
+                                    &edit.text,
+                                    edit.caret,
+                                    edit.anchor,
+                                    FieldEditKind::Delete,
+                                );
+                                take_caret_selection(
+                                    &mut edit.text,
+                                    &mut edit.caret,
+                                    &mut edit.anchor,
+                                );
+                                true
+                            }
+                        }
+                        "a" => {
+                            edit.anchor = Some(0);
+                            edit.caret = edit.text.len();
+                            edit.history.break_coalescing();
+                            true
+                        }
+                        "z" if shift => {
+                            edit.history.redo(&mut edit.text, &mut edit.caret, &mut edit.anchor)
+                        }
+                        "z" => {
+                            edit.history.undo(&mut edit.text, &mut edit.caret, &mut edit.anchor)
+                        }
+                        "y" => {
+                            edit.history.redo(&mut edit.text, &mut edit.caret, &mut edit.anchor)
+                        }
+                        _ => false,
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if sel_range(edit.caret, edit.anchor).is_some() {
+                        edit.history.record(
+                            &edit.text,
+                            edit.caret,
+                            edit.anchor,
+                            FieldEditKind::Delete,
+                        );
+                        take_caret_selection(&mut edit.text, &mut edit.caret, &mut edit.anchor);
+                        true
+                    } else {
+                        let from = word_left_offset(&edit.text, edit.caret);
+                        if from < edit.caret {
+                            edit.history.record(
+                                &edit.text,
+                                edit.caret,
+                                edit.anchor,
+                                FieldEditKind::Delete,
+                            );
+                            edit.text.replace_range(from..edit.caret, "");
+                            edit.caret = from;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if sel_range(edit.caret, edit.anchor).is_some() {
+                        edit.history.record(
+                            &edit.text,
+                            edit.caret,
+                            edit.anchor,
+                            FieldEditKind::Delete,
+                        );
+                        take_caret_selection(&mut edit.text, &mut edit.caret, &mut edit.anchor);
+                        true
+                    } else {
+                        let to = word_right_offset(&edit.text, edit.caret);
+                        if to > edit.caret {
+                            edit.history.record(
+                                &edit.text,
+                                edit.caret,
+                                edit.anchor,
+                                FieldEditKind::Delete,
+                            );
+                            edit.text.replace_range(edit.caret..to, "");
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    let extend = self.modifiers.shift_key();
+                    if extend && edit.anchor.is_none() {
+                        edit.anchor = Some(edit.caret);
+                    }
+                    edit.caret = word_left_offset(&edit.text, edit.caret);
+                    if !extend {
+                        edit.anchor = None;
+                    }
+                    edit.history.break_coalescing();
+                    true
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    let extend = self.modifiers.shift_key();
+                    if extend && edit.anchor.is_none() {
+                        edit.anchor = Some(edit.caret);
+                    }
+                    edit.caret = word_right_offset(&edit.text, edit.caret);
+                    if !extend {
+                        edit.anchor = None;
+                    }
+                    edit.history.break_coalescing();
+                    true
+                }
+                _ => false,
+            };
+            self.table_edit = Some(edit);
+            if handled {
+                self.bump_table_scene();
+                self.request_redraw();
+            }
+            // Consume every Ctrl/Super chord while a cell edit is
+            // open: unhandled ones must never fall through to
+            // document commands (undo/paste/new-page/word-delete).
+            return true;
+        }
         match key {
             Key::Named(NamedKey::Escape) => {
                 self.cancel_table_edit();
@@ -202,7 +400,13 @@ impl App {
                 true
             }
             Key::Named(NamedKey::Backspace) => {
-                if edit.caret > 0 {
+                if sel_range(edit.caret, edit.anchor).is_some() {
+                    edit.history
+                        .record(&edit.text, edit.caret, edit.anchor, FieldEditKind::Delete);
+                    take_caret_selection(&mut edit.text, &mut edit.caret, &mut edit.anchor);
+                } else if edit.caret > 0 {
+                    edit.history
+                        .record(&edit.text, edit.caret, edit.anchor, FieldEditKind::Delete);
                     let prev = prev_char_boundary(&edit.text, edit.caret);
                     edit.text.replace_range(prev..edit.caret, "");
                     edit.caret = prev;
@@ -212,7 +416,13 @@ impl App {
                 true
             }
             Key::Named(NamedKey::Delete) => {
-                if edit.caret < edit.text.len() {
+                if sel_range(edit.caret, edit.anchor).is_some() {
+                    edit.history
+                        .record(&edit.text, edit.caret, edit.anchor, FieldEditKind::Delete);
+                    take_caret_selection(&mut edit.text, &mut edit.caret, &mut edit.anchor);
+                } else if edit.caret < edit.text.len() {
+                    edit.history
+                        .record(&edit.text, edit.caret, edit.anchor, FieldEditKind::Delete);
                     let next = next_char_boundary(&edit.text, edit.caret);
                     edit.text.replace_range(edit.caret..next, "");
                 }
@@ -221,8 +431,21 @@ impl App {
                 true
             }
             Key::Named(NamedKey::ArrowLeft) => {
-                if edit.caret > 0 {
+                if self.modifiers.shift_key() {
+                    if edit.anchor.is_none() {
+                        edit.anchor = Some(edit.caret);
+                    }
                     edit.caret = prev_char_boundary(&edit.text, edit.caret);
+                    edit.history.break_coalescing();
+                    self.table_edit = Some(edit);
+                } else if let Some((start, _)) = sel_range(edit.caret, edit.anchor) {
+                    edit.caret = start;
+                    edit.anchor = None;
+                    edit.history.break_coalescing();
+                    self.table_edit = Some(edit);
+                } else if edit.caret > 0 {
+                    edit.caret = prev_char_boundary(&edit.text, edit.caret);
+                    edit.history.break_coalescing();
                     self.table_edit = Some(edit);
                 } else {
                     self.table_edit = Some(edit);
@@ -232,8 +455,21 @@ impl App {
                 true
             }
             Key::Named(NamedKey::ArrowRight) => {
-                if edit.caret < edit.text.len() {
+                if self.modifiers.shift_key() {
+                    if edit.anchor.is_none() {
+                        edit.anchor = Some(edit.caret);
+                    }
                     edit.caret = next_char_boundary(&edit.text, edit.caret);
+                    edit.history.break_coalescing();
+                    self.table_edit = Some(edit);
+                } else if let Some((_, end)) = sel_range(edit.caret, edit.anchor) {
+                    edit.caret = end;
+                    edit.anchor = None;
+                    edit.history.break_coalescing();
+                    self.table_edit = Some(edit);
+                } else if edit.caret < edit.text.len() {
+                    edit.caret = next_char_boundary(&edit.text, edit.caret);
+                    edit.history.break_coalescing();
                     self.table_edit = Some(edit);
                 } else {
                     self.table_edit = Some(edit);
@@ -265,23 +501,66 @@ impl App {
                 true
             }
             Key::Named(NamedKey::Home) => {
+                let extend = self.modifiers.shift_key();
+                if extend && edit.anchor.is_none() {
+                    edit.anchor = Some(edit.caret);
+                }
                 edit.caret = 0;
+                if !extend {
+                    edit.anchor = None;
+                }
+                edit.history.break_coalescing();
                 self.table_edit = Some(edit);
                 true
             }
             Key::Named(NamedKey::End) => {
+                let extend = self.modifiers.shift_key();
+                if extend && edit.anchor.is_none() {
+                    edit.anchor = Some(edit.caret);
+                }
                 edit.caret = edit.text.len();
+                if !extend {
+                    edit.anchor = None;
+                }
+                edit.history.break_coalescing();
                 self.table_edit = Some(edit);
                 true
             }
+            // Space arrives as NamedKey::Space, not Character.
+            Key::Named(NamedKey::Space) => {
+                caret_field_insert(
+                    &mut edit.text,
+                    &mut edit.caret,
+                    &mut edit.anchor,
+                    &mut edit.history,
+                    " ",
+                );
+                self.table_edit = Some(edit);
+                self.request_redraw();
+                true
+            }
             Key::Character(s) => {
-                for ch in s.chars().filter(|c| !c.is_control()) {
-                    edit.text.insert(edit.caret, ch);
-                    edit.caret += ch.len_utf8();
+                let text: String = s.chars().filter(|c| !c.is_control()).collect();
+                if !text.is_empty() {
+                    caret_field_insert(
+                        &mut edit.text,
+                        &mut edit.caret,
+                        &mut edit.anchor,
+                        &mut edit.history,
+                        &text,
+                    );
                 }
                 self.table_edit = Some(edit);
                 self.request_redraw();
                 true
+            }
+            Key::Named(NamedKey::PageUp) | Key::Named(NamedKey::PageDown) => {
+                // Commit the cell first, then let the document
+                // page-move with the (now closed) edit.
+                self.table_edit = Some(edit);
+                self.commit_table_edit();
+                self.request_redraw();
+                false
             }
             _ => {
                 self.table_edit = Some(edit);

@@ -27,7 +27,8 @@ pub use views::{
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
     FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView, PanelSide,
     RightPanelView, SettingsView,
-    SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView, SwitcherView,
+    RowCaret, RowCaretKind, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView,
+    SwitcherView,
     TableFocusView, ToolbarAction, ToolbarView,
 };
 
@@ -267,14 +268,15 @@ fn hit_string(hits: &[(f32, f32, f32, f32, String)], x: f32, y: f32) -> Option<S
 }
 
 /// Fixed binary palette for everything INSIDE the editor surface
-/// (selection, caret, block panels, callouts, tables, scrollbar):
+/// (selection, block panels, callouts, tables, scrollbar):
 /// chosen ONLY by the light/dark surface kind, never by preset
 /// hues. Theme presets color the chrome around the editor; the
-/// writing surface itself is always one of these two sets.
+/// writing surface itself is always one of these two sets. The
+/// caret is the one exception — it follows the preset accent
+/// (see `Renderer::caret_color`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct EditorPalette {
     pub selection: [f32; 4],
-    pub caret: [f32; 4],
     pub flash_rgb: [f32; 3],
     pub drag_wash: [f32; 4],
     pub code_panel: ([f32; 4], [f32; 4]),
@@ -317,7 +319,6 @@ impl EditorPalette {
 
 pub(crate) const EDITOR_DARK: EditorPalette = EditorPalette {
     selection: [0.35, 0.50, 0.80, 0.45],
-    caret: [1.0, 1.0, 1.0, 1.0],
     flash_rgb: [0.40, 0.60, 0.95],
     drag_wash: [0.35, 0.50, 0.90, 0.10],
     code_panel: ([0.20, 0.21, 0.23, 1.0], [0.13, 0.14, 0.16, 1.0]),
@@ -350,7 +351,6 @@ pub(crate) const EDITOR_DARK: EditorPalette = EditorPalette {
 
 pub(crate) const EDITOR_LIGHT: EditorPalette = EditorPalette {
     selection: [0.55, 0.70, 0.95, 0.50],
-    caret: [0.10, 0.10, 0.10, 1.0],
     flash_rgb: [0.30, 0.50, 0.90],
     drag_wash: [0.35, 0.50, 0.90, 0.10],
     code_panel: ([0.90, 0.90, 0.91, 1.0], [0.95, 0.95, 0.96, 1.0]),
@@ -608,18 +608,14 @@ fn attrs_for_span<'a>(
         Family::Name(f)
     } else if span.math {
         Family::Name(editor_font)
-    } else if span.code
-        || matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram)
-    {
+    } else if matches!(kind, BlockKind::Code | BlockKind::Math | BlockKind::Diagram) {
         Family::Name(code_font)
     } else {
         Family::Name(editor_font)
     };
-    let weight = if span.bold || kind.heading_level().is_some() || kind == BlockKind::Toggle {
-        Weight::BOLD
-    } else {
-        Weight::NORMAL
-    };
+    // Editor text always renders at regular weight (page title
+    // included); bold/heading emphasis stays in the document
+    // data only and does not change the shaped weight.
     let style = if span.italic || span.math {
         Style::Italic
     } else {
@@ -656,7 +652,7 @@ fn attrs_for_span<'a>(
     };
     let mut attrs = Attrs::new()
         .family(family)
-        .weight(weight)
+        .weight(Weight::NORMAL)
         .style(style)
         .color(color);
     if span.underline || span.link.is_some() {
@@ -716,7 +712,9 @@ fn range_rects(
     rects
 }
 
-/// Header shaping-cache keys (title/chip/label buffers).
+/// Shaping-cache keys (header buffers; table sel/flash rect maps).
+type TableRects = HashMap<(usize, usize, usize), (f32, f32, f32, f32)>;
+type TableFlashes = HashMap<(usize, usize, usize), (f32, f32, f32, f32, f32)>;
 type TitleCacheKey = (String, u32, u32, bool, bool, String);
 type ChipCacheKey = (String, u32, bool, String);
 type LabelCacheKey = (String, u32, String, (u8, u8, u8, u8));
@@ -898,8 +896,11 @@ struct FrameBlock {
     table_cells: Vec<(usize, usize, f32, f32, f32, f32)>,
 }
 
-/// Identity of the cached offscreen scene. The caret is *not* part of
-/// the scene — it's drawn fresh on every present.
+/// Identity of the cached offscreen scene. The *document* caret
+/// is not part of the scene (drawn fresh on every present);
+/// field carets/selections (title, rows, popups, cells) bake
+/// into scene quads and are covered by the header/panel/popup/
+/// database/anim ticks below.
 #[derive(Clone, PartialEq)]
 struct SceneKey {
     revision: u64,
@@ -932,6 +933,9 @@ struct SceneKey {
     /// must invalidate the cached scene or offsets freeze).
     glide_tick: u64,
     flash_tick: u64,
+    /// Quantized caret-blink / selection-fade alphas + table
+    /// cell insert-flash state (baked into the scene).
+    anim_tick: u64,
     /// Hash of the page-header view (title/tags/cover state);
     /// changes while the cover spring animates or is dragged.
     header_tick: u64,
@@ -1089,6 +1093,53 @@ fn compute_cursor_pos(
     buffer
         .cursor_position(&TextCursor::new_with_affinity(line, local, affinity))
         .unwrap_or((0.0, 0.0))
+}
+
+/// Folds sidebar row caret byte/selection into a panel version
+/// so baked row carets/selections never freeze on cached frames
+/// (offset/flash terms are already folded app-side).
+fn fold_row_carets(mut version: u64, rows: &[SidebarRowView]) -> u64 {
+    for row in rows {
+        if let Some(c) = &row.caret {
+            version = version.wrapping_mul(1_000_003) ^ (c.byte as u64);
+            if let Some((s, e)) = &c.sel {
+                version ^= ((*s as u64) << 32) ^ ((*e as u64) << 48);
+            }
+        }
+    }
+    version
+}
+
+/// Positions for several byte offsets in one buffer, sharing a
+/// single line-starts computation (sel+flash+caret lookups in a
+/// field would otherwise rebuild it 3-5x per frame).
+fn compute_cursor_positions(buffer: &Buffer, offsets: &[usize]) -> Vec<(f32, f32)> {
+    let starts = buffer_line_starts(buffer);
+    offsets
+        .iter()
+        .map(|&off| {
+            let (line, local) = global_to_line_cursor(off, &starts);
+            buffer
+                .cursor_position(&TextCursor::new(line, local))
+                .unwrap_or((0.0, 0.0))
+        })
+        .collect()
+}
+
+/// Caret quad with horizontal stretch toward the glide target:
+/// while a glide trails behind a jump, the quad extends from
+/// its drawn position toward the raw caret (capped at 28px),
+/// reading as motion rather than a step. Callers pass `raw_x`
+/// already adjusted (e.g. -1px) and `raw_y` with the y-offset
+/// applied; only the x offset is interpreted here.
+fn caret_quad(raw_x: f32, raw_y: f32, h: f32, off: (f32, f32), color: [f32; 4]) -> QuadInstance {
+    let stretch = off.0.abs().min(28.0);
+    let x = if off.0 < 0.0 { raw_x + off.0 } else { raw_x };
+    QuadInstance {
+        pos: [x, raw_y],
+        size: [2.0 + stretch, h],
+        color,
+    }
 }
 
 /// Screen-size uniform shared by the quad and media pipelines.
@@ -1785,6 +1836,13 @@ pub struct Renderer {
     last_title_buffer: Option<Rc<Buffer>>,
     last_title_origin_screen: Option<(f32, f32)>,
     last_title_caret_screen: Option<(f32, f32, f32)>,
+    /// Raw edit-caret screen positions for the other text inputs
+    /// (same glide sampling as the title caret).
+    last_meta_caret_screen: Option<(f32, f32, f32)>,
+    last_rename_caret_screen: Option<(f32, f32, f32)>,
+    last_switcher_caret_screen: Option<(f32, f32, f32)>,
+    last_emoji_caret_screen: Option<(f32, f32, f32)>,
+    last_db_caret_screen: Option<(f32, f32, f32)>,
     chip_cache: HashMap<ChipCacheKey, Rc<Buffer>>,
     label_cache: HashMap<LabelCacheKey, Rc<Buffer>>,
     /// Header hit rects in SCREEN coordinates, rebuilt every render.
@@ -1882,6 +1940,10 @@ pub struct Renderer {
     last_toggle_hits: Vec<(f32, f32, f32, f32, BlockPath)>,
     /// Edit-caret positions from the last layout: (block,row,col) -> (x,y,h) unscrolled.
     table_carets: HashMap<(usize, usize, usize), (f32, f32, f32)>,
+    /// Table cell-edit selection rects (x, y, w, h) unscrolled.
+    table_sels: TableRects,
+    /// Table cell insert-flash rects (x, y, w, h, alpha factor).
+    table_flashes: TableFlashes,
     /// (x, y, w, h) of the settings page in the center panel.
     last_settings_rect: Option<(f32, f32, f32, f32)>,
     last_right_hits: Vec<(f32, f32, f32, f32, String)>,
@@ -1925,6 +1987,10 @@ pub struct Renderer {
     fade_uniform: wgpu::Buffer,
     /// Transient caret-slide offset (logical px), (0,0) when idle.
     caret_offset: (f32, f32),
+    /// Smooth caret-blink alpha multiplier (1.0 while active).
+    caret_alpha: f32,
+    /// Selection highlight fade-in alpha multiplier.
+    selection_alpha: f32,
     /// Previous caret block's plain text, for insert-flash diffing.
     prev_active_block: Option<(BlockPath, String)>,
     /// Recent-edit highlight: (block idx, byte start, byte end, at).
@@ -2212,6 +2278,11 @@ impl Renderer {
             last_title_buffer: None,
             last_title_origin_screen: None,
             last_title_caret_screen: None,
+            last_meta_caret_screen: None,
+            last_rename_caret_screen: None,
+            last_switcher_caret_screen: None,
+            last_emoji_caret_screen: None,
+            last_db_caret_screen: None,
             chip_cache: HashMap::new(),
             label_cache: HashMap::new(),
             last_cover_band_screen: None,
@@ -2280,6 +2351,8 @@ impl Renderer {
             last_table_focus: None,
             last_toggle_hits: Vec::new(),
             table_carets: HashMap::new(),
+            table_sels: HashMap::new(),
+            table_flashes: HashMap::new(),
             last_settings_rect: None,
             last_right_hits: Vec::new(),
             last_right_trash_hits: Vec::new(),
@@ -2300,6 +2373,8 @@ impl Renderer {
             media_tick: 0,
             fade_uniform,
             caret_offset: (0.0, 0.0),
+            caret_alpha: 1.0,
+            selection_alpha: 1.0,
             prev_active_block: None,
             insert_flash: None,
             theme: Theme::dark(),
@@ -2432,6 +2507,23 @@ impl Renderer {
     /// Sets the transient caret-slide offset (logical px).
     pub fn set_caret_offset(&mut self, offset: (f32, f32)) {
         self.caret_offset = offset;
+    }
+
+    /// Sets the smooth caret-blink alpha multiplier (1 = solid).
+    pub fn set_caret_alpha(&mut self, alpha: f32) {
+        self.caret_alpha = alpha.clamp(0.0, 1.0);
+    }
+
+    /// Sets the selection-highlight fade-in alpha multiplier.
+    pub fn set_selection_alpha(&mut self, alpha: f32) {
+        self.selection_alpha = alpha.clamp(0.0, 1.0);
+    }
+
+    /// Caret color: follows the preset accent (the one editor
+    /// surface element allowed to take preset hues); the blink
+    /// alpha and any surface fade scale it.
+    fn caret_color(&self, alpha: f32) -> [f32; 4] {
+        self.theme.accent4(alpha * self.caret_alpha)
     }
 
     fn cached_math_preview(&mut self, block_id: &str, src: &str) -> String {
@@ -3318,12 +3410,21 @@ impl Renderer {
         status: &StatusView,
         header: Option<&HeaderView>,
         column_hover: Option<(usize, usize)>,
+        table_focus: Option<&TableFocusView>,
     ) -> SceneKey {
         SceneKey {
             revision: doc.revision(),
             epoch: self.scene_epoch,
-            sidebar_version: if sidebar.open { sidebar.version } else { 0 },
-            right_version: if right.open { right.version } else { 0 },
+            sidebar_version: if sidebar.open {
+                fold_row_carets(sidebar.version, &sidebar.rows)
+            } else {
+                0
+            },
+            right_version: if right.open {
+                fold_row_carets(right.version, &right.rows)
+            } else {
+                0
+            },
             toolbar_version: toolbar.version,
             left_width_bits: if sidebar.open {
                 sidebar.width.to_bits()
@@ -3333,7 +3434,16 @@ impl Renderer {
             right_width_bits: if right.open { right.width.to_bits() } else { 0 },
             switcher_version: switcher.map_or(0, |s| s.version),
             block_menu_version: block_menu.map_or(0, |mb| mb.version),
-            database_version: database.map_or(0, |d| d.version),
+            database_version: database.map_or(0, |d| {
+                let mut v = d.version;
+                v ^= ((d.editor_alpha.clamp(0.0, 1.0) * 64.0).round() as i64 as u64) << 8;
+                if let Some((idx, a, dy)) = &d.new_row {
+                    v ^= ((*idx as u64) << 20)
+                        ^ (((a.clamp(0.0, 1.0) * 64.0).round() as i64 as u64) << 32)
+                        ^ (((dy * 16.0).round() as i64 as u64) << 40);
+                }
+                v
+            }),
             slash_version: slash.map_or(0, |s| s.version),
             link_popup_version: link_popup.map_or(0, |s| s.version),
             link_preview_version: link_preview.map_or(0, |s| s.version),
@@ -3350,6 +3460,16 @@ impl Renderer {
                 let mut tick = 0u64;
                 if let Some(sw) = switcher {
                     tick = mix(tick, sw.alpha, sw.y_offset);
+                    tick ^= ((sw.caret_offset.0 * 32.0).round() as i64 as u64)
+                        ^ (((sw.caret_offset.1 * 32.0).round() as i64 as u64) << 20);
+                    if let Some((fs, fe, fa)) = &sw.flash {
+                        tick ^= ((*fs as u64) << 32)
+                            ^ ((*fe as u64) << 48)
+                            ^ (((fa * 64.0).round() as i64 as u64) << 8);
+                    }
+                    if let Some((sel_s, sel_e)) = &sw.sel {
+                        tick ^= ((*sel_s as u64) << 40) ^ ((*sel_e as u64) << 52);
+                    }
                 }
                 if let Some(sw) = slash {
                     tick = mix(tick, sw.alpha, sw.y_offset);
@@ -3362,6 +3482,16 @@ impl Renderer {
                 }
                 if let Some(ev) = emoji {
                     tick = mix(tick, ev.alpha, ev.y_offset);
+                    tick ^= ((ev.caret_offset.0 * 32.0).round() as i64 as u64)
+                        ^ (((ev.caret_offset.1 * 32.0).round() as i64 as u64) << 20);
+                    if let Some((fs, fe, fa)) = &ev.flash {
+                        tick ^= ((*fs as u64) << 32)
+                            ^ ((*fe as u64) << 48)
+                            ^ (((fa * 64.0).round() as i64 as u64) << 8);
+                    }
+                    if let Some((sel_s, sel_e)) = &ev.sel {
+                        tick ^= ((*sel_s as u64) << 40) ^ ((*sel_e as u64) << 52);
+                    }
                 }
                 if let Some(lp) = link_popup {
                     tick = mix(tick, lp.alpha, lp.y_offset);
@@ -3437,6 +3567,12 @@ impl Renderer {
                             .hash(&mut hasher);
                         ((hv.caret_offset.0 * 32.0).round() as i64).hash(&mut hasher);
                         ((hv.caret_offset.1 * 32.0).round() as i64).hash(&mut hasher);
+                        if let Some((fs, fe, fa)) = &hv.flash {
+                            fs.hash(&mut hasher);
+                            fe.hash(&mut hasher);
+                            ((fa * 64.0).round() as i64).hash(&mut hasher);
+                        }
+                        hv.sel.hash(&mut hasher);
                         hv.hover_cover.hash(&mut hasher);
                         hv.hover_title.hash(&mut hasher);
                         hv.dragging_cover.hash(&mut hasher);
@@ -3453,6 +3589,35 @@ impl Renderer {
                     .map_or(0, |(_, _, _, t)| t.elapsed().as_millis() as u64 / 16 + 1)
             } else {
                 0
+            },
+            anim_tick: {
+                let mut t = ((self.caret_alpha * 64.0).round() as i64 as u64)
+                    ^ (((self.selection_alpha * 64.0).round() as i64 as u64) << 16);
+                if let Some(tf) = table_focus {
+                    // Cell text/caret/selection are baked into the
+                    // scene; fold the whole focus state so cell
+                    // edits (incl. deletions, which produce no
+                    // flash) never freeze on the cached frame.
+                    t ^= ((tf.block_index as u64) << 8)
+                        ^ ((tf.row as u64) << 20)
+                        ^ ((tf.col as u64) << 32);
+                    if let Some((text, caret)) = &tf.editing {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        text.hash(&mut h);
+                        caret.hash(&mut h);
+                        t ^= h.finish();
+                        if let Some((sel_s, sel_e)) = &tf.sel {
+                            t ^= ((*sel_s as u64) << 40) ^ ((*sel_e as u64) << 52);
+                        }
+                    }
+                    if let Some((fs, fe, fa)) = &tf.flash {
+                        t ^= ((*fs as u64) << 32)
+                            ^ ((*fe as u64) << 48)
+                            ^ (((fa * 64.0).round() as i64 as u64) << 8);
+                    }
+                }
+                t
             },
             selection: doc.selection_range(),
             scroll_bits: self.scroll_offset.to_bits(),
@@ -3589,6 +3754,138 @@ impl Renderer {
     /// Raw (unoffset) screen position of the title-edit caret.
     pub fn title_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
         self.last_title_caret_screen
+    }
+
+    pub fn meta_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_meta_caret_screen
+    }
+
+    pub fn rename_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_rename_caret_screen
+    }
+
+    pub fn switcher_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_switcher_caret_screen
+    }
+
+    pub fn emoji_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_emoji_caret_screen
+    }
+
+    pub fn db_caret_screen_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_db_caret_screen
+    }
+
+    /// Draws a sidebar row's inline-editor caret quad (glide
+    /// offset applied) and records its raw screen position for
+    /// the app's caret-glide sampler.
+    /// Selection + insert-flash quads for byte ranges in a
+    /// shaped buffer (shared by title/rows/switcher/emoji/db
+    /// draws), clamped to `max_x`. Positions are batched.
+    #[allow(clippy::too_many_arguments)]
+    fn push_range_quads(
+        &self,
+        buf: &Buffer,
+        origin_x: f32,
+        origin_y: f32,
+        h: f32,
+        sel: &Option<(usize, usize)>,
+        flash: &Option<(usize, usize, f32)>,
+        alpha_mult: f32,
+        max_x: f32,
+        quads: &mut Vec<QuadInstance>,
+    ) {
+        let mut offsets: Vec<usize> = Vec::new();
+        if let Some((s, e)) = sel {
+            offsets.push(*s);
+            offsets.push(*e);
+        }
+        if let Some((s, e, _)) = flash {
+            offsets.push(*s);
+            offsets.push(*e);
+        }
+        if offsets.is_empty() {
+            return;
+        }
+        let positions = compute_cursor_positions(buf, &offsets);
+        let max_local = (max_x - origin_x).max(0.0);
+        let mut next = 0usize;
+        if sel.is_some() {
+            let (sx, sy) = positions[next];
+            let (ex, _) = positions[next + 1];
+            next += 2;
+            let sx = sx.min(max_local);
+            let ex = ex.min(max_local);
+            let mut c = self.editor_palette.selection;
+            c[3] *= self.selection_alpha * alpha_mult;
+            quads.push(QuadInstance {
+                pos: [origin_x + sx, origin_y + sy],
+                size: [(ex - sx).max(1.0), h],
+                color: c,
+            });
+        }
+        if let Some((_, _, fa)) = flash {
+            let (sx, sy) = positions[next];
+            let (ex, _) = positions[next + 1];
+            let sx = sx.min(max_local);
+            let ex = ex.min(max_local);
+            let mut c = self.editor_palette.flash4(0.3 * fa);
+            c[3] *= alpha_mult;
+            quads.push(QuadInstance {
+                pos: [origin_x + sx, origin_y + sy],
+                size: [(ex - sx).max(1.0), h],
+                color: c,
+            });
+        }
+    }
+
+    fn push_row_caret(
+        &mut self,
+        buf: &Buffer,
+        text_x: f32,
+        row: &SidebarRowView,
+        max_x: f32,
+        quads: &mut Vec<QuadInstance>,
+    ) {
+        let Some(caret) = &row.caret else {
+            return;
+        };
+        let (cx, cy) = compute_cursor_pos(
+            buf,
+            caret.byte.min(row.label.len()),
+            row.label.is_empty(),
+            false,
+        );
+        let h = buf
+            .layout_runs()
+            .next()
+            .map(|run| run.line_height)
+            .unwrap_or(20.0);
+        let top = row.y + row.y_offset + 3.0;
+        let raw = (text_x + cx, top + cy, h);
+        match caret.kind {
+            RowCaretKind::Meta => self.last_meta_caret_screen = Some(raw),
+            RowCaretKind::Rename => self.last_rename_caret_screen = Some(raw),
+        }
+        self.push_range_quads(
+            buf,
+            text_x,
+            top,
+            h,
+            &caret.sel,
+            &caret.flash,
+            row.alpha.clamp(0.0, 1.0),
+            max_x,
+            quads,
+        );
+        let color = self.caret_color(row.alpha.clamp(0.0, 1.0));
+        quads.push(caret_quad(
+            raw.0 - 1.0,
+            raw.1 + caret.offset.1,
+            h,
+            caret.offset,
+            color,
+        ));
     }
 
     /// Byte offset in the title edit buffer under a screen point
@@ -3954,23 +4251,25 @@ impl Renderer {
             .frame_blocks
             .iter()
             .find(|b| b.path == path_from_cursor(&cursor))?;
+        let color = self.caret_color(1.0);
         if block.kind == BlockKind::Table {
             let (x, y, h) = self.caret_screen_pos(cursor)?;
-            return Some(QuadInstance {
-                pos: [x + self.caret_offset.0, y + 2.0 + self.caret_offset.1],
-                size: [2.0, (h - 4.0).max(1.0)],
-                color: self.editor_palette.caret,
-            });
+            return Some(caret_quad(
+                x,
+                y + 2.0 + self.caret_offset.1,
+                (h - 4.0).max(1.0),
+                self.caret_offset,
+                color,
+            ));
         }
         let (cx, cy) = self.cursor_local_pos(cursor)?;
-        Some(QuadInstance {
-            pos: [
-                block.left + cx + self.caret_offset.0,
-                block.top + cy + 2.0 + self.caret_offset.1,
-            ],
-            size: [2.0, (block.line_height - 4.0).max(1.0)],
-            color: self.editor_palette.caret,
-        })
+        Some(caret_quad(
+            block.left + cx,
+            block.top + cy + 2.0 + self.caret_offset.1,
+            (block.line_height - 4.0).max(1.0),
+            self.caret_offset,
+            color,
+        ))
     }
 
     /// Registers attachment bytes for lazy image decoding and its
@@ -4572,7 +4871,7 @@ impl Renderer {
             &Attrs::new()
                 .family(Family::Name(&self.editor_font))
                 .color(color)
-                .weight(Weight::SEMIBOLD),
+                .weight(Weight::NORMAL),
             Shaping::Advanced,
             Some(glyphon::cosmic_text::Align::Center),
         );
@@ -4819,6 +5118,8 @@ impl Renderer {
         let mut prefix_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
         let mut table_buffers: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
         self.table_carets.clear();
+        self.table_sels.clear();
+        self.table_flashes.clear();
         let mut prefix_icons: Vec<Option<&'static str>> = Vec::with_capacity(doc.blocks().len());
         let mut code_labels: Vec<(Rc<Buffer>, f32, f32)> = Vec::new();
         let mut caret_pos = (base_x, content_top);
@@ -4985,11 +5286,23 @@ impl Renderer {
                         shaped_ids: Some(shaped_cell),
                     };
                     let parent_carets = std::mem::take(&mut self.table_carets);
+                    let parent_sels = std::mem::take(&mut self.table_sels);
+                    let parent_flashes = std::mem::take(&mut self.table_flashes);
                     let out = self.layout_document(child_doc, &child_ctx);
                     let child_carets = std::mem::take(&mut self.table_carets);
+                    let child_sels = std::mem::take(&mut self.table_sels);
+                    let child_flashes = std::mem::take(&mut self.table_flashes);
                     self.table_carets = parent_carets;
+                    self.table_sels = parent_sels;
+                    self.table_flashes = parent_flashes;
                     for ((_, r, cc), v) in child_carets {
                         self.table_carets.insert((idx, r, cc), v);
+                    }
+                    for ((_, r, cc), v) in child_sels {
+                        self.table_sels.insert((idx, r, cc), v);
+                    }
+                    for ((_, r, cc), v) in child_flashes {
+                        self.table_flashes.insert((idx, r, cc), v);
                     }
                     group_h = group_h.max(out.end_y - group_top);
                     col_heights.push(out.end_y - group_top);
@@ -5191,7 +5504,7 @@ impl Renderer {
                                 let rich: Vec<(String, Attrs)> = spans
                                     .iter()
                                     .map(|span| {
-                                        let mut a = attrs_for_span(
+                                        let a = attrs_for_span(
                                             span,
                                             BlockKind::Paragraph,
                                             doc_color_for(self.theme.light),
@@ -5200,9 +5513,6 @@ impl Renderer {
                                         self.theme.light,
                                         block.font.as_deref(),
                                         );
-                                        if r == 0 {
-                                            a = a.weight(Weight::BOLD);
-                                        }
                                         (span.text.clone(), a)
                                     })
                                     .collect();
@@ -5271,6 +5581,38 @@ impl Renderer {
                                 (idx, r, *c),
                                 (text_x + cx, top + cy, cell_metrics.line_height),
                             );
+                            let tf = focus.as_ref().unwrap();
+                            if let Some((sel_s, sel_e)) = &tf.sel {
+                                let (sx, sy) =
+                                    compute_cursor_pos(buffer, *sel_s, text.is_empty(), false);
+                                let (ex, _) =
+                                    compute_cursor_pos(buffer, *sel_e, text.is_empty(), false);
+                                self.table_sels.insert(
+                                    (idx, r, *c),
+                                    (
+                                        text_x + sx,
+                                        top + sy,
+                                        (ex - sx).max(1.0),
+                                        cell_metrics.line_height,
+                                    ),
+                                );
+                            }
+                            if let Some((fs, fe, fa)) = &tf.flash {
+                                let (sx, sy) =
+                                    compute_cursor_pos(buffer, *fs, text.is_empty(), false);
+                                let (ex, _) =
+                                    compute_cursor_pos(buffer, *fe, text.is_empty(), false);
+                                self.table_flashes.insert(
+                                    (idx, r, *c),
+                                    (
+                                        text_x + sx,
+                                        top + sy,
+                                        (ex - sx).max(1.0),
+                                        cell_metrics.line_height,
+                                        *fa,
+                                    ),
+                                );
+                            }
                         }
                     }
                     row_heights.push(row_h);
@@ -5284,7 +5626,13 @@ impl Renderer {
                         && let Some(cell) =
                             cells.iter().find(|(r, c, ..)| *r == tf.row && *c == tf.col)
                     {
-                        caret_pos = (cell.2 + 8.0, cell.3 + 4.0);
+                        // Match caret_screen_pos: while editing, the
+                        // caret sits at the edit position, not the
+                        // cell origin (full/fast paths must agree).
+                        caret_pos = match (tf.editing.as_ref(), self.table_carets.get(&(idx, tf.row, tf.col))) {
+                            (Some(_), Some((ex, ey, _))) => (*ex, *ey),
+                            _ => (cell.2 + 8.0, cell.3 + 4.0),
+                        };
                         placed = true;
                     }
                     if !placed && let Some(cell) = cells.first() {
@@ -6679,6 +7027,26 @@ impl Renderer {
                             size: [wdt, fh],
                             color: fc,
                         });
+                        if let Some((sx, sy, sw2, sh)) =
+                            self.table_sels.get(&(laid_out.path.top, tf.row, tf.col))
+                        {
+                            let mut c = self.editor_palette.selection;
+                            c[3] *= self.selection_alpha;
+                            quads.push(QuadInstance {
+                                pos: [*sx, *sy - scroll],
+                                size: [*sw2, *sh],
+                                color: c,
+                            });
+                        }
+                        if let Some((sx, sy, sw2, sh, fa)) =
+                            self.table_flashes.get(&(laid_out.path.top, tf.row, tf.col))
+                        {
+                            quads.push(QuadInstance {
+                                pos: [*sx, *sy - scroll],
+                                size: [*sw2, *sh],
+                                color: self.editor_palette.flash4(0.3 * fa),
+                            });
+                        }
                     }
                 } else if matches!(
                     laid_out.kind,
@@ -6887,10 +7255,12 @@ impl Renderer {
                             top_screen,
                             lb.left,
                         ) {
+                            let mut sel_color = self.editor_palette.selection;
+                            sel_color[3] *= self.selection_alpha;
                             quads.push(QuadInstance {
                                 pos: [x, y],
                                 size: [w, h],
-                                color: self.editor_palette.selection,
+                                color: sel_color,
                             });
                         }
                         // Bridge the inter-block gap when the selection
@@ -6910,10 +7280,12 @@ impl Renderer {
                                     .map(|run| run.line_w)
                                     .unwrap_or(0.0);
                                 if w > 0.0 {
+                                    let mut sel_color = self.editor_palette.selection;
+                                    sel_color[3] *= self.selection_alpha;
                                     quads.push(QuadInstance {
                                         pos: [lb.left, gap_top],
                                         size: [w, gap_h],
-                                        color: self.editor_palette.selection,
+                                        color: sel_color,
                                     });
                                 }
                             }
@@ -7607,6 +7979,27 @@ impl Renderer {
             self.scene_epoch += 1;
         }
         let show_doc = database.is_none() && settings.is_none();
+        // Field-caret raw positions are rebuilt by this frame's
+        // draw; clear up front so fast-path frames (which skip
+        // the draw sections) can't leave stale samples behind.
+        self.last_title_caret_screen = None;
+        self.last_meta_caret_screen = None;
+        self.last_rename_caret_screen = None;
+        self.last_switcher_caret_screen = None;
+        self.last_emoji_caret_screen = None;
+        self.last_db_caret_screen = None;
+        // Exactly one caret on screen: while any non-document
+        // text input is being edited (title, meta, sidebar
+        // rename, switcher, emoji), the document caret hides and
+        // only that field's caret shows. Table-cell editing is
+        // exempt — its caret IS the document caret, redirected
+        // to the cell. Slash/link popups edit document text, so
+        // they keep the document caret.
+        let hide_doc_caret = header.is_some_and(|hv| hv.title_edit.is_some())
+            || switcher.is_some()
+            || emoji.is_some()
+            || sidebar.rows.iter().any(|row| row.caret.is_some())
+            || right.rows.iter().any(|row| row.caret.is_some());
         let sidebar_width = if sidebar.open { sidebar.width } else { 0.0 };
         let right_width = if right.open { right.width } else { 0.0 };
         if self
@@ -7634,6 +8027,7 @@ impl Renderer {
             status,
             header,
             column_hover,
+            table_focus,
         );
         if self.scene_texture.is_some()
             && self.scene_key == Some(key.clone())
@@ -7642,7 +8036,7 @@ impl Renderer {
             let before = self.scroll_offset;
             self.ensure_caret_visible(caret.pos[1] - 2.0 + before, caret.size[1] + 4.0);
             if self.scroll_offset == before {
-                self.present_cached(caret, show_doc);
+                self.present_cached(caret, show_doc && !hide_doc_caret);
                 return;
             }
             // Scrolling was needed to reveal the caret: fall through
@@ -8020,7 +8414,6 @@ impl Renderer {
         self.last_cover_band_screen = None;
         self.last_title_buffer = None;
         self.last_title_origin_screen = None;
-        self.last_title_caret_screen = None;
         self.last_cover_geom = None;
         self.last_cover_ranges = (0.0, 0.0);
         self.last_cover_buttons.clear();
@@ -8170,11 +8563,25 @@ impl Renderer {
                 let raw_x = base_x + cx;
                 let raw_y = title_screen_top + cy;
                 self.last_title_caret_screen = Some((raw_x, raw_y, caret_h));
-                quads.push(QuadInstance {
-                    pos: [raw_x - 1.0 + hv.caret_offset.0, raw_y + hv.caret_offset.1],
-                    size: [2.0, caret_h],
-                    color: self.editor_palette.caret,
-                });
+                self.push_range_quads(
+                    &hl.title_buffer,
+                    base_x,
+                    title_screen_top,
+                    caret_h,
+                    &hv.sel,
+                    &hv.flash,
+                    1.0,
+                    base_x + column_width,
+                    &mut quads,
+                );
+                let caret_color = self.caret_color(1.0);
+                quads.push(caret_quad(
+                    raw_x - 1.0,
+                    raw_y + hv.caret_offset.1,
+                    caret_h,
+                    hv.caret_offset,
+                    caret_color,
+                ));
             }
             // Ghost pills (add cover / add tag) on title-zone hover.
             let faint_rgb = if self.theme.light {
@@ -8289,143 +8696,6 @@ impl Renderer {
             }
         }
 
-
-        if self.scale != 1.0 {
-            for quad in &mut quads {
-                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
-                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
-            }
-            for media in &mut media_instances {
-                media.pos = [media.pos[0] * self.scale, media.pos[1] * self.scale];
-                media.size = [media.size[0] * self.scale, media.size[1] * self.scale];
-            }
-            for quad in &mut fade_instances {
-                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
-                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
-            }
-            for quad in &mut overlay_quads {
-                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
-                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
-            }
-            for quad in &mut shadow_quads {
-                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
-                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
-            }
-            for media in &mut overlay_media_instances {
-                media.pos = [media.pos[0] * self.scale, media.pos[1] * self.scale];
-                media.size = [media.size[0] * self.scale, media.size[1] * self.scale];
-            }
-            for quad in &mut self.pending_overlay_frost {
-                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
-                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
-            }
-        }
-
-        // Reuse one quad vertex buffer, growing it only when needed.
-        let quad_buffer = if quads.is_empty() {
-            None
-        } else {
-            let needed = quads.len() * std::mem::size_of::<QuadInstance>();
-            if self.quad_buffer.is_none() || self.quad_capacity < needed {
-                self.quad_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Quad Buffer"),
-                    size: needed as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.quad_capacity = needed;
-            }
-            let buffer = self.quad_buffer.as_ref().unwrap();
-            self.queue
-                .write_buffer(buffer, 0, bytemuck::cast_slice(&quads));
-            self.quad_buffer.clone()
-        };
-
-        // Reuse one media instance buffer, growing it only when needed.
-        let media_buffer_handle = if media_instances.is_empty() {
-            None
-        } else {
-            let needed = media_instances.len() * std::mem::size_of::<MediaQuad>();
-            if self.media_buffer.is_none() || self.media_capacity < needed {
-                self.media_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Media Instance Buffer"),
-                    size: needed as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                self.media_capacity = needed;
-            }
-            let buffer = self.media_buffer.as_ref().unwrap();
-            self.queue
-                .write_buffer(buffer, 0, bytemuck::cast_slice(&media_instances));
-            self.media_buffer.clone()
-        };
-
-        // Cover bottom-fade instances (drawn right after the cover
-        // quad, before panels/text; see the scene pass below).
-        let fade_buffer = if fade_instances.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Cover Fade Buffer"),
-                        contents: bytemuck::cast_slice(&fade_instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
-
-        // Overlay (search palette) buffers, composited above the
-        // blurred base scene in the overlay pass below.
-        let shadow_buffer = if shadow_quads.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Overlay Shadow Buffer"),
-                        contents: bytemuck::cast_slice(&shadow_quads),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
-        let overlay_quad_buffer = if overlay_quads.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Overlay Quad Buffer"),
-                        contents: bytemuck::cast_slice(&overlay_quads),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
-        let overlay_frost_buffer = if self.pending_overlay_frost.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Overlay Frost Quads"),
-                        contents: bytemuck::cast_slice(&self.pending_overlay_frost),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
-        let overlay_media_buffer = if overlay_media_instances.is_empty() {
-            None
-        } else {
-            Some(
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("Overlay Media Buffer"),
-                        contents: bytemuck::cast_slice(&overlay_media_instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    }),
-            )
-        };
 
         // 3. Pass all block buffers (and prefix buffers) as TextAreas.
         let bounds = TextBounds {
@@ -8583,14 +8853,49 @@ impl Renderer {
                         } else {
                             value.clone()
                         };
+                        let cell_buf = Rc::new(make_cell(
+                            &mut self.font_system,
+                            &display,
+                            c == 0,
+                            faded(self.theme.text, row_alpha),
+                            w - 16.0,
+                        ));
+                        if db.selected == (r, c) && db.editing.is_some() {
+                            let (cx, cy) = compute_cursor_pos(
+                                &cell_buf,
+                                display.len(),
+                                display.is_empty(),
+                                false,
+                            );
+                            let h = cell_buf
+                                .layout_runs()
+                                .next()
+                                .map(|run| run.line_height)
+                                .unwrap_or(20.0);
+                            let raw = ((x + 8.0 + cx).min(x + w - 4.0), y + 7.0 + cy, h);
+                            self.last_db_caret_screen = Some(raw);
+                            self.push_range_quads(
+                                &cell_buf,
+                                x + 8.0,
+                                y + 7.0,
+                                h,
+                                &db.sel,
+                                &db.flash,
+                                row_alpha.clamp(0.0, 1.0),
+                                x + w - 2.0,
+                                &mut quads,
+                            );
+                            let color = self.caret_color(row_alpha.clamp(0.0, 1.0));
+                            quads.push(caret_quad(
+                                raw.0 - 1.0,
+                                raw.1 + db.caret_offset.1,
+                                h,
+                                db.caret_offset,
+                                color,
+                            ));
+                        }
                         extra_specs.push((
-                            Rc::new(make_cell(
-                                &mut self.font_system,
-                                &display,
-                                c == 0,
-                                faded(self.theme.text, row_alpha),
-                                w - 16.0,
-                            )),
+                            cell_buf,
                             x + 8.0,
                             y + 7.0,
                             TextBounds {
@@ -8634,6 +8939,7 @@ impl Renderer {
                         });
                 buf.set_text(&row.label, &attrs, Shaping::Advanced, None);
                 buf.shape_until_scroll(&mut self.font_system, false);
+                self.push_row_caret(&buf, text_x, row, sidebar.width, &mut quads);
                 extra_specs.push((
                     Rc::new(buf),
                     text_x,
@@ -8680,6 +8986,47 @@ impl Renderer {
                     24.0,
                     panel_w - 32.0,
                 );
+                {
+                    let raw = if sw.query.is_empty() {
+                        // No query yet: caret at the placeholder's
+                        // start (single-caret rule hides the doc
+                        // caret while the switcher is open).
+                        (panel_x + 16.0, panel_y + 10.0, 24.0)
+                    } else {
+                        let ui_font = self.ui_font.clone();
+                        let qbuf = self.label_buffer(
+                            &sw.query,
+                            17.0,
+                            Color::rgb(240, 243, 248),
+                            &ui_font,
+                        );
+                        self.push_range_quads(
+                            &qbuf,
+                            panel_x + 16.0,
+                            panel_y + 10.0,
+                            24.0,
+                            &sw.sel,
+                            &sw.flash,
+                            sw.alpha.clamp(0.0, 1.0),
+                            panel_x + panel_w - 8.0,
+                            &mut overlay_quads,
+                        );
+                        let (cx, _) = compute_cursor_pos(&qbuf, sw.query.len(), false, false);
+                        (
+                            (panel_x + 16.0 + cx).min(panel_x + panel_w - 10.0),
+                            panel_y + 10.0,
+                            24.0,
+                        )
+                    };
+                    self.last_switcher_caret_screen = Some(raw);
+                    overlay_quads.push(caret_quad(
+                        raw.0 - 1.0,
+                        raw.1 + sw.caret_offset.1,
+                        raw.2,
+                        sw.caret_offset,
+                        self.caret_color(sw.alpha.clamp(0.0, 1.0)),
+                    ));
+                }
                 // Filter-scope hint line.
                 if panel_h > 50.0 {
                     self.push_overlay_text(
@@ -8831,6 +9178,7 @@ impl Renderer {
                         });
                 row_buf.set_text(&row.label, &attrs, Shaping::Advanced, None);
                 row_buf.shape_until_scroll(&mut self.font_system, false);
+                self.push_row_caret(&row_buf, text_x, row, self.logical_width(), &mut quads);
                 extra_specs.push((
                     Rc::new(row_buf),
                     text_x,
@@ -9278,6 +9626,47 @@ impl Renderer {
                 None,
             );
             query_buf.shape_until_scroll(&mut self.font_system, false);
+            if ev.query.is_empty() {
+                let raw = (px + 12.0, py + 12.0, 24.0);
+                self.last_emoji_caret_screen = Some(raw);
+                overlay_quads.push(caret_quad(
+                    raw.0 - 1.0,
+                    raw.1 + ev.caret_offset.1,
+                    raw.2,
+                    ev.caret_offset,
+                    self.caret_color(ev.alpha.clamp(0.0, 1.0)),
+                ));
+            } else {
+                let prefix_len = query_text.len() - ev.query.len();
+                let adj_sel = ev
+                    .sel
+                    .map(|(s, e)| (prefix_len + s, prefix_len + e));
+                let adj_flash = ev
+                    .flash
+                    .map(|(s, e, a)| (prefix_len + s, prefix_len + e, a));
+                self.push_range_quads(
+                    &query_buf,
+                    px + 12.0,
+                    py + 12.0,
+                    24.0,
+                    &adj_sel,
+                    &adj_flash,
+                    ev.alpha.clamp(0.0, 1.0),
+                    px + pw - 8.0,
+                    &mut overlay_quads,
+                );
+                let (cx, cy) =
+                    compute_cursor_pos(&query_buf, query_text.len(), false, false);
+                let raw = ((px + 12.0 + cx).min(px + pw - 10.0), py + 12.0 + cy, 24.0);
+                self.last_emoji_caret_screen = Some(raw);
+                overlay_quads.push(caret_quad(
+                    raw.0 - 1.0,
+                    raw.1 + ev.caret_offset.1,
+                    raw.2,
+                    ev.caret_offset,
+                    self.caret_color(ev.alpha.clamp(0.0, 1.0)),
+                ));
+            }
             overlay_specs.push((
                 Rc::new(query_buf),
                 px + 12.0,
@@ -9421,6 +9810,148 @@ impl Renderer {
             ));
         }
 
+        // Scale + upload every quad/media buffer only now that
+        // ALL sections above (document, header, database, panels,
+        // popups) have pushed their instances — uploading earlier
+        // silently dropped later pushes (draw count is taken from
+        // the final vec lengths below).
+        if self.scale != 1.0 {
+            for quad in &mut quads {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+            for media in &mut media_instances {
+                media.pos = [media.pos[0] * self.scale, media.pos[1] * self.scale];
+                media.size = [media.size[0] * self.scale, media.size[1] * self.scale];
+            }
+            for quad in &mut fade_instances {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+            for quad in &mut overlay_quads {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+            for quad in &mut shadow_quads {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+            for media in &mut overlay_media_instances {
+                media.pos = [media.pos[0] * self.scale, media.pos[1] * self.scale];
+                media.size = [media.size[0] * self.scale, media.size[1] * self.scale];
+            }
+            for quad in &mut self.pending_overlay_frost {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+        }
+
+        // Reuse one quad vertex buffer, growing it only when needed.
+        let quad_buffer = if quads.is_empty() {
+            None
+        } else {
+            let needed = quads.len() * std::mem::size_of::<QuadInstance>();
+            if self.quad_buffer.is_none() || self.quad_capacity < needed {
+                self.quad_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Quad Buffer"),
+                    size: needed as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.quad_capacity = needed;
+            }
+            let buffer = self.quad_buffer.as_ref().unwrap();
+            self.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(&quads));
+            self.quad_buffer.clone()
+        };
+
+        // Reuse one media instance buffer, growing it only when needed.
+        let media_buffer_handle = if media_instances.is_empty() {
+            None
+        } else {
+            let needed = media_instances.len() * std::mem::size_of::<MediaQuad>();
+            if self.media_buffer.is_none() || self.media_capacity < needed {
+                self.media_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Media Instance Buffer"),
+                    size: needed as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.media_capacity = needed;
+            }
+            let buffer = self.media_buffer.as_ref().unwrap();
+            self.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(&media_instances));
+            self.media_buffer.clone()
+        };
+
+        // Cover bottom-fade instances (drawn right after the cover
+        // quad, before panels/text; see the scene pass below).
+        let fade_buffer = if fade_instances.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Cover Fade Buffer"),
+                        contents: bytemuck::cast_slice(&fade_instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
+
+        // Overlay (search palette) buffers, composited above the
+        // blurred base scene in the overlay pass below.
+        let shadow_buffer = if shadow_quads.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Overlay Shadow Buffer"),
+                        contents: bytemuck::cast_slice(&shadow_quads),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
+        let overlay_quad_buffer = if overlay_quads.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Overlay Quad Buffer"),
+                        contents: bytemuck::cast_slice(&overlay_quads),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
+        let overlay_frost_buffer = if self.pending_overlay_frost.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Overlay Frost Quads"),
+                        contents: bytemuck::cast_slice(&self.pending_overlay_frost),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
+        let overlay_media_buffer = if overlay_media_instances.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Overlay Media Buffer"),
+                        contents: bytemuck::cast_slice(&overlay_media_instances),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
+
         let scale = self.scale;
         text_areas.extend(
             extra_specs
@@ -9521,7 +10052,8 @@ impl Renderer {
             None
         };
         {
-            // Full scene (decorations + text, no caret) into the cache.
+            // Full scene (decorations + field carets + text; the
+            // document caret is added live at present) into the cache.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Scene Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -9708,13 +10240,15 @@ impl Renderer {
 
         let blit_bind_group = self.blit_bind_group();
 
-        let caret = QuadInstance {
-            pos: [
-                caret_pos.0 + self.caret_offset.0,
+        let caret = {
+            let color = self.caret_color(1.0);
+            caret_quad(
+                caret_pos.0,
                 caret_pos.1 - scroll + 2.0 + self.caret_offset.1,
-            ],
-            size: [2.0, (caret_height - 4.0).max(1.0)],
-            color: self.editor_palette.caret,
+                (caret_height - 4.0).max(1.0),
+                self.caret_offset,
+                color,
+            )
         };
         self.write_caret(&caret);
         {
@@ -9739,7 +10273,7 @@ impl Renderer {
                 pass.set_bind_group(0, blit_bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            if show_doc {
+            if show_doc && !hide_doc_caret {
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.caret_buffer.as_ref().unwrap().slice(..));
@@ -9767,6 +10301,7 @@ impl Renderer {
             status,
             header,
             column_hover,
+            table_focus,
         ));
         self.note_frame(true);
         self.atlas.trim();
@@ -10091,5 +10626,38 @@ mod cover_tests {
         let a = cover_uv_rect_trimmed(800.0, 600.0, None, 1200.0, 300.0, 0.3, 0.7, 1.5, 0.0);
         let b = cover_uv_rect(800.0, 600.0, 1200.0, 300.0, 0.3, 0.7, 1.5, 0.0);
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod weight_tests {
+    use super::{Weight, attrs_for_span};
+    use editor_core::{BlockKind, InlineSpan};
+    use glyphon::Color;
+
+    #[test]
+    fn editor_spans_always_shape_at_regular_weight() {
+        // Bold markup, headings, and toggles keep their document
+        // data but must render at Weight::NORMAL (regular), like
+        // the page title.
+        let mut bold = InlineSpan::new("b");
+        bold.bold = true;
+        for (span, kind) in [
+            (&bold, BlockKind::Paragraph),
+            (&InlineSpan::new("h"), BlockKind::Heading1),
+            (&InlineSpan::new("t"), BlockKind::Toggle),
+            (&InlineSpan::new("p"), BlockKind::Paragraph),
+        ] {
+            let attrs = attrs_for_span(
+                span,
+                kind,
+                Color::rgb(255, 255, 255),
+                "Serif",
+                "Mono",
+                false,
+                None,
+            );
+            assert_eq!(attrs.weight, Weight::NORMAL, "kind {kind:?}");
+        }
     }
 }

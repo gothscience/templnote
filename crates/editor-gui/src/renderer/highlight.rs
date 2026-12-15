@@ -109,7 +109,6 @@ pub(super) fn highlight_code_spans(text: &str, language: Option<&str>) -> Vec<In
                 "char",
                 "bool",
                 "string",
-                "void",
                 "template",
                 "namespace",
                 "using",
@@ -121,9 +120,6 @@ pub(super) fn highlight_code_spans(text: &str, language: Option<&str>) -> Vec<In
                 "self",
                 "super",
                 "yield",
-                "async",
-                "await",
-                "extern",
                 "fallthrough",
             ];
             if KEYWORDS.contains(&kind) {

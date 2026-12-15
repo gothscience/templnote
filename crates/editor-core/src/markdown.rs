@@ -45,6 +45,93 @@ pub(crate) fn parse_into(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan
 /// grow the call stack without bound).
 const MAX_INLINE_DEPTH: u32 = 64;
 
+fn lower_bound(v: &[usize], x: usize) -> usize {
+    v.partition_point(|&p| p < x)
+}
+
+fn next_ge(v: &[usize], from: usize) -> Option<usize> {
+    v.get(lower_bound(v, from)).copied()
+}
+
+fn range_has_pos(v: &[usize], start: usize, end: usize) -> bool {
+    let idx = lower_bound(v, start);
+    idx < v.len() && v[idx] < end
+}
+
+/// Per-slice position index for closer lookups: binary-searchable
+/// needle positions so invalid openers sharing one distant
+/// closer revalidate in O(log n) instead of rescanning. Built
+/// lazily on first need within a frame (plain-text frames and
+/// inner slices that never look up a closer pay nothing).
+struct FrameIndex {
+    char_starts: Vec<usize>,
+    whitespace: Vec<usize>,
+    newline: Vec<usize>,
+    dollars: Vec<usize>,
+    open_brackets: Vec<usize>,
+    close_brackets: Vec<usize>,
+    pipes: Vec<usize>,
+    wiki_closes: Vec<usize>,
+    bracket_parens: Vec<usize>,
+    bracket_braces: Vec<usize>,
+    paren_closes: Vec<usize>,
+    brace_closes: Vec<usize>,
+}
+
+impl FrameIndex {
+    fn build(text: &str) -> Self {
+        let mut index = Self {
+            char_starts: Vec::new(),
+            whitespace: Vec::new(),
+            newline: Vec::new(),
+            dollars: Vec::new(),
+            open_brackets: Vec::new(),
+            close_brackets: Vec::new(),
+            pipes: Vec::new(),
+            wiki_closes: Vec::new(),
+            bracket_parens: Vec::new(),
+            bracket_braces: Vec::new(),
+            paren_closes: Vec::new(),
+            brace_closes: Vec::new(),
+        };
+        for (pos, ch) in text.char_indices() {
+            index.char_starts.push(pos);
+            if ch.is_whitespace() {
+                index.whitespace.push(pos);
+            }
+            match ch {
+                '\n' => index.newline.push(pos),
+                '$' => index.dollars.push(pos),
+                '[' => index.open_brackets.push(pos),
+                ']' => {
+                    index.close_brackets.push(pos);
+                    if text[pos..].starts_with("]]") {
+                        index.wiki_closes.push(pos);
+                    }
+                    if text[pos..].starts_with("](") {
+                        index.bracket_parens.push(pos);
+                    }
+                    if text[pos..].starts_with("]{") {
+                        index.bracket_braces.push(pos);
+                    }
+                }
+                '|' => index.pipes.push(pos),
+                ')' => index.paren_closes.push(pos),
+                '}' => index.brace_closes.push(pos),
+                _ => {}
+            }
+        }
+        index
+    }
+
+    /// True when [start, end) contains a non-whitespace character.
+    fn range_has_non_ws(&self, start: usize, end: usize) -> bool {
+        let chars = lower_bound(&self.char_starts, end) - lower_bound(&self.char_starts, start);
+        let ws = lower_bound(&self.whitespace, end) - lower_bound(&self.whitespace, start);
+        chars > ws
+    }
+}
+
 fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, depth: u32) {
     if depth > MAX_INLINE_DEPTH {
         if !text.is_empty() {
@@ -61,68 +148,13 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
     // quadratic time. Within one frame a failed search from
     // position p implies failure from every later position.
     let mut dead: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
-    // Per-frame position index over this slice. Closers are found
-    // by binary search and inner-validity checks (whitespace /
-    // newline / bracket presence in a range) are O(log n), so a
-    // run of invalid openers sharing one distant closer cannot
-    // rescan the remainder per opener (previously quadratic on
-    // crafted paste/import text such as thousands of `[` before a
-    // single invalid `](...)`).
-    let mut char_starts: Vec<usize> = Vec::new();
-    let mut whitespace: Vec<usize> = Vec::new();
-    let mut newline: Vec<usize> = Vec::new();
-    let mut dollars: Vec<usize> = Vec::new();
-    let mut open_brackets: Vec<usize> = Vec::new();
-    let mut close_brackets: Vec<usize> = Vec::new();
-    let mut pipes: Vec<usize> = Vec::new();
-    let mut wiki_closes: Vec<usize> = Vec::new();
-    let mut bracket_parens: Vec<usize> = Vec::new();
-    let mut bracket_braces: Vec<usize> = Vec::new();
-    let mut paren_closes: Vec<usize> = Vec::new();
-    let mut brace_closes: Vec<usize> = Vec::new();
-    for (pos, ch) in text.char_indices() {
-        char_starts.push(pos);
-        if ch.is_whitespace() {
-            whitespace.push(pos);
-        }
-        match ch {
-            '\n' => newline.push(pos),
-            '$' => dollars.push(pos),
-            '[' => open_brackets.push(pos),
-            ']' => {
-                close_brackets.push(pos);
-                if text[pos..].starts_with("]]") {
-                    wiki_closes.push(pos);
-                }
-                if text[pos..].starts_with("](") {
-                    bracket_parens.push(pos);
-                }
-                if text[pos..].starts_with("]{") {
-                    bracket_braces.push(pos);
-                }
-            }
-            '|' => pipes.push(pos),
-            ')' => paren_closes.push(pos),
-            '}' => brace_closes.push(pos),
-            _ => {}
-        }
-    }
-    fn lower_bound(v: &[usize], x: usize) -> usize {
-        v.partition_point(|&p| p < x)
-    }
-    fn next_ge(v: &[usize], from: usize) -> Option<usize> {
-        v.get(lower_bound(v, from)).copied()
-    }
-    fn range_has_pos(v: &[usize], start: usize, end: usize) -> bool {
-        let idx = lower_bound(v, start);
-        idx < v.len() && v[idx] < end
-    }
-    // True when [start, end) contains a non-whitespace character.
-    let range_has_non_ws = |start: usize, end: usize| -> bool {
-        let chars = lower_bound(&char_starts, end) - lower_bound(&char_starts, start);
-        let ws = lower_bound(&whitespace, end) - lower_bound(&whitespace, start);
-        chars > ws
-    };
+    // Position index over this slice, built lazily on first
+    // need (see FrameIndex). Closers are found by binary search
+    // and inner-validity checks are O(log n), so a run of
+    // invalid openers sharing one distant closer cannot rescan
+    // the remainder per opener (previously quadratic on crafted
+    // paste/import text).
+    let mut frame_index: Option<FrameIndex> = None;
     // Attr-list parses are cached by range: many `[` openers can
     // share one `{...}` suffix, and re-parsing it per opener is
     // quadratic on crafted input.
@@ -170,136 +202,150 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
         // [[target]] / [[target|label]] wiki link. Targets with an
         // explicit scheme (page:/attachment:/cite:) keep it; a bare
         // target is a page *title* resolved later (LinkTarget::Wiki).
-        if text[i..].starts_with("[[")
-            && let Some(close_pos) = next_ge(&wiki_closes, i + 2)
-        {
-            let inner_start = i + 2;
-            let inner_end = close_pos;
-            let pipe_pos = next_ge(&pipes, inner_start).filter(|&p| p < inner_end);
-            // Validity mirrors the trim/split checks below
-            // without rescanning the inner text per opener.
-            let valid = match pipe_pos {
-                Some(p) => range_has_non_ws(inner_start, p) && p + 1 < inner_end,
-                None => range_has_non_ws(inner_start, inner_end),
-            };
-            if valid {
-                let inner = &text[inner_start..inner_end];
-                let (target, label) = match inner.split_once('|') {
-                    Some((t, l)) => (t.trim(), l),
-                    None => (inner.trim(), inner.trim()),
+        if text[i..].starts_with("[[") {
+            let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
+            if let Some(close_pos) = next_ge(&idx.wiki_closes, i + 2) {
+                let inner_start = i + 2;
+                let inner_end = close_pos;
+                let pipe_pos = next_ge(&idx.pipes, inner_start).filter(|&p| p < inner_end);
+                // Validity mirrors the trim/split checks below
+                // without rescanning the inner text per opener.
+                let valid = match pipe_pos {
+                    Some(p) => idx.range_has_non_ws(inner_start, p) && p + 1 < inner_end,
+                    None => idx.range_has_non_ws(inner_start, inner_end),
                 };
-                let href = if target.starts_with("page:")
-                    || target.starts_with("attachment:")
-                    || target.starts_with("cite:")
-                {
-                    target.to_owned()
-                } else {
-                    LinkTarget::Wiki(target.to_owned()).href()
-                };
-                let mut inner_base = base.clone();
-                inner_base.link = Some(href);
-                parse_into_depth(label, &inner_base, out, depth + 1);
-                i = inner_end + 2;
-                continue;
-            }
-        }
-        // $…$ inline math (single-line, non-empty, no edge spaces).
-        if text[i..].starts_with('$')
-            && !text[i..].starts_with("$$")
-            && let Some(close_pos) = next_ge(&dollars, i + 1)
-        {
-            let inner_start = i + 1;
-            let inner = &text[inner_start..close_pos];
-            if !inner.is_empty()
-                && !range_has_pos(&newline, inner_start, close_pos)
-                && !inner.starts_with(char::is_whitespace)
-                && !inner.ends_with(char::is_whitespace)
-            {
-                let mut span = base.clone();
-                span.text = inner.to_owned();
-                span.math = true;
-                span.code = false;
-                push_span(out, span);
-                i = close_pos + 1;
-                continue;
-            }
-        }
-        // [^label] footnote reference
-        if text[i..].starts_with("[^")
-            && let Some(close_pos) = next_ge(&close_brackets, i + 2)
-        {
-            let label_start = i + 2;
-            let label = &text[label_start..close_pos];
-            if !label.is_empty()
-                && !range_has_pos(&whitespace, label_start, close_pos)
-                && !range_has_pos(&open_brackets, label_start, close_pos)
-            {
-                let mut span = base.clone();
-                span.text = label.to_owned();
-                span.footnote = Some(label.to_owned());
-                push_span(out, span);
-                i = close_pos + 1;
-                continue;
-            }
-        }
-        // [label]{attrs}
-        if text[i..].starts_with('[')
-            && let Some(bpos) = next_ge(&bracket_braces, i)
-        {
-            let label_start = i + 1;
-            let label_end = bpos;
-            let attrs_start = label_end + 2;
-            if let Some(attrs_end) = next_ge(&brace_closes, attrs_start) {
-                let cached = attrs_cache
-                    .entry((attrs_start, attrs_end))
-                    .or_insert_with(|| parse_span_attrs(&text[attrs_start..attrs_end]));
-                if let Some(attrs) = cached.clone() {
+                if valid {
+                    let inner = &text[inner_start..inner_end];
+                    let (target, label) = match inner.split_once('|') {
+                        Some((t, l)) => (t.trim(), l),
+                        None => (inner.trim(), inner.trim()),
+                    };
+                    let href = if target.starts_with("page:")
+                        || target.starts_with("attachment:")
+                        || target.starts_with("cite:")
+                    {
+                        target.to_owned()
+                    } else {
+                        LinkTarget::Wiki(target.to_owned()).href()
+                    };
                     let mut inner_base = base.clone();
-                    if attrs.bold {
-                        inner_base.bold = true;
-                    }
-                    if attrs.italic {
-                        inner_base.italic = true;
-                    }
-                    if attrs.underline {
-                        inner_base.underline = true;
-                    }
-                    if attrs.strikethrough {
-                        inner_base.strikethrough = true;
-                    }
-                    if attrs.code {
-                        inner_base.code = true;
-                    }
-                    if attrs.color.is_some() {
-                        inner_base.color = attrs.color;
-                    }
-                    if attrs.highlight.is_some() {
-                        inner_base.highlight = attrs.highlight;
-                    }
-                    if attrs.link.is_some() {
-                        inner_base.link = attrs.link.clone();
-                    }
-                    parse_into_depth(&text[label_start..label_end], &inner_base, out, depth + 1);
-                    i = attrs_end + 1;
+                    inner_base.link = Some(href);
+                    parse_into_depth(label, &inner_base, out, depth + 1);
+                    i = inner_end + 2;
                     continue;
                 }
             }
         }
-        // [label](url)
-        if text[i..].starts_with('[')
-            && let Some(bpos) = next_ge(&bracket_parens, i)
-        {
-            let label_start = i + 1;
-            let label_end = bpos;
-            let url_start = label_end + 2;
-            if let Some(close_pos) = next_ge(&paren_closes, url_start) {
-                let url = &text[url_start..close_pos];
-                if !url.is_empty() && !range_has_pos(&whitespace, url_start, close_pos) {
-                    let mut inner_base = base.clone();
-                    inner_base.link = Some(url.to_owned());
-                    parse_into_depth(&text[label_start..label_end], &inner_base, out, depth + 1);
+        // $…$ inline math (single-line, non-empty, no edge spaces).
+        if text[i..].starts_with('$') && !text[i..].starts_with("$$") {
+            let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
+            if let Some(close_pos) = next_ge(&idx.dollars, i + 1) {
+                let inner_start = i + 1;
+                let inner = &text[inner_start..close_pos];
+                if !inner.is_empty()
+                    && !range_has_pos(&idx.newline, inner_start, close_pos)
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                {
+                    let mut span = base.clone();
+                    span.text = inner.to_owned();
+                    span.math = true;
+                    span.code = false;
+                    push_span(out, span);
                     i = close_pos + 1;
                     continue;
+                }
+            }
+        }
+        // [^label] footnote reference
+        if text[i..].starts_with("[^") {
+            let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
+            if let Some(close_pos) = next_ge(&idx.close_brackets, i + 2) {
+                let label_start = i + 2;
+                let label = &text[label_start..close_pos];
+                if !label.is_empty()
+                    && !range_has_pos(&idx.whitespace, label_start, close_pos)
+                    && !range_has_pos(&idx.open_brackets, label_start, close_pos)
+                {
+                    let mut span = base.clone();
+                    span.text = label.to_owned();
+                    span.footnote = Some(label.to_owned());
+                    push_span(out, span);
+                    i = close_pos + 1;
+                    continue;
+                }
+            }
+        }
+        // [label]{attrs}
+        if text[i..].starts_with('[') {
+            let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
+            if let Some(bpos) = next_ge(&idx.bracket_braces, i) {
+                let label_start = i + 1;
+                let label_end = bpos;
+                let attrs_start = label_end + 2;
+                if let Some(attrs_end) = next_ge(&idx.brace_closes, attrs_start) {
+                    let cached = attrs_cache
+                        .entry((attrs_start, attrs_end))
+                        .or_insert_with(|| parse_span_attrs(&text[attrs_start..attrs_end]));
+                    if let Some(attrs) = cached.clone() {
+                        let mut inner_base = base.clone();
+                        if attrs.bold {
+                            inner_base.bold = true;
+                        }
+                        if attrs.italic {
+                            inner_base.italic = true;
+                        }
+                        if attrs.underline {
+                            inner_base.underline = true;
+                        }
+                        if attrs.strikethrough {
+                            inner_base.strikethrough = true;
+                        }
+                        if attrs.code {
+                            inner_base.code = true;
+                        }
+                        if attrs.color.is_some() {
+                            inner_base.color = attrs.color;
+                        }
+                        if attrs.highlight.is_some() {
+                            inner_base.highlight = attrs.highlight;
+                        }
+                        if attrs.link.is_some() {
+                            inner_base.link = attrs.link.clone();
+                        }
+                        parse_into_depth(
+                            &text[label_start..label_end],
+                            &inner_base,
+                            out,
+                            depth + 1,
+                        );
+                        i = attrs_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // [label](url)
+        if text[i..].starts_with('[') {
+            let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
+            if let Some(bpos) = next_ge(&idx.bracket_parens, i) {
+                let label_start = i + 1;
+                let label_end = bpos;
+                let url_start = label_end + 2;
+                if let Some(close_pos) = next_ge(&idx.paren_closes, url_start) {
+                    let url = &text[url_start..close_pos];
+                    if !url.is_empty() && !range_has_pos(&idx.whitespace, url_start, close_pos) {
+                        let mut inner_base = base.clone();
+                        inner_base.link = Some(url.to_owned());
+                        parse_into_depth(
+                            &text[label_start..label_end],
+                            &inner_base,
+                            out,
+                            depth + 1,
+                        );
+                        i = close_pos + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -371,7 +417,9 @@ pub fn block_to_markdown(block: &Block) -> String {
     let inline = spans_to_markdown(&block.content, false);
     // Clamp defensively: level from a crafted DB can be u32::MAX,
     // which would otherwise try to allocate gigabytes of indent.
-    let indent = "  ".repeat(block.level.min(64) as usize);
+    // 4 spaces per level: the importer's divisor (indent / 4),
+    // so levels round-trip (2 spaces would re-import as level 0).
+    let indent = "    ".repeat(block.level.min(64) as usize);
     match block.kind {
         BlockKind::Columns => {
             let cols = block.columns.as_ref().map(|v| v.len()).unwrap_or(0);
@@ -567,9 +615,15 @@ fn span_to_markdown(span: &InlineSpan, escape_pipes: bool) -> String {
         format!("{lead}{wrapped}{trail}")
     };
     if let Some(label) = &span.footnote {
-        core.push_str(&format!("^{label}"));
-        // footnote reference syntax is [^label] appended to the text
-        core = core.replace(&format!("^{label}"), &format!("[^{label}]"));
+        // Canonical spans carry text == label: emit only
+        // [^label]. Other text keeps its literal content —
+        // never replace-all (a literal ^label in the text
+        // must survive untouched).
+        if core.trim() == label {
+            core = format!("[^{label}]");
+        } else {
+            core.push_str(&format!("[^{label}]"));
+        }
     }
     if let Some(url) = &span.link {
         if let LinkTarget::Wiki(title) = LinkTarget::parse(url) {

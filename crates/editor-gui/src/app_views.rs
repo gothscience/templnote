@@ -107,6 +107,19 @@ fn panel_anim_q(rows: &[SidebarRowView]) -> u64 {
             ^ ((row.alpha.clamp(0.0, 1.0) * 2048.0).round() as u64)
             ^ (((row.y_offset * 16.0).round() as i64 as u64) << 16)
             ^ (((row.hover_p.clamp(0.0, 1.0) * 2048.0).round() as u64) << 24)
+            ^ row.caret.as_ref().map_or(0u64, |c| {
+                ((c.offset.0 * 32.0).round() as i64 as u64)
+                    ^ (((c.offset.1 * 32.0).round() as i64 as u64) << 20)
+            })
+            ^ row
+                .caret
+                .as_ref()
+                .and_then(|c| c.flash)
+                .map_or(0u64, |(s, e, a)| {
+                    ((s as u64) << 32)
+                        ^ ((e as u64) << 48)
+                        ^ (((a * 64.0).round() as i64 as u64) << 8)
+                })
     })
 }
 
@@ -641,7 +654,7 @@ impl App {
         let (alpha, y_offset, grow) = (
             sw.alpha_spring.value.clamp(0.0, 1.0),
             sw.y_spring.value,
-            sw.grow_spring.value,
+            sw.alpha_spring.value,
         );
         let query = sw.query.clone();
         let selected = sw.selected;
@@ -710,7 +723,7 @@ impl App {
             let sel_y = d0 + (d1 - d0) * t;
             let version = base_version
                 ^ (((sw.sel_spring.value * 100.0).round() as i64 as u64) << 32)
-                ^ (((sw.grow_spring.value * 1000.0).round() as i64 as u64) << 48)
+                ^ (((sw.alpha_spring.value * 1000.0).round() as i64 as u64) << 48)
                 ^ hover_version(&sw.hover_anims);
             (sel_y, version, hover_p)
         };
@@ -720,6 +733,9 @@ impl App {
             grow,
             filter_label,
             query,
+            caret_offset: self.switcher_glide.offset,
+            sel: self.switcher.as_ref().and_then(|sw| sw.sel),
+            flash: self.field_flash(FieldKind::Switcher),
             rows,
             selected,
             sel_y,
@@ -731,38 +747,10 @@ impl App {
     pub(crate) fn database_view(&mut self) -> Option<DatabaseView> {
         let db = self.database.as_ref()?;
         let columns = db.schema.iter().map(|p| p.name.clone()).collect();
-        let rows = db
-            .rows
-            .iter()
-            .map(|row| {
-                db.schema
-                    .iter()
-                    .map(|property| match property.kind.as_str() {
-                        "title" => row.title.clone(),
-                        "checkbox" => {
-                            if row
-                                .values
-                                .get(&property.id)
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(false)
-                            {
-                                "☑".to_owned()
-                            } else {
-                                "☐".to_owned()
-                            }
-                        }
-                        _ => match row.values.get(&property.id) {
-                            Some(serde_json::Value::String(s)) => s.clone(),
-                            Some(serde_json::Value::Number(n)) => n.to_string(),
-                            Some(serde_json::Value::Bool(b)) => b.to_string(),
-                            _ => String::new(),
-                        },
-                    })
-                    .collect()
-            })
-            .collect();
+        let rows = db.view_rows.clone();
         let selected = db.selected;
         let editing = db.editing.clone();
+        let edit_sel = db.edit_sel;
         let scroll_x = db.scroll_x;
         let scroll_y = db.scroll_y;
         let (editor_alpha, new_row, version) = {
@@ -784,6 +772,14 @@ impl App {
                 ^ (((db.sel_col_spring.value * 100.0).round() as i64 as u64) << 48);
             (editor_alpha, new_row, version)
         };
+        let version = version
+            ^ ((self.db_glide.offset.0 * 32.0).round() as i64 as u64)
+            ^ (((self.db_glide.offset.1 * 32.0).round() as i64 as u64) << 20)
+            ^ self.field_flash(FieldKind::Db).map_or(0u64, |(s, e, a)| {
+                ((s as u64) << 32)
+                    ^ ((e as u64) << 48)
+                    ^ (((a * 64.0).round() as i64 as u64) << 8)
+            });
         Some(DatabaseView {
             columns,
             rows,
@@ -794,6 +790,9 @@ impl App {
             version,
             editor_alpha,
             new_row,
+            caret_offset: self.db_glide.offset,
+            sel: edit_sel,
+            flash: self.field_flash(FieldKind::Db),
         })
     }
 
@@ -1009,7 +1008,7 @@ impl App {
                     selected_in_window: dd.selected.saturating_sub(start),
                     sel_y: dd.sel_spring.value - start as f32,
                     alpha: dd.alpha_spring.value.clamp(0.0, 1.0),
-                    grow: dd.grow_spring.value,
+                    grow: dd.alpha_spring.value,
                     hover_p,
                 })
             }
@@ -1097,6 +1096,9 @@ impl App {
             alpha,
             y_offset,
             query,
+            caret_offset: self.emoji_glide.offset,
+            sel: self.emoji_picker.as_ref().and_then(|p| p.sel),
+            flash: self.field_flash(FieldKind::Emoji),
             sel_frac,
             cells,
             version,
@@ -1246,6 +1248,11 @@ impl App {
                 .title_edit
                 .as_ref()
                 .map(|e| (e.buffer.clone(), e.caret)),
+            sel: self
+                .title_edit
+                .as_ref()
+                .and_then(|e| sel_range(e.caret, e.anchor)),
+            flash: self.field_flash(FieldKind::Title),
             tags: self.page_tags.clone(),
             cover_id: self.cover_id.clone(),
             cover_trim: self.cover_trim,
@@ -1254,7 +1261,7 @@ impl App {
             zoom: self.cover_zoom,
             cover_anim: self.cover_anim.value,
             hover_alpha: self.cover_hover_alpha.value,
-            caret_offset: self.title_caret_offset,
+            caret_offset: self.title_glide.offset,
             hover_cover,
             hover_title,
             dragging_cover: self.cover_drag.is_some(),
@@ -1338,11 +1345,18 @@ impl App {
             if let Some(id) = &edit_id {
                 for row in all.iter_mut() {
                     if &row.0 == id {
-                        row.1 = format!("{}▍", edit.buffer);
+                        row.1 = edit.buffer.clone();
                     }
                 }
             }
         }
+        let edit_caret = self.meta_edit.as_ref().map(|edit| RowCaret {
+            byte: edit.buffer.len(),
+            offset: self.meta_glide.offset,
+            kind: RowCaretKind::Meta,
+            sel: edit.sel,
+            flash: self.field_flash(FieldKind::Meta),
+        });
         let start = (scroll / row_h).floor().max(0.0) as usize;
         all.into_iter()
             .enumerate()
@@ -1353,6 +1367,11 @@ impl App {
                     edit_alpha
                 } else {
                     1.0
+                };
+                let caret = if edit_id.as_ref() == Some(&node_id) {
+                    edit_caret
+                } else {
+                    None
                 };
                 SidebarRowView {
                     selected: self.selected_node.as_ref() == Some(&node_id),
@@ -1368,6 +1387,7 @@ impl App {
                     alpha,
                     y_offset: 0.0,
                     deletable: false,
+                    caret,
                 }
             })
             .collect()
@@ -1438,6 +1458,7 @@ impl App {
                 alpha: 1.0,
                 y_offset: 0.0,
                 deletable: false,
+                caret: None,
             })
             .collect()
     }

@@ -296,6 +296,8 @@ pub struct SnowTheme {
     heights: Vec<f32>,
     cols: usize,
     indexed_cols: usize,
+    /// (lw, lh) bits the uploaded bank mesh was built for.
+    bank_dims: (u32, u32),
     icicle_built_width: f32,
     icicle_index_count: u32,
     pending_icicles: Option<IcicleMesh>,
@@ -579,6 +581,7 @@ impl SnowTheme {
             heights: Vec::new(),
             cols: 0,
             indexed_cols: 0,
+            bank_dims: (0, 0),
             icicle_built_width: -1.0,
             icicle_index_count: 0,
             pending_icicles: None,
@@ -1002,12 +1005,18 @@ impl SnowTheme {
             });
         }
 
-        // --- upload bank mesh ---
-        let verts = self.build_bank_vertices(lw, lh);
-        if verts.len() <= BANK_VERTS {
-            queue.write_buffer(&self.bank_vertex_buffer, 0, bytemuck::cast_slice(&verts));
+        // --- upload bank mesh (only when the size changed;
+        // the mesh is static per size, rebuilding + re-uploading
+        // it every frame was pure churn) ---
+        let dims = (lw.to_bits(), lh.to_bits());
+        if self.bank_dims != dims {
+            self.bank_dims = dims;
+            let verts = self.build_bank_vertices(lw, lh);
+            if verts.len() <= BANK_VERTS {
+                queue.write_buffer(&self.bank_vertex_buffer, 0, bytemuck::cast_slice(&verts));
+            }
+            self.bank_verts = verts;
         }
-        self.bank_verts = verts;
         if self.indexed_cols != cols {
             self.indexed_cols = cols;
             let indices = build_bank_indices(cols, BANK_ROWS.len());

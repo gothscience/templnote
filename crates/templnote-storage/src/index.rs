@@ -298,6 +298,7 @@ impl LibraryIndex {
         {
             let _ = std::fs::remove_file(&path);
         }
+        crate::unlink_symlinked_sidecars(&path);
         let conn = Connection::open(&path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -463,6 +464,19 @@ impl LibraryIndex {
 
     fn reindex_file_inner(&mut self, path: &Path, force: bool) -> Result<()> {
         let path_str = path.to_string_lossy().into_owned();
+        // Symlinked files are never followed (the scanner skips
+        // them): purge any rows and stop instead of indexing a
+        // target outside the library.
+        if path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let tx = self.conn.transaction()?;
+            Self::delete_file_rows(&tx, &path_str)?;
+            tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+            tx.commit()?;
+            return Ok(());
+        }
         // Hidden locations (e.g. the legacy app `.trash` folder)
         // are never indexed — purge any rows and stop. This is
         // what keeps watcher events for moved-away files from
@@ -1230,19 +1244,43 @@ impl LibraryIndex {
                     break;
                 }
                 let (page_id, block_id, file_path, page_title, body) = row?;
-                let lower_body = body.to_lowercase();
+                // Case-insensitive matching on the ORIGINAL
+                // text (byte offsets must map back to `body`:
+                // lowercasing changes byte lengths for some
+                // chars, e.g. İ U+0130, K U+212A).
                 let mut ranges: Vec<(usize, usize)> = Vec::new();
                 for term in &terms {
-                    let needle = term.to_lowercase();
-                    if needle.is_empty() {
+                    if term.is_empty() {
                         continue;
                     }
-                    let mut from = 0;
-                    while from < lower_body.len() {
-                        match lower_body[from..].find(&needle) {
-                            Some(pos) => {
-                                ranges.push((from + pos, from + pos + needle.len()));
-                                from += pos + needle.len().max(1);
+                    let mut from = 0usize;
+                    while from < body.len() {
+                        let mut found: Option<(usize, usize)> = None;
+                        let mut idx = from;
+                        while idx < body.len() {
+                            let mut bi = idx;
+                            let mut ok = true;
+                            for tc in term.chars() {
+                                match body.get(bi..).and_then(|s| s.chars().next()) {
+                                    Some(bc) if bc.to_lowercase().eq(tc.to_lowercase()) => {
+                                        bi += bc.len_utf8();
+                                    }
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                found = Some((idx, bi));
+                                break;
+                            }
+                            idx += body[idx..].chars().next().unwrap().len_utf8();
+                        }
+                        match found {
+                            Some((s, e)) => {
+                                ranges.push((s, e));
+                                from = e.max(s + 1);
                             }
                             None => break,
                         }

@@ -251,6 +251,10 @@ fn deletion_date_now() -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
 }
 
+/// Resolves a user-supplied location to a database file: paths
+/// ending in `.db`/`.templ` are taken as the file itself,
+/// anything else is treated as a directory containing
+/// `Untitled.templ`.
 pub fn resolve_workspace_db(path: &Path) -> PathBuf {
     if path
         .extension()
@@ -304,6 +308,22 @@ fn now_ms() -> i64 {
 pub struct Workspace {
     conn: Connection,
     db_path: PathBuf,
+}
+
+/// Unlinks symlinked SQLite sidecars (-wal/-shm/-journal) next
+/// to `db_path` so WAL writes cannot escape through a planted
+/// link; SQLite recreates them. The link itself is removed,
+/// never its target. Shared by workspace and library-index opens.
+pub(crate) fn unlink_symlinked_sidecars(db_path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
+        if side
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let _ = std::fs::remove_file(&side);
+        }
+    }
 }
 
 impl Workspace {
@@ -466,17 +486,7 @@ impl Workspace {
                 format!("refusing symlinked workspace file: {}", db_path.display()),
             )));
         }
-        // Unlink symlinked SQLite sidecars so WAL writes cannot
-        // escape through a planted link; SQLite recreates them.
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let side = PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()));
-            if side
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink())
-            {
-                let _ = std::fs::remove_file(&side);
-            }
-        }
+        unlink_symlinked_sidecars(&db_path);
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -509,6 +519,7 @@ impl Workspace {
                 format!("refusing symlinked workspace file: {}", db_path.display()),
             )));
         }
+        unlink_symlinked_sidecars(&db_path);
         let conn = Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -641,20 +652,36 @@ impl Workspace {
     }
 
     pub fn list_pages(&self) -> Result<Vec<PageSummary>> {
-        let mut stmt = self.conn.prepare(
+        self.list_pages_limited(None)
+    }
+
+    /// Like `list_pages`, capped at `limit` rows via SQL LIMIT
+    /// when given (MCP read-side output bound).
+    pub fn list_pages_limited(&self, limit: Option<usize>) -> Result<Vec<PageSummary>> {
+        let sql = if limit.is_some() {
             "SELECT p.id, p.parent_id, p.title, p.archived, p.favorite, p.revision, p.updated_at,
                     (SELECT COUNT(*) FROM blocks b WHERE b.page_id = p.id)
              FROM pages p
-             ORDER BY p.updated_at DESC, p.created_at DESC",
-        )?;
-        let rows = stmt.query_map([], |row| {
+             ORDER BY p.updated_at DESC, p.created_at DESC LIMIT ?1"
+        } else {
+            "SELECT p.id, p.parent_id, p.title, p.archived, p.favorite, p.revision, p.updated_at,
+                    (SELECT COUNT(*) FROM blocks b WHERE b.page_id = p.id)
+             FROM pages p
+             ORDER BY p.updated_at DESC, p.created_at DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut qparams: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(n) = limit {
+            qparams.push(rusqlite::types::Value::Integer(n as i64));
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(qparams.iter()), |row| {
             Ok(PageSummary {
                 id: row.get(0)?,
                 parent_id: row.get(1)?,
                 title: row.get(2)?,
                 archived: row.get::<_, i64>(3)? != 0,
                 favorite: row.get::<_, i64>(4)? != 0,
-                revision: row.get::<_, i64>(5)? as u64,
+                revision: row.get::<_, i64>(5)?.max(0) as u64,
                 updated_at: row.get(6)?,
                 block_count: row.get::<_, i64>(7)? as usize,
             })
@@ -672,7 +699,7 @@ impl Workspace {
             .query_row(
                 "SELECT parent_id, title, revision FROM pages WHERE id = ?1",
                 params![page_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64)),
             )
             .optional()?;
         let Some((parent_id, title, revision)) = page else {
@@ -847,7 +874,7 @@ impl Workspace {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(revision.map(|v| v as u64))
+        Ok(revision.map(|v| v.max(0) as u64))
     }
 
     /// Replaces a page's blocks atomically. When `expected_revision` is
@@ -870,7 +897,7 @@ impl Workspace {
         let Some(actual) = actual else {
             return Err(StorageError::PageNotFound(page_id.to_owned()));
         };
-        let actual = actual as u64;
+        let actual = actual.max(0) as u64;
         if let Some(expected) = expected_revision
             && expected != actual
         {
@@ -967,7 +994,7 @@ impl Workspace {
                 ])?;
             }
         }
-        let new_revision = actual + 1;
+        let new_revision = actual.saturating_add(1).min(i64::MAX as u64);
         tx.execute(
             "UPDATE pages SET revision = ?1, updated_at = ?2 WHERE id = ?3",
             params![new_revision as i64, now, page_id],
@@ -996,7 +1023,7 @@ impl Workspace {
         let Some(actual) = actual else {
             return Err(StorageError::PageNotFound(page_id.to_owned()));
         };
-        let actual = actual as u64;
+        let actual = actual.max(0) as u64;
         if let Some(expected) = expected_revision
             && expected != actual
         {
@@ -1005,9 +1032,19 @@ impl Workspace {
         if upserts.is_empty() && deleted_ids.is_empty() {
             return Ok(actual);
         }
+        // Sanitize once (to_block validation + normalization);
+        // attachment existence is checked on the sanitized form
+        // (matching save_blocks), not the raw input DTO — and
+        // the sanitized DTOs are reused for insertion below.
+        let mut sanitized: Vec<BlockDto> = Vec::with_capacity(upserts.len());
         for upsert in upserts {
-            let _ = upsert.block.to_block()?;
-            if let Some(attachment_id) = &upsert.block.attachment_id {
+            let mut dto = crate::block_to_dto(&upsert.block.to_block()?);
+            dto.parent_id = upsert.block.parent_id.clone();
+            dto.column = upsert.block.column;
+            sanitized.push(dto);
+        }
+        for block in &sanitized {
+            if let Some(attachment_id) = &block.attachment_id {
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM attachments WHERE id = ?1",
@@ -1052,11 +1089,7 @@ impl Workspace {
                    content_json = excluded.content_json,
                    updated_at = excluded.updated_at",
             )?;
-            for upsert in upserts {
-                let mut sanitized = crate::block_to_dto(&upsert.block.to_block()?);
-                sanitized.parent_id = upsert.block.parent_id.clone();
-                sanitized.column = upsert.block.column;
-                let block = &sanitized;
+            for (upsert, block) in upserts.iter().zip(&sanitized) {
                 let weights_json = if block.column_weights.is_empty() {
                     None
                 } else {
@@ -1088,7 +1121,7 @@ impl Workspace {
                 ])?;
             }
         }
-        let new_revision = actual + 1;
+        let new_revision = actual.saturating_add(1).min(i64::MAX as u64);
         tx.execute(
             "UPDATE pages SET revision = ?1, updated_at = ?2 WHERE id = ?3",
             params![new_revision as i64, now, page_id],
@@ -1186,13 +1219,31 @@ impl Workspace {
     /// Rows of the database hosted on `database_page_id`: its child pages
     /// with their property values (title property value = page title).
     pub fn list_rows(&self, database_page_id: &str) -> Result<Vec<RowDto>> {
+        self.list_rows_limited(database_page_id, None)
+    }
+
+    /// Like `list_rows`, capped at `limit` rows via SQL LIMIT
+    /// when given (MCP read-side output bound).
+    pub fn list_rows_limited(
+        &self,
+        database_page_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<RowDto>> {
         let Some(database) = self.get_database_for_page(database_page_id)? else {
             return Ok(Vec::new());
         };
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![database_page_id], |row| {
+        let sql = if limit.is_some() {
+            "SELECT id, title FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+        } else {
+            "SELECT id, title FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut qparams: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(database_page_id.to_owned())];
+        if let Some(n) = limit {
+            qparams.push(rusqlite::types::Value::Integer(n as i64));
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(qparams.iter()), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut pages: Vec<(String, String)> = Vec::new();
@@ -1505,7 +1556,9 @@ impl Workspace {
         Ok(flags)
     }
 
-    /// Renames a page without bumping its content revision.
+    /// Renames a page and bumps its revision so external-change
+    /// detection (GUI watcher, MCP optimistic concurrency)
+    /// sees the rename.
     pub fn rename_page(&mut self, page_id: &str, title: &str) -> Result<bool> {
         // Bump the revision so external-change detection (GUI
         // watcher, MCP optimistic concurrency) sees the rename.
@@ -1663,6 +1716,30 @@ pub fn migrate_and_remove_legacy_workspace(db_path: &Path, dest_dir: &Path) -> R
 }
 
 pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize> {
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    match migrate_legacy_workspace_inner(db_path, dest_dir, &mut created_files) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            // Remove partial destination files so a failed
+            // migration doesn't leave duplicate libraries for
+            // the scanner/indexer to pick up.
+            for f in &created_files {
+                let _ = std::fs::remove_file(f);
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let _ =
+                        std::fs::remove_file(PathBuf::from(format!("{}{suffix}", f.to_string_lossy())));
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn migrate_legacy_workspace_inner(
+    db_path: &Path,
+    dest_dir: &Path,
+    created_files: &mut Vec<PathBuf>,
+) -> Result<usize> {
     if !db_path.exists() {
         return Ok(0);
     }
@@ -1749,6 +1826,7 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
             dest = dest_dir.join(format!("{stem}-{counter}.templ"));
             counter += 1;
         }
+        created_files.push(dest.clone());
         let mut dst = Workspace::open(&dest)?;
         // Breadth-first copy of the subtree rooted here.
         let mut id_map: std::collections::HashMap<String, String> =

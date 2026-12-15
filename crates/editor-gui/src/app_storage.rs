@@ -28,8 +28,10 @@ impl App {
         self.doc.delete_selection();
     }
 
-    pub(crate) fn paste(&mut self) {
-        let text = match &mut self.clipboard {
+    /// Current clipboard text (OS clipboard, falling back to the
+    /// internal copy on any error).
+    pub(crate) fn clipboard_text(&mut self) -> String {
+        match &mut self.clipboard {
             Some(clipboard) => match clipboard.get_text() {
                 Ok(text) => text,
                 Err(e) => {
@@ -38,7 +40,22 @@ impl App {
                 }
             },
             None => self.internal_clipboard.clone(),
-        };
+        }
+    }
+
+    /// Sets both the internal copy and (best-effort) the OS
+    /// clipboard. Used by modal-field copy/cut.
+    pub(crate) fn set_clipboard_text(&mut self, text: &str) {
+        self.internal_clipboard = text.to_owned();
+        if let Some(clipboard) = &mut self.clipboard
+            && let Err(e) = clipboard.set_text(text.to_owned())
+        {
+            eprintln!("Failed to write the OS clipboard ({e}); kept internal copy");
+        }
+    }
+
+    pub(crate) fn paste(&mut self) {
+        let text = self.clipboard_text();
         if !text.is_empty() {
             self.doc.insert_text(&text);
             self.after_text_insert();
@@ -311,6 +328,9 @@ impl App {
     }
 
     pub(crate) fn switch_to_page(&mut self, page_id: &str) -> bool {
+        // Flush any pending debounced autosave first: switching
+        // inside the 300ms debounce window must not lose edits.
+        self.save_pending_blocks(true, Instant::now());
         // Flush any debounced cover persist for the outgoing page
         // before its meta reloads.
         self.flush_cover_persist();
@@ -367,6 +387,11 @@ impl App {
                 self.meta_edit = None;
                 self.sidebar_edit = None;
                 self.link_popup = None;
+                self.slash_menu = None;
+                self.block_menu = None;
+                self.link_preview = None;
+                self.switcher = None;
+                self.emoji_picker = None;
                 self.heading_cache.borrow_mut().take();
                 self.cover_drag = None;
                 self.cover_anim = Spring::sel(0.0);
@@ -394,8 +419,9 @@ impl App {
                 self.refresh_media_cache();
                 // Page crossfade-in (and cancel any smooth scroll).
                 self.scroll_spring = None;
-                self.caret_anim = None;
-                self.last_caret_pos = None;
+                self.doc_glide.clear();
+                self.prev_doc_sel = None;
+                self.sel_fade_start = None;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_offset((0.0, 0.0));
                 }
@@ -629,6 +655,37 @@ impl App {
         self.toolbar_version += 1;
     }
 
+    /// Commits open modal field editors before an external
+    /// reload replaces the document. Returns false when a
+    /// database cell commit was refused (invalid value) and
+    /// the edit is still open — callers must not reload over it.
+    fn commit_modal_fields_for_reload(&mut self) -> bool {
+        if self.title_edit.is_some() {
+            self.commit_title_edit();
+        }
+        if let Some(edit) = self.meta_edit.clone() {
+            self.meta_edit = None;
+            self.commit_meta_edit(edit.key.clone(), &edit.buffer);
+        }
+        if self.sidebar_edit.is_some() {
+            self.commit_sidebar_rename();
+        }
+        if self.table_edit.is_some() {
+            self.commit_table_edit();
+        }
+        if self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some())
+        {
+            self.commit_cell_edit();
+        }
+        !self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some())
+    }
+
     pub(crate) fn reload_from_storage(&mut self) -> bool {
         let Some(page_id) = self.page_id.clone() else {
             return false;
@@ -682,11 +739,28 @@ impl App {
                     // locally, preserving external edits elsewhere).
                     self.page_revision = db_revision;
                 } else {
-                    eprintln!("Page changed externally (revision {db_revision}); reloading");
-                    self.reload_from_storage();
+                    // Commit modal field editors first so the
+                    // reload doesn't silently discard them
+                    // (document cleanliness doesn't cover them);
+                    // a refused db-cell commit defers the reload.
+                    if self.commit_modal_fields_for_reload() {
+                        eprintln!("Page changed externally (revision {db_revision}); reloading");
+                        self.reload_from_storage();
+                    }
                 }
             }
         }
+        self.save_pending_blocks(force, now);
+    }
+
+    /// The debounced-save tail of `sync_storage`, split out so
+    /// page switches can flush pending edits (with `force`)
+    /// without the external-reload branch recursing through
+    /// `reload_from_storage`.
+    fn save_pending_blocks(&mut self, force: bool, now: Instant) {
+        let Some(page_id) = self.page_id.clone() else {
+            return;
+        };
         if self.doc.revision() == self.saved_doc_revision {
             self.save_deadline = None;
             return;

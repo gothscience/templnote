@@ -112,7 +112,6 @@ impl App {
             sw.closing = true;
             sw.alpha_spring.retarget(0.0);
             sw.y_spring.retarget(10.0);
-            sw.grow_spring.retarget(0.0);
         }
     }
 
@@ -136,7 +135,6 @@ impl App {
         if let Some(dd) = &mut self.font_dropdown {
             dd.closing = true;
             dd.alpha_spring.retarget(0.0);
-            dd.grow_spring.retarget(0.0);
         }
     }
 
@@ -995,13 +993,13 @@ impl App {
             self.close_settings();
             return;
         }
-        self.settings_open = true;
-        // A pending header title edit routes ahead of Settings
-        // and would keep swallowing keys behind the modal:
-        // cancel it (never commit implicitly on modal open).
-        if self.title_edit.take().is_some() {
-            self.clear_title_caret_anim();
+        // Opening Settings is a modal switch: finish any open
+        // field editor first (a refused db-cell commit keeps
+        // Settings closed); never leave a stale editor behind.
+        if !self.begin_modal_field() {
+            return;
         }
+        self.settings_open = true;
         self.close_link_popup();
         self.close_block_menu();
         // Mutual exclusion: opening Settings closes the other
@@ -1029,14 +1027,19 @@ impl App {
         self.close_block_menu();
         self.close_slash_menu();
         self.close_emoji_picker();
+        if !self.begin_modal_field() {
+            return;
+        }
+        self.switcher_glide.clear();
         let results = self.search_global_library("", None);
         if let Some(sw) = &mut self.switcher {
             // Reopening mid-close: reverse the springs in place.
             sw.closing = false;
             sw.alpha_spring.retarget(1.0);
             sw.y_spring.retarget(0.0);
-            sw.grow_spring.retarget(1.0);
             sw.query.clear();
+            sw.sel = None;
+            sw.history = FieldHistory::default();
             sw.filter = None;
             sw.results = results;
             sw.selected = 0;
@@ -1047,6 +1050,8 @@ impl App {
         }
         self.switcher = Some(SwitcherState {
             query: String::new(),
+            sel: None,
+            history: FieldHistory::default(),
             results,
             selected: 0,
             start: 0,
@@ -1054,7 +1059,6 @@ impl App {
             alpha_spring: Spring::popup_in(),
             y_spring: Spring::popup_y(),
             sel_spring: Spring::sel(0.0),
-            grow_spring: Spring::popup_in(),
             hover_anims: HashMap::new(),
             closing: false,
             filter: None,
@@ -1424,15 +1428,131 @@ impl App {
                     sw.version += 1;
                 }
             }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(sw) = &mut self.switcher
+                    && sw.sel.is_some()
+                {
+                    sw.history.record(
+                        &sw.query,
+                        sw.query.len(),
+                        sw.sel.map(|(st, _)| st),
+                        FieldEditKind::Delete,
+                    );
+                    take_range_selection(&mut sw.query, &mut sw.sel);
+                    self.refresh_switcher();
+                }
+            }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(sw) = &mut self.switcher {
-                    sw.query.pop();
+                    let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+                    if sw.sel.is_some() || !sw.query.is_empty() {
+                        sw.history.record(
+                            &sw.query,
+                            sw.query.len(),
+                            sw.sel.map(|(s, _)| s),
+                            FieldEditKind::Delete,
+                        );
+                        if !take_range_selection(&mut sw.query, &mut sw.sel) {
+                            let from = if ctrl {
+                                word_left_offset(&sw.query, sw.query.len())
+                            } else {
+                                prev_char_boundary(&sw.query, sw.query.len())
+                            };
+                            sw.query.truncate(from);
+                        }
+                    }
+                }
+                self.refresh_switcher();
+            }
+            // Space arrives as NamedKey::Space, not Character.
+            Key::Named(NamedKey::Space) => {
+                if let Some(sw) = &mut self.switcher {
+                    append_field_insert(&mut sw.query, &mut sw.sel, &mut sw.history, " ");
                 }
                 self.refresh_switcher();
             }
             Key::Character(s) => {
-                // Ctrl/Super letters are shortcuts, not query text.
+                // Ctrl+A/Z/Y/V/C/X act on the query field itself;
+                // other Ctrl/Super letters are shortcuts.
                 if self.modifiers.control_key() || self.modifiers.super_key() {
+                    let lowered = s.to_lowercase();
+                    let mut changed = false;
+                    match lowered.as_str() {
+                        "v" => {
+                            let text = single_line(&self.clipboard_text());
+                            if !text.is_empty()
+                                && let Some(sw) = &mut self.switcher
+                            {
+                                append_field_insert(
+                                    &mut sw.query,
+                                    &mut sw.sel,
+                                    &mut sw.history,
+                                    &text,
+                                );
+                                changed = true;
+                            }
+                        }
+                        "c" => {
+                            let text = self
+                                .switcher
+                                .as_ref()
+                                .map(|sw| range_selection_text(&sw.query, sw.sel))
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                self.set_clipboard_text(&text);
+                            }
+                        }
+                        "x" => {
+                            let text = self
+                                .switcher
+                                .as_ref()
+                                .map(|sw| range_selection_text(&sw.query, sw.sel))
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                self.set_clipboard_text(&text);
+                                if let Some(sw) = &mut self.switcher {
+                                    sw.history.record(
+                                        &sw.query,
+                                        sw.query.len(),
+                                        sw.sel.map(|(st, _)| st),
+                                        FieldEditKind::Delete,
+                                    );
+                                    take_range_selection(&mut sw.query, &mut sw.sel);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(sw) = &mut self.switcher {
+                                let mut caret = sw.query.len();
+                                let mut anchor = sw.sel.map(|(st, _)| st);
+                                match lowered.as_str() {
+                                    "a" => {
+                                        sw.sel = Some((0, sw.query.len()));
+                                        sw.history.break_coalescing();
+                                    }
+                                    "z" if !self.modifiers.shift_key() => {
+                                        if sw.history.undo(&mut sw.query, &mut caret, &mut anchor) {
+                                            sw.sel = anchor
+                                                .map(|st| (st.min(sw.query.len()), sw.query.len()));
+                                            changed = true;
+                                        }
+                                    }
+                                    "z" | "y"
+                                        if sw.history.redo(&mut sw.query, &mut caret, &mut anchor) =>
+                                    {
+                                        sw.sel = anchor
+                                            .map(|st| (st.min(sw.query.len()), sw.query.len()));
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        self.refresh_switcher();
+                    }
                     return;
                 }
                 // Alt+1..6 jump straight to a filter scope.
@@ -1455,8 +1575,9 @@ impl App {
                     }
                 }
                 if let Some(sw) = &mut self.switcher {
-                    for ch in s.chars().filter(|c| !c.is_control()) {
-                        sw.query.push(ch);
+                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        append_field_insert(&mut sw.query, &mut sw.sel, &mut sw.history, &text);
                     }
                 }
                 self.refresh_switcher();
@@ -1481,7 +1602,7 @@ impl App {
 
     pub(crate) fn open_slash_menu(&mut self) {
         self.close_block_menu();
-        self.slash_version_counter += 1;
+        let version = next_version(&mut self.slash_version_counter);
         if let Some(state) = &mut self.slash_menu {
             state.closing = false;
             state.alpha_spring.retarget(1.0);
@@ -1489,7 +1610,7 @@ impl App {
             state.query.clear();
             state.selected = 0;
             state.start = 0;
-            state.version = self.slash_version_counter;
+            state.version = version;
             return;
         }
         self.slash_menu = Some(SlashState {
@@ -1498,7 +1619,7 @@ impl App {
             filtered_query: String::new(),
             selected: 0,
             start: 0,
-            version: self.slash_version_counter,
+            version,
             alpha_spring: Spring::popup_in(),
             y_spring: Spring::popup_y(),
             sel_spring: Spring::sel(0.0),
@@ -1579,10 +1700,7 @@ impl App {
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = (state.selected + 1) % len;
-                        state.version = {
-                            self.slash_version_counter += 1;
-                            self.slash_version_counter
-                        };
+                        state.version = next_version(&mut self.slash_version_counter);
                     }
                 }
             }
@@ -1596,10 +1714,7 @@ impl App {
                         } else {
                             (state.selected + 1) % len
                         };
-                        state.version = {
-                            self.slash_version_counter += 1;
-                            self.slash_version_counter
-                        };
+                        state.version = next_version(&mut self.slash_version_counter);
                     }
                 }
             }
@@ -1609,10 +1724,7 @@ impl App {
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = (state.selected + len - 1) % len;
-                        state.version = {
-                            self.slash_version_counter += 1;
-                            self.slash_version_counter
-                        };
+                        state.version = next_version(&mut self.slash_version_counter);
                     }
                 }
             }
@@ -1622,10 +1734,7 @@ impl App {
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = (state.selected + 8).min(len - 1);
-                        state.version = {
-                            self.slash_version_counter += 1;
-                            self.slash_version_counter
-                        };
+                        state.version = next_version(&mut self.slash_version_counter);
                     }
                 }
             }
@@ -1635,20 +1744,14 @@ impl App {
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = state.selected.saturating_sub(8);
-                        state.version = {
-                            self.slash_version_counter += 1;
-                            self.slash_version_counter
-                        };
+                        state.version = next_version(&mut self.slash_version_counter);
                     }
                 }
             }
             Key::Named(NamedKey::Home) => {
                 if let Some(state) = &mut self.slash_menu {
                     state.selected = 0;
-                    state.version = {
-                        self.slash_version_counter += 1;
-                        self.slash_version_counter
-                    };
+                    state.version = next_version(&mut self.slash_version_counter);
                 }
             }
             Key::Named(NamedKey::End) => {
@@ -1657,10 +1760,7 @@ impl App {
                     let len = state.filtered.len();
                     if len > 0 {
                         state.selected = len - 1;
-                        state.version = {
-                            self.slash_version_counter += 1;
-                            self.slash_version_counter
-                        };
+                        state.version = next_version(&mut self.slash_version_counter);
                     }
                 }
             }
@@ -1669,10 +1769,17 @@ impl App {
                     state.query.pop();
                     state.selected = 0;
                     state.start = 0;
-                    state.version = {
-                        self.slash_version_counter += 1;
-                        self.slash_version_counter
-                    };
+                    state.version = next_version(&mut self.slash_version_counter);
+                }
+            }
+            // Space arrives as NamedKey::Space, not Character:
+            // it joins the (virtual) slash query like any char.
+            Key::Named(NamedKey::Space) => {
+                if let Some(state) = &mut self.slash_menu {
+                    state.query.push(' ');
+                    state.selected = 0;
+                    state.start = 0;
+                    state.version = next_version(&mut self.slash_version_counter);
                 }
             }
             Key::Character(s) => {
@@ -1685,10 +1792,7 @@ impl App {
                     }
                     state.selected = 0;
                     state.start = 0;
-                    state.version = {
-                        self.slash_version_counter += 1;
-                        self.slash_version_counter
-                    };
+                    state.version = next_version(&mut self.slash_version_counter);
                 }
             }
             _ => {}
@@ -1777,7 +1881,10 @@ impl App {
         }
         if self.switcher.is_some() {
             if let Some(sw) = &mut self.switcher {
-                sw.query.push_str(&clean);
+                if sw.closing {
+                    return;
+                }
+                append_field_insert(&mut sw.query, &mut sw.sel, &mut sw.history, &clean);
             }
             self.refresh_switcher();
             if let Some(sw) = &mut self.switcher {
@@ -1787,8 +1894,13 @@ impl App {
         }
         if self.title_edit.is_some() {
             if let Some(edit) = &mut self.title_edit {
-                edit.buffer.insert_str(edit.caret, &clean);
-                edit.caret += clean.len();
+                caret_field_insert(
+                    &mut edit.buffer,
+                    &mut edit.caret,
+                    &mut edit.anchor,
+                    &mut edit.history,
+                    &clean,
+                );
             }
             return;
         }
@@ -1801,18 +1913,21 @@ impl App {
         }
         if self.meta_edit.is_some() {
             if let Some(edit) = &mut self.meta_edit {
-                edit.buffer.push_str(&clean);
+                append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &clean);
             }
-            self.inspector_version += 1;
-            self.sidebar_version += 1;
-            self.right_version += 1;
+            self.bump_meta_versions();
             return;
         }
         if self.emoji_picker.is_some() {
             if let Some(picker) = &mut self.emoji_picker
                 && !picker.closing
             {
-                picker.query.push_str(&clean);
+                append_field_insert(
+                    &mut picker.query,
+                    &mut picker.sel,
+                    &mut picker.history,
+                    &clean,
+                );
                 refresh_emoji_picker(picker);
             }
             return;
@@ -1824,7 +1939,7 @@ impl App {
         }
         if self.sidebar_edit.is_some() {
             if let Some(edit) = &mut self.sidebar_edit {
-                edit.buffer.push_str(&clean);
+                append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &clean);
             }
             self.sidebar_version += 1;
             return;
@@ -1832,10 +1947,47 @@ impl App {
         if self.table_edit.is_some() {
             let mut edit = self.table_edit.take().unwrap();
             edit.caret = grapheme_floor(&edit.text, edit.caret);
-            edit.text.insert_str(edit.caret, &clean);
-            edit.caret += clean.len();
+            caret_field_insert(
+                &mut edit.text,
+                &mut edit.caret,
+                &mut edit.anchor,
+                &mut edit.history,
+                &clean,
+            );
             self.table_edit = Some(edit);
             self.bump_table_scene();
+            return;
+        }
+        if self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some())
+        {
+            if let Some(db) = &mut self.database
+                && let Some(editing) = &mut db.editing
+            {
+                append_field_insert(editing, &mut db.edit_sel, &mut db.edit_history, &clean);
+            }
+            self.db_touch();
+            return;
+        }
+        if self.slash_menu.is_some() {
+            // Slash query is virtual state over document text:
+            // insert into the document AND mirror into the query
+            // (mirrors handle_slash_key's Character arm).
+            self.doc.insert_str(&clean);
+            self.after_text_insert();
+            self.desired_column = None;
+            self.caret_after = true;
+            if let Some(state) = &mut self.slash_menu {
+                state.query.push_str(&clean);
+                state.selected = 0;
+                state.start = 0;
+                state.version = next_version(&mut self.slash_version_counter);
+                refresh_slash_filter(state, self.doc.cursor().column.is_some());
+                let len = state.filtered.len();
+                state.start = center_window_start(state.selected, len, 8);
+            }
             return;
         }
         if self.panel_focus == PanelFocus::Editor && !self.database_focused {
@@ -1847,6 +1999,14 @@ impl App {
     }
 
     pub(crate) fn handle_key(&mut self, logical_key: Key) {
+        self.caret_activity = Instant::now();
+        // While IME composition is active, character key events
+        // are the romaji/dead-key stream — the committed text
+        // arrives via Ime::Commit. Never let modal field
+        // handlers insert them directly (double insertion).
+        if self.ime_preedit.is_some() && matches!(logical_key, Key::Character(_)) {
+            return;
+        }
         let extend = self.modifiers.shift_key();
         let alt = self.modifiers.alt_key();
         let command = self.modifiers.control_key() || self.modifiers.super_key();
@@ -1939,7 +2099,39 @@ impl App {
             }
             return;
         }
-        if self.database_focused && self.database.is_some() && !command {
+        if self.database_focused
+            && command
+            && self
+                .database
+                .as_ref()
+                .is_some_and(|db| db.editing.is_none())
+            && match &logical_key {
+                Key::Character(s) => matches!(s.to_lowercase().as_str(), "z" | "y" | "a"),
+                Key::Named(
+                    NamedKey::Backspace
+                        | NamedKey::Delete
+                        | NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight
+                        | NamedKey::ArrowUp
+                        | NamedKey::ArrowDown
+                        | NamedKey::Home
+                        | NamedKey::End
+                        | NamedKey::PageUp
+                        | NamedKey::PageDown,
+                ) => true,
+                _ => false,
+            }
+        {
+            return;
+        }
+        if self.database_focused
+            && self.database.is_some()
+            && (!command
+                || self
+                    .database
+                    .as_ref()
+                    .is_some_and(|db| db.editing.is_some()))
+        {
             self.handle_database_key(logical_key);
             return;
         }
@@ -2182,6 +2374,7 @@ impl App {
     }
 
     pub(crate) fn handle_mouse_press(&mut self) {
+        self.caret_activity = Instant::now();
         let pos = self.cursor_pos;
         let now = Instant::now();
         let count = match self.last_click {
@@ -2606,6 +2799,24 @@ impl App {
                 .and_then(|renderer| renderer.table_cell_at_point(lx, ly))
         {
             self.database_focused = true;
+            if self
+                .database
+                .as_ref()
+                .is_some_and(|db| db.editing.is_some())
+            {
+                self.commit_cell_edit();
+                if self
+                    .database
+                    .as_ref()
+                    .is_some_and(|db| db.editing.is_some())
+                {
+                    // Refused (invalid value): keep editing the
+                    // original cell instead of retargeting the
+                    // pending commit onto the clicked cell.
+                    self.request_redraw();
+                    return;
+                }
+            }
             if let Some(db) = &mut self.database {
                 db.selected = (row, col);
             }
@@ -2655,6 +2866,8 @@ impl App {
                             while edit.caret > 0 && !edit.buffer.is_char_boundary(edit.caret) {
                                 edit.caret -= 1;
                             }
+                            edit.anchor = None;
+                            edit.history.break_coalescing();
                         }
                     } else {
                         self.begin_title_edit();
@@ -3066,7 +3279,6 @@ impl App {
         if let Some(dd) = &mut self.font_dropdown {
             dd.closing = false;
             dd.alpha_spring.retarget(1.0);
-            dd.grow_spring.retarget(1.0);
             dd.category = category;
             dd.options = options;
             dd.selected = selected;
@@ -3080,7 +3292,6 @@ impl App {
             selected,
             scroll,
             alpha_spring: Spring::popup_in(),
-            grow_spring: Spring::popup_in(),
             sel_spring: Spring::sel(selected as f32),
             hover_anims: HashMap::new(),
             closing: false,
@@ -3187,11 +3398,17 @@ impl App {
 
     pub(crate) fn open_emoji_picker(&mut self) {
         self.close_block_menu();
+        if !self.begin_modal_field() {
+            return;
+        }
+        self.emoji_glide.clear();
         if let Some(picker) = &mut self.emoji_picker {
             picker.closing = false;
             picker.alpha_spring.retarget(1.0);
             picker.y_spring.retarget(0.0);
             picker.query.clear();
+            picker.sel = None;
+            picker.history = FieldHistory::default();
             picker.results = filter_emoji("");
             picker.selected = 0;
             picker.scroll_row = 0;
@@ -3202,6 +3419,8 @@ impl App {
             alpha_spring: Spring::popup_in(),
             y_spring: Spring::popup_y(),
             sel_spring: Spring::sel(0.0),
+            sel: None,
+            history: FieldHistory::default(),
             hover_anims: HashMap::new(),
             closing: false,
             query: String::new(),
@@ -3235,6 +3454,17 @@ impl App {
             Close,
             Insert(String),
         }
+        // Clipboard text for Ctrl+V must be read before the
+        // picker borrow below; copies made inside are handed
+        // back via pending_copy and written after the block.
+        let paste_text = if matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("v"))
+            && (self.modifiers.control_key() || self.modifiers.super_key())
+        {
+            single_line(&self.clipboard_text())
+        } else {
+            String::new()
+        };
+        let mut pending_copy: Option<String> = None;
         let action = {
             let Some(picker) = self.emoji_picker.as_mut() else {
                 return;
@@ -3246,9 +3476,38 @@ impl App {
                     .get(picker.selected)
                     .map(|s| Action::Insert(s.to_string()))
                     .unwrap_or(Action::None),
+                Key::Named(NamedKey::Delete) => {
+                    if picker.sel.is_some() {
+                        picker.history.record(
+                            &picker.query,
+                            picker.query.len(),
+                            picker.sel.map(|(st, _)| st),
+                            FieldEditKind::Delete,
+                        );
+                        take_range_selection(&mut picker.query, &mut picker.sel);
+                        refresh_emoji_picker(picker);
+                    }
+                    Action::None
+                }
                 Key::Named(NamedKey::Backspace) => {
-                    picker.query.pop();
-                    refresh_emoji_picker(picker);
+                    let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+                    if picker.sel.is_some() || !picker.query.is_empty() {
+                        picker.history.record(
+                            &picker.query,
+                            picker.query.len(),
+                            picker.sel.map(|(st, _)| st),
+                            FieldEditKind::Delete,
+                        );
+                        if !take_range_selection(&mut picker.query, &mut picker.sel) {
+                            let from = if ctrl {
+                                word_left_offset(&picker.query, picker.query.len())
+                            } else {
+                                prev_char_boundary(&picker.query, picker.query.len())
+                            };
+                            picker.query.truncate(from);
+                        }
+                        refresh_emoji_picker(picker);
+                    }
                     Action::None
                 }
                 Key::Named(NamedKey::ArrowLeft) => {
@@ -3329,24 +3588,98 @@ impl App {
                     Action::None
                 }
                 Key::Named(NamedKey::Space) => {
-                    picker.query.push(' ');
+                    append_field_insert(
+                        &mut picker.query,
+                        &mut picker.sel,
+                        &mut picker.history,
+                        " ",
+                    );
                     refresh_emoji_picker(picker);
                     Action::None
                 }
                 Key::Character(text) => {
                     if self.modifiers.control_key() || self.modifiers.super_key() {
+                        // Field-local select-all / undo / redo / paste.
+                        match text.to_lowercase().as_str() {
+                            "v" => {
+                                if !paste_text.is_empty() {
+                                    append_field_insert(
+                                        &mut picker.query,
+                                        &mut picker.sel,
+                                        &mut picker.history,
+                                        &paste_text,
+                                    );
+                                    refresh_emoji_picker(picker);
+                                }
+                            }
+                            "c" => {
+                                let copied =
+                                    range_selection_text(&picker.query, picker.sel);
+                                if !copied.is_empty() {
+                                    pending_copy = Some(copied);
+                                }
+                            }
+                            "x" => {
+                                let copied =
+                                    range_selection_text(&picker.query, picker.sel);
+                                if !copied.is_empty() {
+                                    pending_copy = Some(copied);
+                                    picker.history.record(
+                                        &picker.query,
+                                        picker.query.len(),
+                                        picker.sel.map(|(st, _)| st),
+                                        FieldEditKind::Delete,
+                                    );
+                                    take_range_selection(&mut picker.query, &mut picker.sel);
+                                    refresh_emoji_picker(picker);
+                                }
+                            }
+                            "a" => {
+                                picker.sel = Some((0, picker.query.len()));
+                                picker.history.break_coalescing();
+                            }
+                            "z" if !self.modifiers.shift_key() => {
+                                let mut caret = picker.query.len();
+                                let mut anchor = picker.sel.map(|(st, _)| st);
+                                if picker.history.undo(&mut picker.query, &mut caret, &mut anchor) {
+                                    picker.sel =
+                                        anchor.map(|st| (st.min(picker.query.len()), picker.query.len()));
+                                    refresh_emoji_picker(picker);
+                                }
+                            }
+                            "z" | "y" => {
+                                let mut caret = picker.query.len();
+                                let mut anchor = picker.sel.map(|(st, _)| st);
+                                if picker.history.redo(&mut picker.query, &mut caret, &mut anchor) {
+                                    picker.sel =
+                                        anchor.map(|st| (st.min(picker.query.len()), picker.query.len()));
+                                    refresh_emoji_picker(picker);
+                                }
+                            }
+                            _ => {}
+                        }
                         Action::None
                     } else {
-                        for ch in text.chars().filter(|c| !c.is_control()) {
-                            picker.query.push(ch);
+                        let inserted: String =
+                            text.chars().filter(|c| !c.is_control()).collect();
+                        if !inserted.is_empty() {
+                            append_field_insert(
+                                &mut picker.query,
+                                &mut picker.sel,
+                                &mut picker.history,
+                                &inserted,
+                            );
+                            refresh_emoji_picker(picker);
                         }
-                        refresh_emoji_picker(picker);
                         Action::None
                     }
                 }
                 _ => Action::None,
             }
         };
+        if let Some(text) = pending_copy {
+            self.set_clipboard_text(&text);
+        }
         match action {
             Action::Close => self.close_emoji_picker(),
             Action::Insert(chars) => self.insert_picker_emoji(&chars),

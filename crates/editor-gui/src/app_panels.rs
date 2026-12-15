@@ -16,10 +16,127 @@ impl App {
     }
 
     pub(crate) fn handle_sidebar_edit_key(&mut self, logical_key: Key) {
-        // Ctrl/Super letters are shortcuts, not name text.
-        if matches!(logical_key, Key::Character(_))
-            && (self.modifiers.control_key() || self.modifiers.super_key())
+        // Ctrl/Super chords: select-all, field-local undo/redo,
+        // and word-left deletion from the end of the buffer (no
+        // caret in this editor; Delete/arrows have nothing
+        // forward to act on). Other Ctrl letters are swallowed.
+        if (self.modifiers.control_key() || self.modifiers.super_key())
+            && matches!(
+                logical_key,
+                Key::Character(_)
+                    | Key::Named(
+                        NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                    )
+            )
         {
+            if matches!(logical_key, Key::Named(NamedKey::Backspace)) {
+                if let Some(edit) = &mut self.sidebar_edit {
+                    let from = word_left_offset(&edit.buffer, edit.buffer.len());
+                    if edit.sel.is_some() || from < edit.buffer.len() {
+                        edit.history.record(
+                            &edit.buffer,
+                            edit.buffer.len(),
+                            edit.sel.map(|(s, _)| s),
+                            FieldEditKind::Delete,
+                        );
+                        if !take_range_selection(&mut edit.buffer, &mut edit.sel) {
+                            edit.buffer.truncate(from);
+                        }
+                    }
+                }
+                self.sidebar_version += 1;
+            } else if matches!(logical_key, Key::Named(NamedKey::Delete)) {
+                if let Some(edit) = &mut self.sidebar_edit
+                    && edit.sel.is_some()
+                {
+                    edit.history.record(
+                        &edit.buffer,
+                        edit.buffer.len(),
+                        edit.sel.map(|(s, _)| s),
+                        FieldEditKind::Delete,
+                    );
+                    take_range_selection(&mut edit.buffer, &mut edit.sel);
+                    self.sidebar_version += 1;
+                }
+            } else if let Key::Character(s) = &logical_key {
+                let shift = self.modifiers.shift_key();
+                match s.to_lowercase().as_str() {
+                    "v" => {
+                        let text = single_line(&self.clipboard_text());
+                        if !text.is_empty()
+                            && let Some(edit) = &mut self.sidebar_edit
+                        {
+                            append_field_insert(
+                                &mut edit.buffer,
+                                &mut edit.sel,
+                                &mut edit.history,
+                                &text,
+                            );
+                            self.sidebar_version += 1;
+                        }
+                    }
+                    "c" => {
+                        let text = self
+                            .sidebar_edit
+                            .as_ref()
+                            .map(|e| range_selection_text(&e.buffer, e.sel))
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            self.set_clipboard_text(&text);
+                        }
+                    }
+                    "x" => {
+                        let text = self
+                            .sidebar_edit
+                            .as_ref()
+                            .map(|e| range_selection_text(&e.buffer, e.sel))
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            self.set_clipboard_text(&text);
+                            if let Some(edit) = &mut self.sidebar_edit {
+                                edit.history.record(
+                                    &edit.buffer,
+                                    edit.buffer.len(),
+                                    edit.sel.map(|(st, _)| st),
+                                    FieldEditKind::Delete,
+                                );
+                                take_range_selection(&mut edit.buffer, &mut edit.sel);
+                                self.sidebar_version += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                let mut changed = false;
+                if let Some(edit) = &mut self.sidebar_edit {
+                    match s.to_lowercase().as_str() {
+                        "a" => {
+                            edit.sel = Some((0, edit.buffer.len()));
+                            edit.history.break_coalescing();
+                            changed = true;
+                        }
+                        "z" | "y" => {
+                            let mut caret = edit.buffer.len();
+                            let mut anchor = edit.sel.map(|(st, _)| st);
+                            changed = if s.eq_ignore_ascii_case("z") && !shift {
+                                edit.history.undo(&mut edit.buffer, &mut caret, &mut anchor)
+                            } else {
+                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor)
+                            };
+                            edit.sel =
+                                anchor.map(|st| (st.min(edit.buffer.len()), edit.buffer.len()));
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    self.sidebar_version += 1;
+                }
+                    }
+                }
+            }
             return;
         }
         match logical_key {
@@ -29,22 +146,48 @@ impl App {
                 self.sidebar_version += 1;
             }
             Key::Named(NamedKey::Backspace) => {
-                if let Some(edit) = &mut self.sidebar_edit {
-                    edit.buffer.pop();
+                if let Some(edit) = &mut self.sidebar_edit
+                    && (edit.sel.is_some() || !edit.buffer.is_empty())
+                {
+                    edit.history.record(
+                        &edit.buffer,
+                        edit.buffer.len(),
+                        edit.sel.map(|(s, _)| s),
+                        FieldEditKind::Delete,
+                    );
+                    if !take_range_selection(&mut edit.buffer, &mut edit.sel) {
+                        let from = prev_char_boundary(&edit.buffer, edit.buffer.len());
+                        edit.buffer.truncate(from);
+                    }
                 }
                 self.sidebar_version += 1;
             }
             // Space arrives as NamedKey::Space, not Character.
             Key::Named(NamedKey::Space) => {
                 if let Some(edit) = &mut self.sidebar_edit {
-                    edit.buffer.push(' ');
+                    append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, " ");
                 }
                 self.sidebar_version += 1;
             }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(edit) = &mut self.sidebar_edit
+                    && edit.sel.is_some()
+                {
+                    edit.history.record(
+                        &edit.buffer,
+                        edit.buffer.len(),
+                        edit.sel.map(|(s, _)| s),
+                        FieldEditKind::Delete,
+                    );
+                    take_range_selection(&mut edit.buffer, &mut edit.sel);
+                    self.sidebar_version += 1;
+                }
+            }
             Key::Character(s) => {
                 if let Some(edit) = &mut self.sidebar_edit {
-                    for ch in s.chars().filter(|c| !c.is_control()) {
-                        edit.buffer.push(ch);
+                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &text);
                     }
                 }
                 self.sidebar_version += 1;
@@ -174,19 +317,20 @@ impl App {
                             .file_stem()
                             .map(|x| x.to_string_lossy().into_owned())
                             .unwrap_or_default(),
-                        _ => node
-                            .label
-                            .split_once(' ')
-                            .map(|(_, rest)| {
-                                rest.trim_start_matches(['•', '▦', '▸', '▾', ' '])
-                                    .to_owned()
-                            })
-                            .unwrap_or_default(),
+                        // Page labels are bare titles (no icon
+                        // prefix to strip): renaming must start
+                        // from the full title, not drop word one.
+                        _ => node.label.clone(),
                     };
-                    self.sidebar_edit = Some(SidebarEditState {
-                        node_id: node.node_id.clone(),
-                        buffer,
-                    });
+                    if self.begin_modal_field() {
+                        self.rename_glide.clear();
+                        self.sidebar_edit = Some(SidebarEditState {
+                            node_id: node.node_id.clone(),
+                            buffer,
+                            sel: None,
+                            history: FieldHistory::default(),
+                        });
+                    }
                     self.bump_panel_version(side);
                 }
             }
@@ -349,7 +493,7 @@ impl App {
         self.ensure_selected_visible_for(PanelSide::Right);
     }
 
-    pub(crate) fn heading_block_indices(&self) -> Vec<Cursor> {
+    pub(crate) fn heading_block_indices(&self) -> std::rc::Rc<Vec<Cursor>> {
         // Cached by document revision: the outline panel rebuilds
         // per frame, and an uncached scan walks every block (and
         // allocates a full path list) each time. Cleared on page
@@ -360,16 +504,17 @@ impl App {
         {
             return paths.clone();
         }
-        let paths: Vec<Cursor> = self
-            .doc
-            .flat_paths()
-            .into_iter()
-            .filter(|p| {
-                self.doc
-                    .block_at_cursor_path(p)
-                    .is_some_and(|b| b.kind.heading_level().is_some())
-            })
-            .collect();
+        let paths: std::rc::Rc<Vec<Cursor>> = std::rc::Rc::new(
+            self.doc
+                .flat_paths()
+                .into_iter()
+                .filter(|p| {
+                    self.doc
+                        .block_at_cursor_path(p)
+                        .is_some_and(|b| b.kind.heading_level().is_some())
+                })
+                .collect(),
+        );
         *self.heading_cache.borrow_mut() = Some((revision, paths.clone()));
         paths
     }
@@ -416,6 +561,7 @@ impl App {
                 alpha: 1.0,
                 y_offset: 0.0,
                 deletable: false,
+                caret: None,
             }];
         }
         let start = (scroll / row_h).floor().max(0.0) as usize;
@@ -440,6 +586,7 @@ impl App {
                         alpha: 1.0,
                         y_offset: 0.0,
                         deletable: false,
+                        caret: None,
                     };
                 };
                 let level = block.kind.heading_level().unwrap_or(1) as usize;
@@ -464,6 +611,7 @@ impl App {
                     alpha: 1.0,
                     y_offset: 0.0,
                     deletable: false,
+                    caret: None,
                 }
             })
             .collect()

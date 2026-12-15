@@ -145,7 +145,11 @@ impl App {
                 let state = self.link_popup.as_ref().unwrap();
                 (state.block_path, state.query_start)
             };
-            if state_is_closing(self) {
+            if self
+                .link_popup
+                .as_ref()
+                .is_some_and(|state| state.closing)
+            {
                 return;
             }
             let valid = cursor.block_index == block_path.block_index
@@ -193,8 +197,7 @@ impl App {
                     state.results = results;
                     state.selected = 0;
                     state.start = 0;
-                    self.link_version_counter += 1;
-                    state.version = self.link_version_counter;
+                    state.version = next_version(&mut self.link_version_counter);
                 }
                 return;
             }
@@ -230,8 +233,7 @@ impl App {
         if !upto.ends_with("[[") {
             return;
         }
-        self.link_version_counter += 1;
-        let version = self.link_version_counter;
+                let version = next_version(&mut self.link_version_counter);
         self.link_popup = Some(LinkPopupState {
             block_path: cursor,
             query_start: cursor.byte_offset - 2,
@@ -302,8 +304,7 @@ impl App {
                     let len = state.results.len();
                     if len > 0 {
                         state.selected = (state.selected + 1) % len;
-                        self.link_version_counter += 1;
-                        state.version = self.link_version_counter;
+                        state.version = next_version(&mut self.link_version_counter);
                         state.start = center_window_start(state.selected, len, 8);
                     }
                 }
@@ -314,8 +315,7 @@ impl App {
                     let len = state.results.len();
                     if len > 0 {
                         state.selected = (state.selected + len - 1) % len;
-                        self.link_version_counter += 1;
-                        state.version = self.link_version_counter;
+                        state.version = next_version(&mut self.link_version_counter);
                         state.start = center_window_start(state.selected, len, 8);
                     }
                 }
@@ -326,8 +326,7 @@ impl App {
                     let len = state.results.len();
                     if len > 0 {
                         state.selected = (state.selected + 8).min(len - 1);
-                        self.link_version_counter += 1;
-                        state.version = self.link_version_counter;
+                        state.version = next_version(&mut self.link_version_counter);
                         state.start = center_window_start(state.selected, len, 8);
                     }
                 }
@@ -336,8 +335,7 @@ impl App {
             Key::Named(NamedKey::PageUp) => {
                 if let Some(state) = &mut self.link_popup {
                     state.selected = state.selected.saturating_sub(8);
-                    self.link_version_counter += 1;
-                    state.version = self.link_version_counter;
+                    state.version = next_version(&mut self.link_version_counter);
                     state.start = center_window_start(state.selected, state.results.len(), 8);
                 }
                 true
@@ -624,14 +622,14 @@ impl App {
         }
         // New target (or reopening mid-close): fresh copy springs.
         let (lines, broken) = self.link_preview_content(&href);
-        self.link_version_counter += 1;
+        let version = next_version(&mut self.link_version_counter);
         self.link_preview = Some(LinkPreviewState {
             href,
             x,
             y: y + h,
             lines,
             broken,
-            version: self.link_version_counter,
+            version,
             alpha_spring: Spring::popup_in(),
             y_spring: Spring::popup_y(),
             closing: false,
@@ -728,9 +726,7 @@ impl App {
             }
         }
         self.broken_link_hrefs = broken;
-        self.inspector_version += 1;
-        self.sidebar_version += 1;
-        self.right_version += 1;
+        self.bump_meta_versions();
     }
 
     /// Row ids of the inspector panels, in display order (shared
@@ -768,9 +764,7 @@ impl App {
                 let _ = storage.set_page_favorite(&page_id, next);
             }
             self.page_flags.0 = next;
-            self.inspector_version += 1;
-            self.sidebar_version += 1;
-            self.right_version += 1;
+            self.bump_meta_versions();
             return;
         }
         if node_id == "meta:archived" {
@@ -779,9 +773,7 @@ impl App {
                 let _ = storage.set_page_archived(&page_id, next);
             }
             self.page_flags.1 = next;
-            self.inspector_version += 1;
-            self.sidebar_version += 1;
-            self.right_version += 1;
+            self.bump_meta_versions();
             return;
         }
         if node_id == "meta:cover" {
@@ -810,14 +802,18 @@ impl App {
                 })
                 .unwrap_or_default()
         };
+        if !self.begin_modal_field() {
+            return;
+        }
+        self.meta_glide.clear();
         self.meta_edit = Some(MetaEditState {
             key: key.to_owned(),
             buffer,
+            sel: None,
+            history: FieldHistory::default(),
             alpha_spring: Spring::popup_in(),
         });
-        self.inspector_version += 1;
-        self.sidebar_version += 1;
-        self.right_version += 1;
+        self.bump_meta_versions();
     }
 
     pub(crate) fn activate_inspector_row(&mut self, node_id: &str) {
@@ -1044,9 +1040,7 @@ impl App {
 
     /// Drops title-caret glide state (edit ended or page switched).
     pub(crate) fn clear_title_caret_anim(&mut self) {
-        self.title_caret_anim = None;
-        self.last_title_caret_pos = None;
-        self.title_caret_offset = (0.0, 0.0);
+        self.title_glide.clear();
     }
 
     /// Starts inline editing of the page name in the header.
@@ -1054,10 +1048,18 @@ impl App {
         if self.title_edit.is_some() {
             return;
         }
+        if !self.begin_modal_field() {
+            return;
+        }
         let buffer = self.page_title.clone();
         let caret = buffer.len();
         self.clear_title_caret_anim();
-        self.title_edit = Some(TitleEditState { buffer, caret });
+        self.title_edit = Some(TitleEditState {
+            buffer,
+            caret,
+            anchor: None,
+            history: FieldHistory::default(),
+        });
     }
 
     /// Commits the header title edit: renames the page (storage +
@@ -1219,32 +1221,171 @@ impl App {
 
     /// Inline page-name editing keys (modal, like sidebar rename).
     pub(crate) fn handle_title_edit_key(&mut self, logical_key: Key) {
-        // Ctrl/Super letters are shortcuts, not title text:
-        // swallow them instead of inserting the letter.
-        if matches!(logical_key, Key::Character(_))
-            && (self.modifiers.control_key() || self.modifiers.super_key())
+        // Ctrl/Super word ops, select-all, and field-local
+        // undo/redo act on the field itself; other Ctrl letters
+        // are swallowed instead of inserting the letter.
+        // Non-word keys (Enter, Esc, Home/End) fall through to
+        // the normal match below.
+        if (self.modifiers.control_key() || self.modifiers.super_key())
+            && matches!(
+                logical_key,
+                Key::Character(_)
+                    | Key::Named(
+                        NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                    )
+            )
         {
+            match &logical_key {
+                Key::Character(s) => {
+                    let shift = self.modifiers.shift_key();
+                    match s.to_lowercase().as_str() {
+                        "v" => {
+                            let text = single_line(&self.clipboard_text());
+                            if !text.is_empty()
+                                && let Some(edit) = &mut self.title_edit
+                            {
+                                caret_field_insert(
+                                    &mut edit.buffer,
+                                    &mut edit.caret,
+                                    &mut edit.anchor,
+                                    &mut edit.history,
+                                    &text,
+                                );
+                            }
+                        }
+                        "c" => {
+                            let text = self
+                                .title_edit
+                                .as_ref()
+                                .map(|e| caret_selection_text(&e.buffer, e.caret, e.anchor))
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                self.set_clipboard_text(&text);
+                            }
+                        }
+                        "x" => {
+                            let text = self
+                                .title_edit
+                                .as_ref()
+                                .map(|e| caret_selection_text(&e.buffer, e.caret, e.anchor))
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                self.set_clipboard_text(&text);
+                                if let Some(edit) = &mut self.title_edit {
+                                    edit.history.record(
+                                        &edit.buffer,
+                                        edit.caret,
+                                        edit.anchor,
+                                        FieldEditKind::Delete,
+                                    );
+                                    take_caret_selection(
+                                        &mut edit.buffer,
+                                        &mut edit.caret,
+                                        &mut edit.anchor,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                    if let Some(edit) = &mut self.title_edit {
+                        match s.to_lowercase().as_str() {
+                            "a" => {
+                                edit.anchor = Some(0);
+                                edit.caret = edit.buffer.len();
+                                edit.history.break_coalescing();
+                            }
+                            "z" if shift => {
+                                let mut caret = edit.caret;
+                                let mut anchor = edit.anchor;
+                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor);
+                                edit.caret = caret;
+                                edit.anchor = anchor;
+                            }
+                            "z" => {
+                                let mut caret = edit.caret;
+                                let mut anchor = edit.anchor;
+                                edit.history.undo(&mut edit.buffer, &mut caret, &mut anchor);
+                                edit.caret = caret;
+                                edit.anchor = anchor;
+                            }
+                            "y" => {
+                                let mut caret = edit.caret;
+                                let mut anchor = edit.anchor;
+                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor);
+                                edit.caret = caret;
+                                edit.anchor = anchor;
+                            }
+                            _ => {}
+                        }
+                    }
+                        }
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some(edit) = &mut self.title_edit {
+                        let from = word_left_offset(&edit.buffer, edit.caret);
+                        if sel_range(edit.caret, edit.anchor).is_some() || from < edit.caret {
+                            edit.history
+                                .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
+                            if !take_caret_selection(
+                                &mut edit.buffer,
+                                &mut edit.caret,
+                                &mut edit.anchor,
+                            ) {
+                                edit.buffer.replace_range(from..edit.caret, "");
+                                edit.caret = from;
+                            }
+                        }
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if let Some(edit) = &mut self.title_edit {
+                        let to = word_right_offset(&edit.buffer, edit.caret);
+                        if sel_range(edit.caret, edit.anchor).is_some() || to > edit.caret {
+                            edit.history
+                                .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
+                            if !take_caret_selection(
+                                &mut edit.buffer,
+                                &mut edit.caret,
+                                &mut edit.anchor,
+                            ) {
+                                edit.buffer.replace_range(edit.caret..to, "");
+                            }
+                        }
+                    }
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Some(edit) = &mut self.title_edit {
+                        let extend = self.modifiers.shift_key();
+                        if extend && edit.anchor.is_none() {
+                            edit.anchor = Some(edit.caret);
+                        }
+                        edit.caret = word_left_offset(&edit.buffer, edit.caret);
+                        if !extend {
+                            edit.anchor = None;
+                        }
+                        edit.history.break_coalescing();
+                    }
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Some(edit) = &mut self.title_edit {
+                        let extend = self.modifiers.shift_key();
+                        if extend && edit.anchor.is_none() {
+                            edit.anchor = Some(edit.caret);
+                        }
+                        edit.caret = word_right_offset(&edit.buffer, edit.caret);
+                        if !extend {
+                            edit.anchor = None;
+                        }
+                        edit.history.break_coalescing();
+                    }
+                }
+                _ => {}
+            }
             return;
-        }
-        fn prev_boundary(s: &str, i: usize) -> usize {
-            if i == 0 {
-                return 0;
-            }
-            let mut j = i - 1;
-            while j > 0 && !s.is_char_boundary(j) {
-                j -= 1;
-            }
-            j
-        }
-        fn next_boundary(s: &str, i: usize) -> usize {
-            if i >= s.len() {
-                return s.len();
-            }
-            let mut j = i + 1;
-            while j < s.len() && !s.is_char_boundary(j) {
-                j += 1;
-            }
-            j
         }
         match logical_key {
             // Enter on a blank title does nothing (stay editing);
@@ -1265,48 +1406,122 @@ impl App {
             // Space arrives as NamedKey::Space, not Character.
             Key::Named(NamedKey::Space) => {
                 if let Some(edit) = &mut self.title_edit {
-                    edit.buffer.insert(edit.caret, ' ');
-                    edit.caret += 1;
+                    caret_field_insert(
+                        &mut edit.buffer,
+                        &mut edit.caret,
+                        &mut edit.anchor,
+                        &mut edit.history,
+                        " ",
+                    );
                 }
             }
             Key::Named(NamedKey::Backspace) => {
                 if let Some(edit) = &mut self.title_edit {
-                    let from = prev_boundary(&edit.buffer, edit.caret);
-                    edit.buffer.replace_range(from..edit.caret, "");
-                    edit.caret = from;
+                    let from = prev_char_boundary(&edit.buffer, edit.caret);
+                    if sel_range(edit.caret, edit.anchor).is_some() || from < edit.caret {
+                        edit.history
+                            .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
+                        if !take_caret_selection(
+                            &mut edit.buffer,
+                            &mut edit.caret,
+                            &mut edit.anchor,
+                        ) {
+                            edit.buffer.replace_range(from..edit.caret, "");
+                            edit.caret = from;
+                        }
+                    }
                 }
             }
             Key::Named(NamedKey::Delete) => {
                 if let Some(edit) = &mut self.title_edit {
-                    let to = next_boundary(&edit.buffer, edit.caret);
-                    edit.buffer.replace_range(edit.caret..to, "");
+                    let to = next_char_boundary(&edit.buffer, edit.caret);
+                    if sel_range(edit.caret, edit.anchor).is_some() || to > edit.caret {
+                        edit.history
+                            .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
+                        if !take_caret_selection(
+                            &mut edit.buffer,
+                            &mut edit.caret,
+                            &mut edit.anchor,
+                        ) {
+                            edit.buffer.replace_range(edit.caret..to, "");
+                        }
+                    }
                 }
             }
             Key::Named(NamedKey::ArrowLeft) => {
                 if let Some(edit) = &mut self.title_edit {
-                    edit.caret = prev_boundary(&edit.buffer, edit.caret);
+                    let extend = self.modifiers.shift_key();
+                    match sel_range(edit.caret, edit.anchor) {
+                        Some((start, _)) if !extend => {
+                            edit.caret = start;
+                            edit.anchor = None;
+                        }
+                        _ => {
+                            if extend && edit.anchor.is_none() {
+                                edit.anchor = Some(edit.caret);
+                            }
+                            edit.caret = prev_char_boundary(&edit.buffer, edit.caret);
+                        }
+                    }
+                    edit.history.break_coalescing();
                 }
             }
             Key::Named(NamedKey::ArrowRight) => {
                 if let Some(edit) = &mut self.title_edit {
-                    edit.caret = next_boundary(&edit.buffer, edit.caret);
+                    let extend = self.modifiers.shift_key();
+                    match sel_range(edit.caret, edit.anchor) {
+                        Some((_, end)) if !extend => {
+                            edit.caret = end;
+                            edit.anchor = None;
+                        }
+                        _ => {
+                            if extend && edit.anchor.is_none() {
+                                edit.anchor = Some(edit.caret);
+                            }
+                            edit.caret = next_char_boundary(&edit.buffer, edit.caret);
+                        }
+                    }
+                    edit.history.break_coalescing();
                 }
             }
             Key::Named(NamedKey::Home) => {
                 if let Some(edit) = &mut self.title_edit {
+                    let extend = self.modifiers.shift_key();
+                    if extend && edit.anchor.is_none() {
+                        edit.anchor = Some(edit.caret);
+                    }
                     edit.caret = 0;
+                    if !extend {
+                        edit.anchor = None;
+                    }
+                    edit.history.break_coalescing();
                 }
             }
             Key::Named(NamedKey::End) => {
                 if let Some(edit) = &mut self.title_edit {
+                    let extend = self.modifiers.shift_key();
+                    if extend && edit.anchor.is_none() {
+                        edit.anchor = Some(edit.caret);
+                    }
                     edit.caret = edit.buffer.len();
+                    if !extend {
+                        edit.anchor = None;
+                    }
+                    edit.history.break_coalescing();
                 }
             }
             Key::Character(s) => {
                 if let Some(edit) = &mut self.title_edit {
                     let text: String = s.chars().filter(|c| !c.is_control()).collect();
-                    edit.buffer.insert_str(edit.caret, &text);
-                    edit.caret += text.len();
+                    if !text.is_empty() {
+                        caret_field_insert(
+                            &mut edit.buffer,
+                            &mut edit.caret,
+                            &mut edit.anchor,
+                            &mut edit.history,
+                            &text,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1316,11 +1531,6 @@ impl App {
     /// Inline property editing keys (modal, like sidebar rename):
     /// Enter commits, Esc cancels (both fade the edit out).
     pub(crate) fn handle_meta_edit_key(&mut self, logical_key: Key) {
-        if matches!(logical_key, Key::Character(_))
-            && (self.modifiers.control_key() || self.modifiers.super_key())
-        {
-            return;
-        }
         // While the close fade runs, keys are done: Enter has
         // already committed, Esc just drops the state.
         if self
@@ -1330,6 +1540,128 @@ impl App {
         {
             if matches!(logical_key, Key::Named(NamedKey::Escape)) {
                 self.meta_edit = None;
+            }
+            return;
+        }
+        // Ctrl/Super chords: select-all, field-local undo/redo,
+        // and word-left deletion from the end of the buffer
+        // (this editor has no caret; Delete/arrows have nothing
+        // forward to act on).
+        if (self.modifiers.control_key() || self.modifiers.super_key())
+            && matches!(
+                logical_key,
+                Key::Character(_)
+                    | Key::Named(
+                        NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                    )
+            )
+        {
+            if matches!(logical_key, Key::Named(NamedKey::Backspace)) {
+                if let Some(edit) = &mut self.meta_edit {
+                    let from = word_left_offset(&edit.buffer, edit.buffer.len());
+                    if edit.sel.is_some() || from < edit.buffer.len() {
+                        edit.history.record(
+                            &edit.buffer,
+                            edit.buffer.len(),
+                            edit.sel.map(|(s, _)| s),
+                            FieldEditKind::Delete,
+                        );
+                        if !take_range_selection(&mut edit.buffer, &mut edit.sel) {
+                            edit.buffer.truncate(from);
+                        }
+                    }
+                }
+                self.bump_meta_versions();
+            } else if matches!(logical_key, Key::Named(NamedKey::Delete)) {
+                if let Some(edit) = &mut self.meta_edit
+                    && edit.sel.is_some()
+                {
+                    edit.history.record(
+                        &edit.buffer,
+                        edit.buffer.len(),
+                        edit.sel.map(|(s, _)| s),
+                        FieldEditKind::Delete,
+                    );
+                    take_range_selection(&mut edit.buffer, &mut edit.sel);
+                    self.bump_meta_versions();
+                }
+            } else if let Key::Character(s) = &logical_key {
+                let shift = self.modifiers.shift_key();
+                match s.to_lowercase().as_str() {
+                    "v" => {
+                        let text = single_line(&self.clipboard_text());
+                        if !text.is_empty()
+                            && let Some(edit) = &mut self.meta_edit
+                        {
+                            append_field_insert(
+                                &mut edit.buffer,
+                                &mut edit.sel,
+                                &mut edit.history,
+                                &text,
+                            );
+                            self.bump_meta_versions();
+                        }
+                    }
+                    "c" => {
+                        let text = self
+                            .meta_edit
+                            .as_ref()
+                            .map(|e| range_selection_text(&e.buffer, e.sel))
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            self.set_clipboard_text(&text);
+                        }
+                    }
+                    "x" => {
+                        let text = self
+                            .meta_edit
+                            .as_ref()
+                            .map(|e| range_selection_text(&e.buffer, e.sel))
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            self.set_clipboard_text(&text);
+                            if let Some(edit) = &mut self.meta_edit {
+                                edit.history.record(
+                                    &edit.buffer,
+                                    edit.buffer.len(),
+                                    edit.sel.map(|(st, _)| st),
+                                    FieldEditKind::Delete,
+                                );
+                                take_range_selection(&mut edit.buffer, &mut edit.sel);
+                                self.bump_meta_versions();
+                            }
+                        }
+                    }
+                    _ => {
+                let mut changed = false;
+                if let Some(edit) = &mut self.meta_edit {
+                    match s.to_lowercase().as_str() {
+                        "a" => {
+                            edit.sel = Some((0, edit.buffer.len()));
+                            edit.history.break_coalescing();
+                            changed = true;
+                        }
+                        "z" | "y" => {
+                            let mut caret = edit.buffer.len();
+                            let mut anchor = edit.sel.map(|(st, _)| st);
+                            changed = if s.eq_ignore_ascii_case("z") && !shift {
+                                edit.history.undo(&mut edit.buffer, &mut caret, &mut anchor)
+                            } else {
+                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor)
+                            };
+                            edit.sel = anchor.map(|st| (st.min(edit.buffer.len()), edit.buffer.len()));
+                        }
+                        _ => {}
+                    }
+                }
+                if changed {
+                    self.bump_meta_versions();
+                }
+                    }
+                }
             }
             return;
         }
@@ -1348,37 +1680,65 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Backspace) => {
-                if let Some(edit) = &mut self.meta_edit {
-                    edit.buffer.pop();
+                if let Some(edit) = &mut self.meta_edit
+                    && (edit.sel.is_some() || !edit.buffer.is_empty())
+                {
+                    edit.history.record(
+                        &edit.buffer,
+                        edit.buffer.len(),
+                        edit.sel.map(|(s, _)| s),
+                        FieldEditKind::Delete,
+                    );
+                    if !take_range_selection(&mut edit.buffer, &mut edit.sel) {
+                        let from = prev_char_boundary(&edit.buffer, edit.buffer.len());
+                        edit.buffer.truncate(from);
+                    }
                 }
-                self.inspector_version += 1;
-                self.sidebar_version += 1;
-                self.right_version += 1;
+                self.bump_meta_versions();
             }
             // Space arrives as NamedKey::Space, not Character.
             Key::Named(NamedKey::Space) => {
                 if let Some(edit) = &mut self.meta_edit {
-                    edit.buffer.push(' ');
+                    append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, " ");
                 }
-                self.inspector_version += 1;
-                self.sidebar_version += 1;
-                self.right_version += 1;
+                self.bump_meta_versions();
+            }
+            Key::Named(NamedKey::Delete) => {
+                if let Some(edit) = &mut self.meta_edit
+                    && edit.sel.is_some()
+                {
+                    edit.history.record(
+                        &edit.buffer,
+                        edit.buffer.len(),
+                        edit.sel.map(|(s, _)| s),
+                        FieldEditKind::Delete,
+                    );
+                    take_range_selection(&mut edit.buffer, &mut edit.sel);
+                    self.bump_meta_versions();
+                }
             }
             Key::Character(s) => {
                 if let Some(edit) = &mut self.meta_edit {
-                    for ch in s.chars().filter(|c| !c.is_control()) {
-                        edit.buffer.push(ch);
+                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if !text.is_empty() {
+                        append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &text);
                     }
                 }
-                self.inspector_version += 1;
-                self.sidebar_version += 1;
-                self.right_version += 1;
+                self.bump_meta_versions();
             }
             _ => {}
         }
     }
 
-    fn commit_meta_edit(&mut self, key: String, buffer: &str) {
+    /// Inspector/sidebar rows re-read the in-progress meta buffer;
+    /// bump all three versions after any meta-edit keystroke.
+    pub(crate) fn bump_meta_versions(&mut self) {
+        self.inspector_version += 1;
+        self.sidebar_version += 1;
+        self.right_version += 1;
+    }
+
+    pub(crate) fn commit_meta_edit(&mut self, key: String, buffer: &str) {
         let Some(page_id) = self.page_id.clone() else {
             return;
         };
@@ -1422,10 +1782,6 @@ impl App {
         }
         self.refresh_inspector();
     }
-}
-
-fn state_is_closing(app: &App) -> bool {
-    app.link_popup.as_ref().is_some_and(|s| s.closing)
 }
 
 /// Sanitizes a page title into a safe `.templ` file stem: a

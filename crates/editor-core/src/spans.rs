@@ -105,11 +105,6 @@ pub(crate) enum MarkToggle {
     Underline,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InsertStyle {
-    Inherit,
-}
-
 pub(crate) fn normalize_spans(spans: &mut Vec<InlineSpan>) {
     let mut out: Vec<InlineSpan> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
@@ -162,6 +157,9 @@ pub(crate) fn split_content(
 }
 
 pub(crate) fn content_text_range(content: &[InlineSpan], start: usize, end: usize) -> String {
+    if start >= end {
+        return String::new();
+    }
     let mut out = String::new();
     let mut pos = 0usize;
     for span in content {
@@ -250,12 +248,7 @@ pub(crate) fn delete_content_range(content: &mut Vec<InlineSpan>, range: std::op
     *content = merged;
 }
 
-pub(crate) fn insert_into_content(
-    content: &mut Vec<InlineSpan>,
-    offset: usize,
-    text: &str,
-    _style: InsertStyle,
-) {
+pub(crate) fn insert_into_content(content: &mut Vec<InlineSpan>, offset: usize, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -425,7 +418,7 @@ pub(crate) fn char_class(ch: char) -> CharClass {
     }
 }
 
-pub(crate) fn is_word_char(ch: char) -> bool {
+pub fn is_word_char(ch: char) -> bool {
     char_class(ch) == CharClass::Word
 }
 
@@ -493,6 +486,10 @@ pub fn prev_char_boundary(s: &str, idx: usize) -> usize {
 /// the second cluster boundary in the suffix is the next true
 /// boundary whether `idx` is at a boundary or mid-cluster.
 pub fn next_char_boundary(s: &str, idx: usize) -> usize {
+    // Floor to a grapheme boundary first so mid-cluster offsets
+    // can't panic the slice below (prev_char_boundary and
+    // grapheme_floor already tolerate any offset).
+    let idx = grapheme_floor(s, idx);
     if idx >= s.len() {
         return s.len();
     }

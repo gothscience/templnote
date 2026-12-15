@@ -611,15 +611,17 @@ fn collect_node_labels(line: &str, labels: &mut std::collections::HashMap<String
 fn render_diagram_line(line: &str, labels: &std::collections::HashMap<String, String>) -> String {
     // Edge operators, longest first so `---->` wins over `-->`.
     const ARROWS: &[(&str, &str)] = &[
-        ("<-->", " ◀──▶ "),
+        // Strictly longest-first: a shorter operator must never
+        // partially consume a longer one.
         ("<--->", " ◀───▶ "),
-        ("===>", " ══▶ "),
-        ("==>", " ══▶ "),
         ("---->", " ────▶ "),
+        ("<-->", " ◀──▶ "),
+        ("===>", " ══▶ "),
+        ("-.->", " ┄┄▶ "),
+        ("==>", " ══▶ "),
         ("-->", " ──▶ "),
         ("---", " ─── "),
         ("-.-", " ┄┄┄ "),
-        ("-.->", " ┄┄▶ "),
         ("===", " ═══ "),
         ("~~~", " ~~~ "),
         ("->>", " ──▶ "),
@@ -651,20 +653,28 @@ fn render_diagram_line(line: &str, labels: &std::collections::HashMap<String, St
 /// `A -->|yes| B` -> `A ──yes▶ B` (for the given arrow operator).
 fn replace_labelled_edges(text: &str, arrow: &str, shaft: &str, head: &str) -> String {
     let mut out = text.to_owned();
-    while let Some(pos) = out.find(arrow) {
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = out[search_from..].find(arrow) {
+        let pos = search_from + rel_pos;
         let after = &out[pos + arrow.len()..];
         if !after.starts_with('|') {
-            break;
+            // Unlabelled arrow: keep scanning past it (a later
+            // labelled edge on the same line must still rewrite).
+            search_from = pos + arrow.len();
+            continue;
         }
         let Some(rel_end) = after[1..].find('|') else {
-            break;
+            search_from = pos + arrow.len();
+            continue;
         };
         let label = &after[1..1 + rel_end];
+        let inserted_len = 1 + shaft.len() + label.len() + head.len() + 1;
         let mut rebuilt = String::with_capacity(out.len());
         rebuilt.push_str(&out[..pos]);
         rebuilt.push_str(&format!(" {shaft}{label}{head} "));
         rebuilt.push_str(&after[1 + rel_end + 1..]);
         out = rebuilt;
+        search_from = pos + inserted_len;
     }
     out
 }

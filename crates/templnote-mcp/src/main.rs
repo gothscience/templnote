@@ -248,11 +248,33 @@ fn j<T: serde::Serialize>(v: T) -> Value {
     })
 }
 
+/// Optional `limit` argument clamped to `1..=max` (default when
+/// absent); non-integer values are rejected.
+fn capped_limit(args: &Value, default: usize, max: usize) -> Result<usize, String> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or("limit must be a non-negative integer")?;
+            Ok(usize::try_from(n)
+                .map_err(|_| "limit out of range".to_string())?
+                .clamp(1, max))
+        }
+    }
+}
+
 fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<Value> {
     match name {
         "list_pages" => {
-            let pages = workspace.list_pages().map_err(|e| e.to_string())?;
-            Ok(json!({"pages": j(pages)}))
+            let limit = capped_limit(args, 1000, 10_000)?;
+            // Fetch one extra to report truncation accurately.
+            let fetched = workspace
+                .list_pages_limited(Some(limit + 1))
+                .map_err(|e| e.to_string())?;
+            let truncated = fetched.len() > limit;
+            let pages: Vec<_> = fetched.into_iter().take(limit).collect();
+            Ok(json!({"pages": j(pages), "truncated": truncated, "limit": limit}))
         }
         "get_document" => {
             let page_id = resolve_page_id(workspace, args)?;
@@ -260,6 +282,12 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .get_page(&page_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("page not found: {page_id}"))?;
+            if dto_tree_count(&page.blocks) > 50_000 {
+                return Err(
+                    "document exceeds 50000 blocks; use get_block for individual blocks"
+                        .to_string(),
+                );
+            }
             Ok(j(page))
         }
         "get_block" => {
@@ -281,10 +309,17 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .get_database_for_page(&page_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("page is not a database: {page_id}"))?;
-            let rows = workspace.list_rows(&page_id).map_err(|e| e.to_string())?;
+            let limit = capped_limit(args, 1000, 10_000)?;
+            let fetched = workspace
+                .list_rows_limited(&page_id, Some(limit + 1))
+                .map_err(|e| e.to_string())?;
+            let truncated = fetched.len() > limit;
+            let rows: Vec<_> = fetched.into_iter().take(limit).collect();
             Ok(json!({
                 "database": j(database),
                 "rows": j(rows),
+                "truncated": truncated,
+                "limit": limit,
             }))
         }
         "create_database" => {
@@ -604,7 +639,18 @@ fn insert_blocks(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         return Err("insert exceeds 64 MiB total content".to_string());
     }
     let mut blocks = load_blocks(workspace, &page_id)?;
-    let inserted_ids: Vec<String> = new_blocks.iter().map(|b| b.id.clone()).collect();
+    let mut inserted_ids: Vec<String> = Vec::new();
+    fn collect_ids(dtos: &[BlockDto], out: &mut Vec<String>) {
+        for b in dtos {
+            out.push(b.id.clone());
+            if let Some(cols) = &b.columns {
+                for col in cols {
+                    collect_ids(col, out);
+                }
+            }
+        }
+    }
+    collect_ids(&new_blocks, &mut inserted_ids);
     match args.get("after_block_id") {
         None | Some(Value::Null) => {
             for (offset, block) in new_blocks.into_iter().enumerate() {
@@ -643,8 +689,47 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     let Some(block) = find_dto_mut(&mut blocks, &block_id) else {
         return Err(format!("block not found: {block_id}"));
     };
+    // Effective kind first: source kinds (code/math/diagram)
+    // must store string content verbatim, never Markdown-parsed
+    // (mirrors the insert path). Type/level validation itself
+    // still happens below.
+    let effective_kind: String = if let Some(type_name) = args.get("type").and_then(Value::as_str) {
+        let level = match args.get("level") {
+            Some(v) => u32::try_from(v.as_u64().ok_or("level must be a non-negative integer")?)
+                .map_err(|_| "level out of range".to_string())?,
+            None => {
+                if block.kind == "heading" {
+                    block.level
+                } else {
+                    1
+                }
+            }
+        };
+        BlockKind::from_name(type_name, level)
+            .ok_or_else(|| format!("invalid block type: {type_name}"))?
+            .name()
+            .to_owned()
+    } else if args.get("columns").is_some() {
+        "columns".to_string()
+    } else if args.get("table").is_some() || args.get("rows").is_some() {
+        "table".to_string()
+    } else {
+        block.kind.clone()
+    };
     if let Some(content) = args.get("content") {
-        block.content = content_from_input(content)?;
+        block.content = if matches!(effective_kind.as_str(), "code" | "math" | "diagram")
+            && let Some(text) = content.as_str()
+        {
+            if text.len() > 1024 * 1024 {
+                return Err("source content exceeds 1 MiB limit".to_string());
+            }
+            vec![SegmentDto {
+                text: text.to_owned(),
+                ..Default::default()
+            }]
+        } else {
+            content_from_input(content)?
+        };
     }
     if let Some(type_name) = args.get("type") {
         let type_name = type_name.as_str().ok_or("type must be a string")?;
@@ -762,7 +847,7 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     if block.kind != "todo" {
         block.checked = false;
     }
-    if !matches!(block.kind.as_str(), "code" | "diagram" | "footnote") {
+    if !matches!(block.kind.as_str(), "code" | "math" | "diagram" | "footnote") {
         block.language = None;
     }
     if block.kind != "table" {
@@ -778,8 +863,14 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         block.columns = None;
         block.column_weights.clear();
     }
-    let updated = block.clone();
+    let fallback = block.clone();
     let revision = save_blocks(workspace, &page_id, &blocks, args)?;
+    // Report the sanitized form actually persisted (storage
+    // re-validates/gates fields on save), not the pre-save DTO.
+    let mut after = load_blocks(workspace, &page_id)?;
+    let updated = find_dto_mut(&mut after, &block_id)
+        .cloned()
+        .unwrap_or(fallback);
     Ok(json!({
         "page_id": page_id,
         "revision": revision,
@@ -853,10 +944,23 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
 
 fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, String> {
     let input = input.as_object().ok_or("each block must be an object")?;
+    // Imply the kind from payloads when `type` is omitted
+    // (mirrors update_block): a columns/table payload without
+    // a matching type must not silently become a paragraph.
     let type_name = input
         .get("type")
         .and_then(Value::as_str)
-        .unwrap_or("paragraph");
+        .unwrap_or_else(|| {
+            if input.get("columns").is_some_and(|v| !v.is_null()) {
+                "columns"
+            } else if input.get("table").is_some_and(|v| !v.is_null())
+                || input.get("rows").is_some()
+            {
+                "table"
+            } else {
+                "paragraph"
+            }
+        });
     let level = match input.get("level") {
         Some(v) => u32::try_from(v.as_u64().ok_or("level must be a non-negative integer")?)
             .map_err(|_| "level out of range".to_string())?,
@@ -878,6 +982,11 @@ fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, S
             Some(v) if !v.is_null() => parse_columns_input(v)?,
             _ => Vec::new(),
         };
+        if cols.is_empty() || cols.iter().any(|c| c.is_empty()) {
+            return Err(
+                "columns block requires at least one non-empty column".to_string(),
+            );
+        }
         let weights = match input.get("column_weights") {
             Some(v) if !v.is_null() => {
                 let arr = v
@@ -980,7 +1089,7 @@ fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, S
         checked: kind == BlockKind::Todo && checked,
         language: if matches!(
             kind,
-            BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote
+            BlockKind::Code | BlockKind::Math | BlockKind::Diagram | BlockKind::Footnote
         ) {
             language
         } else {
@@ -1183,7 +1292,8 @@ fn block_input_schema() -> Value {
                 "type": "string",
                 "enum": ["paragraph", "heading", "bulleted_list_item",
                          "numbered_list_item", "todo", "quote", "callout", "code", "divider",
-                         "image", "audio", "video", "file", "table", "math", "diagram", "footnote"],
+                         "image", "audio", "video", "file", "table", "math", "diagram", "footnote",
+                         "toggle", "columns"],
                 "default": "paragraph",
             },
             "level": {"type": "integer", "minimum": 0,
@@ -1223,8 +1333,10 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "list_pages",
-            "description": "List pages in the workspace with IDs, titles and revisions.",
-            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "description": "List pages in the workspace with IDs, titles and revisions (most recently updated first).",
+            "inputSchema": {"type": "object", "properties": {
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Max pages to return (default 1000)."},
+            }, "additionalProperties": false},
         }),
         json!({
             "name": "get_document",
@@ -1272,8 +1384,11 @@ fn tool_definitions() -> Vec<Value> {
                     "page_id": page_id_property(),
                     "block_id": {"type": "string"},
                     "revision": {"type": "integer"},
-                    "type": {"type": "string", "enum": ["paragraph", "heading", "bulleted_list_item", "numbered_list_item", "todo", "quote", "callout", "code", "divider", "image", "audio", "video", "file", "table", "math", "diagram", "footnote"]},
+                    "type": {"type": "string", "enum": ["paragraph", "heading", "bulleted_list_item", "numbered_list_item", "todo", "quote", "callout", "code", "divider", "image", "audio", "video", "file", "table", "math", "diagram", "footnote", "toggle", "columns"]},
                     "table": block_schema["properties"]["table"].clone(),
+                    "rows": {"type": "array", "description": "Table rows (alternative to the nested table object).", "items": {"type": "array"}},
+                    "columns": block_schema["properties"]["columns"].clone(),
+                    "column_weights": block_schema["properties"]["column_weights"].clone(),
                     "callout": block_schema["properties"]["callout"].clone(),
                     "collapsed": block_schema["properties"]["collapsed"].clone(),
                     "level": {"type": "integer", "minimum": 0},
@@ -1322,7 +1437,10 @@ fn tool_definitions() -> Vec<Value> {
             "description": "Get the database hosted on a page (schema) plus its rows (child pages with property values).",
             "inputSchema": {
                 "type": "object",
-                "properties": {"page_id": page_id_property()},
+                "properties": {
+                    "page_id": page_id_property(),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 10000, "description": "Max rows to return (default 1000)."},
+                },
                 "additionalProperties": false,
             },
         }),

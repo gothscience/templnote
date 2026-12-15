@@ -17,14 +17,14 @@ use settings::{
 };
 
 use editor_core::{
-    Block, BlockKind, CalloutKind, Cursor, Document, grapheme_floor, next_char_boundary,
-    prev_char_boundary,
+    Block, BlockKind, CalloutKind, Cursor, Document, grapheme_floor, is_word_char,
+    next_char_boundary, prev_char_boundary,
 };
 use renderer::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, HeaderHit, PanelSide, Renderer, RightPanelView, SIDEBAR_ROW_H,
-    SettingsView,
+    FontDropdownView, HeaderHit, PanelSide, Renderer, RightPanelView, RowCaret, RowCaretKind,
+    SIDEBAR_ROW_H, SettingsView,
     SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView, TableFocusView,
     ToolbarAction, ToolbarView,
 };
@@ -137,6 +137,8 @@ struct TreeNode {
 struct SidebarEditState {
     node_id: String,
     buffer: String,
+    sel: Option<(usize, usize)>,
+    history: FieldHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,7 +156,6 @@ struct FontDropdownState {
     selected: usize,
     scroll: usize,
     alpha_spring: Spring,
-    grow_spring: Spring,
     sel_spring: Spring,
     /// Per-option mouse-hover springs (keyed by absolute option index).
     hover_anims: HashMap<usize, Spring>,
@@ -255,6 +256,71 @@ impl Spring {
     }
 }
 
+/// Smooth caret glide shared by every text input (document,
+/// page title, meta inspector, sidebar rename, table cell,
+/// switcher/emoji search, database cell): after each render the
+/// raw caret screen position is sampled; when it moves, a spring
+/// (260/32, critically damped) chases it and the renderer draws
+/// the caret at raw + offset, so typing/backspacing/word jumps
+/// glide instead of jumping. Offset returns to (0,0) on settle.
+#[derive(Debug, Clone, Default)]
+struct CaretGlide {
+    anim: Option<(Spring, Spring)>,
+    last_pos: Option<(f32, f32)>,
+    offset: (f32, f32),
+}
+
+impl CaretGlide {
+    fn clear(&mut self) {
+        self.anim = None;
+        self.last_pos = None;
+        self.offset = (0.0, 0.0);
+    }
+
+    fn active(&self) -> bool {
+        self.anim.is_some()
+    }
+
+    /// Records the caret's raw position after a render, starting
+    /// or retargeting the glide when it moved.
+    fn sample(&mut self, pos: (f32, f32)) {
+        if let Some(prev) = self.last_pos {
+            let dist = ((pos.0 - prev.0).powi(2) + (pos.1 - prev.1).powi(2)).sqrt();
+            if dist > 2.0 {
+                match &mut self.anim {
+                    Some((sx, sy)) => {
+                        sx.retarget(pos.0);
+                        sy.retarget(pos.1);
+                    }
+                    None => {
+                        self.anim = Some((
+                            Spring::new(prev.0, pos.0, 260.0, 32.0),
+                            Spring::new(prev.1, pos.1, 260.0, 32.0),
+                        ));
+                    }
+                }
+            }
+        }
+        self.last_pos = Some(pos);
+    }
+
+    fn step(&mut self, dt: f32) {
+        if let Some((sx, sy)) = &mut self.anim
+            && let Some(pos) = self.last_pos
+        {
+            sx.retarget(pos.0);
+            sy.retarget(pos.1);
+            sx.step(dt);
+            sy.step(dt);
+            self.offset = (sx.value - pos.0, sy.value - pos.1);
+            if sx.settled(0.5) && sy.settled(0.5) {
+                self.anim = None;
+                self.offset = (0.0, 0.0);
+            }
+        }
+    }
+}
+
 /// Per-node accordion animation for tree rows (staggered unfold).
 struct RowAnim {
     /// Earliest start (stagger delay after expansion).
@@ -289,6 +355,9 @@ struct EmojiPickerState {
     alpha_spring: Spring,
     y_spring: Spring,
     sel_spring: Spring,
+    /// Query selection (Ctrl+A) + field-local undo history.
+    sel: Option<(usize, usize)>,
+    history: FieldHistory,
     /// Per-cell mouse-hover springs (keyed by absolute result index).
     hover_anims: HashMap<usize, Spring>,
     closing: bool,
@@ -302,6 +371,9 @@ struct EmojiPickerState {
 
 struct SwitcherState {
     query: String,
+    /// Query selection (Ctrl+A) + field-local undo history.
+    sel: Option<(usize, usize)>,
+    history: FieldHistory,
     results: Vec<GlobalHit>,
     selected: usize,
     start: usize,
@@ -309,7 +381,6 @@ struct SwitcherState {
     alpha_spring: Spring,
     y_spring: Spring,
     sel_spring: Spring,
-    grow_spring: Spring,
     /// Per-row mouse-hover springs (keyed by absolute result index).
     hover_anims: HashMap<usize, Spring>,
     closing: bool,
@@ -329,7 +400,9 @@ struct TableEditState {
     col: usize,
     text: String,
     caret: usize,
+    anchor: Option<usize>,
     original_spans: Vec<editor_core::InlineSpan>,
+    history: FieldHistory,
 }
 
 struct DatabaseState {
@@ -337,8 +410,15 @@ struct DatabaseState {
     page_id: String,
     schema: Vec<PropertyDef>,
     rows: Vec<DbRow>,
+    /// Formatted cell strings for the grid view, rebuilt only on
+    /// refresh (the view builder clones this Rc per frame instead
+    /// of reformatting every cell every frame).
+    view_rows: std::rc::Rc<Vec<Vec<String>>>,
     selected: (usize, usize),
     editing: Option<String>,
+    /// Cell-editor selection (Ctrl+A) + field-local undo history.
+    edit_sel: Option<(usize, usize)>,
+    edit_history: FieldHistory,
     scroll_x: f32,
     scroll_y: f32,
     version: u64,
@@ -673,9 +753,6 @@ struct BlockMenuState {
     closing: bool,
 }
 
-/// In-progress gutter drag (press captured on a block's gutter icon;
-/// becomes a drag past a small movement threshold, else a click
-/// that opens the context menu on release).
 /// In-progress cover drag (pointer captured on the cover band;
 /// pans the image within its range). Persisted on release.
 struct CoverDrag {
@@ -685,13 +762,282 @@ struct CoverDrag {
     start_focal_y: f32,
 }
 
+/// Shared sampler body for field-caret glides: inactive fields
+/// clear their glide; active fields sample the raw position.
+fn sample_glide(glide: &mut CaretGlide, active: bool, pos: Option<(f32, f32, f32)>) {
+    if !active {
+        glide.clear();
+        return;
+    }
+    if let Some((x, y, _)) = pos {
+        glide.sample((x, y));
+    }
+}
+
+/// Which modal text field an insert flash belongs to (keyed
+/// diffing of live buffers in `update_field_flashes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldKind {
+    Title,
+    Meta,
+    Rename,
+    Table,
+    Switcher,
+    Emoji,
+    Db,
+}
+
+/// What kind of edit a modal text field just made (drives undo
+/// coalescing: consecutive inserts are one undo step).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldEditKind {
+    Insert,
+    Delete,
+}
+
+/// Increments a popup version counter and returns the new
+/// value (free fn so callers holding a borrow of the popup
+/// state can still bump the counter field disjointly).
+fn next_version(counter: &mut u64) -> u64 {
+    *counter += 1;
+    *counter
+}
+
+/// Field-local undo/redo for modal text editors (page title,
+/// inspector meta, sidebar rename, table/switcher/emoji/db
+/// cells). Snapshots are `(buffer, caret, anchor)` taken
+/// *before* each edit; the history lives
+/// only for the editing session and never touches the document
+/// undo stack.
+#[derive(Debug, Clone, Default)]
+struct FieldHistory {
+    undo: Vec<(String, usize, Option<usize>)>,
+    redo: Vec<(String, usize, Option<usize>)>,
+    last: Option<FieldEditKind>,
+}
+
+impl FieldHistory {
+    /// Captures the pre-edit state. Consecutive inserts coalesce
+    /// (the snapshot from before the first keystroke is kept);
+    /// any new edit clears the redo stack.
+    fn record(&mut self, buffer: &str, caret: usize, anchor: Option<usize>, kind: FieldEditKind) {
+        let coalesce = kind == FieldEditKind::Insert && self.last == Some(FieldEditKind::Insert);
+        if !coalesce {
+            self.undo.push((buffer.to_owned(), caret, anchor));
+            if self.undo.len() > 100 {
+                self.undo.remove(0);
+            }
+        }
+        self.redo.clear();
+        self.last = Some(kind);
+    }
+
+    /// Ends insert coalescing (caret movement, selection
+    /// changes): the next edit starts a fresh undo step.
+    fn break_coalescing(&mut self) {
+        self.last = None;
+    }
+
+    fn undo(
+        &mut self,
+        buffer: &mut String,
+        caret: &mut usize,
+        anchor: &mut Option<usize>,
+    ) -> bool {
+        let Some((text, pos, anch)) = self.undo.pop() else {
+            return false;
+        };
+        self.redo
+            .push((std::mem::replace(buffer, text), *caret, *anchor));
+        *caret = pos;
+        *anchor = anch;
+        self.last = None;
+        true
+    }
+
+    fn redo(
+        &mut self,
+        buffer: &mut String,
+        caret: &mut usize,
+        anchor: &mut Option<usize>,
+    ) -> bool {
+        let Some((text, pos, anch)) = self.redo.pop() else {
+            return false;
+        };
+        self.undo
+            .push((std::mem::replace(buffer, text), *caret, *anchor));
+        *caret = pos;
+        *anchor = anch;
+        self.last = None;
+        true
+    }
+}
+
+/// Selection range for a caret+anchor pair (None when collapsed).
+fn sel_range(caret: usize, anchor: Option<usize>) -> Option<(usize, usize)> {
+    anchor.and_then(|a| (a != caret).then_some((a.min(caret), a.max(caret))))
+}
+
+/// Deletes the caret+anchor selection in place (caret lands at
+/// its start, anchor cleared). Returns true if there was one.
+fn take_caret_selection(
+    buffer: &mut String,
+    caret: &mut usize,
+    anchor: &mut Option<usize>,
+) -> bool {
+    let Some((start, end)) = sel_range(*caret, *anchor) else {
+        *anchor = None;
+        return false;
+    };
+    buffer.replace_range(start..end, "");
+    *caret = start;
+    *anchor = None;
+    true
+}
+
+/// Deletes an append-field selection range. Returns true if one
+/// was active.
+fn take_range_selection(buffer: &mut String, sel: &mut Option<(usize, usize)>) -> bool {
+    let Some((start, end)) = sel.take() else {
+        return false;
+    };
+    let end = end.min(buffer.len());
+    let start = start.min(end);
+    buffer.replace_range(start..end, "");
+    true
+}
+
+/// Byte range inserted into `new` relative to `prev` (common
+/// prefix/suffix diff), for insert-flash highlighting. None when
+/// `new` is not longer than `prev` or nothing was inserted.
+fn inserted_range(prev: &str, new: &str) -> Option<(usize, usize)> {
+    if new.len() <= prev.len() {
+        return None;
+    }
+    let mut start = 0usize;
+    for (a, b) in prev.chars().zip(new.chars()) {
+        if a != b {
+            break;
+        }
+        start += a.len_utf8();
+    }
+    let mut suffix = 0usize;
+    for (a, b) in prev.chars().rev().zip(new.chars().rev()) {
+        if a != b || start + suffix + a.len_utf8() > prev.len() {
+            break;
+        }
+        suffix += a.len_utf8();
+    }
+    let end = new.len() - suffix;
+    (start < end).then_some((start, end))
+}
+
+/// Text of a caret+anchor selection ("" when collapsed).
+fn caret_selection_text(buffer: &str, caret: usize, anchor: Option<usize>) -> String {
+    match sel_range(caret, anchor) {
+        Some((s, e)) => buffer[s..e].to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Text of an append-field selection range ("" when none).
+fn range_selection_text(buffer: &str, sel: Option<(usize, usize)>) -> String {
+    match sel {
+        Some((s, e)) => buffer[s..e.min(buffer.len())].to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Single-line paste form (newlines become spaces): modal
+/// fields are one-line buffers.
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
+/// Inserts text at a caret field's caret, replacing any
+/// selection (records history first).
+fn caret_field_insert(
+    buffer: &mut String,
+    caret: &mut usize,
+    anchor: &mut Option<usize>,
+    history: &mut FieldHistory,
+    text: &str,
+) {
+    history.record(buffer, *caret, *anchor, FieldEditKind::Insert);
+    take_caret_selection(buffer, caret, anchor);
+    buffer.insert_str(*caret, text);
+    *caret += text.len();
+}
+
+/// Appends text to an append-only field, replacing any
+/// selection (records history first).
+fn append_field_insert(
+    buffer: &mut String,
+    sel: &mut Option<(usize, usize)>,
+    history: &mut FieldHistory,
+    text: &str,
+) {
+    history.record(buffer, buffer.len(), sel.map(|(s, _)| s), FieldEditKind::Insert);
+    take_range_selection(buffer, sel);
+    buffer.push_str(text);
+}
+
+/// Word-left target (document-editor semantics): skip non-word
+/// chars, then the word run. The caret is floored to a grapheme
+/// boundary first so the result is always a safe slice point.
+fn word_left_offset(text: &str, caret: usize) -> usize {
+    let mut offset = grapheme_floor(text, caret);
+    while offset > 0 {
+        let prev = prev_char_boundary(text, offset);
+        if is_word_char(text[prev..].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        offset = prev;
+    }
+    while offset > 0 {
+        let prev = prev_char_boundary(text, offset);
+        if !is_word_char(text[prev..].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        offset = prev;
+    }
+    offset
+}
+
+/// Word-right target: skip non-word chars, then the word run.
+fn word_right_offset(text: &str, caret: usize) -> usize {
+    let mut offset = grapheme_floor(text, caret);
+    while offset < text.len() {
+        let next = next_char_boundary(text, offset);
+        if is_word_char(text[offset..].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        offset = next;
+    }
+    while offset < text.len() {
+        let next = next_char_boundary(text, offset);
+        if !is_word_char(text[offset..].chars().next().unwrap_or(' ')) {
+            break;
+        }
+        offset = next;
+    }
+    offset
+}
+
 /// Inline page-name editing state (header title).
 #[derive(Debug, Clone)]
 struct TitleEditState {
     buffer: String,
     caret: usize,
+    anchor: Option<usize>,
+    history: FieldHistory,
 }
 
+/// In-progress gutter drag (press captured on a block's gutter
+/// icon; becomes a drag past a small movement threshold, else a
+/// click that opens the context menu on release).
 struct GutterDrag {
     block_path: Cursor,
     start_x: f32,
@@ -759,6 +1105,8 @@ struct LinkPreviewState {
 struct MetaEditState {
     key: String,
     buffer: String,
+    sel: Option<(usize, usize)>,
+    history: FieldHistory,
     /// Editor spring (fade/slide in on open, out on commit — the
     /// row's edited value crossfades via the panel version bump).
     alpha_spring: Spring,
@@ -880,7 +1228,7 @@ struct App {
     cover_persist_deadline: Option<Instant>,
     /// Heading paths cached by document revision (outline panel
     /// rebuilds per frame; the scan is O(blocks) without this).
-    heading_cache: std::cell::RefCell<Option<(u64, Vec<Cursor>)>>,
+    heading_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<Cursor>>)>>,
     link_version_counter: u64,
     /// Blocks forced to source view (Math/Diagram rendered-preview
     /// toggle); the cursor block always shows source while editing.
@@ -904,9 +1252,7 @@ struct App {
     /// Inline page-name editing in the header.
     title_edit: Option<TitleEditState>,
     /// Title-edit caret glide (mirrors the document caret springs).
-    title_caret_anim: Option<(Spring, Spring)>,
-    last_title_caret_pos: Option<(f32, f32)>,
-    title_caret_offset: (f32, f32),
+    title_glide: CaretGlide,
     /// Backlinks to the current page from the library index.
     page_backlinks: Vec<LinkRef>,
     /// Broken internal links in the current page (hrefs, for the
@@ -974,9 +1320,25 @@ struct App {
     settings_y_spring: Option<Spring>,
     /// Per-row mouse-hover springs for the settings page rows.
     settings_hover_anims: HashMap<usize, Spring>,
-    /// Caret-slide animation: (start, from-position).
-    caret_anim: Option<(Spring, Spring)>,
-    last_caret_pos: Option<(f32, f32)>,
+    /// Document caret glide (drives the renderer's caret offset).
+    doc_glide: CaretGlide,
+    /// Caret glides for the remaining text inputs, sampled and
+    /// stepped exactly like the document/title glides.
+    meta_glide: CaretGlide,
+    rename_glide: CaretGlide,
+    switcher_glide: CaretGlide,
+    emoji_glide: CaretGlide,
+    db_glide: CaretGlide,
+    /// Last input activity (key/mouse/IME/glide); drives the
+    /// smooth caret blink (solid while active, fading when idle).
+    caret_activity: Instant,
+    /// Active insert flashes: (field, start instant, byte range).
+    field_flashes: Vec<(FieldKind, Instant, usize, usize)>,
+    /// Previous live buffers per field for flash diffing.
+    field_prev_buffers: Vec<(FieldKind, String)>,
+    /// Document selection-fade animation start + last seen range.
+    sel_fade_start: Option<Instant>,
+    prev_doc_sel: Option<(Cursor, Cursor)>,
     /// Smooth-scroll target, if a wheel/keyboard scroll is settling.
     scroll_spring: Option<Spring>,
     /// Smooth panel (sidebar) scrolling springs.
@@ -1279,22 +1641,11 @@ impl App {
         // Caret spring: step toward the target sampled after the last
         // render (see `sample_caret_after_render`); retargeting keeps
         // velocity, so continuous typing/backspacing glides smoothly.
-        if let Some((sx, sy)) = &mut self.caret_anim
-            && let Some(pos) = self.last_caret_pos
-        {
-            sx.retarget(pos.0);
-            sy.retarget(pos.1);
-            sx.step(dt);
-            sy.step(dt);
-            let off = (sx.value - pos.0, sy.value - pos.1);
+        if self.doc_glide.active() {
+            self.doc_glide.step(dt);
+            let off = self.doc_glide.offset;
             if let Some(renderer) = &mut self.renderer {
                 renderer.set_caret_offset(off);
-            }
-            if sx.settled(0.5) && sy.settled(0.5) {
-                self.caret_anim = None;
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.set_caret_offset((0.0, 0.0));
-                }
             }
         }
         if let Some(spring) = &mut self.scroll_spring {
@@ -1323,20 +1674,27 @@ impl App {
                 .retarget(if hover { 1.0 } else { 0.0 });
         }
         self.cover_hover_alpha.step(dt);
-        // Title-edit caret glide (offset only, like the doc caret).
-        if let Some((sx, sy)) = &mut self.title_caret_anim
-            && let Some(pos) = self.last_title_caret_pos
-        {
-            sx.retarget(pos.0);
-            sy.retarget(pos.1);
-            sx.step(dt);
-            sy.step(dt);
-            self.title_caret_offset = (sx.value - pos.0, sy.value - pos.1);
-            if sx.settled(0.5) && sy.settled(0.5) {
-                self.title_caret_anim = None;
-                self.title_caret_offset = (0.0, 0.0);
-            }
+        // Caret glides for the non-document inputs (offsets are
+        // read by the view builders each frame).
+        self.title_glide.step(dt);
+        self.meta_glide.step(dt);
+        self.rename_glide.step(dt);
+        self.switcher_glide.step(dt);
+        self.emoji_glide.step(dt);
+        self.db_glide.step(dt);
+        // Caret blink (solid while gliding/active), selection
+        // fade-in, and per-field insert flashes.
+        let any_glide = self.any_caret_glide_active();
+        if any_glide {
+            self.caret_activity = now;
         }
+        let blink_alpha = self.caret_blink_alpha(now, any_glide);
+        let sel_alpha = self.selection_fade_alpha(now);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_caret_alpha(blink_alpha);
+            renderer.set_selection_alpha(sel_alpha);
+        }
+        self.update_field_flashes(now);
         for anim in [&mut self.left_panel_anim, &mut self.right_panel_anim] {
             if let Some(spring) = anim {
                 spring.step(dt);
@@ -1349,14 +1707,10 @@ impl App {
             sw.alpha_spring.step(dt);
             sw.y_spring.step(dt);
             sw.sel_spring.step(dt);
-            sw.grow_spring.step(dt);
             app_views::step_hover_anims(&mut sw.hover_anims, dt);
         }
         if self.switcher.as_ref().is_some_and(|sw| {
-            sw.closing
-                && sw.alpha_spring.settled(0.001)
-                && sw.y_spring.settled(0.05)
-                && sw.grow_spring.settled(0.001)
+            sw.closing && sw.alpha_spring.settled(0.001) && sw.y_spring.settled(0.05)
         }) {
             self.switcher = None;
         }
@@ -1416,13 +1770,14 @@ impl App {
         }
         if let Some(dd) = &mut self.font_dropdown {
             dd.alpha_spring.step(dt);
-            dd.grow_spring.step(dt);
             dd.sel_spring.step(dt);
             app_views::step_hover_anims(&mut dd.hover_anims, dt);
         }
-        if self.font_dropdown.as_ref().is_some_and(|dd| {
-            dd.closing && dd.alpha_spring.settled(0.001) && dd.grow_spring.settled(0.005)
-        }) {
+        if self
+            .font_dropdown
+            .as_ref()
+            .is_some_and(|dd| dd.closing && dd.alpha_spring.settled(0.001))
+        {
             self.font_dropdown = None;
         }
         if let Some(mb) = &mut self.block_menu {
@@ -1550,64 +1905,281 @@ impl App {
         else {
             return;
         };
-        let pos = (px, py);
-        if let Some(prev) = self.last_caret_pos {
-            let dist = ((pos.0 - prev.0).powi(2) + (pos.1 - prev.1).powi(2)).sqrt();
-            if dist > 2.0 {
-                match &mut self.caret_anim {
-                    Some((sx, sy)) => {
-                        sx.retarget(pos.0);
-                        sy.retarget(pos.1);
-                    }
-                    None => {
-                        self.caret_anim = Some((
-                            Spring::new(prev.0, pos.0, 550.0, 46.0),
-                            Spring::new(prev.1, pos.1, 550.0, 46.0),
-                        ));
-                    }
-                }
-            }
-        }
-        self.last_caret_pos = Some(pos);
+        self.doc_glide.sample((px, py));
     }
 
     /// Same glide sampling for the header title-edit caret.
     pub(crate) fn sample_title_caret_after_render(&mut self) {
-        if self.title_edit.is_none() {
-            self.clear_title_caret_anim();
-            return;
-        }
-        let Some((px, py, _ph)) = self
+        let pos = self
             .renderer
             .as_ref()
-            .and_then(|renderer| renderer.title_caret_screen_pos())
-        else {
-            return;
+            .and_then(|renderer| renderer.title_caret_screen_pos());
+        sample_glide(&mut self.title_glide, self.title_edit.is_some(), pos);
+    }
+
+    /// Same glide sampling for the inspector meta editor caret.
+    pub(crate) fn sample_meta_caret_after_render(&mut self) {
+        let pos = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.meta_caret_screen_pos());
+        sample_glide(&mut self.meta_glide, self.meta_edit.is_some(), pos);
+    }
+
+    /// Same glide sampling for the sidebar rename caret.
+    pub(crate) fn sample_rename_caret_after_render(&mut self) {
+        let pos = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.rename_caret_screen_pos());
+        sample_glide(&mut self.rename_glide, self.sidebar_edit.is_some(), pos);
+    }
+
+    /// Same glide sampling for the quick-switcher query caret.
+    pub(crate) fn sample_switcher_caret_after_render(&mut self) {
+        let pos = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.switcher_caret_screen_pos());
+        sample_glide(&mut self.switcher_glide, self.switcher.is_some(), pos);
+    }
+
+    /// Same glide sampling for the emoji-picker query caret.
+    pub(crate) fn sample_emoji_caret_after_render(&mut self) {
+        let pos = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.emoji_caret_screen_pos());
+        sample_glide(&mut self.emoji_glide, self.emoji_picker.is_some(), pos);
+    }
+
+    /// Same glide sampling for the database cell-editor caret.
+    pub(crate) fn sample_db_caret_after_render(&mut self) {
+        let active = self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some());
+        let pos = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.db_caret_screen_pos());
+        sample_glide(&mut self.db_glide, active, pos);
+    }
+
+    /// Screen position of the currently-active field's caret
+    /// (IME anchor; priority mirrors key routing: title, meta,
+    /// switcher, emoji, rename, database cell, then document).
+    fn active_caret_pos(&self, renderer: &Renderer) -> Option<(f32, f32, f32)> {
+        if self.title_edit.is_some() {
+            renderer.title_caret_screen_pos()
+        } else if self.meta_edit.is_some() {
+            renderer.meta_caret_screen_pos()
+        } else if self.switcher.is_some() {
+            renderer.switcher_caret_screen_pos()
+        } else if self.emoji_picker.is_some() {
+            renderer.emoji_caret_screen_pos()
+        } else if self.sidebar_edit.is_some() {
+            renderer.rename_caret_screen_pos()
+        } else if self
+            .database
+            .as_ref()
+            .is_some_and(|db| db.editing.is_some())
+        {
+            renderer.db_caret_screen_pos()
+        } else {
+            renderer.caret_screen_pos(self.doc.cursor())
+        }
+    }
+
+    fn any_caret_glide_active(&self) -> bool {
+        self.doc_glide.active()
+            || self.title_glide.active()
+            || self.meta_glide.active()
+            || self.rename_glide.active()
+            || self.switcher_glide.active()
+            || self.emoji_glide.active()
+            || self.db_glide.active()
+    }
+
+    /// Smooth caret blink alpha: solid while active, then a
+    /// fades-out/holds/fades-in cycle (1.2s period, 250ms fades).
+    fn caret_blink_alpha(&self, now: Instant, any_glide: bool) -> f32 {
+        if any_glide {
+            return 1.0;
+        }
+        let idle = now.duration_since(self.caret_activity).as_secs_f64();
+        if idle < 0.6 {
+            return 1.0;
+        }
+        let phase = (idle - 0.6) % 1.2;
+        let smooth = |t: f64| {
+            let t = t.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
         };
-        let pos = (px, py);
-        if let Some(prev) = self.last_title_caret_pos {
-            let dist = ((pos.0 - prev.0).powi(2) + (pos.1 - prev.1).powi(2)).sqrt();
-            if dist > 2.0 {
-                match &mut self.title_caret_anim {
-                    Some((sx, sy)) => {
-                        sx.retarget(pos.0);
-                        sy.retarget(pos.1);
-                    }
-                    None => {
-                        self.title_caret_anim = Some((
-                            Spring::new(prev.0, pos.0, 550.0, 46.0),
-                            Spring::new(prev.1, pos.1, 550.0, 46.0),
-                        ));
-                    }
+        if phase < 0.25 {
+            (1.0 - 0.88 * smooth(phase / 0.25)) as f32
+        } else if phase < 0.65 {
+            0.12
+        } else if phase < 0.9 {
+            (0.12 + 0.88 * smooth((phase - 0.65) / 0.25)) as f32
+        } else {
+            1.0
+        }
+    }
+
+    fn caret_visible(&self) -> bool {
+        self.title_edit.is_some()
+            || self.meta_edit.is_some()
+            || self.sidebar_edit.is_some()
+            || self.switcher.is_some()
+            || self.emoji_picker.is_some()
+            || self.table_edit.is_some()
+            || self
+                .database
+                .as_ref()
+                .is_some_and(|db| db.editing.is_some())
+            || (self.database.is_none() && !self.settings_open)
+    }
+
+    /// Next blink-driven wake deadline (None when the caret is
+    /// solid, gliding, or not visible).
+    fn caret_blink_deadline(&self) -> Option<Instant> {
+        if !self.caret_visible() || self.any_caret_glide_active() {
+            return None;
+        }
+        let idle = self.caret_activity.elapsed().as_secs_f64();
+        if idle < 0.6 {
+            return Some(self.caret_activity + Duration::from_secs_f64(0.6));
+        }
+        let phase = (idle - 0.6) % 1.2;
+        let in_fade = phase < 0.25 || (0.65..0.9).contains(&phase);
+        if in_fade {
+            return Some(Instant::now() + Duration::from_millis(16));
+        }
+        let next = [0.25, 0.65, 0.9, 1.2]
+            .into_iter()
+            .find(|&b| b > phase)
+            .unwrap_or(1.2);
+        Some(Instant::now() + Duration::from_secs_f64(next - phase))
+    }
+
+    /// Selection highlight fade-in alpha (0.35 -> 1 over 180ms
+    /// after a new selection appears; resets the fade on change).
+    fn selection_fade_alpha(&mut self, now: Instant) -> f32 {
+        let cur = self.doc.selection_range();
+        if cur != self.prev_doc_sel {
+            if cur.is_some() {
+                self.sel_fade_start = Some(now);
+            }
+            self.prev_doc_sel = cur;
+        }
+        if cur.is_none() {
+            self.sel_fade_start = None;
+        }
+        match self.sel_fade_start {
+            Some(t) => {
+                let e = now.duration_since(t).as_secs_f32();
+                if e >= 0.18 {
+                    self.sel_fade_start = None;
+                    1.0
+                } else {
+                    0.35 + 0.65 * (e / 0.18)
                 }
             }
+            None => 1.0,
         }
-        self.last_title_caret_pos = Some(pos);
+    }
+
+    /// Live insert-flash for a field: (byte range, alpha factor
+    /// 1->0 over 300ms), mirroring the document insert flash.
+    fn field_flash(&self, kind: FieldKind) -> Option<(usize, usize, f32)> {
+        let (_, at, start, end) = self
+            .field_flashes
+            .iter()
+            .find(|(k, _, _, _)| *k == kind)?;
+        let e = at.elapsed().as_secs_f32();
+        if e >= 0.3 {
+            return None;
+        }
+        Some((*start, *end, 1.0 - e / 0.3))
+    }
+
+    /// Diffs each active field's live buffer against last frame's
+    /// and records an insert flash for inserted ranges (the same
+    /// diff the document editor's insert flash uses).
+    fn update_field_flashes(&mut self, now: Instant) {
+        // Take the prev/flash stores out so live buffers can be
+        // borrowed by reference (no per-frame clones of every
+        // active field's text).
+        let mut prev_buffers = std::mem::take(&mut self.field_prev_buffers);
+        let mut flashes = std::mem::take(&mut self.field_flashes);
+        let mut currents: Vec<(FieldKind, &str)> = Vec::new();
+        if let Some(edit) = &self.title_edit {
+            currents.push((FieldKind::Title, &edit.buffer));
+        }
+        if let Some(edit) = &self.meta_edit {
+            currents.push((FieldKind::Meta, &edit.buffer));
+        }
+        if let Some(edit) = &self.sidebar_edit {
+            currents.push((FieldKind::Rename, &edit.buffer));
+        }
+        if let Some(edit) = &self.table_edit {
+            currents.push((FieldKind::Table, &edit.text));
+        }
+        if let Some(sw) = &self.switcher {
+            currents.push((FieldKind::Switcher, &sw.query));
+        }
+        if let Some(picker) = &self.emoji_picker {
+            currents.push((FieldKind::Emoji, &picker.query));
+        }
+        if let Some(db) = &self.database
+            && let Some(editing) = &db.editing
+        {
+            currents.push((FieldKind::Db, editing));
+        }
+        for (kind, buf) in &currents {
+            let prev = prev_buffers
+                .iter()
+                .find(|(k, _)| k == kind)
+                .map(|(_, s)| s.as_str());
+            if let Some(prev) = prev
+                && prev != *buf
+                && let Some((start, end)) = inserted_range(prev, buf)
+            {
+                flashes.retain(|(k, _, _, _)| k != kind);
+                flashes.push((*kind, now, start, end));
+            }
+        }
+        prev_buffers.retain(|(k, _)| currents.iter().any(|(ck, _)| ck == k));
+        for (kind, buf) in currents {
+            if let Some(slot) = prev_buffers.iter_mut().find(|(k, _)| *k == kind) {
+                if slot.1 != buf {
+                    slot.1 = buf.to_owned();
+                }
+            } else {
+                prev_buffers.push((kind, buf.to_owned()));
+            }
+        }
+        flashes.retain(|(k, at, _, _)| {
+            at.elapsed().as_secs_f32() < 0.3 && prev_buffers.iter().any(|(pk, _)| pk == k)
+        });
+        self.field_prev_buffers = prev_buffers;
+        self.field_flashes = flashes;
     }
 
     fn animations_active(&self) -> bool {
-        if self.caret_anim.is_some()
-            || self.title_caret_anim.is_some()
+        if self.doc_glide.active()
+            || self.title_glide.active()
+            || self.meta_glide.active()
+            || self.rename_glide.active()
+            || self.switcher_glide.active()
+            || self.emoji_glide.active()
+            || self.db_glide.active()
+            || self.sel_fade_start.is_some()
+            || self
+                .field_flashes
+                .iter()
+                .any(|(_, at, _, _)| at.elapsed().as_secs_f32() < 0.3)
             || !self.cover_anim.settled(0.001)
             || !self.cover_hover_alpha.settled(0.001)
             || self.scroll_spring.is_some()
@@ -1654,7 +2226,7 @@ impl App {
             || self
                 .font_dropdown
                 .as_ref()
-                .is_some_and(|dd| !dd.alpha_spring.settled(0.001) || !dd.grow_spring.settled(0.005))
+                .is_some_and(|dd| !dd.alpha_spring.settled(0.001))
             || self.left_hover_anims.values().any(|s| !s.settled(0.001))
             || self.right_hover_anims.values().any(|s| !s.settled(0.001))
             || self.chevron_anims.values().any(|s| !s.settled(0.05))
@@ -1698,8 +2270,22 @@ impl App {
             || self.drag_float.is_some_and(|f| !f.settled(0.5))
             || self.drag_float_x.is_some_and(|f| !f.settled(0.5))
             // Held gutter drags keep frames flowing for edge
-            // autoscroll even when every spring has settled.
-            || self.gutter_drag.as_ref().is_some_and(|d| d.dragging)
+            // autoscroll — but only while the pointer is in an
+            // edge zone AND scrolling that way can still move
+            // (at the scroll limit the drag would otherwise spin
+            // redraws at 60fps until release).
+            || self.gutter_drag.as_ref().is_some_and(|d| {
+                d.dragging
+                    && self.pointer_inside
+                    && self.renderer.as_ref().is_some_and(|r| {
+                        let (_, ly) = self.logical_mouse_pos();
+                        let top_edge = renderer::TOOLBAR_H + 8.0;
+                        let bottom_edge = r.logical_height() - renderer::STATUS_H - 8.0;
+                        (ly < top_edge + 40.0 && r.scroll_offset() > 0.0)
+                            || (ly > bottom_edge - 40.0
+                                && r.scroll_offset() < r.max_scroll())
+                    })
+            })
             || self
                 .settings_sel_spring
                 .as_ref()
@@ -1942,6 +2528,7 @@ impl ApplicationHandler for App {
                         }
                     }
                     Ime::Preedit(text, _selection) => {
+                        self.caret_activity = Instant::now();
                         self.ime_preedit = if text.is_empty() { None } else { Some(text) };
                         if let Some(renderer) = &mut self.renderer {
                             renderer.set_ime_preedit(self.ime_preedit.clone());
@@ -1952,6 +2539,7 @@ impl ApplicationHandler for App {
                         if let Some(renderer) = &mut self.renderer {
                             renderer.set_ime_preedit(None);
                         }
+                        self.caret_activity = Instant::now();
                         self.route_ime_commit(&text);
                     }
                 }
@@ -2151,6 +2739,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.caret_activity = Instant::now();
                 if self
                     .emoji_picker
                     .as_ref()
@@ -2270,8 +2859,17 @@ impl ApplicationHandler for App {
                 }
                 self.sample_caret_after_render();
                 self.sample_title_caret_after_render();
-                if let (Some(window), Some(renderer)) = (&self.window, &self.renderer)
-                    && let Some((cx, cy, ch)) = renderer.caret_screen_pos(self.doc.cursor())
+                self.sample_meta_caret_after_render();
+                self.sample_rename_caret_after_render();
+                self.sample_switcher_caret_after_render();
+                self.sample_emoji_caret_after_render();
+                self.sample_db_caret_after_render();
+                let active_caret_pos = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| self.active_caret_pos(renderer));
+                if let (Some(window), Some(_renderer)) = (&self.window, &self.renderer)
+                    && let Some((cx, cy, ch)) = active_caret_pos
                 {
                     let rect = (cx, cy, ch);
                     if self.last_ime_rect != Some(rect) {
@@ -2321,6 +2919,16 @@ impl ApplicationHandler for App {
                 self.request_redraw();
             } else {
                 wake = Some(deadline);
+            }
+        }
+        if let Some(deadline) = self.cover_persist_deadline {
+            if deadline <= now {
+                self.request_redraw();
+            } else {
+                wake = Some(match wake {
+                    Some(existing) => existing.min(deadline),
+                    None => deadline,
+                });
             }
         }
         if let Some(deadline) = self.size_save_deadline {
@@ -2403,6 +3011,16 @@ impl ApplicationHandler for App {
                 Some(existing) => existing.min(deadline),
                 None => deadline,
             });
+        }
+        if let Some(deadline) = self.caret_blink_deadline() {
+            if deadline <= now {
+                self.request_redraw();
+            } else {
+                wake = Some(match wake {
+                    Some(existing) => existing.min(deadline),
+                    None => deadline,
+                });
+            }
         }
         match wake {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
@@ -2505,9 +3123,7 @@ fn main() {
         cover_hover_alpha: Spring::sel(0.0),
         cover_drag: None,
         title_edit: None,
-        title_caret_anim: None,
-        last_title_caret_pos: None,
-        title_caret_offset: (0.0, 0.0),
+        title_glide: CaretGlide::default(),
         page_backlinks: Vec::new(),
         broken_link_hrefs: HashSet::new(),
         broken_links_all: Vec::new(),
@@ -2555,8 +3171,17 @@ fn main() {
         settings_alpha_spring: None,
         settings_y_spring: None,
         settings_hover_anims: HashMap::new(),
-        caret_anim: None,
-        last_caret_pos: None,
+        doc_glide: CaretGlide::default(),
+        meta_glide: CaretGlide::default(),
+        rename_glide: CaretGlide::default(),
+        switcher_glide: CaretGlide::default(),
+        emoji_glide: CaretGlide::default(),
+        db_glide: CaretGlide::default(),
+        caret_activity: Instant::now(),
+        field_flashes: Vec::new(),
+        field_prev_buffers: Vec::new(),
+        sel_fade_start: None,
+        prev_doc_sel: None,
         scroll_spring: None,
         sidebar_scroll_spring: None,
         right_scroll_spring: None,
@@ -2632,5 +3257,112 @@ mod spring_tests {
         spring.retarget(0.0);
         assert_eq!(spring.velocity, velocity_before);
         assert_eq!(spring.target, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod field_history_tests {
+    use super::{FieldEditKind, FieldHistory, word_left_offset, word_right_offset};
+
+    #[test]
+    fn word_offsets_match_document_semantics() {
+        // Skip trailing spaces, then the word run.
+        assert_eq!(word_left_offset("hello world  ", 13), 6);
+        assert_eq!(word_left_offset("hello, world", 12), 7);
+        assert_eq!(word_left_offset("hello   ", 8), 0);
+        assert_eq!(word_left_offset("", 0), 0);
+        assert_eq!(word_left_offset("abc", 0), 0);
+        // Right: skip non-word, then the word run.
+        assert_eq!(word_right_offset("  hi there", 0), 4);
+        assert_eq!(word_right_offset("hi there", 0), 2);
+        assert_eq!(word_right_offset("hi  ", 2), 4);
+        assert_eq!(word_right_offset("", 0), 0);
+        // Mid-word carets land on the run edges.
+        assert_eq!(word_left_offset("hello world", 8), 6);
+        assert_eq!(word_right_offset("hello world", 8), 11);
+    }
+
+    #[test]
+    fn field_history_coalesces_inserts_and_redoes() {
+        let mut history = FieldHistory::default();
+        let mut buffer = String::from("a");
+        let mut caret = 1usize;
+        let mut anchor: Option<usize> = None;
+        // Two consecutive inserts coalesce into one undo step.
+        history.record(&buffer, caret, anchor, FieldEditKind::Insert);
+        buffer.push('b');
+        caret += 1;
+        history.record(&buffer, caret, anchor, FieldEditKind::Insert);
+        buffer.push('c');
+        caret += 1;
+        assert!(history.undo(&mut buffer, &mut caret, &mut anchor));
+        assert_eq!((buffer.as_str(), caret), ("a", 1));
+        assert!(history.redo(&mut buffer, &mut caret, &mut anchor));
+        assert_eq!((buffer.as_str(), caret), ("abc", 3));
+        // A delete after inserts is its own step.
+        history.record(&buffer, caret, anchor, FieldEditKind::Delete);
+        buffer.pop();
+        caret -= 1;
+        assert!(history.undo(&mut buffer, &mut caret, &mut anchor));
+        assert_eq!((buffer.as_str(), caret), ("abc", 3));
+        // Undo exhaustion is a clean false.
+        assert!(history.undo(&mut buffer, &mut caret, &mut anchor));
+        assert!(!history.undo(&mut buffer, &mut caret, &mut anchor));
+    }
+
+    #[test]
+    fn caret_glide_settles_back_to_zero_offset() {
+        use super::CaretGlide;
+        let mut glide = CaretGlide::default();
+        glide.sample((10.0, 20.0));
+        assert!(!glide.active());
+        glide.sample((60.0, 20.0));
+        assert!(glide.active());
+        glide.step(1.0 / 60.0);
+        // Mid-glide the drawn caret trails the raw position.
+        assert!(glide.offset.0 < 0.0 && glide.offset.0 > -60.0);
+        for _ in 0..120 {
+            glide.step(1.0 / 60.0);
+        }
+        assert!(!glide.active());
+        assert_eq!(glide.offset, (0.0, 0.0));
+        // Clearing (editor closed / page switch) resets fully.
+        glide.sample((200.0, 20.0));
+        glide.clear();
+        assert!(!glide.active());
+        assert_eq!(glide.offset, (0.0, 0.0));
+        glide.sample((260.0, 20.0));
+        assert!(!glide.active());
+    }
+
+    #[test]
+    fn field_history_new_edit_clears_redo() {
+        let mut history = FieldHistory::default();
+        let mut buffer = String::from("x");
+        let mut caret = 1usize;
+        let mut anchor: Option<usize> = None;
+        history.record(&buffer, caret, anchor, FieldEditKind::Delete);
+        buffer.pop();
+        caret -= 1;
+        assert!(history.undo(&mut buffer, &mut caret, &mut anchor));
+        history.record(&buffer, caret, anchor, FieldEditKind::Insert);
+        buffer.push('y');
+        assert!(!history.redo(&mut buffer, &mut caret, &mut anchor));
+    }
+
+    #[test]
+    fn selection_helpers_take_and_replace() {
+        use super::{sel_range, take_caret_selection, take_range_selection};
+        let mut buffer = String::from("hello world");
+        let mut caret = 11usize;
+        let mut anchor = Some(6usize);
+        assert_eq!(sel_range(caret, anchor), Some((6, 11)));
+        assert!(take_caret_selection(&mut buffer, &mut caret, &mut anchor));
+        assert_eq!((buffer.as_str(), caret, anchor), ("hello ", 6, None));
+        assert!(!take_caret_selection(&mut buffer, &mut caret, &mut anchor));
+        let mut sel = Some((0, 6usize));
+        assert!(take_range_selection(&mut buffer, &mut sel));
+        assert_eq!(buffer.as_str(), "");
+        assert_eq!(sel, None);
     }
 }

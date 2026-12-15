@@ -8,8 +8,8 @@
 //! matches a built-in replaces it; new ids are appended to the
 //! cycle). Invalid files are skipped with a log line.
 //!
-//! Exactly one Sepia preset exists: paper palette on the warm
-//! Dawn gradient (cream → apricot → gold).
+//! The Sepia family has two presets (`sepia` + `sepia-light`):
+//! paper palettes on warm gradient backgrounds.
 
 use super::Theme;
 use serde::Deserialize;

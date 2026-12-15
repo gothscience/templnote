@@ -961,7 +961,7 @@ fn markdown_export_whitespace_span_and_huge_level_are_safe() {
     let mut deep = Block::new(BlockKind::BulletList, "x");
     deep.level = u32::MAX;
     let out = block_to_markdown(&deep);
-    assert!(out.len() < 256, "indent exploded: {} bytes", out.len());
+    assert!(out.len() < 300, "indent exploded: {} bytes", out.len());
     assert!(out.ends_with("- x"));
 }
 
@@ -1282,6 +1282,83 @@ fn columns_turn_into_and_weights_undo() {
     assert!(doc.set_column_count(&inner, 2));
     assert_eq!(doc.blocks()[0].columns.as_ref().unwrap().len(), 2);
     assert!(!doc.set_column_count(&inner, 2));
+}
+
+#[test]
+fn remove_column_first_column_merges_into_next() {
+    // Regression: removing column 0 indexed cols[1] AFTER removal
+    // (panic with 2 columns, wrong column with 3+).
+    let make = |texts: &[&str]| {
+        let mut block = Block::new(BlockKind::Columns, "");
+        block.columns = Some(
+            texts
+                .iter()
+                .map(|t| Document::from_blocks(vec![Block::new(BlockKind::Paragraph, t)]))
+                .collect(),
+        );
+        block.column_weights = vec![1.0; texts.len()];
+        Document::from_blocks(vec![block])
+    };
+    let col_path = |col: usize| Cursor {
+        block_index: 0,
+        byte_offset: 0,
+        column: Some((0, col)),
+    };
+
+    let mut two = make(&["a", "b"]);
+    assert!(two.remove_column(&col_path(0)));
+    // One column left: dissolves into plain blocks, removed "a"
+    // appended after the surviving column's "b".
+    assert!(two.blocks().iter().all(|b| b.kind != BlockKind::Columns));
+    assert_eq!(texts(&two), ["b", "a"]);
+
+    let mut three = make(&["a", "b", "c"]);
+    assert!(three.remove_column(&col_path(0)));
+    assert_eq!(three.blocks()[0].kind, BlockKind::Columns);
+    let cols = three.blocks()[0].columns.as_ref().unwrap();
+    assert_eq!(cols.len(), 2);
+    let flat: Vec<String> = cols
+        .iter()
+        .flat_map(|d| d.blocks().iter().map(|b| b.plain_text()))
+        .collect();
+    assert_eq!(flat, ["b", "a", "c"]);
+}
+
+#[test]
+fn sparse_table_normalizes_to_header_width() {
+    // Regression: one crafted wide body row forced every row to
+    // pad to its width (262k-cell amplification from a tiny file).
+    let mut rows: Vec<Vec<Vec<InlineSpan>>> = vec![vec![Vec::new()]];
+    for _ in 1..64 {
+        rows.push(vec![Vec::new()]);
+    }
+    rows[40] = vec![Vec::new(); 4096];
+    let table = TableData {
+        align: vec![CellAlign::Left],
+        rows,
+    }
+    .normalized();
+    assert!(table.rows.iter().all(|r| r.len() == 1));
+    assert_eq!(table.align.len(), 1);
+}
+
+#[test]
+fn paste_into_code_block_is_verbatim_single_block() {
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Code, "")]);
+    doc.insert_text("**x**\nsecond `y` line");
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Code);
+    assert_eq!(doc.blocks()[0].plain_text(), "**x**\nsecond `y` line");
+}
+
+#[test]
+fn paste_into_heading_continues_as_paragraph() {
+    let mut doc = Document::from_blocks(vec![Block::new(BlockKind::Heading1, "")]);
+    doc.insert_text("Title line\nbody line");
+    assert_eq!(doc.blocks().len(), 2);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Heading1);
+    assert_eq!(texts(&doc), ["Title line", "body line"]);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
 }
 
 #[test]

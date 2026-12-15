@@ -317,7 +317,10 @@ impl App {
                 self.row_anims.insert(
                     node.node_id.clone(),
                     RowAnim {
-                        at: Instant::now() + Duration::from_millis(stagger * 25),
+                        // Cap the stagger: unbounded, a 400-row
+                        // expansion schedules ~10s of redraws for
+                        // mostly invisible pending rows.
+                        at: Instant::now() + Duration::from_millis(stagger.min(20) * 25),
                         alpha: Spring::new(0.0, 1.0, 300.0, 30.0),
                         y: Spring::new(from_offset, 0.0, 260.0, 30.0),
                     },
@@ -515,13 +518,41 @@ impl App {
     pub(crate) fn visible_tree_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
         let row_h = SIDEBAR_ROW_H;
         let mut merged: Vec<(f32, SidebarRowView)> = Vec::new();
-        for (i, node) in self.tree_nodes.iter().enumerate() {
+        // Window before building: with no departing rows the list
+        // is already index-ordered, so slice by scroll position
+        // (with margin) instead of building + sorting every node
+        // per frame; the exact y-filter below still applies.
+        let windowed = self.departing_rows.is_empty();
+        let start = if windowed {
+            (((scroll - 120.0) / row_h).floor() as i64).max(0) as usize
+        } else {
+            0
+        };
+        for (i, node) in self.tree_nodes.iter().enumerate().skip(start) {
+            if windowed && merged.len() >= 160 {
+                break;
+            }
             let (alpha, y_offset) = self.row_anim_values(&node.node_id);
+            // The sidebar rename editor shows its live buffer
+            // (with gliding caret) in place of the node label.
+            let (label, caret) = match &self.sidebar_edit {
+                Some(edit) if edit.node_id == node.node_id => (
+                    edit.buffer.clone(),
+                    Some(RowCaret {
+                        byte: edit.buffer.len(),
+                        offset: self.rename_glide.offset,
+                        kind: RowCaretKind::Rename,
+                        sel: edit.sel,
+                        flash: self.field_flash(FieldKind::Rename),
+                    }),
+                ),
+                _ => (node.label.clone(), None),
+            };
             merged.push((
                 i as f32,
                 SidebarRowView {
                     node_id: node.node_id.clone(),
-                    label: node.label.clone(),
+                    label,
                     depth: node.depth,
                     y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
                     selected: self.selected_node.as_ref() == Some(&node.node_id),
@@ -533,6 +564,7 @@ impl App {
                     alpha,
                     y_offset,
                     deletable: true,
+                    caret,
                 },
             ));
         }
@@ -557,10 +589,15 @@ impl App {
                     alpha,
                     y_offset: dep.y.value,
                     deletable: false,
+                    caret: None,
                 },
             ));
         }
-        merged.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if windowed {
+            // Already in index order (departing rows absent).
+        } else {
+            merged.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        }
         merged
             .into_iter()
             .map(|(_, row)| row)
@@ -619,6 +656,7 @@ impl App {
                 alpha: 1.0,
                 y_offset: 0.0,
                 deletable: false,
+                caret: None,
             })
             .collect()
     }
@@ -706,10 +744,15 @@ impl App {
             self.selected_node = Some(node_id.clone());
             self.expanded_nodes
                 .insert(format!("dir:{}", parent.display()));
-            self.sidebar_edit = Some(SidebarEditState {
-                node_id,
-                buffer: "Untitled".to_owned(),
-            });
+            if self.begin_modal_field() {
+                self.rename_glide.clear();
+                self.sidebar_edit = Some(SidebarEditState {
+                    node_id,
+                    buffer: "Untitled".to_owned(),
+                    sel: None,
+                    history: FieldHistory::default(),
+                });
+            }
             self.sidebar_version += 1;
         }
     }

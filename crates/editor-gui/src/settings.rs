@@ -87,7 +87,7 @@ pub struct PersistedSettings {
     pub code_font: String,
     /// Editor body font size in points (Word-style ladder).
     pub editor_font_size: f32,
-    /// Trial 3D snow theme (default on for evaluation).
+    /// Trial 3D snow theme (default off).
     pub snow_theme: bool,
     /// App background spec: `none` / `gradient:N` / `wallpaper:/path`.
     pub background: String,
