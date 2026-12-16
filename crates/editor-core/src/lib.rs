@@ -6,7 +6,7 @@
 //! of its segment texts; cursor byte offsets always refer to that plain
 //! text. This is the canonical model that storage and MCP serialize.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -678,6 +678,9 @@ struct Snapshot {
     blocks: Vec<Block>,
     cursor: Cursor,
     selection_anchor: Option<Cursor>,
+    /// Multi-block selection (block ids) at snapshot time, so
+    /// undo/redo restores the selection mode the user was in.
+    selected_blocks: HashSet<String>,
     /// Estimated retained bytes, computed once at push time
     /// (all owned strings incl. table cells), so stack totals
     /// are O(steps) per push rather than O(steps x document).
@@ -710,6 +713,13 @@ pub struct Document {
     blocks: Vec<Block>,
     cursor: Cursor,
     selection_anchor: Option<Cursor>,
+    /// Multi-block selection: ids of whole blocks selected as
+    /// units (GUI gutter Ctrl/Shift-click), distinct from the
+    /// text range selection above. The two modes are mutually
+    /// exclusive — entering one clears the other. Ids (not
+    /// indexes) so the selection survives moves and edits; ids
+    /// of deleted blocks simply stop resolving.
+    selected_blocks: HashSet<String>,
     undo_stack: VecDeque<Snapshot>,
     redo_stack: VecDeque<Snapshot>,
     last_edit_kind: Option<EditKind>,
@@ -736,6 +746,7 @@ impl Clone for Document {
             blocks: self.blocks.clone(),
             cursor: self.cursor,
             selection_anchor: self.selection_anchor,
+            selected_blocks: self.selected_blocks.clone(),
             undo_stack: self.undo_stack.clone(),
             redo_stack: self.redo_stack.clone(),
             last_edit_kind: self.last_edit_kind,
@@ -765,6 +776,7 @@ impl Document {
             cursor: Cursor { block_index: 0, column: None, byte_offset: 0,
             },
             selection_anchor: None,
+            selected_blocks: HashSet::new(),
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
             last_edit_kind: None,
@@ -1144,10 +1156,12 @@ impl Document {
 
     pub fn clear_selection(&mut self) {
         self.selection_anchor = None;
+        self.selected_blocks.clear();
         self.break_undo_group();
     }
 
     pub fn select_all(&mut self) {
+        self.selected_blocks.clear();
         let paths = self.flat_paths();
         let (Some(first), Some(last)) = (paths.first(), paths.last()) else {
             return;
@@ -1170,6 +1184,7 @@ impl Document {
     }
 
     pub fn select_word_at_cursor(&mut self) {
+        self.selected_blocks.clear();
         let text = self.block_at_cursor().plain_text();
         let offset = self.cursor.byte_offset.min(text.len());
         if text.is_empty() {
@@ -1377,6 +1392,9 @@ impl Document {
     }
 
     fn prepare_move(&mut self, extend: bool) {
+        // Any caret move (click, arrow, drag-select) leaves
+        // multi-block mode: the text caret/range owns the UI again.
+        self.selected_blocks.clear();
         if extend {
             if self.selection_anchor.is_none() {
                 self.selection_anchor = Some(self.cursor);
@@ -1394,6 +1412,7 @@ impl Document {
             blocks: self.blocks.clone(),
             cursor: self.cursor,
             selection_anchor: self.selection_anchor,
+            selected_blocks: self.selected_blocks.clone(),
             bytes: 0,
         }
     }
@@ -1402,6 +1421,7 @@ impl Document {
         self.blocks = snapshot.blocks;
         self.cursor = snapshot.cursor;
         self.selection_anchor = snapshot.selection_anchor;
+        self.selected_blocks = snapshot.selected_blocks;
         self.last_edit_kind = None;
     }
 
@@ -1631,6 +1651,9 @@ impl Document {
         if normalized.is_empty() {
             return;
         }
+        // Typing/pasting exits multi-block mode (snapshot taken
+        // by begin_edit still holds the old selection for undo).
+        self.selected_blocks.clear();
         self.begin_edit(EditKind::Other);
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
@@ -1725,6 +1748,7 @@ impl Document {
         if s.is_empty() {
             return;
         }
+        self.selected_blocks.clear();
         self.begin_edit(kind);
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
@@ -1762,6 +1786,7 @@ impl Document {
     }
 
     fn press_enter_inner(&mut self, soft: bool) {
+        self.selected_blocks.clear();
         self.begin_edit(EditKind::Other);
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
@@ -1912,6 +1937,7 @@ impl Document {
     }
 
     pub fn backspace(&mut self) {
+        self.selected_blocks.clear();
         if let Some(range) = self.selection_range() {
             self.begin_edit(EditKind::Deleting);
             self.delete_range_internal(range);
@@ -2188,6 +2214,7 @@ impl Document {
     }
 
     pub fn delete_forward(&mut self) {
+        self.selected_blocks.clear();
         if let Some(range) = self.selection_range() {
             self.begin_edit(EditKind::Deleting);
             self.delete_range_internal(range);
@@ -2449,6 +2476,24 @@ impl Document {
             return false;
         }
         let end = self.block_subtree_end(from);
+        self.move_block_segment(from, end, insert_before)
+    }
+
+    /// Shared segment move behind `move_block_to` (subtree of one
+    /// block) and multi-block drags (a contiguous selected run):
+    /// drains `[from.block_index..seg_end)` of `from`'s list and
+    /// inserts it at `insert_before`, preserving order. The
+    /// segment's block ids are unchanged, so id-based selection
+    /// and the caret (remapped by id) follow automatically.
+    fn move_block_segment(
+        &mut self,
+        from: &Cursor,
+        end: usize,
+        insert_before: &Cursor,
+    ) -> bool {
+        if self.block_at_cursor_path(from).is_none() {
+            return false;
+        }
         let seg_len = end.saturating_sub(from.block_index);
         if seg_len == 0 {
             return false;
@@ -2647,6 +2692,23 @@ impl Document {
             return false;
         }
         self.begin_edit(EditKind::Other);
+        self.set_block_kind_inner(path, kind)
+    }
+
+    /// Kind conversion without its own undo step (the caller has
+    /// begun the edit): shared by `set_block_kind_at` and the
+    /// multi-block bulk conversion, which resolves each block
+    /// afresh by id since conversions can shift indexes.
+    fn set_block_kind_inner(&mut self, path: &Cursor, kind: BlockKind) -> bool {
+        let Some(existing_kind) = self.block_at_cursor_path(path).map(|b| b.kind) else {
+            return false;
+        };
+        if kind == BlockKind::Columns && (existing_kind == BlockKind::Columns || path.column.is_some()) {
+            return false;
+        }
+        if kind == existing_kind {
+            return false;
+        }
         if kind == BlockKind::Columns {
             let idx = path.block_index;
             self.wrap_block_into_columns(idx, 2);
@@ -2726,15 +2788,457 @@ impl Document {
     }
 
     /// Selects exactly the block at `path` (anchor at its start,
-    /// caret at its end).
+    /// caret at its end). This is the *text-range* single-block
+    /// selection; whole-block multi-selection lives below.
     pub fn select_block_at(&mut self, path: &Cursor) {
         let Some(block) = self.block_at_cursor_path(path) else {
             return;
         };
         let len = block.byte_len();
+        self.selected_blocks.clear();
         self.selection_anchor = Some(self.same_list_cursor(path, path.block_index, 0));
         self.cursor = self.same_list_cursor(path, path.block_index, len);
         self.break_undo_group();
+    }
+
+    // ----- multi-block selection -------------------------------------
+    //
+    // Whole blocks selected as units (by id), independent of the
+    // text caret/range above. Entering this mode clears the text
+    // range; entering a text range (clicks, arrows, select-all/
+    // word/block, typing) clears this set. Bulk operations on
+    // the selection each run as a single undo step.
+
+    /// Every selectable block path in reading order, Columns
+    /// containers included (a container sorts before its
+    /// children). Unlike `flat_paths`, containers appear too.
+    fn ordered_block_paths(&self) -> Vec<Cursor> {
+        let mut out = Vec::new();
+        for (top, block) in self.blocks.iter().enumerate() {
+            if block.kind == BlockKind::Columns {
+                out.push(Cursor {
+                    block_index: top,
+                    byte_offset: 0,
+                    column: None,
+                });
+                if let Some(cols) = &block.columns {
+                    for (col, doc) in cols.iter().enumerate() {
+                        for idx in 0..doc.blocks.len() {
+                            out.push(Cursor {
+                                block_index: idx,
+                                byte_offset: 0,
+                                column: Some((top, col)),
+                            });
+                        }
+                    }
+                }
+            } else {
+                out.push(Cursor {
+                    block_index: top,
+                    byte_offset: 0,
+                    column: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Path of the block with this id (container or child), if any.
+    fn path_for_block_id(&self, id: &str) -> Option<Cursor> {
+        self.ordered_block_paths()
+            .into_iter()
+            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == id))
+    }
+
+    /// Drops selected ids that no longer resolve (deleted blocks).
+    fn prune_selected_blocks(&mut self) {
+        if self.selected_blocks.is_empty() {
+            return;
+        }
+        let alive: HashSet<String> = self
+            .ordered_block_paths()
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p).map(|b| b.id.clone()))
+            .collect();
+        self.selected_blocks.retain(|id| alive.contains(id));
+    }
+
+    /// Selected block paths in reading order (containers
+    /// included). Ids that no longer resolve are skipped.
+    pub fn selected_block_paths(&self) -> Vec<Cursor> {
+        self.ordered_block_paths()
+            .into_iter()
+            .filter(|p| {
+                self.block_at_cursor_path(p)
+                    .is_some_and(|b| self.selected_blocks.contains(&b.id))
+            })
+            .collect()
+    }
+
+    /// The live selected block ids (for rendering/fingerprints).
+    pub fn selected_block_ids(&self) -> &HashSet<String> {
+        &self.selected_blocks
+    }
+
+    pub fn has_block_selection(&self) -> bool {
+        !self.selected_blocks.is_empty()
+    }
+
+    pub fn selected_block_count(&self) -> usize {
+        self.selected_block_paths().len()
+    }
+
+    pub fn is_block_selected(&self, path: &Cursor) -> bool {
+        self.block_at_cursor_path(path)
+            .is_some_and(|b| self.selected_blocks.contains(&b.id))
+    }
+
+    /// Leaves multi-block mode without touching the caret.
+    pub fn clear_block_selection(&mut self) {
+        self.selected_blocks.clear();
+        self.break_undo_group();
+    }
+
+    /// Replaces the multi-selection with exactly `paths`
+    /// (unresolvable paths are ignored; empty clears the mode).
+    pub fn set_selected_blocks(&mut self, paths: &[Cursor]) {
+        self.selected_blocks = paths
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p).map(|b| b.id.clone()))
+            .collect();
+        self.selection_anchor = None;
+        self.break_undo_group();
+    }
+
+    /// Toggles one block in the multi-selection; returns whether
+    /// it is selected afterwards.
+    pub fn toggle_block_selected(&mut self, path: &Cursor) -> bool {
+        let Some(id) = self.block_at_cursor_path(path).map(|b| b.id.clone()) else {
+            return false;
+        };
+        self.selection_anchor = None;
+        self.break_undo_group();
+        if self.selected_blocks.remove(&id) {
+            false
+        } else {
+            self.selected_blocks.insert(id);
+            true
+        }
+    }
+
+    /// Selects the inclusive reading-order range between two
+    /// blocks (container paths included). Replaces any previous
+    /// multi-selection; unresolvable endpoints fall back to
+    /// selecting whichever endpoint resolves.
+    pub fn select_blocks_between(&mut self, from: &Cursor, to: &Cursor) {
+        let paths = self.ordered_block_paths();
+        let pos_of = |p: &Cursor| {
+            paths.iter().position(|q| {
+                q.block_index == p.block_index && q.column == p.column
+            })
+        };
+        let ids: HashSet<String> = match (pos_of(from), pos_of(to)) {
+            (Some(a), Some(b)) => {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                paths[lo..=hi]
+                    .iter()
+                    .filter_map(|p| self.block_at_cursor_path(p).map(|b| b.id.clone()))
+                    .collect()
+            }
+            _ => [from, to]
+                .iter()
+                .filter_map(|p| self.block_at_cursor_path(p).map(|b| b.id.clone()))
+                .collect(),
+        };
+        self.selected_blocks = ids;
+        self.selection_anchor = None;
+        self.break_undo_group();
+    }
+
+    /// Selects every block (containers included) as units.
+    pub fn select_all_blocks(&mut self) {
+        self.selected_blocks = self
+            .ordered_block_paths()
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p).map(|b| b.id.clone()))
+            .collect();
+        self.selection_anchor = None;
+        self.break_undo_group();
+    }
+
+    /// Contiguous run `(start, end)` (end exclusive, within the
+    /// path's own list) of selected blocks containing `path`:
+    /// the unit a group drag / Move up / Move down acts on.
+    /// `None` when `path` is not selected.
+    pub fn selected_block_run(&self, path: &Cursor) -> Option<(usize, usize)> {
+        if !self.is_block_selected(path) {
+            return None;
+        }
+        let (top, col) = match path.column {
+            Some(v) => v,
+            None => (path.block_index, 0),
+        };
+        let list = self.list_at(top, path.column.map(|(_, c)| c))?;
+        let selected_at = |i: usize| list.get(i).is_some_and(|b| self.selected_blocks.contains(&b.id));
+        let mut start = path.block_index;
+        while start > 0 && selected_at(start - 1) {
+            start -= 1;
+        }
+        let mut end = path.block_index + 1;
+        while end < list.len() && selected_at(end) {
+            end += 1;
+        }
+        let _ = col;
+        Some((start, end))
+    }
+
+    /// Clones of the selected blocks in reading order (rich
+    /// clipboard payload; ids are the live ones).
+    pub fn selected_block_clones(&self) -> Vec<Block> {
+        self.selected_block_paths()
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p).cloned())
+            .collect()
+    }
+
+    /// Plain text of the whole selection (one block per line;
+    /// a Columns container contributes its children's texts).
+    pub fn selected_blocks_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for block in self.selected_block_clones() {
+            if block.kind == BlockKind::Columns
+                && let Some(cols) = &block.columns
+            {
+                for col in cols {
+                    for child in col.blocks() {
+                        parts.push(child.plain_text());
+                    }
+                }
+            } else {
+                parts.push(block.plain_text());
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// Extended Markdown of the whole selection (blocks joined
+    /// by a blank-ish single newline, matching multi-line paste).
+    pub fn selected_blocks_markdown(&self) -> String {
+        self.selected_block_clones()
+            .iter()
+            .map(block_to_markdown)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Deletes every selected block as one undo step (removal by
+    /// id, so non-contiguous selections and columns need no
+    /// index bookkeeping). A sole surviving paragraph is left
+    /// behind when everything was selected. The caret lands at
+    /// the end of the surviving block before the first deleted
+    /// one (or the start of the next survivor). Returns false
+    /// when nothing is selected.
+    pub fn delete_selected_blocks(&mut self) -> bool {
+        self.prune_selected_blocks();
+        if self.selected_blocks.is_empty() {
+            return false;
+        }
+        // Caret landing spot, resolved by id after the removal.
+        let ordered = self.ordered_block_paths();
+        let first_sel = ordered
+            .iter()
+            .position(|p| self.is_block_selected(p))
+            .unwrap_or(0);
+        let id_of = |p: &Cursor| {
+            self.block_at_cursor_path(p).map(|b| b.id.clone())
+        };
+        let prev_survivor = ordered[..first_sel]
+            .iter()
+            .rev()
+            .find(|p| !self.is_block_selected(p))
+            .and_then(id_of);
+        let next_survivor = ordered[first_sel..]
+            .iter()
+            .find(|p| !self.is_block_selected(p))
+            .and_then(id_of);
+        let doomed: HashSet<String> = self.selected_blocks.clone();
+        self.begin_edit(EditKind::Other);
+        self.blocks.retain(|b| !doomed.contains(&b.id));
+        for block in &mut self.blocks {
+            if let Some(cols) = &mut block.columns {
+                for doc in cols.iter_mut() {
+                    doc.blocks.retain(|b| !doomed.contains(&b.id));
+                }
+            }
+        }
+        if self.blocks.is_empty() {
+            self.blocks.push(Block::new(BlockKind::Paragraph, ""));
+        }
+        self.normalize_columns();
+        self.selected_blocks.clear();
+        self.selection_anchor = None;
+        let landing = prev_survivor
+            .as_deref()
+            .and_then(|id| self.path_for_block_id(id))
+            .map(|mut p| {
+                p.byte_offset = self
+                    .block_at_cursor_path(&p)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0);
+                p
+            })
+            .or_else(|| {
+                next_survivor
+                    .as_deref()
+                    .and_then(|id| self.path_for_block_id(id))
+            });
+        self.cursor = self.clamp_cursor(landing.unwrap_or(Cursor::new(0, 0)));
+        true
+    }
+
+    /// Duplicates every selected block directly below itself
+    /// (fresh ids, to-dos unchecked — like `duplicate_at`) as
+    /// one undo step. A selected Columns container is duplicated
+    /// whole; its individually-selected children are not copied
+    /// twice. The selection follows the copies; the caret stays
+    /// with its original block (remapped by id).
+    pub fn duplicate_selected_blocks(&mut self) -> bool {
+        self.prune_selected_blocks();
+        if self.selected_blocks.is_empty() {
+            return false;
+        }
+        let container_ids: HashSet<String> = self
+            .selected_block_paths()
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p))
+            .filter(|b| b.kind == BlockKind::Columns)
+            .map(|b| b.id.clone())
+            .collect();
+        let effective: Vec<Cursor> = self
+            .selected_block_paths()
+            .into_iter()
+            .filter(|p| match p.column {
+                Some((top, _)) => !self
+                    .blocks
+                    .get(top)
+                    .is_some_and(|b| container_ids.contains(&b.id)),
+                None => true,
+            })
+            .collect();
+        if effective.is_empty() {
+            return false;
+        }
+        let mut clones: Vec<Block> = effective
+            .iter()
+            .filter_map(|p| {
+                self.block_at_cursor_path(p).map(|b| {
+                    let mut c = Self::clone_fresh(b);
+                    if c.kind == BlockKind::Todo {
+                        c.checked = false;
+                    }
+                    c
+                })
+            })
+            .collect();
+        if clones.is_empty() {
+            return false;
+        }
+        let caret_id = self.block_at_cursor().id.clone();
+        let caret_byte = self.cursor.byte_offset;
+        self.begin_edit(EditKind::Other);
+        // Insert in reverse reading order so earlier paths stay
+        // valid; record new ids per effective index.
+        let mut new_ids: Vec<Option<String>> = vec![None; effective.len()];
+        for (i, path) in effective.iter().enumerate().rev() {
+            let Some(clone) = clones.pop() else {
+                continue;
+            };
+            new_ids[i] = Some(clone.id.clone());
+            match path.column {
+                None => self.blocks.insert(path.block_index + 1, clone),
+                Some((top, col)) => {
+                    if let Some(list) = self.list_at_mut(top, Some(col)) {
+                        let at = (path.block_index + 1).min(list.len());
+                        list.insert(at, clone);
+                    }
+                }
+            }
+        }
+        self.selected_blocks = new_ids.into_iter().flatten().collect();
+        self.selection_anchor = None;
+        if let Some(p) = self.path_for_block_id(&caret_id) {
+            self.cursor = Cursor {
+                block_index: p.block_index,
+                byte_offset: caret_byte,
+                column: p.column,
+            };
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
+        true
+    }
+
+    /// Moves the contiguous selected run containing `from`
+    /// (within `from`'s list) so it lands at `insert_before` —
+    /// the group-drag operation. The run's last block, when a
+    /// Toggle, takes its indented children along (as a single
+    /// block move would). Non-contiguous selections outside the
+    /// run stay put. Selection ids are unchanged, so the whole
+    /// multi-selection follows its blocks. Returns false for
+    /// no-ops (unselected `from`, drop onto the run itself).
+    pub fn move_selected_blocks_to(
+        &mut self,
+        from: &Cursor,
+        insert_before: &Cursor,
+    ) -> bool {
+        let Some((start, run_end)) = self.selected_block_run(from) else {
+            return false;
+        };
+        let mut seg_from = *from;
+        seg_from.block_index = start;
+        // A trailing Toggle drags its subtree along even when
+        // the children themselves are not selected.
+        let last = Cursor {
+            block_index: run_end - 1,
+            byte_offset: 0,
+            column: from.column,
+        };
+        let end = self.block_subtree_end(&last).max(run_end);
+        self.move_block_segment(&seg_from, end, insert_before)
+    }
+
+    /// Inserts `blocks` (rich clipboard payloads) directly after
+    /// the block at `path`, in order, with fresh ids — one undo
+    /// step, caret at the first inserted block. Used by paste
+    /// when the internal clipboard holds whole blocks. Returns
+    /// false when `path` does not resolve or `blocks` is empty.
+    pub fn insert_blocks_after(&mut self, path: &Cursor, blocks: Vec<Block>) -> bool {
+        if blocks.is_empty() || self.block_at_cursor_path(path).is_none() {
+            return false;
+        }
+        let fresh: Vec<Block> = blocks.iter().map(Self::clone_fresh).collect();
+        self.begin_edit(EditKind::Other);
+        let first_index = path.block_index + 1;
+        match path.column {
+            None => {
+                for (i, block) in fresh.into_iter().enumerate() {
+                    self.blocks.insert(first_index + i, block);
+                }
+            }
+            Some((top, col)) => {
+                let Some(list) = self.list_at_mut(top, Some(col)) else {
+                    return false;
+                };
+                for (i, block) in fresh.into_iter().enumerate() {
+                    let at = (first_index + i).min(list.len());
+                    list.insert(at, block);
+                }
+            }
+        }
+        self.cursor = self.same_list_cursor(path, first_index, 0);
+        self.cursor = self.clamp_cursor(self.cursor);
+        self.selection_anchor = None;
+        self.selected_blocks.clear();
+        true
     }
 
     pub fn delete_selection(&mut self) -> bool {
@@ -3693,7 +4197,21 @@ impl Document {
             return false;
         }
         self.begin_edit(EditKind::Other);
-        let block = self.block_at_cursor_path_mut(path).unwrap();
+        self.apply_span_color_to_block(path, color, highlight);
+        true
+    }
+
+    /// Color application without its own undo step (caller has
+    /// begun the edit and checked something actually changes).
+    fn apply_span_color_to_block(
+        &mut self,
+        path: &Cursor,
+        color: Option<NamedColor>,
+        highlight: bool,
+    ) {
+        let Some(block) = self.block_at_cursor_path_mut(path) else {
+            return;
+        };
         let apply = |span: &mut InlineSpan| {
             if highlight {
                 span.highlight = color;
@@ -3713,7 +4231,126 @@ impl Document {
                 }
             }
         }
+    }
+
+    /// Converts every selected block to `kind` as one undo step
+    /// (blocks already of that kind, and Columns conversions
+    /// inside a column, are skipped). Paths are re-resolved by
+    /// id per block since conversions can shift indexes (a
+    /// divider gains a paragraph below; a container splices).
+    pub fn set_selected_blocks_kind(&mut self, kind: BlockKind) -> bool {
+        self.prune_selected_blocks();
+        if self.selected_blocks.is_empty() {
+            return false;
+        }
+        let ids: Vec<String> = self.selected_blocks.iter().cloned().collect();
+        let any_applicable = ids.iter().filter_map(|id| self.path_for_block_id(id)).any(|p| {
+            self.block_at_cursor_path(&p).is_some_and(|b| {
+                b.kind != kind
+                    && !(kind == BlockKind::Columns
+                        && (b.kind == BlockKind::Columns || p.column.is_some()))
+            })
+        });
+        if !any_applicable {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        let mut changed = false;
+        for id in &ids {
+            let Some(path) = self.path_for_block_id(id) else {
+                continue;
+            };
+            changed |= self.set_block_kind_inner(&path, kind);
+        }
+        if changed {
+            self.cursor = self.clamp_cursor(self.cursor);
+        }
+        changed
+    }
+
+    /// Sets paragraph alignment on every selected block as one
+    /// undo step. Returns whether anything changed.
+    pub fn set_selected_blocks_align(&mut self, align: BlockAlign) -> bool {
+        self.prune_selected_blocks();
+        let paths = self.selected_block_paths();
+        if !paths
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p))
+            .any(|b| b.align != align)
+        {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        for path in &paths {
+            if let Some(block) = self.block_at_cursor_path_mut(path) {
+                block.align = align;
+            }
+        }
         true
+    }
+
+    /// Sets (or clears) the font override on every selected
+    /// block as one undo step. Returns whether anything changed.
+    pub fn set_selected_blocks_font(&mut self, font: Option<String>) -> bool {
+        self.prune_selected_blocks();
+        let font = font
+            .map(|f| f.trim().to_string())
+            .filter(|f| !f.is_empty() && f.chars().count() <= 128);
+        let paths = self.selected_block_paths();
+        if !paths
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p))
+            .any(|b| b.font != font)
+        {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        for path in &paths {
+            if let Some(block) = self.block_at_cursor_path_mut(path) {
+                block.font = font.clone();
+            }
+        }
+        true
+    }
+
+    /// Applies a text color (`highlight=false`) or highlight
+    /// color to every span of every selected block as one undo
+    /// step. Returns whether anything changed.
+    fn set_selected_blocks_span_color(
+        &mut self,
+        color: Option<NamedColor>,
+        highlight: bool,
+    ) -> bool {
+        self.prune_selected_blocks();
+        let paths = self.selected_block_paths();
+        let any_changed = paths
+            .iter()
+            .filter_map(|p| self.block_at_cursor_path(p))
+            .any(|b| {
+                b.all_spans().iter().any(|s| {
+                    if highlight {
+                        s.highlight != color
+                    } else {
+                        s.color != color
+                    }
+                })
+            });
+        if !any_changed {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        for path in &paths {
+            self.apply_span_color_to_block(path, color, highlight);
+        }
+        true
+    }
+
+    pub fn set_selected_blocks_text_color(&mut self, color: Option<NamedColor>) -> bool {
+        self.set_selected_blocks_span_color(color, false)
+    }
+
+    pub fn set_selected_blocks_highlight(&mut self, color: Option<NamedColor>) -> bool {
+        self.set_selected_blocks_span_color(color, true)
     }
 
     pub fn set_callout_kind(&mut self, path: &Cursor, kind: CalloutKind) -> bool {

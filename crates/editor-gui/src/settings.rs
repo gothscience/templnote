@@ -49,6 +49,62 @@ struct WindowSettings {
     /// `"sepia"` (paper light, the default) or `"dark"`.
     #[serde(default)]
     theme: Option<String>,
+    /// Appearance mode: `"light"` / `"dark"` / `"system"`.
+    /// Absent (older configs) defaults to `"system"`.
+    #[serde(default)]
+    theme_mode: Option<String>,
+}
+
+/// Appearance mode (Settings → Appearance). The resolved
+/// light/dark family filters which theme presets the Theme row
+/// cycles and swaps the current preset to its same-family twin
+/// when the resolved family changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+impl ThemeMode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            ThemeMode::Light => "light",
+            ThemeMode::Dark => "dark",
+            ThemeMode::System => "system",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "light" => Some(ThemeMode::Light),
+            "dark" => Some(ThemeMode::Dark),
+            "system" => Some(ThemeMode::System),
+            _ => None,
+        }
+    }
+
+    /// Display name for the Settings Appearance row value.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::System => "System",
+        }
+    }
+
+    /// Cycle Light → Dark → System (forward) or reverse.
+    pub fn cycle(&self, forward: bool) -> Self {
+        let all = [ThemeMode::Light, ThemeMode::Dark, ThemeMode::System];
+        let cur = all.iter().position(|m| m == self).unwrap_or(2);
+        let next = if forward {
+            (cur + 1) % all.len()
+        } else {
+            (cur + all.len() - 1) % all.len()
+        };
+        all[next]
+    }
 }
 
 /// Default font families (bundled in `assets/fonts/`).
@@ -99,6 +155,9 @@ pub struct PersistedSettings {
     /// a palette with its native background. Absent in older
     /// configs → "sepia" (paper is the default for everyone).
     pub theme_preset: String,
+    /// Appearance mode filtering presets by light/dark family.
+    /// Absent in older configs → System (follow the OS portal).
+    pub theme_mode: ThemeMode,
 }
 
 /// Extensions that must never reach the system opener as-is: a
@@ -209,6 +268,7 @@ fn default_settings() -> PersistedSettings {
         backdrop_blur: 0.6,
         debug_borders: false,
         theme_preset: "sepia".to_string(),
+        theme_mode: ThemeMode::System,
         size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         left: PanelState {
             open: false,
@@ -295,6 +355,8 @@ pub(crate) fn load_settings() -> PersistedSettings {
         // Legacy/absent theme values migrate via the registry
         // normalizer (absent/unknown → "sepia", the default).
         theme_preset: crate::renderer::themes::normalize_preset_id(settings.theme.as_deref()),
+        theme_mode: ThemeMode::from_name(settings.theme_mode.as_deref().unwrap_or_default())
+            .unwrap_or_default(),
         size: (
             settings.width.max(MIN_WINDOW_WIDTH),
             settings.height.max(MIN_WINDOW_HEIGHT),
@@ -335,6 +397,7 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
         backdrop_blur: Some(settings.backdrop_blur),
         debug_borders: Some(settings.debug_borders),
         theme: Some(settings.theme_preset.clone()),
+        theme_mode: Some(settings.theme_mode.name().to_string()),
     };
     match serde_json::to_string_pretty(&serialized) {
         Ok(text) => {
@@ -374,5 +437,30 @@ mod zoom_tests {
         assert_eq!(snap_zoom(0.4), 0.5);
         assert_eq!(snap_zoom(9.0), 3.0);
         assert!(ZOOM_LADDER.contains(&1.0));
+    }
+}
+
+#[cfg(test)]
+mod theme_mode_tests {
+    use super::ThemeMode;
+
+    #[test]
+    fn names_and_defaults() {
+        assert_eq!(ThemeMode::default(), ThemeMode::System);
+        assert_eq!(ThemeMode::from_name("light"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::from_name("Dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::from_name("system"), Some(ThemeMode::System));
+        assert_eq!(ThemeMode::from_name(""), None);
+        assert_eq!(ThemeMode::from_name("sepia"), None);
+        assert_eq!(ThemeMode::Light.name(), "light");
+    }
+
+    #[test]
+    fn cycle_wraps_both_directions() {
+        assert_eq!(ThemeMode::Light.cycle(true), ThemeMode::Dark);
+        assert_eq!(ThemeMode::Dark.cycle(true), ThemeMode::System);
+        assert_eq!(ThemeMode::System.cycle(true), ThemeMode::Light);
+        assert_eq!(ThemeMode::Light.cycle(false), ThemeMode::System);
+        assert_eq!(ThemeMode::System.cycle(false), ThemeMode::Dark);
     }
 }

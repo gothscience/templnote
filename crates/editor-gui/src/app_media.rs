@@ -181,7 +181,7 @@ impl App {
     /// A first cover springs the band open, pushing content down;
     /// changing an existing cover crossfades in place.
     pub(crate) fn pick_cover_image(&mut self) {
-        let Some(path) = pick_file_dialog("Choose cover image", None) else {
+        let Some(path) = pick_file_dialog("Choose cover image", Some(PickFilter::Images)) else {
             return;
         };
         let Some((kind, id)) = self.ingest_media_path(&path) else {
@@ -708,10 +708,8 @@ impl App {
     }
 
     pub(crate) fn open_file_dialog(&mut self) {
-        let Some(path) = pick_file_dialog(
-            "Open Templnote Document",
-            Some("Templnote documents (*.templ *.md *.markdown *.txt)"),
-        ) else {
+        let Some(path) = pick_file_dialog("Open Templnote Document", Some(PickFilter::Documents))
+        else {
             return;
         };
         let is_templ = path.extension().is_some_and(|ext| ext == "templ");

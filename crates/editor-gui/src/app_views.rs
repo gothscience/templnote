@@ -82,7 +82,7 @@ fn apply_index_hover_springs(
 }
 
 /// Steps popup hover springs and drops settled, unhovered ones.
-pub(crate) fn step_hover_anims(anims: &mut HashMap<usize, Spring>, dt: f32) {
+pub(crate) fn step_hover_anims<K>(anims: &mut HashMap<K, Spring>, dt: f32) {
     for spring in anims.values_mut() {
         spring.step(dt);
     }
@@ -101,6 +101,16 @@ fn hover_version(anims: &HashMap<usize, Spring>) -> u64 {
 
 /// Folds accordion/hover animation progress into a version term so
 /// the cached scene re-renders while rows animate (not frozen).
+/// Deterministic fold of header-button hover alphas (vec
+/// order) into the panel view version, so hover fades bust
+/// the cached scene instead of freezing mid-fade.
+fn header_hover_q(header: &[PanelHeaderButton]) -> u64 {
+    header.iter().fold(0u64, |acc, b| {
+        acc.wrapping_mul(1_000_003)
+            ^ ((b.hover.clamp(0.0, 1.0) * 2048.0).round() as u64)
+    })
+}
+
 fn panel_anim_q(rows: &[SidebarRowView]) -> u64 {
     rows.iter().fold(0u64, |acc, row| {
         acc.wrapping_mul(1_000_003)
@@ -194,6 +204,19 @@ pub(crate) fn build_block_menu_items(
     let Some(block) = doc.block_at_cursor_path(path) else {
         return Vec::new();
     };
+    // Menu opened on a block inside a multi-block selection:
+    // group actions carry the selection count, Move up/down
+    // disable on the selected run's boundaries, and the
+    // single-block rows (todo/toggle/source) disappear.
+    let multi = doc.has_block_selection()
+        && doc.selected_block_count() > 1
+        && doc.is_block_selected(path);
+    let multi_count = if multi { doc.selected_block_count() } else { 0 };
+    let multi_run = if multi {
+        doc.selected_block_run(path)
+    } else {
+        None
+    };
     let list_len = match path.column {
         None => doc.blocks().len(),
         Some((top, col)) => doc
@@ -250,7 +273,11 @@ pub(crate) fn build_block_menu_items(
             false,
         ),
         item(
-            "Duplicate",
+            &if multi {
+                format!("Duplicate {multi_count} blocks")
+            } else {
+                "Duplicate".to_string()
+            },
             Some("Ctrl+Alt+D"),
             BlockMenuAction::Duplicate,
             false,
@@ -262,7 +289,8 @@ pub(crate) fn build_block_menu_items(
             Some("Alt+Shift+Up"),
             BlockMenuAction::MoveUp,
             false,
-            path.block_index == 0,
+            multi_run.is_some_and(|(start, _)| start == 0)
+                || (!multi && path.block_index == 0),
             false,
         ),
         item(
@@ -270,7 +298,16 @@ pub(crate) fn build_block_menu_items(
             Some("Alt+Shift+Down"),
             BlockMenuAction::MoveDown,
             false,
-            doc.block_subtree_end(path) >= list_len,
+            multi_run.is_some_and(|(_, end)| {
+                end == 0
+                    || doc
+                        .block_subtree_end(&Cursor {
+                            block_index: end - 1,
+                            byte_offset: 0,
+                            column: path.column,
+                        })
+                        >= list_len
+            }) || (!multi && doc.block_subtree_end(path) >= list_len),
             false,
         ),
         item(
@@ -343,6 +380,8 @@ pub(crate) fn build_block_menu_items(
         );
     }
     {
+        // Column restructuring stays single-block in this
+        // version: disabled while a group is selected.
         let col_at = 1 + textual as usize + if colorable { 2 } else { 0 } + textual as usize;
         items.insert(
             col_at,
@@ -351,12 +390,12 @@ pub(crate) fn build_block_menu_items(
                 None,
                 BlockMenuAction::ColumnParent,
                 false,
-                false,
+                multi,
                 false,
             ),
         );
     }
-    if block.kind == BlockKind::Todo {
+    if !multi && block.kind == BlockKind::Todo {
         items.push(item(
             if block.checked {
                 "Mark incomplete"
@@ -370,7 +409,7 @@ pub(crate) fn build_block_menu_items(
             false,
         ));
     }
-    if block.kind == BlockKind::Toggle {
+    if !multi && block.kind == BlockKind::Toggle {
         items.push(item(
             if block.collapsed {
                 "Expand"
@@ -384,7 +423,7 @@ pub(crate) fn build_block_menu_items(
             false,
         ));
     }
-    if matches!(block.kind, BlockKind::Math | BlockKind::Diagram) {
+    if !multi && matches!(block.kind, BlockKind::Math | BlockKind::Diagram) {
         items.push(item(
             if source_blocks.contains(&block.id) {
                 "Show rendered preview"
@@ -399,7 +438,11 @@ pub(crate) fn build_block_menu_items(
         ));
     }
     items.push(item(
-        "Delete",
+        &if multi {
+            format!("Delete {multi_count} blocks")
+        } else {
+            "Delete".to_string()
+        },
         Some("Ctrl+Alt+Backspace"),
         BlockMenuAction::Delete,
         true,
@@ -409,44 +452,241 @@ pub(crate) fn build_block_menu_items(
     items
 }
 
+/// Shared panel-view computation result (see
+/// `panel_view_parts`).
+struct PanelViewParts {
+    rows: Vec<SidebarRowView>,
+    width: f32,
+    focused: bool,
+    version: u64,
+    selected_y: Option<f32>,
+    header: Vec<PanelHeaderButton>,
+    actions: Vec<PanelHeaderButton>,
+}
+
 impl App {
-    pub(crate) fn sidebar_view(&mut self) -> SidebarView {
-        if !self.left_panel.open && self.left_panel_anim.is_none() {
-            return SidebarView {
-                open: false,
-                width: 0.0,
-                focused: false,
-                version: 0,
-                selected_y: None,
-                rows: Vec::new(),
-            };
+    /// Rows for one panel item (shared by both side builders
+    /// and the switch-transition outgoing layer).
+    fn panel_rows_for(
+        &self,
+        item: Option<PanelItem>,
+        scroll: f32,
+    ) -> Vec<SidebarRowView> {
+        match item {
+            Some(PanelItem::FileExplorer) => self.visible_tree_rows(scroll),
+            Some(PanelItem::Outline) => self.outline_rows(scroll),
+            Some(PanelItem::Properties) => self.properties_rows(scroll),
+            Some(PanelItem::Backlinks) => self.backlinks_rows(scroll),
+            None => Vec::new(),
         }
-        let mut rows = match self.left_panel.item {
-            Some(PanelItem::FileExplorer) => self.visible_tree_rows(self.sidebar_scroll),
-            Some(PanelItem::Outline) => self.outline_rows(self.sidebar_scroll),
-            Some(PanelItem::Properties) => self.properties_rows(self.sidebar_scroll),
-            Some(PanelItem::Backlinks) => self.backlinks_rows(self.sidebar_scroll),
-            None => self.assign_rows(PanelSide::Left),
+    }
+
+    /// Header switcher buttons for a side (fixed sides: left =
+    /// File Explorer; right = Outline/Properties/Backlinks),
+    /// with current hover fades. Rects are panel-relative.
+    /// Explorer create-action buttons for the compact row below
+    /// the header border: new-file / new-folder, left-aligned.
+    fn explorer_action_buttons(&self) -> Vec<PanelHeaderButton> {
+        [HeaderButtonId::CreateFile, HeaderButtonId::CreateFolder]
+            .iter()
+            .zip([8.0, 44.0])
+            .map(|(id, x)| PanelHeaderButton {
+                id: *id,
+                x,
+                y: renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 2.0,
+                w: 28.0,
+                h: 28.0,
+                hover: self
+                    .panel_header_hover
+                    .get(id)
+                    .map_or(0.0, |s| s.value.clamp(0.0, 1.0)),
+            })
+            .collect()
+    }
+
+    fn panel_header_buttons(&self, side: PanelSide) -> Vec<PanelHeaderButton> {
+        let hover_of = |id: HeaderButtonId| {
+            self.panel_header_hover
+                .get(&id)
+                .map_or(0.0, |s| s.value.clamp(0.0, 1.0))
         };
-        let width = self.effective_panel_width(PanelSide::Left);
+        let btn = |id: HeaderButtonId, x: f32| PanelHeaderButton {
+            id,
+            x,
+            y: renderer::TOOLBAR_H + 4.0,
+            w: 28.0,
+            h: 28.0,
+            hover: hover_of(id),
+        };
+        match side {
+            // Left (always File Explorer): identity icon only;
+            // create actions live in the row below the border.
+            PanelSide::Left => vec![btn(
+                HeaderButtonId::Switch(PanelItem::FileExplorer),
+                8.0,
+            )],
+            PanelSide::Right => [
+                HeaderButtonId::Switch(PanelItem::Outline),
+                HeaderButtonId::Switch(PanelItem::Properties),
+                HeaderButtonId::Switch(PanelItem::Backlinks),
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| btn(*id, 8.0 + i as f32 * 36.0))
+            .collect(),
+        }
+    }
+
+    /// Crossfade+drift blend for an in-flight panel-item switch:
+    /// incoming rows (drawn first, hit priority) fade/drift in
+    /// while the outgoing item's rows fade/drift out on top.
+    fn blend_panel_transition(
+        &mut self,
+        side: PanelSide,
+        scroll: f32,
+        incoming: Vec<SidebarRowView>,
+    ) -> Vec<SidebarRowView> {
+        let transition = match side {
+            PanelSide::Left => self.left_panel_transition.as_ref(),
+            PanelSide::Right => self.right_panel_transition.as_ref(),
+        }
+        .map(|tr| (tr.from, tr.spring.value.clamp(0.0, 1.0)));
+        let Some((from, t)) = transition else {
+            return incoming;
+        };
+        let mut blended: Vec<_> = incoming
+            .into_iter()
+            .map(|mut r| {
+                r.alpha *= t;
+                r.y_offset += 6.0 * (1.0 - t);
+                r
+            })
+            .collect();
+        if let Some(from_item) = from {
+            for mut r in self.panel_rows_for(Some(from_item), scroll) {
+                r.alpha *= 1.0 - t;
+                r.y_offset -= 6.0 * t;
+                blended.push(r);
+            }
+        }
+        blended
+    }
+
+    /// Shared sidebar/right panel view computation: rows
+    /// (with switch-transition blending), width, focus, version,
+    /// selected-row highlight, header buttons, and (left only)
+    /// Explorer action buttons.
+    fn panel_view_parts(&mut self, side: PanelSide) -> PanelViewParts {
+        let (scroll, version_counter, item) = match side {
+            PanelSide::Left => (
+                self.sidebar_scroll,
+                self.sidebar_version,
+                self.left_panel.item,
+            ),
+            PanelSide::Right => (
+                self.right_scroll,
+                self.right_version,
+                self.right_panel.item,
+            ),
+        };
+        let incoming = self.panel_rows_for(item, scroll);
+        let mut rows = self.blend_panel_transition(side, scroll, incoming);
+        // Dim the source row while its tree-drag ghost floats
+        // (Explorer rows only exist on the left).
+        if side == PanelSide::Left
+            && self.tree_drag.as_ref().is_some_and(|d| d.dragging)
+            && let Some(drag_id) = self.tree_drag.as_ref().map(|d| d.node_id.clone())
+        {
+            for row in &mut rows {
+                if row.node_id == drag_id {
+                    row.alpha *= 0.35;
+                }
+            }
+        }
+        let width = self.effective_panel_width(side);
         let (mx, my) = self.logical_mouse_pos();
-        mark_row_hover(&mut rows, mx, my, width);
-        apply_row_hover_springs(&mut self.left_hover_anims, &mut rows);
+        // Right panel occupies [logical_width - width, logical_width].
+        let rel_x = match side {
+            PanelSide::Left => mx,
+            PanelSide::Right => mx - (self.logical_window_width() - width),
+        };
+        let (anims, sel_spring) = match side {
+            PanelSide::Left => (&mut self.left_hover_anims, &mut self.left_sel_spring),
+            PanelSide::Right => (&mut self.right_hover_anims, &mut self.right_sel_spring),
+        };
+        mark_row_hover(&mut rows, rel_x, my, width);
+        apply_row_hover_springs(anims, &mut rows);
         let hover_idx = rows
             .iter()
             .position(|row| row.hovered)
             .map(|i| i + 1)
             .unwrap_or(0);
-        let (sel_q, selected_y) = retarget_panel_sel_spring(&mut self.left_sel_spring, &rows);
+        let (sel_q, selected_y) = retarget_panel_sel_spring(sel_spring, &rows);
         let anim_q = panel_anim_q(&rows);
+        let header = self.panel_header_buttons(side);
+        let actions = if side == PanelSide::Left {
+            self.explorer_action_buttons()
+        } else {
+            Vec::new()
+        };
+        let header_q = header_hover_q(&header)
+            ^ if side == PanelSide::Left {
+                header_hover_q(&actions).rotate_left(23)
+            } else {
+                0
+            };
+        let version = ((version_counter * 1024 + hover_idx as u64) ^ (sel_q << 48))
+            ^ anim_q.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ header_q.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let focused = self.panel_focus
+            == match side {
+                PanelSide::Left => PanelFocus::Left,
+                PanelSide::Right => PanelFocus::Right,
+            };
+        PanelViewParts {
+            rows,
+            width,
+            focused,
+            version,
+            selected_y,
+            header,
+            actions,
+        }
+    }
+
+    pub(crate) fn sidebar_view(&mut self) -> SidebarView {
+        if !self.left_panel.open && self.left_panel_anim.is_none() {
+            return SidebarView {
+                open: false,
+                width: 0.0,
+                target_width: 0.0,
+                focused: false,
+                version: 0,
+                selected_y: None,
+                rows: Vec::new(),
+                header: Vec::new(),
+                actions: Vec::new(),
+            };
+        }
+        let PanelViewParts {
+            rows,
+            width,
+            focused,
+            version,
+            selected_y,
+            header,
+            actions,
+        } = self.panel_view_parts(PanelSide::Left);
         SidebarView {
             open: true,
             width,
-            focused: self.panel_focus == PanelFocus::Left,
-            version: ((self.sidebar_version * 1024 + hover_idx as u64) ^ (sel_q << 48))
-                ^ anim_q.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            target_width: self.panel_target_width(PanelSide::Left),
+            focused,
+            version,
             selected_y,
             rows,
+            header,
+            actions,
         }
     }
 
@@ -459,36 +699,26 @@ impl App {
                 version: 0,
                 selected_y: None,
                 rows: Vec::new(),
+                header: Vec::new(),
             };
         }
-        let mut rows = match self.right_panel.item {
-            Some(PanelItem::FileExplorer) => self.visible_tree_rows(self.right_scroll),
-            Some(PanelItem::Outline) => self.outline_rows(self.right_scroll),
-            Some(PanelItem::Properties) => self.properties_rows(self.right_scroll),
-            Some(PanelItem::Backlinks) => self.backlinks_rows(self.right_scroll),
-            None => self.assign_rows(PanelSide::Right),
-        };
-        let width = self.effective_panel_width(PanelSide::Right);
-        let (mx, my) = self.logical_mouse_pos();
-        // Right panel occupies [logical_width - width, logical_width].
-        let rel_x = mx - (self.logical_window_width() - width);
-        mark_row_hover(&mut rows, rel_x, my, width);
-        apply_row_hover_springs(&mut self.right_hover_anims, &mut rows);
-        let hover_idx = rows
-            .iter()
-            .position(|row| row.hovered)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let (sel_q, selected_y) = retarget_panel_sel_spring(&mut self.right_sel_spring, &rows);
-        let anim_q = panel_anim_q(&rows);
+        let PanelViewParts {
+            rows,
+            width,
+            focused,
+            version,
+            selected_y,
+            header,
+            ..
+        } = self.panel_view_parts(PanelSide::Right);
         RightPanelView {
             open: true,
             width,
-            focused: self.panel_focus == PanelFocus::Right,
-            version: ((self.right_version * 1024 + hover_idx as u64) ^ (sel_q << 48))
-                ^ anim_q.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            focused,
+            version,
             selected_y,
             rows,
+            header,
         }
     }
 
@@ -839,14 +1069,24 @@ impl App {
         } else {
             block.map(|b| b.kind.display_name().to_string()).unwrap_or_default()
         };
+        let selected_count = self.doc.selected_block_count();
         StatusView {
-            left: format!("{words} words · {chars} characters · {kind_label}"),
+            left: if selected_count > 0 {
+                format!(
+                    "{words} words · {chars} characters · {selected_count} block{} selected",
+                    if selected_count == 1 { "" } else { "s" }
+                )
+            } else {
+                format!("{words} words · {chars} characters · {kind_label}")
+            },
             right: format!("{}%", (self.zoom * 100.0).round() as i32),
             version: revision.wrapping_mul(1_000_003)
                 ^ ((cursor.block_index as u64) << 32)
                 ^ ((self.zoom * 1000.0) as u64)
-                ^ ((self.settings_open as u64) << 40),
-            settings_open: self.settings_open,
+                ^ ((self.settings_open as u64) << 40)
+                ^ ((selected_count as u64) << 52)
+                ^ (((self.gear_hover_spring.value.clamp(0.0, 1.0) * 255.0) as u64).rotate_left(56)),
+            gear_hover: self.gear_hover_spring.value.clamp(0.0, 1.0),
         }
     }
 
@@ -922,6 +1162,19 @@ impl App {
                 },
             ),
             ("Theme".to_string(), theme_value),
+            (
+                "Appearance".to_string(),
+                match self.theme_mode {
+                    ThemeMode::System => {
+                        if self.resolved_light() {
+                            "System · Light".to_string()
+                        } else {
+                            "System · Dark".to_string()
+                        }
+                    }
+                    mode => mode.display_name().to_string(),
+                },
+            ),
         ];
         // While a wallpaper is active, a dedicated Clear row
         // appears right below Wallpaper (shifting Blur/Debug/
@@ -1108,13 +1361,36 @@ impl App {
 
     /// Saves the current page's caret + scroll for later restoration.
     pub(crate) fn toolbar_view(&self) -> ToolbarView {
+        // Deterministic version fold of the hover fades (fixed
+        // button order) so in/out fade frames bust the scene
+        // cache instead of freezing mid-fade.
+        let mut version = self.toolbar_version;
+        for (i, action) in [
+            crate::renderer::ToolbarAction::ToggleLeft,
+            crate::renderer::ToolbarAction::Back,
+            crate::renderer::ToolbarAction::Forward,
+            crate::renderer::ToolbarAction::Reload,
+            crate::renderer::ToolbarAction::Search,
+            crate::renderer::ToolbarAction::ToggleRight,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let v = self
+                .toolbar_hover_anims
+                .get(action)
+                .map_or(0.0, |s| s.value.clamp(0.0, 1.0));
+            version ^= ((v * 255.0) as u64) << (i * 8);
+        }
         ToolbarView {
-            left_open: self.left_panel.open,
-            right_open: self.right_panel.open,
             can_back: !self.history_back.is_empty(),
             can_forward: !self.history_forward.is_empty(),
-            search_open: self.switcher.is_some(),
-            version: self.toolbar_version,
+            hover: self
+                .toolbar_hover_anims
+                .iter()
+                .map(|(a, s)| (*a, s.value.clamp(0.0, 1.0)))
+                .collect(),
+            version,
         }
     }
 
@@ -1378,7 +1654,7 @@ impl App {
                     node_id,
                     label,
                     depth,
-                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 8.0,
                     icon,
                     chevron_down: None,
                     chevron_p: 0.0,
@@ -1449,7 +1725,7 @@ impl App {
                 node_id,
                 label,
                 depth: 0,
-                y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 8.0,
                 icon,
                 chevron_down: None,
                 chevron_p: 0.0,
@@ -1698,5 +1974,27 @@ mod block_menu_tests {
         assert!(delete.danger);
         assert!(delete.separator_before);
         assert_eq!(first[0].action, crate::BlockMenuAction::TurnIntoParent);
+    }
+
+    #[test]
+    fn menu_items_multi_block_selection() {
+        let mut doc = test_doc();
+        // Select blocks 0 and 1 (para + todo): the menu opened
+        // on either carries the group count and disables the
+        // single-block rows and the Column submenu.
+        assert!(doc.toggle_block_selected(&editor_core::Cursor::new(0, 0)));
+        assert!(doc.toggle_block_selected(&editor_core::Cursor::new(1, 0)));
+        let items = build_block_menu_items(&doc, &editor_core::Cursor::new(1, 0), &std::collections::HashSet::new());
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Duplicate 2 blocks"), "{labels:?}");
+        assert!(labels.contains(&"Delete 2 blocks"), "{labels:?}");
+        assert!(!labels.contains(&"Mark incomplete"), "{labels:?}");
+        let col = items.iter().find(|i| i.label == "Column").unwrap();
+        assert!(col.disabled);
+        // Run starts at 0: Move up disabled, Move down enabled.
+        let up = items.iter().find(|i| i.label == "Move up").unwrap();
+        assert!(up.disabled);
+        let down = items.iter().find(|i| i.label == "Move down").unwrap();
+        assert!(!down.disabled);
     }
 }

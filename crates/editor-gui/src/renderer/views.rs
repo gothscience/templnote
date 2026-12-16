@@ -1,7 +1,7 @@
 //! View-model structs passed from the app layer (`main.rs`) into the
 //! renderer each frame: plain data, no behaviour.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolbarAction {
     ToggleLeft,
     ToggleRight,
@@ -65,8 +65,9 @@ pub struct StatusView {
     pub left: String,
     pub right: String,
     pub version: u64,
-    /// Whether the settings popup is open (gear button highlighted).
-    pub settings_open: bool,
+    /// Gear hover fade (0..1), animated both directions; no
+    /// persistent active-selected background on the gear.
+    pub gear_hover: f32,
 }
 
 /// Settings popup rows: (label, current value) pairs.
@@ -161,11 +162,11 @@ pub enum BlockMenuHit {
 }
 
 pub struct ToolbarView {
-    pub left_open: bool,
-    pub right_open: bool,
     pub can_back: bool,
     pub can_forward: bool,
-    pub search_open: bool,
+    /// Per-button hover fade (0..1), animated both directions.
+    /// There is no persistent active-selected background.
+    pub hover: Vec<(ToolbarAction, f32)>,
     pub version: u64,
 }
 
@@ -218,14 +219,37 @@ pub struct SidebarRowView {
     pub caret: Option<RowCaret>,
 }
 
+/// One switcher icon button in a panel's header row (fixed
+/// sides: File Explorer on the left; Outline/Properties/
+/// Backlinks on the right). No selected background — hover
+/// fade only. Rects are panel-relative logical coords.
+pub struct PanelHeaderButton {
+    pub id: crate::HeaderButtonId,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Hover fade (0..1), animated both directions.
+    pub hover: f32,
+}
+
 pub struct SidebarView {
     pub open: bool,
     pub width: f32,
+    /// Full (steady-state) panel width; header icons offset by
+    /// `width - target_width` during slide animations so they
+    /// ride the moving edge like the right panel's do.
+    pub target_width: f32,
     pub focused: bool,
     pub version: u64,
     /// Animated selected-row highlight y (screen coords).
     pub selected_y: Option<f32>,
     pub rows: Vec<SidebarRowView>,
+    /// Header switcher icons (panel-relative rects).
+    pub header: Vec<PanelHeaderButton>,
+    /// Explorer create-action icons in the compact row below
+    /// the header border (panel-relative rects).
+    pub actions: Vec<PanelHeaderButton>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +266,8 @@ pub struct RightPanelView {
     /// Animated selected-row highlight y (screen coords).
     pub selected_y: Option<f32>,
     pub rows: Vec<SidebarRowView>,
+    /// Header switcher icons (panel-relative rects).
+    pub header: Vec<PanelHeaderButton>,
 }
 
 /// One display row in the global-search palette: either a group

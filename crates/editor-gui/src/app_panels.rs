@@ -202,31 +202,10 @@ impl App {
             PanelSide::Right => self.right_panel.item,
         };
         if item.is_none() {
-            let unassigned = self.unassigned_items();
-            let selected_field = match side {
-                PanelSide::Left => &mut self.left_empty_selected,
-                PanelSide::Right => &mut self.right_empty_selected,
-            };
+            // Unreachable with fixed panel sides (both panels
+            // always hold an item after startup migration); keep
+            // only focus cycling for safety.
             match logical_key {
-                Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => {
-                    let idx = (*selected_field).min(unassigned.len().saturating_sub(1));
-                    if let Some(item) = unassigned.get(idx).copied() {
-                        self.assign_item_to(side, item);
-                    }
-                }
-                Key::Named(NamedKey::ArrowDown) => {
-                    if !unassigned.is_empty() {
-                        *selected_field = (*selected_field + 1) % unassigned.len();
-                    }
-                    self.bump_panel_version(side);
-                }
-                Key::Named(NamedKey::ArrowUp) => {
-                    if !unassigned.is_empty() {
-                        let n = unassigned.len();
-                        *selected_field = (*selected_field + n - 1) % n;
-                    }
-                    self.bump_panel_version(side);
-                }
                 Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
                 Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Tab) => {
                     self.panel_focus = PanelFocus::Editor;
@@ -424,6 +403,20 @@ impl App {
     }
 
     pub(crate) fn assign_item_to(&mut self, side: PanelSide, item: PanelItem) {
+        // Fixed sides: left is always File Explorer; right
+        // switches Outline/Properties/Backlinks. Requests for
+        // an item on the wrong side are ignored.
+        let valid = matches!(
+            (side, item),
+            (PanelSide::Left, PanelItem::FileExplorer)
+                | (
+                    PanelSide::Right,
+                    PanelItem::Outline | PanelItem::Properties | PanelItem::Backlinks
+                )
+        );
+        if !valid {
+            return;
+        }
         // Animate the panel sliding open when it was closed (the
         // same spring toggle_panel uses), so assigning an inspector
         // panel feels like opening it, not teleporting.
@@ -432,21 +425,43 @@ impl App {
             PanelSide::Right => self.right_panel.open,
         };
         let from_width = self.effective_panel_width(side);
+        // Start the switch crossfade+drift when the item changes:
+        // outgoing rows fade/drift out while incoming fade in.
+        // Interrupting an in-flight switch continues from its
+        // current progress so alphas don't pop.
+        {
+            let (panel_item, transition_slot) = match side {
+                PanelSide::Left => (&mut self.left_panel.item, &mut self.left_panel_transition),
+                PanelSide::Right => {
+                    (&mut self.right_panel.item, &mut self.right_panel_transition)
+                }
+            };
+            let old = *panel_item;
+            if old != Some(item) {
+                let start_progress = transition_slot
+                    .as_ref()
+                    .map_or(0.0, |tr| tr.spring.value.clamp(0.0, 1.0));
+                let from = match &*transition_slot {
+                    Some(tr) => Some(tr.to),
+                    None => old,
+                };
+                let mut spring = Spring::popup_in();
+                spring.value = start_progress;
+                *transition_slot = Some(PanelTransition {
+                    from,
+                    to: item,
+                    spring,
+                });
+            }
+            *panel_item = Some(item);
+        }
         match side {
             PanelSide::Left => {
-                self.left_panel.item = Some(item);
                 self.left_panel.open = true;
-                if self.right_panel.item == Some(item) {
-                    self.right_panel.item = None;
-                }
                 self.panel_focus = PanelFocus::Left;
             }
             PanelSide::Right => {
-                self.right_panel.item = Some(item);
                 self.right_panel.open = true;
-                if self.left_panel.item == Some(item) {
-                    self.left_panel.item = None;
-                }
                 self.panel_focus = PanelFocus::Right;
             }
         }
@@ -469,20 +484,6 @@ impl App {
         self.sidebar_version += 1;
         self.right_version += 1;
         self.mark_settings_dirty();
-    }
-
-    pub(crate) fn unassigned_items(&self) -> Vec<PanelItem> {
-        [
-            PanelItem::FileExplorer,
-            PanelItem::Outline,
-            PanelItem::Properties,
-            PanelItem::Backlinks,
-        ]
-            .into_iter()
-            .filter(|item| {
-                self.left_panel.item != Some(*item) && self.right_panel.item != Some(*item)
-            })
-            .collect()
     }
 
     pub(crate) fn open_outline_panel(&mut self) {
@@ -551,7 +552,7 @@ impl App {
                 node_id: "outline:none".to_owned(),
                 label: "(No headings)".to_owned(),
                 depth: 0,
-                y: renderer::TOOLBAR_H + 8.0,
+                y: renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 8.0,
                 selected: false,
                 icon: None,
                 chevron_down: None,
@@ -576,7 +577,7 @@ impl App {
                         node_id: Self::outline_node_id(&path),
                         label: String::new(),
                         depth: 0,
-                        y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                        y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 8.0,
                         selected: false,
                         icon: None,
                         chevron_down: None,
@@ -602,7 +603,7 @@ impl App {
                     node_id,
                     label,
                     depth: (level - 1) + block.level as usize,
-                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 8.0,
                     icon: None,
                     chevron_down: None,
                     chevron_p: 0.0,
@@ -761,7 +762,7 @@ impl App {
         self.panel_target_width(side)
     }
 
-    fn panel_target_width(&self, side: PanelSide) -> f32 {
+    pub(crate) fn panel_target_width(&self, side: PanelSide) -> f32 {
         let (state, min_w, max_w) = match side {
             PanelSide::Left => (&self.left_panel, 220.0, 360.0),
             PanelSide::Right => (&self.right_panel, 240.0, 380.0),

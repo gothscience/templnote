@@ -1,6 +1,72 @@
 {
   "presets": [
     {
+      "id": "default-dark",
+      "name": "Default Dark",
+      "background": {
+        "kind": "solid"
+      },
+      "palette": {
+        "sepia": false,
+        "light": false,
+        "panel": [0.039, 0.039, 0.039],
+        "panel_dark": [0.039, 0.039, 0.039],
+        "raised": [0.039, 0.039, 0.039],
+        "border": [0.3, 0.3, 0.3],
+        "text": [235, 238, 242],
+        "text_bright": [240, 243, 248],
+        "text_muted": [200, 210, 226],
+        "text_faint": [176, 186, 204],
+        "link": [140, 205, 255],
+        "accent_rgb": [102, 153, 242],
+        "danger": [255, 139, 139],
+        "debug_text": [255, 180, 120],
+        "icon": "#E8EDF4",
+        "icon_disabled": "#9AA3B1",
+        "icon_selected": "#F0F3F8",
+        "danger_icon": "#FF8B8B",
+        "selection": [0.35, 0.5, 0.8],
+        "hover": [0.16, 0.17, 0.2],
+        "sel_soft": [0.16, 0.22, 0.32],
+        "sel_soft_dim": [0.12, 0.15, 0.2],
+        "accent": [0.4, 0.6, 0.95],
+        "debug_plate": [0.07, 0.07, 0.09, 0.88]
+      }
+    },
+    {
+      "id": "default-light",
+      "name": "Default Light",
+      "background": {
+        "kind": "solid"
+      },
+      "palette": {
+        "sepia": false,
+        "light": true,
+        "panel": [0.93, 0.93, 0.92],
+        "panel_dark": [0.9, 0.9, 0.89],
+        "raised": [0.95, 0.95, 0.96],
+        "border": [0.78, 0.78, 0.76],
+        "text": [35, 38, 44],
+        "text_bright": [17, 19, 24],
+        "text_muted": [100, 106, 116],
+        "text_faint": [150, 154, 162],
+        "link": [64, 128, 217],
+        "accent_rgb": [64, 128, 217],
+        "danger": [185, 50, 45],
+        "debug_text": [245, 237, 223],
+        "icon": "#2C313A",
+        "icon_disabled": "#9AA0AA",
+        "icon_selected": "#14171C",
+        "danger_icon": "#B03A2E",
+        "selection": [0.55, 0.7, 0.95],
+        "hover": [0.9, 0.9, 0.89],
+        "sel_soft": [0.82, 0.88, 0.96],
+        "sel_soft_dim": [0.87, 0.91, 0.97],
+        "accent": [0.25, 0.5, 0.85],
+        "debug_plate": [0.1, 0.1, 0.12, 0.92]
+      }
+    },
+    {
       "id": "sepia",
       "name": "Sepia Dark",
       "background": {

@@ -181,6 +181,43 @@ pub fn preset_index(id: &str) -> usize {
     registry().iter().position(|d| d.id == id).unwrap_or(0)
 }
 
+/// Presets belonging to one appearance family, in registry
+/// order — the Theme row cycles only these for the resolved
+/// Light/Dark mode (dark gradients in dark mode, light in light).
+pub fn presets_for_light(light: bool) -> Vec<&'static ThemeDef> {
+    registry()
+        .iter()
+        .filter(|d| d.palette.light == light)
+        .collect()
+}
+
+/// Same-family twin id for a mode switch: `dusk` ↔ `dusk-light`
+/// (suffix convention), `default-dark` ↔ `default-light`.
+/// Falls back to the Default preset of the target family when
+/// the family has no twin (e.g. a user theme).
+pub fn twin_id(id: &str, light: bool) -> String {
+    let exists = |candidate: &str| registry().iter().any(|d| d.id == candidate);
+    if light {
+        if id.ends_with("-light") && exists(id) {
+            id.to_string()
+        } else if exists(&format!("{id}-light")) {
+            format!("{id}-light")
+        } else {
+            "default-light".to_string()
+        }
+    } else if let Some(base) = id.strip_suffix("-light") {
+        if exists(base) {
+            base.to_string()
+        } else {
+            "default-dark".to_string()
+        }
+    } else if exists(id) {
+        id.to_string()
+    } else {
+        "default-dark".to_string()
+    }
+}
+
 /// Maps any persisted/legacy theme value to a registry preset id:
 /// `"sepia-dawn"` → `"sepia"` (the one Sepia preset now ships
 /// with the Dawn gradient), `"gradient:N"` → the named gradient,
@@ -189,9 +226,10 @@ pub fn preset_index(id: &str) -> usize {
 pub fn normalize_preset_id(raw: Option<&str>) -> String {
     let raw = raw.unwrap_or_default();
     let mapped = match raw {
-        // The light Sepia and solid Dark presets were removed;
-        // both map onto the (dark) Sepia preset.
-        "sepia-dawn" | "dark" => "sepia",
+        // Legacy names: the old solid Dark preset is succeeded
+        // by Default Dark; Sepia Dawn folded into Sepia.
+        "sepia-dawn" => "sepia",
+        "dark" => "default-dark",
         "gradient:0" => "dusk",
         "gradient:1" => "aurora",
         "gradient:2" => "ocean",
@@ -217,10 +255,20 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "sepia", "sepia-light", "dusk", "dusk-light", "aurora", "aurora-light",
-                "ocean", "ocean-light", "ember", "ember-light"
+                "default-dark", "default-light", "sepia", "sepia-light", "dusk", "dusk-light",
+                "aurora", "aurora-light", "ocean", "ocean-light", "ember", "ember-light"
             ]
         );
+        // Default pair: editor-palette presets on solid surfaces.
+        let dd = find_preset("default-dark");
+        assert!(!dd.palette.light && matches!(dd.background, BgDef::Solid));
+        // Default Dark chrome is the editor surface itself: the
+        // app panels use the same near-black as the editor page.
+        assert_eq!(dd.palette.panel, crate::renderer::EDITOR_SURFACE_DARK);
+        assert_eq!(dd.palette.panel_dark, crate::renderer::EDITOR_SURFACE_DARK);
+        assert_eq!(dd.palette.raised, crate::renderer::EDITOR_SURFACE_DARK);
+        let dl = find_preset("default-light");
+        assert!(dl.palette.light && matches!(dl.background, BgDef::Solid));
         // Sepia family: the dark-sepia preset + its light twin,
         // both on gradient backgrounds; editor surface is the
         // softened black/white pair.
@@ -282,7 +330,8 @@ mod tests {
         assert_eq!(normalize_preset_id(Some("")), "sepia");
         assert_eq!(normalize_preset_id(Some("sepia")), "sepia");
         assert_eq!(normalize_preset_id(Some("sepia-dawn")), "sepia");
-        assert_eq!(normalize_preset_id(Some("dark")), "sepia");
+        assert_eq!(normalize_preset_id(Some("dark")), "default-dark");
+        assert_eq!(normalize_preset_id(Some("default-light")), "default-light");
         assert_eq!(normalize_preset_id(Some("gradient:0")), "dusk");
         assert_eq!(normalize_preset_id(Some("gradient:1")), "aurora");
         assert_eq!(normalize_preset_id(Some("gradient:2")), "ocean");
@@ -290,5 +339,38 @@ mod tests {
         assert_eq!(normalize_preset_id(Some("gradient:4")), "sepia");
         assert_eq!(normalize_preset_id(Some("bogus")), "sepia");
         assert_eq!(normalize_preset_id(Some("dusk")), "dusk");
+    }
+
+    #[test]
+    fn twin_and_family_filtering() {
+        // Same-family twins both directions.
+        assert_eq!(twin_id("dusk", true), "dusk-light");
+        assert_eq!(twin_id("dusk-light", false), "dusk");
+        assert_eq!(twin_id("sepia", true), "sepia-light");
+        assert_eq!(twin_id("default-dark", true), "default-light");
+        assert_eq!(twin_id("default-light", false), "default-dark");
+        // Already in the target family: unchanged.
+        assert_eq!(twin_id("dusk", false), "dusk");
+        assert_eq!(twin_id("dusk-light", true), "dusk-light");
+        // No twin in the registry: Default of the target family.
+        assert_eq!(twin_id("bogus", true), "default-light");
+        assert_eq!(twin_id("bogus-light", false), "default-dark");
+        // Mode-filtered lists: every entry matches the family,
+        // defaults included, registry order preserved.
+        for light in [true, false] {
+            let list = presets_for_light(light);
+            assert!(list.iter().all(|d| d.palette.light == light));
+            assert!(list
+                .iter()
+                .any(|d| d.id == if light { "default-light" } else { "default-dark" }));
+            // Dark list carries only dark gradients (all dark
+            // built-ins are gradient presets; defaults solid).
+            if !light {
+                assert!(list
+                    .iter()
+                    .filter(|d| d.id.starts_with("gradient") || !d.id.contains("default"))
+                    .all(|d| matches!(d.background, BgDef::Gradient { .. })));
+            }
+        }
     }
 }

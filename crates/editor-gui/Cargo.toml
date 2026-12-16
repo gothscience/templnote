@@ -34,3 +34,5 @@ tree-sitter-typescript = "0.23.2"
 usvg = "0.50.0"
 wgpu = "30"
 winit = { version = "0.30", features = ["wayland"] }
+ashpd = { version = "0.14.3", features = ["file_chooser", "settings"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }

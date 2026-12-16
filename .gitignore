@@ -20,6 +20,12 @@ incremental/
 # Logs
 *.log
 
+# Crash dumps & merge leftovers
+core
+*.stackdump
+*.orig
+*.rej
+
 # Editor / IDE
 .idea/
 .vscode/

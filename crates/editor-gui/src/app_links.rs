@@ -1054,6 +1054,8 @@ impl App {
         let buffer = self.page_title.clone();
         let caret = buffer.len();
         self.clear_title_caret_anim();
+        self.title_last_seen = buffer.clone();
+        self.title_persist_deadline = None;
         self.title_edit = Some(TitleEditState {
             buffer,
             caret,
@@ -1062,27 +1064,132 @@ impl App {
         });
     }
 
-    /// Commits the header title edit: renames the page (storage +
-    /// sidebar tree + window title) if the name actually changed.
+    /// Ends the header title edit. The title itself autosaves
+    /// while typing (`flush_title_autosave`, debounced in
+    /// `sync_storage` like document blocks — the title is just
+    /// another field on the page, with no commit/cancel
+    /// ceremony); ending the edit (Enter, Esc, click-away, page
+    /// switch) flushes any pending autosave and runs the
+    /// deferred .templ filename sync once.
     pub(crate) fn commit_title_edit(&mut self) {
         let Some(edit) = self.title_edit.take() else {
             return;
         };
-        let name = edit.buffer.trim().to_owned();
-        if name.is_empty() || name == self.page_title {
-            return;
+        self.title_persist_deadline = None;
+        self.persist_title_from_buffer(&edit.buffer);
+        self.finish_title_file_sync();
+    }
+
+    /// Saves the current title buffer's effective name to the
+    /// DB (cheap UPDATE only: no file rename, no index/tree
+    /// churn — that runs once at edit end). Blank saves as
+    /// "Untitled"; control characters are skipped (typed input
+    /// filters them; pasted text is single-lined). Returns
+    /// whether the DB title changed.
+    fn persist_title_from_buffer(&mut self, buffer: &str) -> bool {
+        let name = effective_title_name(buffer);
+        if name == self.page_title {
+            return false;
         }
-        if name.contains('/')
-            || name.contains('\\')
-            || name.chars().any(|c| c.is_control())
-        {
-            eprintln!("Refusing invalid page name: {name:?}");
-            return;
+        if name.chars().any(|c| c.is_control()) {
+            eprintln!("Not saving page name with control characters: {name:?}");
+            return false;
         }
         let Some(page_id) = self.page_id.clone() else {
+            return false;
+        };
+        let saved = match &mut self.storage {
+            Some(storage) => match storage.rename_page(&page_id, &name) {
+                Ok(changed) => changed,
+                Err(e) => {
+                    eprintln!("Title autosave rename_page failed: {e}");
+                    false
+                }
+            },
+            None => false,
+        };
+        if !saved {
+            return false;
+        }
+        // rename_page bumps the stored revision; refresh ours
+        // so the external-change check / next block autosave
+        // doesn't mistake our own rename for an external edit.
+        if let Some(storage) = &self.storage
+            && let Ok(Some(rev)) = storage.page_revision(&page_id)
+        {
+            self.page_revision = rev;
+        }
+        self.page_title = name.clone();
+        if let Some(window) = &self.window {
+            window.set_title(&format!("Mini GPU Editor — {name}"));
+        }
+        self.title_file_dirty = true;
+        true
+    }
+
+    /// Debounced title autosave, flushed from `sync_storage`
+    /// beside the block autosave: any observed buffer change
+    /// (typing, paste, IME, field undo) re-arms the 300ms
+    /// deadline; `force` (quit) flushes immediately. Must run
+    /// before the external-edit check so the revision refresh
+    /// in `persist_title_from_buffer` lands first.
+    pub(crate) fn flush_title_autosave(&mut self, force: bool) {
+        let Some(edit) = &self.title_edit else {
+            self.title_persist_deadline = None;
             return;
         };
-        self.apply_page_rename_everywhere(&page_id, &name);
+        let buffer = edit.buffer.clone();
+        let now = Instant::now();
+        if buffer != self.title_last_seen {
+            self.title_last_seen = buffer.clone();
+            self.title_persist_deadline = Some(now + SAVE_DEBOUNCE);
+        }
+        let due = force || self.title_persist_deadline.is_some_and(|d| now >= d);
+        if !due {
+            return;
+        }
+        if effective_title_name(&buffer) == self.page_title {
+            self.title_persist_deadline = None;
+            return;
+        }
+        if self.persist_title_from_buffer(&buffer) {
+            self.title_persist_deadline = None;
+        } else {
+            // Retry shortly (e.g. DB locked); the next buffer
+            // change re-arms at the normal debounce.
+            self.title_persist_deadline = Some(now + Duration::from_secs(1));
+        }
+    }
+
+    /// Deferred filename sync for autosaved titles: reindex,
+    /// rename the .templ file to match the (sanitized) title,
+    /// and rebuild the tree/inspector once. Runs when title
+    /// editing ends; a failure here never un-saves the DB title.
+    pub(crate) fn finish_title_file_sync(&mut self) {
+        if !self.title_file_dirty {
+            return;
+        }
+        self.title_file_dirty = false;
+        let Some(old_path) = self.storage.as_ref().map(|s| s.db_path().to_path_buf()) else {
+            return;
+        };
+        if let Some(index) = &mut self.index
+            && let Err(e) = index.refresh_file(&old_path)
+        {
+            eprintln!("refresh_file failed: {e}");
+        }
+        let page_title = self.page_title.clone();
+        if let Some(stem) = title_file_stem(&page_title)
+            && old_path.file_stem().and_then(|s| s.to_str()) != Some(stem.as_str())
+            && let Some(dir) = old_path.parent()
+        {
+            let new_path = unique_templ_path(dir, &stem, &old_path);
+            if new_path != old_path {
+                self.rename_open_file(&old_path, &new_path);
+            }
+        }
+        self.rebuild_library_tree();
+        self.refresh_inspector();
     }
 
     /// Renames a page in the currently open file and propagates it
@@ -1135,6 +1242,9 @@ impl App {
                 self.rename_open_file(&old_path, &new_path);
             }
         }
+        // Full synchronous sync done here (sidebar renames):
+        // no deferred title filename sync remains outstanding.
+        self.title_file_dirty = false;
         self.rebuild_library_tree();
         self.refresh_inspector();
     }
@@ -1143,7 +1253,7 @@ impl App {
     /// (`.templ`/`-wal`/`-shm`), reopens at the new path, remaps
     /// saved page views, and rekeys the index. Rolls back (rename
     /// back + reopen) if the new path fails to open.
-    fn rename_open_file(&mut self, old_path: &Path, new_path: &Path) {
+    pub(crate) fn rename_open_file(&mut self, old_path: &Path, new_path: &Path) {
         fn sidecar(p: &Path, suffix: &str) -> PathBuf {
             PathBuf::from(format!("{}{suffix}", p.to_string_lossy()))
         }
@@ -1388,19 +1498,16 @@ impl App {
             return;
         }
         match logical_key {
-            // Enter on a blank title does nothing (stay editing);
-            // Esc cancels. A blank name is never committed.
+            // Enter/Esc end the edit like leaving any page
+            // field: the name already autosaved while typing
+            // (blank saves as "Untitled"); ending flushes the
+            // pending debounce and syncs the filename once.
+            // Esc has no cancel/revert semantics for titles.
             Key::Named(NamedKey::Enter) => {
-                let blank = self
-                    .title_edit
-                    .as_ref()
-                    .is_some_and(|e| e.buffer.trim().is_empty());
-                if !blank {
-                    self.commit_title_edit();
-                }
+                self.commit_title_edit();
             }
             Key::Named(NamedKey::Escape) => {
-                self.title_edit = None;
+                self.commit_title_edit();
                 self.clear_title_caret_anim();
             }
             // Space arrives as NamedKey::Space, not Character.
@@ -1788,6 +1895,17 @@ impl App {
 /// single path component with separators/control chars blanked,
 /// trimmed (including trailing dots/spaces), capped at 80 chars.
 /// `None` when nothing usable remains.
+/// Autosave form of a title buffer: trimmed, and a blank title
+/// saves as "Untitled" (page titles are never empty in the DB).
+fn effective_title_name(buffer: &str) -> String {
+    let trimmed = buffer.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn title_file_stem(title: &str) -> Option<String> {
     let cleaned: String = title
         .chars()
@@ -1815,7 +1933,7 @@ fn title_file_stem(title: &str) -> Option<String> {
 /// First free `<stem>.templ` path in `dir` (`<stem> 2.templ`, … on
 /// collision, considering `-wal`/`-shm` sidecars as taken too).
 /// Returns `current` itself when it already matches the stem.
-fn unique_templ_path(dir: &Path, stem: &str, current: &Path) -> PathBuf {
+pub(crate) fn unique_templ_path(dir: &Path, stem: &str, current: &Path) -> PathBuf {
     let mut candidate = dir.join(format!("{stem}.templ"));
     if candidate == current {
         return candidate;
@@ -1853,7 +1971,7 @@ fn parse_meta_value(text: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod rename_file_tests {
-    use super::{title_file_stem, unique_templ_path};
+    use super::{effective_title_name, title_file_stem, unique_templ_path};
     use std::path::PathBuf;
 
     #[test]
@@ -1870,6 +1988,19 @@ mod rename_file_tests {
         assert_eq!(title_file_stem("a\tb").as_deref(), Some("a b"));
         let long = "x".repeat(100);
         assert_eq!(title_file_stem(&long).map(|s| s.len()), Some(80));
+    }
+
+    #[test]
+    fn effective_title_name_trims_and_falls_back() {
+        assert_eq!(effective_title_name("Research Notes"), "Research Notes");
+        assert_eq!(effective_title_name("  padded  "), "padded");
+        assert_eq!(effective_title_name(""), "Untitled");
+        assert_eq!(effective_title_name("   "), "Untitled");
+        // Slashes stay legal in the DB title (the filename stem
+        // sanitizes them at file-sync time).
+        assert_eq!(effective_title_name("a/b"), "a/b");
+        assert_eq!(title_file_stem(&effective_title_name("a/b")).as_deref(), Some("a b"));
+        assert_eq!(title_file_stem(&effective_title_name("")).as_deref(), Some("Untitled"));
     }
 
     #[test]

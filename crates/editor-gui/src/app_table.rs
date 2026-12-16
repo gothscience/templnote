@@ -30,7 +30,10 @@ impl App {
         if self.table_edit.is_some() {
             self.commit_table_edit();
         }
-        if self.title_edit.take().is_some() {
+        if self.title_edit.is_some() {
+            // Ending the title edit flushes its autosave and
+            // syncs the filename (never silently drop the buffer).
+            self.commit_title_edit();
             self.clear_title_caret_anim();
         }
         self.meta_edit = None;

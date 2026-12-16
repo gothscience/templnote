@@ -10,7 +10,8 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use crate::Spring;
+use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt as _;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
@@ -25,8 +26,8 @@ use highlight::highlight_code_spans;
 pub use views::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView, PanelSide,
-    RightPanelView, SettingsView,
+    FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView, PanelHeaderButton,
+    PanelSide, RightPanelView, SettingsView,
     RowCaret, RowCaretKind, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView,
     SwitcherView,
     TableFocusView, ToolbarAction, ToolbarView,
@@ -55,9 +56,34 @@ const MARGIN_TOP: f32 = 40.0;
 const LEVEL_INDENT: f32 = 28.0;
 const DIVIDER_HEIGHT: f32 = 28.0;
 pub const SIDEBAR_ROW_H: f32 = 26.0;
+/// Height of the panel header row (switcher icons) at the top
+/// of each side panel, below the toolbar.
+pub const PANEL_HEADER_H: f32 = 36.0;
+/// Height of the File Explorer action row (create file/folder
+/// icons) directly below the header border, above the tree.
+pub const PANEL_ACTION_ROW_H: f32 = 32.0;
 pub const TOOLBAR_H: f32 = 40.0;
 /// Height of the bottom status bar (excluded from the document viewport).
 pub const STATUS_H: f32 = 26.0;
+
+/// Icon name for a panel item's header switcher button.
+fn panel_item_icon(item: crate::PanelItem) -> &'static str {
+    match item {
+        crate::PanelItem::FileExplorer => "folder",
+        crate::PanelItem::Outline => "list-tree",
+        crate::PanelItem::Properties => "sliders-horizontal",
+        crate::PanelItem::Backlinks => "link-2",
+    }
+}
+
+/// Icon name for any panel header button (switcher or action).
+fn header_button_icon(id: crate::HeaderButtonId) -> &'static str {
+    match id {
+        crate::HeaderButtonId::Switch(item) => panel_item_icon(item),
+        crate::HeaderButtonId::CreateFile => "file-plus",
+        crate::HeaderButtonId::CreateFolder => "folder-plus",
+    }
+}
 
 fn toolbar_buttons(width: f32) -> Vec<(ToolbarAction, f32, f32, &'static str)> {
     // (action, x, width, label)
@@ -743,11 +769,17 @@ fn spans_signature(
     max_width: f32,
     align: editor_core::BlockAlign,
     font: Option<&str>,
+    light: bool,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     kind.hash(&mut hasher);
     align.hash(&mut hasher);
     font.hash(&mut hasher);
+    // Glyph colours are baked into the cached buffer at shaping
+    // time from the theme family (doc_color_for / named colours
+    // are binary light/dark), so the signature must split on it
+    // or a mode switch reuses buffers shaped with the old ink.
+    light.hash(&mut hasher);
     max_width.to_bits().hash(&mut hasher);
     for span in spans {
         span.hash(&mut hasher);
@@ -815,6 +847,139 @@ pub(crate) fn cursor_from_path(path: BlockPath, byte_offset: usize) -> Cursor {
         byte_offset,
         column: path.column.map(|c| (path.top, c)),
     }
+}
+
+/// Nearest block to a point among `(path, track_left, top,
+/// width, height)` rects in reading order: vertical distance
+/// to the band wins, horizontal distance to the track breaks
+/// ties (columns sharing a band). Pure for testing.
+fn nearest_block_path_in(
+    rects: &[(BlockPath, f32, f32, f32, f32)],
+    x: f32,
+    y: f32,
+) -> Option<BlockPath> {
+    let mut best: Option<(i64, i64, BlockPath)> = None;
+    for &(path, track_left, top, width, height) in rects {
+        let dy = if y < top {
+            top - y
+        } else if y >= top + height {
+            y - (top + height)
+        } else {
+            0.0
+        };
+        let dx = if x < track_left {
+            track_left - x
+        } else if x >= track_left + width {
+            x - (track_left + width)
+        } else {
+            0.0
+        };
+        let key = (dy as i64, dx as i64);
+        if best.as_ref().is_none_or(|(bdy, bdx, _)| key < (*bdy, *bdx)) {
+            best = Some((key.0, key.1, path));
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+/// Physical-pixel glyph bounds for doc content: horizontally
+/// the center pane (between side panels), vertically the full
+/// window height — content scrolls underneath the frosted
+/// toolbar/status bars and shows through their blur instead
+/// of being clipped at the bar edges.
+fn center_pane_bounds(left: f32, right: f32, logical_h: f32, scale: f32) -> TextBounds {
+    TextBounds {
+        left: (left * scale).max(0.0) as i32,
+        top: 0,
+        right: (right * scale) as i32,
+        bottom: (logical_h * scale) as i32,
+    }
+}
+
+/// Physical-pixel scissor rect for doc content: center pane
+/// horizontally, full height vertically (bars frost over it).
+fn center_column_scissor_rect(
+    left: f32,
+    right: f32,
+    scale: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> (u32, u32, u32, u32) {
+    let sx = ((left * scale).max(0.0) as u32).min(phys_w);
+    let ex = ((right * scale).max(0.0) as u32).min(phys_w);
+    (sx, 0, ex.saturating_sub(sx), phys_h)
+}
+
+/// Snaps a logical-px scroll offset to the physical-pixel grid
+/// (anti-shimmer settle: text rests razor-sharp, no fractional
+/// glyph offsets).
+pub(crate) fn pixel_snap(v: f32, scale: f32) -> f32 {
+    if scale <= 0.0 {
+        v
+    } else {
+        (v * scale).round() / scale
+    }
+}
+
+/// Maximum rubber-band overscroll past either end (logical px).
+/// On release the overscroll springs back with a decaying
+/// bounce (see the settle logic in `main.rs`): a harder pull
+/// (larger displayed overscroll) bounces higher and more times
+/// before resting, like a ball dropped from greater height.
+pub(crate) const RUBBER_MAX_OVERSCROLL: f32 = 80.0;
+
+fn rubber_resist(over: f32) -> f32 {
+    RUBBER_MAX_OVERSCROLL * (1.0 - (-over / RUBBER_MAX_OVERSCROLL).exp())
+}
+
+fn rubber_unresist(disp: f32) -> f32 {
+    let d = disp.min(RUBBER_MAX_OVERSCROLL * 0.999);
+    -RUBBER_MAX_OVERSCROLL * (1.0 - d / RUBBER_MAX_OVERSCROLL).ln()
+}
+
+/// Applies `delta` to a scroll target with rubber-band
+/// resistance past `[0, max]`: the display target can exceed
+/// the bounds by less than `RUBBER_MAX_OVERSCROLL`, with
+/// stiffness growing the further it is pulled. Incremental
+/// deltas are un-resisted first so repeated events compose.
+pub(crate) fn rubberize_target(current: f32, delta: f32, max: f32) -> f32 {
+    let raw_current = if current < 0.0 {
+        -rubber_unresist(-current)
+    } else if current > max {
+        max + rubber_unresist(current - max)
+    } else {
+        current
+    };
+    let raw = raw_current + delta;
+    if raw < 0.0 {
+        -rubber_resist(-raw)
+    } else if raw > max {
+        max + rubber_resist(raw - max)
+    } else {
+        raw
+    }
+}
+
+/// Physical-pixel scissor rect for the center pane (same rect
+/// as `center_pane_bounds`, for quad/media/caret draws).
+fn center_pane_scissor_rect(
+    left: f32,
+    right: f32,
+    logical_h: f32,
+    scale: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> (u32, u32, u32, u32) {
+    let sx = ((left * scale).max(0.0) as u32).min(phys_w);
+    let sy = ((TOOLBAR_H * scale) as u32).min(phys_h);
+    let ex = ((right * scale).max(0.0) as u32).min(phys_w);
+    let ey = (((logical_h - STATUS_H) * scale) as u32).min(phys_h);
+    (
+        sx,
+        sy,
+        ex.saturating_sub(sx),
+        ey.saturating_sub(sy),
+    )
 }
 
 /// Column separator geometry (unscrolled coordinates).
@@ -942,6 +1107,13 @@ struct SceneKey {
     /// Hovered/dragged column separator (top index, boundary).
     column_tick: u64,
     selection: Option<(Cursor, Cursor)>,
+    /// Order-independent fold of the multi-block selection ids
+    /// (whole-block bands bake into scene quads).
+    block_selection_tick: u64,
+    /// Quantized marquee rubber-band rect (baked into quads).
+    marquee_tick: u64,
+    /// Quantized scrollbar fade alpha + hot/wide state (baked).
+    scrollbar_tick: u64,
     scroll_bits: u32,
     width: u32,
     height: u32,
@@ -1185,89 +1357,23 @@ fn create_globals(
     (globals_buffer, globals_layout, globals_bind_group)
 }
 
-/// Instanced coloured quads (backgrounds, caret, decorations).
-fn create_quad_pipeline(
+/// Shared instanced-quad pipeline factory (quad/fade/shadow
+/// shaders all share this layout: globals uniform + per-instance
+/// pos/size/color, alpha blending). `label` names the shader,
+/// pipeline layout, and pipeline ("Quad", "Fade", "Shadow").
+fn create_instanced_quad_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     globals_layout: &wgpu::BindGroupLayout,
-) -> wgpu::RenderPipeline {
-    // Quad pipeline (caret) driven by quad.wgsl.
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Quad Shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("quad.wgsl").into()),
-    });
-
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Quad Pipeline Layout"),
-        bind_group_layouts: &[Some(globals_layout)],
-        immediate_size: 0,
-    });
-
-    let vertex_buffers = [Some(wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<QuadInstance>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: 8,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: 16,
-                shader_location: 2,
-                format: wgpu::VertexFormat::Float32x4,
-            },
-        ],
-    })];
-
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Quad Pipeline"),
-        layout: Some(&pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &vertex_buffers,
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-/// Vertical fade quad pipeline (cover bottom fade into the
-/// surface), driven by fade.wgsl. Same instance layout as quads.
-fn create_fade_pipeline(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-    globals_layout: &wgpu::BindGroupLayout,
+    shader_src: &str,
+    label: &str,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("Fade Shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("fade.wgsl").into()),
+        label: Some(&format!("{label} Shader")),
+        source: wgpu::ShaderSource::Wgsl(shader_src.into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Fade Pipeline Layout"),
+        label: Some(&format!("{label} Pipeline Layout")),
         bind_group_layouts: &[Some(globals_layout)],
         immediate_size: 0,
     });
@@ -1293,7 +1399,7 @@ fn create_fade_pipeline(
         ],
     })];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Fade Pipeline"),
+        label: Some(&format!("{label} Pipeline")),
         layout: Some(&pipeline_layout),
         vertex: wgpu::VertexState {
             module: &shader,
@@ -1559,6 +1665,13 @@ type PopupRects = (
     Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
+    // Quad index range `[start, end)` of doc/database content
+    // in the main quad buffer (drawn scissored to the center
+    // pane so scrolled content can't bleed over the bars).
+    (usize, usize),
+    // Doc media instance indices (drawn scissored likewise;
+    // chrome icons excluded).
+    std::collections::HashSet<usize>,
 );
 
 /// Cover band height for a given editor-surface width: ~24% of
@@ -1790,6 +1903,11 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         "square" => include_str!("../assets/icons/square.svg"),
         "square-check-big" => include_str!("../assets/icons/square-check-big.svg"),
         "folder" => include_str!("../assets/icons/folder.svg"),
+        "file-plus" => include_str!("../assets/icons/file-plus.svg"),
+        "folder-plus" => include_str!("../assets/icons/folder-plus.svg"),
+        "list-tree" => include_str!("../assets/icons/list-tree.svg"),
+        "link-2" => include_str!("../assets/icons/link-2.svg"),
+        "sliders-horizontal" => include_str!("../assets/icons/sliders-horizontal.svg"),
         "file" => include_str!("../assets/icons/file.svg"),
         "file-text" => include_str!("../assets/icons/file-text.svg"),
         "database" => include_str!("../assets/icons/database.svg"),
@@ -1823,6 +1941,7 @@ pub struct Renderer {
     viewport: Viewport,
     quad_pipeline: wgpu::RenderPipeline,
     fade_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
     buffer_cache: HashMap<String, CachedBuffer>,
@@ -1830,7 +1949,7 @@ pub struct Renderer {
     /// (block id, source hash, is_math): layout re-renders every
     /// visible inactive preview block per frame otherwise.
     preview_text_cache: HashMap<(String, u64, bool), String>,
-    prefix_cache: HashMap<(String, u32, u32), Rc<Buffer>>,
+    prefix_cache: HashMap<(String, u32, u32, bool), Rc<Buffer>>,
     /// Page-header shaping caches (title + tag chips + button labels).
     title_cache: Option<(TitleCacheKey, Rc<Buffer>)>,
     last_title_buffer: Option<Rc<Buffer>>,
@@ -1857,6 +1976,9 @@ pub struct Renderer {
     last_add_tag_screen: Option<(f32, f32, f32, f32)>,
     last_separator_hits_screen: Vec<(f32, f32, f32, f32, usize, usize)>,
     drag_preview: Option<DragPreview>,
+    /// Rubber-band block-selection rectangle (screen coords:
+    /// x, y, w, h) while a marquee drag is active.
+    marquee_rect: Option<(f32, f32, f32, f32)>,
     drag_x_offset: f32,
     resizing: bool,
     resize_at_limit: bool,
@@ -1878,6 +2000,8 @@ pub struct Renderer {
     media_capacity: usize,
     scene_epoch: u64,
     last_sidebar_hits: Vec<(f32, f32, f32, f32, String)>,
+    /// Sidebar row highlighted as the current tree-drag drop target.
+    tree_drop_node: Option<String>,
     last_gutter_hits: Vec<(f32, f32, f32, f32, BlockPath)>,
     last_block_menu_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_block_submenu_hits: Vec<(f32, f32, f32, f32, usize)>,
@@ -1949,9 +2073,24 @@ pub struct Renderer {
     last_right_hits: Vec<(f32, f32, f32, f32, String)>,
     last_right_trash_hits: Vec<(f32, f32, f32, f32, String)>,
     last_toolbar_hits: Vec<(f32, f32, f32, f32, ToolbarAction)>,
+    /// Panel header switcher hits from the last frame:
+    /// (side, item, x, y, w, h) in screen coords.
+    last_panel_header_hits: Vec<(PanelSide, crate::HeaderButtonId, f32, f32, f32, f32)>,
     last_link_hits: Vec<(f32, f32, f32, f32, String)>,
     /// (x, thumb_y, w, thumb_h, track_top, track_h)
     last_scrollbar: Option<(f32, f32, f32, f32, f32, f32)>,
+    /// Scrollbar fade (0 = idle-hidden … 1 = fully shown):
+    /// springs toward 1 while scrolling/hovered/dragging,
+    /// back to 0 after ~1.2s idle.
+    scrollbar_alpha: Spring,
+    scrollbar_hot: bool,
+    scrollbar_last_offset: f32,
+    scrollbar_last_activity: Option<Instant>,
+    /// Smoothed scroll velocity (logical px/s) for dynamic
+    /// shaping overscan during fast flings.
+    scroll_vel_smooth: f32,
+    scroll_seen_offset: f32,
+    scroll_seen_at: Option<Instant>,
     last_left_divider_x: Option<f32>,
     last_right_divider_x: Option<f32>,
     scene_texture: Option<wgpu::Texture>,
@@ -2016,6 +2155,10 @@ pub struct Renderer {
     backdrop: backdrop::Backdrop,
     /// Frosted-surface rects collected during `draw_frame_quads`.
     pending_frost: Vec<QuadInstance>,
+    /// Toolbar/status-bar frost quads: drawn in the OVERLAY
+    /// pass (above doc text) so scrolling content hides behind
+    /// the blurry bars instead of painting over them.
+    pending_bar_frost: Vec<QuadInstance>,
     pending_overlay_frost: Vec<QuadInstance>,
     depth_texture: Option<wgpu::Texture>,
     last_snow_frame: Option<Instant>,
@@ -2216,8 +2359,9 @@ impl Renderer {
 
         let (globals_buffer, globals_layout, globals_bind_group) =
             create_globals(&device, width, height);
-        let quad_pipeline = create_quad_pipeline(&device, config.format, &globals_layout);
-        let fade_pipeline = create_fade_pipeline(&device, config.format, &globals_layout);
+        let quad_pipeline = create_instanced_quad_pipeline(&device, config.format, &globals_layout, include_str!("quad.wgsl"), "Quad");
+        let fade_pipeline = create_instanced_quad_pipeline(&device, config.format, &globals_layout, include_str!("fade.wgsl"), "Fade");
+        let shadow_pipeline = create_instanced_quad_pipeline(&device, config.format, &globals_layout, include_str!("shadow.wgsl"), "Shadow");
         let (blit_pipeline, blit_layout, blit_sampler) =
             create_blit_pipeline(&device, config.format);
         let media_pipeline =
@@ -2269,6 +2413,7 @@ impl Renderer {
             viewport,
             quad_pipeline,
             fade_pipeline,
+            shadow_pipeline,
             globals_buffer,
             globals_bind_group,
             buffer_cache: HashMap::new(),
@@ -2296,6 +2441,7 @@ impl Renderer {
             last_add_tag_screen: None,
             last_separator_hits_screen: Vec::new(),
             drag_preview: None,
+            marquee_rect: None,
             drag_x_offset: 0.0,
             resizing: false,
             resize_at_limit: false,
@@ -2317,6 +2463,7 @@ impl Renderer {
             media_capacity: 0,
             scene_epoch: 0,
             last_sidebar_hits: Vec::new(),
+            tree_drop_node: None,
             last_gutter_hits: Vec::new(),
             last_block_menu_hits: Vec::new(),
             last_block_submenu_hits: Vec::new(),
@@ -2357,8 +2504,16 @@ impl Renderer {
             last_right_hits: Vec::new(),
             last_right_trash_hits: Vec::new(),
             last_toolbar_hits: Vec::new(),
+            last_panel_header_hits: Vec::new(),
             last_link_hits: Vec::new(),
             last_scrollbar: None,
+            scrollbar_alpha: Spring::hover(),
+            scrollbar_hot: false,
+            scrollbar_last_offset: 0.0,
+            scrollbar_last_activity: None,
+            scroll_vel_smooth: 0.0,
+            scroll_seen_offset: 0.0,
+            scroll_seen_at: None,
             last_left_divider_x: None,
             last_right_divider_x: None,
             scene_texture: None,
@@ -2396,6 +2551,7 @@ impl Renderer {
             bloom,
             backdrop,
             pending_frost: Vec::new(),
+            pending_bar_frost: Vec::new(),
             pending_overlay_frost: Vec::new(),
             depth_texture: None,
             last_snow_frame: None,
@@ -2626,6 +2782,13 @@ impl Renderer {
             }
             self.editor_palette = EditorPalette::for_light(theme.light);
             self.theme = theme;
+            // Shaped buffers bake glyph colours in at shaping
+            // time; drop the block/prefix caches so text
+            // re-shapes with the new palette's ink instead of
+            // keeping the previous mode's. (Title/chip/label
+            // caches key on the family/colour already.)
+            self.buffer_cache.clear();
+            self.prefix_cache.clear();
             self.scene_epoch += 1;
         }
     }
@@ -2799,9 +2962,6 @@ impl Renderer {
         if self.drag_capture_active {
             return true;
         }
-        let Some(scene) = self.scene_texture.clone() else {
-            return false;
-        };
         let Some(fb) = self
             .frame_blocks
             .iter()
@@ -2809,11 +2969,34 @@ impl Renderer {
         else {
             return false;
         };
-        let scale = self.scale;
         let x0 = (fb.prefix_left - 36.0).max(0.0);
         let x1 = fb.prefix_left + fb.width + 36.0;
         let y0 = (fb.top - 2.0).max(0.0);
         let y1 = fb.top + fb.height + 2.0;
+        if self.begin_drag_capture_rect(x0, y0, x1, y1) {
+            self.drag_gutter_block = Some(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Captures an arbitrary screen rect (logical coords) from
+    /// the scene texture as the floating drag ghost (tree rows).
+    pub fn begin_drag_capture_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    ) -> bool {
+        if self.drag_capture_active {
+            return true;
+        }
+        let Some(scene) = self.scene_texture.clone() else {
+            return false;
+        };
+        let scale = self.scale;
         let px = |v: f32| (v * scale).round() as u32;
         let cx = px(x0).min(self.config.width.saturating_sub(1));
         let cy = px(y0).min(self.config.height.saturating_sub(1));
@@ -2878,7 +3061,6 @@ impl Renderer {
         );
         self.queue.submit(Some(encoder.finish()));
         self.drag_capture_active = true;
-        self.drag_gutter_block = Some(path);
         self.drag_capture_physical = (cw, ch);
         self.drag_capture_logical = (x0, y0, x1 - x0, y1 - y0);
         self.drag_top = y0;
@@ -2905,6 +3087,41 @@ impl Renderer {
 
     pub fn set_drag_preview(&mut self, preview: Option<DragPreview>) {
         self.drag_preview = preview;
+    }
+
+    /// Rubber-band rectangle for an active marquee drag
+    /// (screen coords x, y, w, h; None clears it).
+    pub fn set_marquee_rect(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        self.marquee_rect = rect;
+    }
+
+    /// True when the point lies inside a visible block's text
+    /// track (its band and track width). Presses outside every
+    /// track — margins, inter-block gaps, below the content —
+    /// are empty canvas and may start a marquee drag instead
+    /// of placing the caret / starting a text selection.
+    pub fn point_in_text_track(&self, x: f32, y: f32) -> bool {
+        self.frame_blocks.iter().any(|b| {
+            b.height > 0.0
+                && y >= b.top
+                && y < b.top + b.height
+                && x >= b.prefix_left
+                && x < b.track_left + b.width
+        })
+    }
+
+    /// Block nearest the point (vertical distance to its band
+    /// first, then horizontal distance to its track), clamped
+    /// to the first/last block outside the content. Used for
+    /// marquee endpoints, whose pointer may be in a margin.
+    pub fn nearest_block_at_point(&self, x: f32, y: f32) -> Option<BlockPath> {
+        let rects: Vec<(BlockPath, f32, f32, f32, f32)> = self
+            .frame_blocks
+            .iter()
+            .filter(|b| b.height > 0.0)
+            .map(|b| (b.path, b.track_left, b.top, b.width, b.height))
+            .collect();
+        nearest_block_path_in(&rects, x, y)
     }
 
     pub fn set_drag_x_offset(&mut self, offset: f32) {
@@ -3141,10 +3358,13 @@ impl Renderer {
         self.scroll_offset
     }
 
-    /// Sets the absolute scroll offset (clamped to the valid range).
+    /// Sets the absolute scroll offset. Deliberately NOT
+    /// clamped: the app-side scroll spring drives this and
+    /// rubber-band overscroll (offsets beyond `[0, max]`) must
+    /// be displayable while it settles back. Callers that
+    /// restore saved offsets clamp themselves.
     pub fn set_scroll(&mut self, offset: f32) {
         self.scroll_offset = offset;
-        self.clamp_scroll();
     }
 
     /// Scrolls by `delta` pixels (positive scrolls the content up).
@@ -3174,20 +3394,6 @@ impl Renderer {
             }
         }
         (count - 2).max(1)
-    }
-
-    /// Scrolls so the caret at unscrolled `caret_top` is comfortably visible.
-    fn ensure_caret_visible(&mut self, caret_top: f32, caret_height: f32) {
-        let view_height = self.view_height();
-        if view_height <= 0.0 {
-            return;
-        }
-        if caret_top < self.scroll_offset + MARGIN_TOP {
-            self.scroll_offset = caret_top - MARGIN_TOP;
-        } else if caret_top + caret_height > self.scroll_offset + view_height - MARGIN_TOP {
-            self.scroll_offset = caret_top + caret_height - (view_height - MARGIN_TOP);
-        }
-        self.clamp_scroll();
     }
 
     /// Maps a point in window coordinates to the nearest cursor position
@@ -3620,6 +3826,26 @@ impl Renderer {
                 t
             },
             selection: doc.selection_range(),
+            block_selection_tick: {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut tick = 0u64;
+                for id in doc.selected_block_ids() {
+                    let mut h = DefaultHasher::new();
+                    id.hash(&mut h);
+                    tick = tick.wrapping_add(h.finish().wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                }
+                tick
+            },
+            marquee_tick: match self.marquee_rect {
+                None => 0,
+                Some((x, y, w, h)) => {
+                    let q = |v: f32| (v * 2.0).round() as i64 as u64;
+                    q(x) ^ (q(y) << 21) ^ (q(w) << 42) ^ (q(h) << 63)
+                }
+            },
+            scrollbar_tick: ((self.scrollbar_alpha.value.clamp(0.0, 1.0) * 255.0) as u64)
+                | ((self.scrollbar_hot as u64) << 8),
             scroll_bits: self.scroll_offset.to_bits(),
             width: self.config.width,
             height: self.config.height,
@@ -3653,6 +3879,18 @@ impl Renderer {
             return Some(PanelSide::Right);
         }
         None
+    }
+
+    /// Panel header button at a point, if any.
+    pub fn panel_header_at_point(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<(PanelSide, crate::HeaderButtonId)> {
+        self.last_panel_header_hits
+            .iter()
+            .find(|(_, _, hx, hy, hw, hh)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(side, id, _, _, _, _)| (*side, *id))
     }
 
     pub fn toolbar_at_point(&self, x: f32, y: f32) -> Option<ToolbarAction> {
@@ -3983,8 +4221,40 @@ impl Renderer {
         };
         let span = (track_h - thumb_h).max(1.0);
         let fraction = ((thumb_top - track_top) / span).clamp(0.0, 1.0);
-        self.scroll_offset = fraction * self.content_height;
+        self.scroll_offset = pixel_snap(fraction * self.content_height, self.scale);
         self.clamp_scroll();
+    }
+
+    /// Hover/drag state for the scrollbar fade+widen (driven by
+    /// the app each frame from pointer/drag state).
+    pub fn set_scrollbar_hot(&mut self, hot: bool) {
+        self.scrollbar_hot = hot;
+    }
+
+    /// Whether the scrollbar fade needs continued frames.
+    pub fn scrollbar_animating(&self) -> bool {
+        !self.scrollbar_alpha.settled(0.02) || self.scrollbar_engaged()
+    }
+
+    fn scrollbar_engaged(&self) -> bool {
+        self.scrollbar_hot
+            || self
+                .scrollbar_last_activity
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1200))
+    }
+
+    /// Steps the scrollbar fade spring; scroll motion counts as
+    /// activity (keeps the bar visible ~1.2s after settling).
+    pub fn step_scrollbar(&mut self, dt: f32) {
+        if (self.scroll_offset - self.scrollbar_last_offset).abs() > 0.01 {
+            self.scrollbar_last_activity = Some(Instant::now());
+        }
+        self.scrollbar_last_offset = self.scroll_offset;
+        self.scrollbar_alpha.target = if self.scrollbar_engaged() { 1.0 } else { 0.0 };
+        self.scrollbar_alpha.step(dt);
+        if !self.scrollbar_engaged() && self.scrollbar_alpha.value < 0.001 {
+            self.scrollbar_alpha.value = 0.0;
+        }
     }
 
     /// Current scrollbar thumb top (logical y), if a scrollbar is shown.
@@ -4096,6 +4366,20 @@ impl Renderer {
         hit_string(&self.last_sidebar_hits, x, y)
     }
 
+    /// Screen rect (x, y, w, h) of a sidebar row from the last
+    /// frame (tree-drag ghost capture / drop targeting).
+    pub fn sidebar_hit_rect(&self, node_id: &str) -> Option<(f32, f32, f32, f32)> {
+        self.last_sidebar_hits
+            .iter()
+            .find(|(_, _, _, _, id)| id == node_id)
+            .map(|(x, y, w, h, _)| (*x, *y, *w, *h))
+    }
+
+    /// Sets the sidebar row highlighted as tree-drag drop target.
+    pub fn set_tree_drop_target(&mut self, node_id: Option<String>) {
+        self.tree_drop_node = node_id;
+    }
+
     /// Node under the hover trash icon of a left-panel row, if any.
     pub fn sidebar_trash_at_point(&self, x: f32, y: f32) -> Option<String> {
         hit_string(&self.last_sidebar_trash_hits, x, y)
@@ -4138,8 +4422,9 @@ impl Renderer {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                drop(frame);
                 self.surface.configure(&self.device, &self.config);
-                Some(frame)
+                None
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
@@ -4693,6 +4978,17 @@ impl Renderer {
             pass.set_bind_group(0, &blit_bind_group, &[]);
             pass.draw(0..3, 0..1);
             if show_caret {
+                // The live caret clips to the center pane like
+                // all other doc content.
+                let (sx, sy, sw, sh) = center_pane_scissor_rect(
+                    self.last_left_divider_x.unwrap_or(0.0),
+                    self.last_right_divider_x.unwrap_or_else(|| self.logical_width()),
+                    self.logical_height(),
+                    self.scale,
+                    self.config.width,
+                    self.config.height,
+                );
+                pass.set_scissor_rect(sx, sy, sw, sh);
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.caret_buffer.as_ref().unwrap().slice(..));
@@ -4728,18 +5024,19 @@ impl Renderer {
         let (tex_w, tex_h) = self.drag_texture_cap;
         let s = self.scale;
         let dx = self.drag_x_offset;
-        let shadows = [
-            QuadInstance {
-                pos: [(cx + dx - 8.0) * s, (self.drag_top + 10.0) * s],
-                size: [(cw + 16.0) * s, (ch + 16.0) * s],
-                color: [0.0, 0.0, 0.0, 0.18],
-            },
-            QuadInstance {
-                pos: [(cx + dx - 3.0) * s, (self.drag_top + 5.0) * s],
-                size: [(cw + 6.0) * s, (ch + 6.0) * s],
-                color: [0.0, 0.0, 0.0, 0.22],
-            },
-        ];
+        // One soft shadow: SDF falloff (see shadow.wgsl) with
+        // blur/corner radii encoded in color.r/g (px / 255),
+        // expanded by the blur around a slight down-right bias.
+        // Much tighter and smoother than the old double quad.
+        let blur = 9.0 * s;
+        let shadows = [QuadInstance {
+            pos: [
+                (cx + dx + 1.0) * s - blur,
+                (self.drag_top + 4.0) * s - blur,
+            ],
+            size: [cw * s + 2.0 * blur, ch * s + 2.0 * blur],
+            color: [blur / 255.0, (9.0 * s) / 255.0, 0.0, 0.32],
+        }];
         if self.drag_shadow_buffer.is_none() {
             self.drag_shadow_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Drag Shadow Buffer"),
@@ -4791,7 +5088,7 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.quad_pipeline);
+        pass.set_pipeline(&self.shadow_pipeline);
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
         pass.set_vertex_buffer(0, shadow_buffer.slice(..));
         pass.draw(0..6, 0..shadows.len() as u32);
@@ -4812,6 +5109,7 @@ impl Renderer {
             label.to_owned(),
             metrics.font_size.to_bits(),
             metrics.line_height.to_bits(),
+            self.theme.light,
         );
         if let Some(cached) = self.prefix_cache.get(&key) {
             return cached
@@ -5143,8 +5441,21 @@ impl Renderer {
         };
         // Blocks whose bands intersect this range (plus the active
         // block) are shaped; all others get estimated heights.
-        let shape_top = self.scroll_offset - SHAPE_MARGIN_BEFORE;
-        let shape_bottom = self.scroll_offset + self.view_height() + SHAPE_MARGIN_AFTER;
+        // Overscan grows with smoothed scroll velocity so fast
+        // flings shape ahead of the viewport instead of flashing
+        // estimated (unshaped) blocks.
+        let now = Instant::now();
+        if let Some(t) = self.scroll_seen_at {
+            let dt = (now - t).as_secs_f32().max(0.001);
+            let inst = (self.scroll_offset - self.scroll_seen_offset) / dt;
+            self.scroll_vel_smooth += (inst - self.scroll_vel_smooth) * 0.35;
+        }
+        self.scroll_seen_at = Some(now);
+        self.scroll_seen_offset = self.scroll_offset;
+        let vel_extra = (self.scroll_vel_smooth.abs() * 0.40).clamp(0.0, 1800.0);
+        let shape_top = self.scroll_offset - SHAPE_MARGIN_BEFORE - vel_extra;
+        let shape_bottom =
+            self.scroll_offset + self.view_height() + SHAPE_MARGIN_AFTER + vel_extra;
         let mut shaped_ids: HashSet<String> = HashSet::new();
         let shaped_cell_local = std::cell::RefCell::new(std::collections::HashSet::new());
         let shaped_cell = ctx.shaped_ids.unwrap_or(&shaped_cell_local);
@@ -5481,7 +5792,7 @@ impl Renderer {
                             base_spans
                         };
                         let cell_w = (col_w - 16.0).max(20.0);
-                        let signature = spans_signature(BlockKind::Paragraph, spans, cell_w, block.align, block.font.as_deref());
+                        let signature = spans_signature(BlockKind::Paragraph, spans, cell_w, block.align, block.font.as_deref(), self.theme.light);
                         let cache_key = format!("{}:table:{r}:{c}", block.id);
                         let buffer: Rc<Buffer> = match self.buffer_cache.get(&cache_key) {
                             Some(cached)
@@ -5956,7 +6267,7 @@ impl Renderer {
             } else {
                 display_spans
             };
-            let signature = spans_signature(block.kind, display_spans, max_width, block.align, block.font.as_deref());
+            let signature = spans_signature(block.kind, display_spans, max_width, block.align, block.font.as_deref(), self.theme.light);
 
             let buffer: Rc<Buffer> = match self.buffer_cache.get(&block.id) {
                 Some(cached) if cached.signature == signature && cached.max_width == max_width => {
@@ -6025,6 +6336,7 @@ impl Renderer {
                     prefix.clone(),
                     metrics.font_size.to_bits(),
                     metrics.line_height.to_bits(),
+                    self.theme.light,
                 );
                 let prefix_buffer: Rc<Buffer> = match self.prefix_cache.get(&key) {
                     Some(cached) => cached.clone(),
@@ -6083,7 +6395,7 @@ impl Renderer {
                     }
                 };
                 // Language label at the code panel's top-right.
-                let key = (format!("lang:{lang}"), 13.0f32.to_bits(), 18.0f32.to_bits());
+                let key = (format!("lang:{lang}"), 13.0f32.to_bits(), 18.0f32.to_bits(), self.theme.light);
                 let label_buf: Rc<Buffer> = match self.prefix_cache.get(&key) {
                     Some(cached) => cached.clone(),
                     None => {
@@ -6232,9 +6544,8 @@ impl Renderer {
         }
 
         self.content_height = y_cursor + MARGIN_TOP;
-        if ctx.path_prefix.is_none() {
-            self.ensure_caret_visible(caret_pos.1, caret_height);
-        }
+        // Caret reveal is animated app-side (scroll spring);
+        // layout no longer snaps the offset here.
         let scroll = self.scroll_offset;
 
         // Remember this frame's layout (screen coordinates) for
@@ -6462,6 +6773,54 @@ impl Renderer {
         Self::push_panel_border(overlay_quads, x, y, w, h, alpha, &self.theme);
     }
 
+    /// Panel header row: switcher icon buttons (icon + fading
+    /// hover wash only, no selected background) over a bottom
+    /// border line. Buttons are panel-relative in the view;
+    /// `panel_x` is the panel's screen left edge.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_panel_header(
+        &mut self,
+        quads: &mut Vec<QuadInstance>,
+        media_instances: &mut Vec<MediaQuad>,
+        media_draws: &mut Vec<(String, usize)>,
+        side: PanelSide,
+        panel_x: f32,
+        width: f32,
+        buttons: &[PanelHeaderButton],
+        show_border: bool,
+        x_offset: f32,
+    ) {
+        for btn in buttons {
+            let hx = panel_x + btn.x + x_offset;
+            self.last_panel_header_hits
+                .push((side, btn.id, hx, btn.y, btn.w, btn.h));
+            if btn.hover > 0.001 {
+                quads.push(QuadInstance {
+                    pos: [hx, btn.y],
+                    size: [btn.w, btn.h],
+                    color: self.theme.raised4(btn.hover),
+                });
+            }
+            self.push_icon(
+                header_button_icon(btn.id),
+                &self.theme.icon.clone(),
+                hx + (btn.w - 18.0) / 2.0,
+                btn.y + (btn.h - 18.0) / 2.0,
+                18.0,
+                1.0,
+                media_instances,
+                media_draws,
+            );
+        }
+        if show_border {
+            quads.push(QuadInstance {
+                pos: [panel_x, TOOLBAR_H + PANEL_HEADER_H],
+                size: [width, 1.0],
+                color: self.theme.border4(1.0),
+            });
+        }
+    }
+
     fn push_panel_border(
         quads: &mut Vec<QuadInstance>,
         x: f32,
@@ -6519,6 +6878,7 @@ impl Renderer {
         shadow_quads: &mut Vec<QuadInstance>,
     ) -> PopupRects {
         self.pending_frost.clear();
+        self.pending_bar_frost.clear();
         self.pending_overlay_frost.clear();
         self.last_sidebar_trash_hits.clear();
         self.last_right_trash_hits.clear();
@@ -6528,42 +6888,56 @@ impl Renderer {
         self.last_blur_slider = None;
         self.last_toggle_hits.clear();
         let show_doc = database.is_none() && settings.is_none();
-        // Top toolbar (full width, above the panels).
-        if self.backdrop_on() {
-            self.pending_frost.push(QuadInstance {
-                pos: [0.0, 0.0],
-                size: [self.logical_width(), TOOLBAR_H],
-                color: self.theme.panel_dark4(1.0),
-            });
-        } else {
-            quads.push(QuadInstance {
-                pos: [0.0, 0.0],
-                size: [self.logical_width(), TOOLBAR_H],
-                color: self.theme.panel_dark4(1.0),
-            });
-        }
-        quads.push(QuadInstance {
+        // Top toolbar (full width, above the panels). Its
+        // background draws ON TOP of doc content (frost bars
+        // in the overlay pass; the flat bar is deferred to
+        // the divider block at the end) so scrolling text
+        // hides behind the bar instead of painting over it.
+        // Raised button highlights and icons ride the overlay
+        // pass for the same reason.
+        // The bar frosts over blurred scene content in every
+        // preset (sampled in the overlay pass), so it is queued
+        // unconditionally; the flat-toolbar path is gone.
+        self.pending_bar_frost.push(QuadInstance {
+            pos: [0.0, 0.0],
+            size: [self.logical_width(), TOOLBAR_H],
+            color: self.theme.panel_dark4(1.0),
+        });
+        let toolbar_border = QuadInstance {
             pos: [0.0, TOOLBAR_H - 1.0],
             size: [self.logical_width(), 1.0],
             color: self.theme.border4(1.0),
-        });
+        };
         self.last_toolbar_hits.clear();
+        self.last_panel_header_hits.clear();
         for (action, bx, bw, _) in toolbar_buttons(self.logical_width()) {
             self.last_toolbar_hits
                 .push((bx, 6.0, bw, TOOLBAR_H - 12.0, action));
-            let (icon, enabled, active) = match action {
-                ToolbarAction::ToggleLeft => ("panel-left", true, toolbar.left_open),
-                ToolbarAction::ToggleRight => ("panel-right", true, toolbar.right_open),
-                ToolbarAction::Back => ("chevron-left", toolbar.can_back, false),
-                ToolbarAction::Forward => ("chevron-right", toolbar.can_forward, false),
-                ToolbarAction::Reload => ("rotate-cw", true, false),
-                ToolbarAction::Search => ("search", true, toolbar.search_open),
+            let (icon, enabled) = match action {
+                ToolbarAction::ToggleLeft => ("panel-left", true),
+                ToolbarAction::ToggleRight => ("panel-right", true),
+                ToolbarAction::Back => ("chevron-left", toolbar.can_back),
+                ToolbarAction::Forward => ("chevron-right", toolbar.can_forward),
+                ToolbarAction::Reload => ("rotate-cw", true),
+                ToolbarAction::Search => ("search", true),
             };
-            if active {
-                quads.push(QuadInstance {
+            // No persistent active-selected background: buttons
+            // show only their icon plus the fading hover wash.
+            let hover_a = if enabled {
+                toolbar
+                    .hover
+                    .iter()
+                    .find(|(a, _)| *a == action)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if hover_a > 0.001 {
+                overlay_quads.push(QuadInstance {
                     pos: [bx, 6.0],
                     size: [bw, TOOLBAR_H - 12.0],
-                    color: self.theme.raised4(1.0),
+                    color: self.theme.raised4(hover_a),
                 });
             }
             let color: String = if enabled {
@@ -6578,8 +6952,8 @@ impl Renderer {
                 (TOOLBAR_H - 18.0) / 2.0,
                 18.0,
                 1.0,
-                media_instances,
-                media_draws,
+                overlay_media_instances,
+                overlay_media_draws,
             );
         }
         // Left panel background + selected row + divider.
@@ -6597,8 +6971,44 @@ impl Renderer {
                     color: self.theme.panel4(1.0),
                 });
             }
+            // Left icons ride the panel's moving (right) edge
+            // during slide animations: offset by the width delta
+            // from steady state, mirroring the right panel whose
+            // panel_x already moves with its width. Zero when open.
+            let slide_offset = sidebar.width - sidebar.target_width;
+            self.draw_panel_header(
+                quads,
+                media_instances,
+                media_draws,
+                PanelSide::Left,
+                0.0,
+                sidebar.width,
+                &sidebar.header,
+                true,
+                slide_offset,
+            );
+            // Explorer create actions: compact borderless row
+            // below the header border, above the tree items.
+            self.draw_panel_header(
+                quads,
+                media_instances,
+                media_draws,
+                PanelSide::Left,
+                0.0,
+                sidebar.width,
+                &sidebar.actions,
+                false,
+                slide_offset,
+            );
             for row in &sidebar.rows {
                 let row_y = row.y + row.y_offset;
+                if self.tree_drop_node.as_deref() == Some(row.node_id.as_str()) {
+                    quads.push(QuadInstance {
+                        pos: [0.0, row_y],
+                        size: [sidebar.width, SIDEBAR_ROW_H],
+                        color: self.theme.sel_soft4(row.alpha),
+                    });
+                }
                 if row.selected {
                     quads.push(QuadInstance {
                         pos: [0.0, sidebar.selected_y.unwrap_or(row_y)],
@@ -6698,11 +7108,6 @@ impl Renderer {
                     }
                 }
             }
-            quads.push(QuadInstance {
-                pos: [sidebar.width, TOOLBAR_H],
-                size: [1.0, self.logical_height() - TOOLBAR_H],
-                color: self.theme.border4(1.0),
-            });
         }
         // Right panel background + selected row + divider.
         if right.open {
@@ -6720,6 +7125,17 @@ impl Renderer {
                     color: self.theme.panel4(1.0),
                 });
             }
+            self.draw_panel_header(
+                quads,
+                media_instances,
+                media_draws,
+                PanelSide::Right,
+                panel_x,
+                right.width,
+                &right.header,
+                true,
+                0.0,
+            );
             for row in &right.rows {
                 let row_y = row.y + row.y_offset;
                 if row.selected {
@@ -6820,11 +7236,6 @@ impl Renderer {
                     ));
                 }
             }
-            quads.push(QuadInstance {
-                pos: [panel_x, TOOLBAR_H],
-                size: [1.0, self.logical_height() - TOOLBAR_H],
-                color: self.theme.border4(1.0),
-            });
         }
         {
             // Editor surface lock: the whole center pane is ALWAYS
@@ -6842,7 +7253,39 @@ impl Renderer {
                 color: self.theme.editor_surface4(1.0),
             });
         }
+        // Doc/database quad range: scissored to the center pane
+        // at draw time so scrolled content can't bleed over
+        // the toolbar/status bar or side panels.
+        let doc_quad_start = quads.len();
+        let mut doc_media: std::collections::HashSet<usize> = std::collections::HashSet::new();
         if show_doc {
+            // Multi-block selection bands: selected block paths,
+            // with a selected Columns container expanding to all
+            // of its children (the container has no laid-out
+            // entry of its own).
+            let block_selection: std::collections::HashSet<BlockPath> = {
+                let mut set = std::collections::HashSet::new();
+                for path in doc.selected_block_paths() {
+                    let rp = path_from_cursor(&path);
+                    set.insert(rp);
+                    if path.column.is_none()
+                        && let Some(block) = doc.block_at_cursor_path(&path)
+                        && block.kind == BlockKind::Columns
+                        && let Some(cols) = &block.columns
+                    {
+                        for (col, col_doc) in cols.iter().enumerate() {
+                            for idx in 0..col_doc.blocks().len() {
+                                set.insert(BlockPath {
+                                    top: rp.top,
+                                    column: Some(col),
+                                    index: idx,
+                                });
+                            }
+                        }
+                    }
+                }
+                set
+            };
             for laid_out in laid_out.iter() {
                 // Gutter: drag icon slot left of the column (hover /
                 // while dragging), hit rect for press handling, and
@@ -7148,6 +7591,7 @@ impl Renderer {
                 if laid_out.media_texture.is_some()
                     && let Some(att_id) = &laid_out.attachment_id
                 {
+                    doc_media.insert(media_instances.len());
                     media_instances.push(MediaQuad {
                         pos: [laid_out.prefix_left, laid_out.base_top - scroll],
                         size: [laid_out.media_width, laid_out.media_height - 8.0],
@@ -7156,6 +7600,17 @@ impl Renderer {
                         tint: [1.0, 1.0, 1.0, 1.0],
                     });
                     media_draws.push((att_id.clone(), media_instances.len() - 1));
+                }
+                // Multi-block selection band: the whole laid-out
+                // block (track width) tinted behind its text.
+                if block_selection.contains(&laid_out.path) {
+                    let mut sel_color = self.editor_palette.selection;
+                    sel_color[3] *= self.selection_alpha.max(0.85);
+                    quads.push(QuadInstance {
+                        pos: [laid_out.track_left, laid_out.base_top - scroll],
+                        size: [laid_out.width, laid_out.height],
+                        color: sel_color,
+                    });
                 }
                 // Segment decorations.
                 let mut seg_pos = 0usize;
@@ -7293,6 +7748,42 @@ impl Renderer {
                     }
                 }
             }
+            // Marquee rubber band (screen coords, already
+            // normalized by the app): translucent fill + border.
+            if let Some((mx, my, mw, mh)) = self.marquee_rect
+                && mw > 0.0
+                && mh > 0.0
+            {
+                let mut fill = self.editor_palette.selection;
+                fill[3] = 0.18;
+                let mut border = self.editor_palette.selection;
+                border[3] = 0.85;
+                quads.push(QuadInstance {
+                    pos: [mx, my],
+                    size: [mw, mh],
+                    color: fill,
+                });
+                quads.push(QuadInstance {
+                    pos: [mx, my],
+                    size: [mw, 1.5],
+                    color: border,
+                });
+                quads.push(QuadInstance {
+                    pos: [mx, my + mh - 1.5],
+                    size: [mw, 1.5],
+                    color: border,
+                });
+                quads.push(QuadInstance {
+                    pos: [mx, my],
+                    size: [1.5, mh],
+                    color: border,
+                });
+                quads.push(QuadInstance {
+                    pos: [mx + mw - 1.5, my],
+                    size: [1.5, mh],
+                    color: border,
+                });
+            }
             // Recent-edit flash highlight (fades over 300ms).
             if let Some((fpath, fa, fb, fstart)) = self.insert_flash {
                 let elapsed = fstart.elapsed().as_secs_f32();
@@ -7403,6 +7894,7 @@ impl Renderer {
                 });
             }
         }
+        let doc_quad_range = (doc_quad_start, quads.len());
         let mut switcher_rect: Option<(f32, f32, f32, f32)> = None;
         if let Some(sw) = switcher {
             // Global-search palette: anchored under the topbar search
@@ -7938,6 +8430,9 @@ impl Renderer {
             }
             font_dropdown_rect = Some((x, y, panel_w, drawn_h));
         }
+        // Toolbar bottom border rides the overlay pass (above
+        // the bar frost), like the status bar's border/gear.
+        overlay_quads.push(toolbar_border);
         (
             slash_rect,
             settings_rect,
@@ -7946,6 +8441,8 @@ impl Renderer {
             switcher_rect,
             link_popup_rect,
             link_preview_rect,
+            doc_quad_range,
+            doc_media,
         )
     }
 
@@ -8033,14 +8530,11 @@ impl Renderer {
             && self.scene_key == Some(key.clone())
             && let Some(caret) = self.caret_quad_at(doc.cursor())
         {
-            let before = self.scroll_offset;
-            self.ensure_caret_visible(caret.pos[1] - 2.0 + before, caret.size[1] + 4.0);
-            if self.scroll_offset == before {
-                self.present_cached(caret, show_doc && !hide_doc_caret);
-                return;
-            }
-            // Scrolling was needed to reveal the caret: fall through
-            // to a full render at the new scroll offset.
+            // Caret reveal now animates via the app-side scroll
+            // spring (offset changes bust the scene key above),
+            // so a key match here needs no reveal adjustment.
+            self.present_cached(caret, show_doc && !hide_doc_caret);
+            return;
         }
         let content_top = TOOLBAR_H + MARGIN_TOP;
         // Centered document column within the space between panels.
@@ -8125,6 +8619,8 @@ impl Renderer {
             switcher_rect,
             link_popup_rect,
             link_preview_rect,
+            doc_quad_range,
+            doc_media,
         ) = self.draw_frame_quads(
             doc,
             &laid_out,
@@ -8157,9 +8653,11 @@ impl Renderer {
             );
 
         // Document scrollbar in the center pane's right edge.
+        // Fades out when idle (hit rect retained so hover can
+        // wake it) and widens while hot (hover/drag).
         {
-            let track_x = self.logical_width() - right_width - 12.0;
-            let track_w = 6.0;
+            let track_w = if self.scrollbar_hot { 10.0 } else { 6.0 };
+            let track_x = self.logical_width() - right_width - 12.0 - (track_w - 6.0);
             let track_top = content_top + 8.0;
             let track_h = (self.view_height() - track_top - 8.0).max(0.0);
             let view_h = self.view_height() - content_top;
@@ -8168,54 +8666,75 @@ impl Renderer {
                 let thumb_y = track_top
                     + (self.scroll_offset / self.content_height * (track_h - thumb_h))
                         .clamp(0.0, track_h - thumb_h);
-                quads.push(QuadInstance {
-                    pos: [track_x, track_top],
-                    size: [track_w, track_h],
-                    color: self.editor_palette.scroll_track,
-                });
-                quads.push(QuadInstance {
-                    pos: [track_x, thumb_y],
-                    size: [track_w, thumb_h],
-                    color: self.editor_palette.scroll_thumb,
-                });
                 self.last_scrollbar =
                     Some((track_x, thumb_y, track_w, thumb_h, track_top, track_h));
+                let alpha = self.scrollbar_alpha.value.clamp(0.0, 1.0);
+                if alpha > 0.02 {
+                    let mut track_color = self.editor_palette.scroll_track;
+                    track_color[3] *= alpha;
+                    let mut thumb_color = self.editor_palette.scroll_thumb;
+                    thumb_color[3] *= alpha;
+                    quads.push(QuadInstance {
+                        pos: [track_x, track_top],
+                        size: [track_w, track_h],
+                        color: track_color,
+                    });
+                    quads.push(QuadInstance {
+                        pos: [track_x, thumb_y],
+                        size: [track_w, thumb_h],
+                        color: thumb_color,
+                    });
+                }
             } else {
                 self.last_scrollbar = None;
             }
         }
+        // Panel dividers draw LAST among the pane backgrounds:
+        // the editor surface, settings page, and database grid
+        // all start at the left panel's edge x, so any divider
+        // pushed before them gets painted over (the right
+        // divider survived only because those quads end at its
+        // x instead of starting there). Popups use the overlay
+        // pass and still draw above the dividers.
+        if sidebar.open {
+            quads.push(QuadInstance {
+                pos: [sidebar.width, TOOLBAR_H],
+                size: [1.0, self.logical_height() - TOOLBAR_H],
+                color: self.theme.border4(1.0),
+            });
+        }
+        if right.open {
+            quads.push(QuadInstance {
+                pos: [self.logical_width() - right.width, TOOLBAR_H],
+                size: [1.0, self.logical_height() - TOOLBAR_H],
+                color: self.theme.border4(1.0),
+            });
+        }
         // Bottom status bar (background; text is added via extra_specs).
         {
             let bar_y = self.logical_height() - STATUS_H;
-            if self.backdrop_on() {
-                self.pending_frost.push(QuadInstance {
-                    pos: [0.0, bar_y],
-                    size: [self.logical_width(), STATUS_H],
-                    color: self.theme.panel4(1.0),
-                });
-            } else {
-                quads.push(QuadInstance {
-                    pos: [0.0, bar_y],
-                    size: [self.logical_width(), STATUS_H],
-                    color: self.theme.panel_dark4(1.0),
-                });
-            }
-            quads.push(QuadInstance {
+            self.pending_bar_frost.push(QuadInstance {
+                pos: [0.0, bar_y],
+                size: [self.logical_width(), STATUS_H],
+                color: self.theme.panel4(1.0),
+            });
+            overlay_quads.push(QuadInstance {
                 pos: [0.0, bar_y],
                 size: [self.logical_width(), 1.0],
                 color: self.theme.border4(1.0),
             });
-            // Settings gear button (far right, toolbar-style box).
+            // Settings gear button (far right, toolbar-style box):
+            // icon plus fading hover wash only — no persistent
+            // active/selected background, open or closed.
             let btn_x = self.logical_width() - 42.0;
-            quads.push(QuadInstance {
-                pos: [btn_x, bar_y + 3.0],
-                size: [32.0, STATUS_H - 6.0],
-                color: if status.settings_open {
-                    self.theme.sel_color(1.0)
-                } else {
-                    [0.16, 0.17, 0.2, 1.0]
-                },
-            });
+            let gear_a = status.gear_hover.clamp(0.0, 1.0);
+            if gear_a > 0.001 {
+                overlay_quads.push(QuadInstance {
+                    pos: [btn_x, bar_y + 3.0],
+                    size: [32.0, STATUS_H - 6.0],
+                    color: self.theme.raised4(gear_a),
+                });
+            }
             self.last_settings_button = Some((btn_x, bar_y + 3.0, 32.0, STATUS_H - 6.0));
             self.push_icon(
                 "settings",
@@ -8224,8 +8743,8 @@ impl Renderer {
                 bar_y + 3.0 + (STATUS_H - 6.0 - 16.0) / 2.0,
                 16.0,
                 1.0,
-                &mut media_instances,
-                &mut media_draws,
+                &mut overlay_media_instances,
+                &mut overlay_media_draws,
             );
         }
         // The caret is not baked into the cached scene; it's drawn fresh
@@ -8280,6 +8799,8 @@ impl Renderer {
                 if sy + sep.height < TOOLBAR_H || sy > self.logical_height() {
                     continue;
                 }
+                // Drawn full-band: the parts under the bars are
+                // covered by the bar frost drawn above them.
                 let hovered = column_hover == Some((sep.top_index, sep.boundary));
                 let wdt = if hovered { 3.0 } else { 1.0 };
                 let sep_color = if hovered && self.resizing && self.resize_at_limit {
@@ -8698,12 +9219,16 @@ impl Renderer {
 
 
         // 3. Pass all block buffers (and prefix buffers) as TextAreas.
-        let bounds = TextBounds {
-            left: 0,
-            top: 0,
-            right: self.config.width as i32,
-            bottom: ((self.logical_height() - STATUS_H) * self.scale) as i32,
-        };
+        // Bounds are the center pane (below the toolbar, above
+        // the status bar, between the side panels): scrolled
+        // doc glyphs clip at the pane edges instead of painting
+        // over the bars/panels.
+        let bounds = center_pane_bounds(
+            if sidebar.open { sidebar.width } else { 0.0 },
+            self.logical_width() - if right.open { right.width } else { 0.0 },
+            self.logical_height(),
+            self.scale,
+        );
         let mut text_areas: Vec<TextArea> = if show_doc {
             let mut areas: Vec<TextArea> = laid_out
                 .iter()
@@ -8787,6 +9312,15 @@ impl Renderer {
                 .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
                 .collect();
             let origin_x = base_x - db.scroll_x;
+            // Database glyphs clip to the center pane (physical
+            // px), same as doc text: scrolled cells can't paint
+            // over the toolbar/status bar or side panels.
+            let clamp_db = |l: f32, t: f32, r: f32, b: f32| TextBounds {
+                left: ((l * self.scale) as i32).clamp(bounds.left, bounds.right),
+                top: ((t * self.scale) as i32).clamp(bounds.top, bounds.bottom),
+                right: ((r * self.scale) as i32).clamp(bounds.left, bounds.right),
+                bottom: ((b * self.scale) as i32).clamp(bounds.top, bounds.bottom),
+            };
             let ui_font_name = self.ui_font.clone();
             let make_cell = |font_system: &mut FontSystem,
                              text: &str,
@@ -8820,12 +9354,7 @@ impl Renderer {
                         )),
                         x + 8.0,
                         content_top + 7.0,
-                        TextBounds {
-                            left: x as i32,
-                            top: content_top as i32,
-                            right: (x + w) as i32,
-                            bottom: (content_top + TABLE_HEADER_H) as i32,
-                        },
+                        clamp_db(x, content_top, x + w, content_top + TABLE_HEADER_H),
                         self.theme.text_color(),
                     ));
                 }
@@ -8898,12 +9427,7 @@ impl Renderer {
                             cell_buf,
                             x + 8.0,
                             y + 7.0,
-                            TextBounds {
-                                left: x as i32,
-                                top: y as i32,
-                                right: (x + w) as i32,
-                                bottom: (y + TABLE_ROW_H) as i32,
-                            },
+                            clamp_db(x, y, x + w, y + TABLE_ROW_H),
                             faded(self.theme.text, row_alpha),
                         ));
                     }
@@ -9730,9 +10254,9 @@ impl Renderer {
             let status_metrics = Metrics::new(14.0, 20.0);
             let status_bounds = TextBounds {
                 left: 0,
-                top: bar_top as i32,
-                right: self.logical_width() as i32,
-                bottom: self.logical_height() as i32,
+                top: (bar_top * self.scale) as i32,
+                right: self.config.width as i32,
+                bottom: self.config.height as i32,
             };
             let mut left_buf = Buffer::new(&mut self.font_system, status_metrics);
             left_buf.set_size(None, None);
@@ -9745,7 +10269,9 @@ impl Renderer {
                 None,
             );
             left_buf.shape_until_scroll(&mut self.font_system, false);
-            extra_specs.push((
+            // Overlay specs: drawn after the bar frost pass so
+            // the status text sits on top of its frosted bar.
+            overlay_specs.push((
                 Rc::new(left_buf),
                 10.0,
                 bar_top + 3.0,
@@ -9768,7 +10294,7 @@ impl Renderer {
                 .next()
                 .map(|run| run.line_w)
                 .unwrap_or(0.0);
-            extra_specs.push((
+            overlay_specs.push((
                 Rc::new(right_buf),
                 self.logical_width() - right_w - 52.0,
                 bar_top + 3.0,
@@ -9800,12 +10326,7 @@ impl Renderer {
                 Rc::new(buf),
                 caret_pos.0,
                 caret_pos.1 - scroll,
-                TextBounds {
-                    left: 0,
-                    top: 0,
-                    right: self.logical_width() as i32,
-                    bottom: self.logical_height() as i32,
-                },
+                bounds,
                 self.theme.text_color(),
             ));
         }
@@ -9841,6 +10362,14 @@ impl Renderer {
                 media.size = [media.size[0] * self.scale, media.size[1] * self.scale];
             }
             for quad in &mut self.pending_overlay_frost {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+            for quad in &mut self.pending_frost {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+            }
+            for quad in &mut self.pending_bar_frost {
                 quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
                 quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
             }
@@ -10051,6 +10580,32 @@ impl Renderer {
         } else {
             None
         };
+        // Toolbar/status frost: drawn in the overlay pass (above
+        // doc text, sampling the blurred scene) instead of here
+        // at the back of the scene. Always active: the bars are
+        // frosted glass in every preset.
+        let bar_frost_buffer = if !self.pending_bar_frost.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Bar Frost Quads"),
+                        contents: bytemuck::cast_slice(&self.pending_bar_frost),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
+        // Doc content clips horizontally to the center pane
+        // but extends full-height under the frosted bars
+        // (their blur shows the content shapes through).
+        let pane_scissor = center_column_scissor_rect(
+            if sidebar.open { sidebar.width } else { 0.0 },
+            self.logical_width() - if right.open { right.width } else { 0.0 },
+            self.scale,
+            self.config.width,
+            self.config.height,
+        );
         {
             // Full scene (decorations + field carets + text; the
             // document caret is added live at present) into the cache.
@@ -10089,7 +10644,23 @@ impl Renderer {
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, quad_buffer.slice(..));
-                pass.draw(0..6, 0..quads.len() as u32);
+                // Three segments: chrome before the doc range
+                // (unscissored), doc/database content scissored
+                // to the center pane, chrome after it unscissored.
+                let (doc_start, doc_end) = doc_quad_range;
+                let doc_start = (doc_start.min(quads.len())) as u32;
+                let doc_end = (doc_end.min(quads.len())) as u32;
+                if doc_start > 0 {
+                    pass.draw(0..6, 0..doc_start);
+                }
+                if doc_end > doc_start {
+                    pass.set_scissor_rect(pane_scissor.0, pane_scissor.1, pane_scissor.2, pane_scissor.3);
+                    pass.draw(0..6, doc_start..doc_end);
+                    pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                }
+                if (doc_end as usize) < quads.len() {
+                    pass.draw(0..6, doc_end..quads.len() as u32);
+                }
             }
 
             // Cover image + bottom fade: drawn after panels/
@@ -10148,6 +10719,13 @@ impl Renderer {
                     let Some(bind_group) = self.media_bind_group(att_id) else {
                         continue;
                     };
+                    // Doc media (images) clips to the center
+                    // pane like doc text/quads; chrome icons
+                    // (toolbar/gutter) stay unscissored.
+                    let doc_media = doc_media.contains(instance_idx);
+                    if doc_media {
+                        pass.set_scissor_rect(pane_scissor.0, pane_scissor.1, pane_scissor.2, pane_scissor.3);
+                    }
                     pass.set_pipeline(&self.media_pipeline);
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.set_bind_group(1, &self.globals_bind_group, &[]);
@@ -10158,6 +10736,9 @@ impl Renderer {
                         ),
                     );
                     pass.draw(0..6, 0..1);
+                    if doc_media {
+                        pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                    }
                 }
             }
         }
@@ -10167,15 +10748,24 @@ impl Renderer {
         // blurred and sampled under the palette surface, so content
         // behind the window shows through heavy frost blur instead
         // of sharp text drawn over the popup.
-        if !overlay_quads.is_empty() {
-            let scene_frost_bg = self.backdrop.blur_scene(
-                &self.device,
-                &self.queue,
-                &mut encoder,
-                &scene_texture,
-                self.config.width,
-                self.config.height,
-            );
+        if !overlay_quads.is_empty() || bar_frost_buffer.is_some() || !overlay_media_draws.is_empty() {
+            // Scene blur feeds popup frost and the bar frost;
+            // the overlay pass also runs for icons alone, so
+            // skip the full-scene pyramid when neither needs it.
+            let scene_frost_bg = if self.pending_overlay_frost.is_empty()
+                && self.pending_bar_frost.is_empty()
+            {
+                None
+            } else {
+                self.backdrop.blur_scene(
+                    &self.device,
+                    &self.queue,
+                    &mut encoder,
+                    &scene_texture,
+                    self.config.width,
+                    self.config.height,
+                )
+            };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Overlay Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -10203,6 +10793,16 @@ impl Renderer {
                 pass.set_bind_group(0, frost_bg, &[]);
                 pass.set_vertex_buffer(0, frost_buffer.slice(..));
                 pass.draw(0..6, 0..self.pending_overlay_frost.len() as u32);
+            }
+            // Toolbar/status frost bars: above doc content (and
+            // below overlay popups), sampling the BLURRED SCENE
+            // like popup frost — content under the bars shows
+            // through as blurred shapes at the Blur slider level.
+            if let (Some(bar_buffer), Some(bar_bg)) = (&bar_frost_buffer, &scene_frost_bg) {
+                pass.set_pipeline(self.backdrop.frost_pipeline());
+                pass.set_bind_group(0, bar_bg, &[]);
+                pass.set_vertex_buffer(0, bar_buffer.slice(..));
+                pass.draw(0..6, 0..self.pending_bar_frost.len() as u32);
             }
             if let Some(quad_buffer) = &overlay_quad_buffer {
                 pass.set_pipeline(&self.quad_pipeline);
@@ -10274,6 +10874,15 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             if show_doc && !hide_doc_caret {
+                let (sx, sy, sw, sh) = center_pane_scissor_rect(
+                    self.last_left_divider_x.unwrap_or(0.0),
+                    self.last_right_divider_x.unwrap_or_else(|| self.logical_width()),
+                    self.logical_height(),
+                    self.scale,
+                    self.config.width,
+                    self.config.height,
+                );
+                pass.set_scissor_rect(sx, sy, sw, sh);
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(0, self.caret_buffer.as_ref().unwrap().slice(..));
@@ -10429,6 +11038,115 @@ mod gutter_tests {
         assert!((clamped_sel_slide(7.0, 7, 14) - 7.0).abs() < 0.001);
         assert!((clamped_sel_slide(3.0, 3, 14) - 3.0).abs() < 0.001);
         assert_eq!(clamped_sel_slide(1.0, 0, 0), 0.0);
+    }
+
+    #[test]
+    fn nearest_block_path_prefers_vertical_then_track() {
+        use super::{BlockPath, nearest_block_path_in};
+        let p = |top: usize, column: Option<usize>, index: usize| BlockPath {
+            top,
+            column,
+            index,
+        };
+        // Two stacked blocks with a gap, plus a column sibling
+        // sharing the first band.
+        let rects = [
+            (p(0, None, 0), 100.0, 0.0, 400.0, 20.0),
+            (p(2, Some(0), 0), 100.0, 26.0, 180.0, 20.0),
+            (p(2, Some(1), 0), 300.0, 26.0, 180.0, 20.0),
+            (p(3, None, 3), 100.0, 52.0, 400.0, 20.0),
+        ];
+        // Inside the gap, closer to the first block.
+        assert_eq!(nearest_block_path_in(&rects, 200.0, 22.0), Some(rects[0].0));
+        // In the gap closer to the column row, right track wins.
+        assert_eq!(nearest_block_path_in(&rects, 350.0, 24.0), Some(rects[2].0));
+        // Above the first / below the last clamps to the ends.
+        assert_eq!(nearest_block_path_in(&rects, 200.0, -50.0), Some(rects[0].0));
+        assert_eq!(nearest_block_path_in(&rects, 200.0, 500.0), Some(rects[3].0));
+        assert_eq!(nearest_block_path_in(&[], 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn spans_signature_splits_on_theme_family() {
+        use super::{BlockKind, InlineSpan, spans_signature};
+        let spans = vec![InlineSpan::new("hello")];
+        let dark = spans_signature(
+            BlockKind::Paragraph,
+            &spans,
+            400.0,
+            editor_core::BlockAlign::Left,
+            None,
+            false,
+        );
+        let dark2 = spans_signature(
+            BlockKind::Paragraph,
+            &spans,
+            400.0,
+            editor_core::BlockAlign::Left,
+            None,
+            false,
+        );
+        let light = spans_signature(
+            BlockKind::Paragraph,
+            &spans,
+            400.0,
+            editor_core::BlockAlign::Left,
+            None,
+            true,
+        );
+        assert_eq!(dark, dark2);
+        assert_ne!(dark, light);
+    }
+
+    #[test]
+    fn center_pane_rects_clip_to_pane() {
+        use super::{
+            STATUS_H, center_column_scissor_rect, center_pane_bounds, center_pane_scissor_rect,
+        };
+        // Glyph bounds: pane horizontally, full height vertically
+        // (content frosts under the bars instead of clipping).
+        let b = center_pane_bounds(0.0, 800.0, 600.0, 1.0);
+        assert_eq!((b.left, b.top, b.right, b.bottom), (0, 0, 800, 600));
+        // Panels insets + HiDPI scale.
+        let b = center_pane_bounds(280.0, 520.0, 600.0, 2.0);
+        assert_eq!(b.left, 560);
+        assert_eq!(b.right, 1040);
+        assert_eq!(b.top, 0);
+        assert_eq!(b.bottom, 1200);
+        // Column scissor: pane horizontally, full height.
+        assert_eq!(
+            center_column_scissor_rect(280.0, 520.0, 2.0, 1600, 1200),
+            (560, 0, 480, 1200)
+        );
+        // Scissor rect saturates at the physical surface.
+        let (sx, sy, sw, sh) = center_pane_scissor_rect(280.0, 520.0, 600.0, 2.0, 1600, 1200);
+        assert_eq!((sx, sw), (560, 480));
+        assert_eq!(sy + sh, ((600.0 - STATUS_H) * 2.0) as u32);
+        let (sx, _, sw, _) = center_pane_scissor_rect(9000.0, 9500.0, 600.0, 1.0, 800, 600);
+        assert_eq!((sx, sw), (800, 0));
+    }
+
+    #[test]
+    fn rubberize_and_pixel_snap() {
+        use super::{RUBBER_MAX_OVERSCROLL, pixel_snap, rubberize_target};
+        // In-range motion is untouched.
+        assert_eq!(rubberize_target(100.0, 50.0, 1000.0), 150.0);
+        // Past either end: resisted, strictly inside the cap.
+        let t = rubberize_target(0.0, -100.0, 1000.0);
+        assert!(t < 0.0 && t > -RUBBER_MAX_OVERSCROLL, "{t}");
+        let t2 = rubberize_target(t, -100.0, 1000.0);
+        assert!(t < t2 || t2 < t, "further pull moves further out: {t} -> {t2}");
+        assert!(t2 > -RUBBER_MAX_OVERSCROLL && t2 < t, "{t2} vs {t}");
+        let t3 = rubberize_target(1000.0, 100.0, 1000.0);
+        assert!(t3 > 1000.0 && t3 < 1000.0 + RUBBER_MAX_OVERSCROLL, "{t3}");
+        // Pulling back returns toward/into range.
+        let back = rubberize_target(t, 30.0, 1000.0);
+        assert!(back > t && back <= 0.0, "{back}");
+        // Pixel snap: whole physical pixels, identity on grid.
+        assert_eq!(pixel_snap(123.4, 1.0), 123.0);
+        assert_eq!(pixel_snap(123.4, 2.0), 123.5);
+        assert_eq!(pixel_snap(123.5, 2.0), 123.5);
+        assert_eq!(pixel_snap(-10.2, 2.0), -10.0);
     }
 
 }

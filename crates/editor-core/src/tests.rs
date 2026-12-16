@@ -1455,3 +1455,130 @@ fn resized_weights_clamps_to_min() {
     let w = Document::resized_weights(&[1.0, 1.0], 0, -5.0, 0.25);
     assert_eq!(w, vec![0.25, 1.75]);
 }
+
+fn multi_doc() -> Document {
+    Document::from_blocks(
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|t| Block::new(BlockKind::Paragraph, t))
+            .collect(),
+    )
+}
+
+fn selected_texts(doc: &Document) -> Vec<String> {
+    doc.selected_block_paths()
+        .iter()
+        .filter_map(|p| doc.block_at_cursor_path(p))
+        .map(|b| b.plain_text())
+        .collect()
+}
+
+#[test]
+fn block_selection_toggle_and_range() {
+    let mut doc = multi_doc();
+    assert!(doc.toggle_block_selected(&Cursor::new(0, 0)));
+    assert!(doc.toggle_block_selected(&Cursor::new(2, 0)));
+    assert_eq!(selected_texts(&doc), ["a", "c"]);
+    assert!(doc.is_block_selected(&Cursor::new(2, 0)));
+    assert!(!doc.toggle_block_selected(&Cursor::new(2, 0)));
+    assert_eq!(selected_texts(&doc), ["a"]);
+    // Shift-style range: endpoints in either order, inclusive.
+    doc.select_blocks_between(&Cursor::new(3, 0), &Cursor::new(1, 0));
+    assert_eq!(selected_texts(&doc), ["b", "c", "d"]);
+    assert_eq!(doc.selected_block_run(&Cursor::new(2, 0)), Some((1, 4)));
+    assert_eq!(doc.selected_blocks_markdown(), "b\nc\nd");
+    doc.select_all_blocks();
+    assert_eq!(doc.selected_block_count(), 4);
+}
+
+#[test]
+fn block_selection_exits_on_typing_and_caret_moves() {
+    let mut doc = multi_doc();
+    doc.toggle_block_selected(&Cursor::new(0, 0));
+    doc.insert_char('x');
+    assert!(!doc.has_block_selection());
+    doc.toggle_block_selected(&Cursor::new(1, 0));
+    doc.place_cursor(Cursor::new(0, 0), false);
+    assert!(!doc.has_block_selection());
+    // A text range selection also exits block mode.
+    doc.toggle_block_selected(&Cursor::new(1, 0));
+    doc.select_all();
+    assert!(!doc.has_block_selection());
+    assert!(doc.has_selection());
+}
+
+#[test]
+fn delete_selected_blocks_is_one_undo_and_restores_selection() {
+    let mut doc = multi_doc();
+    doc.toggle_block_selected(&Cursor::new(0, 0));
+    doc.toggle_block_selected(&Cursor::new(2, 0));
+    assert!(doc.delete_selected_blocks());
+    assert_eq!(texts(&doc), ["b", "d"]);
+    assert!(!doc.has_block_selection());
+    assert_eq!(doc.cursor().block_index, 0);
+    assert!(doc.undo());
+    assert_eq!(texts(&doc), ["a", "b", "c", "d"]);
+    assert_eq!(selected_texts(&doc), ["a", "c"]);
+    // Deleting everything leaves one empty paragraph.
+    doc.select_all_blocks();
+    assert!(doc.delete_selected_blocks());
+    assert_eq!(texts(&doc), [""]);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+}
+
+#[test]
+fn duplicate_selected_blocks_copies_below_and_selects_copies() {
+    let mut doc = multi_doc();
+    let original_ids: Vec<String> = doc.blocks().iter().map(|b| b.id.clone()).collect();
+    doc.toggle_block_selected(&Cursor::new(0, 0));
+    doc.toggle_block_selected(&Cursor::new(2, 0));
+    assert!(doc.duplicate_selected_blocks());
+    assert_eq!(texts(&doc), ["a", "a", "b", "c", "c", "d"]);
+    assert_eq!(selected_texts(&doc), ["a", "c"]);
+    // Copies carry fresh ids; none of the selection is original.
+    assert!(doc
+        .selected_block_ids()
+        .iter()
+        .all(|id| !original_ids.contains(id)));
+}
+
+#[test]
+fn move_selected_run_and_bulk_align_are_single_steps() {
+    let mut doc = multi_doc();
+    doc.select_blocks_between(&Cursor::new(1, 0), &Cursor::new(2, 0));
+    assert!(doc.move_selected_blocks_to(&Cursor::new(2, 0), &Cursor::new(0, 0)));
+    assert_eq!(texts(&doc), ["b", "c", "a", "d"]);
+    assert_eq!(selected_texts(&doc), ["b", "c"]);
+    assert_eq!(doc.selected_block_run(&doc.selected_block_paths()[0]), Some((0, 2)));
+    // Dropping the run onto itself is a no-op.
+    assert!(!doc.move_selected_blocks_to(
+        &doc.selected_block_paths()[0].clone(),
+        &Cursor::new(1, 0)
+    ));
+    assert!(doc.set_selected_blocks_align(BlockAlign::Center));
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Center);
+    assert_eq!(doc.blocks()[1].align, BlockAlign::Center);
+    assert_eq!(doc.blocks()[2].align, BlockAlign::Left);
+    // One undo reverts the bulk alignment (not one per block).
+    assert!(doc.undo());
+    assert_eq!(doc.blocks()[0].align, BlockAlign::Left);
+    assert_eq!(doc.blocks()[1].align, BlockAlign::Left);
+    assert_eq!(doc.selected_block_count(), 2);
+}
+
+#[test]
+fn insert_blocks_after_uses_fresh_ids() {
+    let mut doc = multi_doc();
+    let payload = vec![
+        Block::new(BlockKind::Paragraph, "x"),
+        Block::new(BlockKind::Heading1, "h"),
+    ];
+    let payload_ids: Vec<String> = payload.iter().map(|b| b.id.clone()).collect();
+    assert!(doc.insert_blocks_after(&Cursor::new(0, 0), payload));
+    assert_eq!(texts(&doc), ["a", "x", "h", "b", "c", "d"]);
+    assert_eq!(doc.cursor().block_index, 1);
+    assert!(doc.blocks()[1..3]
+        .iter()
+        .all(|b| !payload_ids.contains(&b.id)));
+    assert!(!doc.has_block_selection());
+}

@@ -430,23 +430,38 @@ impl App {
             Some(p @ (PanelItem::Properties | PanelItem::Backlinks)) => {
                 self.inspector_row_ids(p).len()
             }
-            None => self.unassigned_items().len(),
+            None => 0,
         };
-        let view_h = (self.logical_window_height() - renderer::TOOLBAR_H).max(100.0);
+        let action_h = if side == PanelSide::Left {
+            renderer::PANEL_ACTION_ROW_H
+        } else {
+            0.0
+        };
+        let view_h = (self.logical_window_height()
+            - renderer::TOOLBAR_H
+            - renderer::PANEL_HEADER_H
+            - action_h)
+            .max(100.0);
         ((rows as f32 * SIDEBAR_ROW_H + 8.0) - view_h).max(0.0)
     }
 
     /// Smoothly scrolls a panel to `target` (spring-animated;
     /// velocity-preserving retargets on repeated calls).
     pub(crate) fn set_panel_scroll_target(&mut self, side: PanelSide, target: f32) {
-        let target = target.clamp(0.0, self.panel_max_scroll(side));
+        // No clamp here (overscroll targets are legal display
+        // values); callers clamp or rubberize as appropriate.
         let (scroll, spring) = match side {
             PanelSide::Left => (&mut self.sidebar_scroll, &mut self.sidebar_scroll_spring),
             PanelSide::Right => (&mut self.right_scroll, &mut self.right_scroll_spring),
         };
         match spring {
-            Some(spring) => spring.retarget(target),
-            None => *spring = Some(Spring::new(*scroll, target, 260.0, 30.0)),
+            Some(spring) => {
+                // New input retakes control from bounce tuning.
+                spring.stiffness = 260.0;
+                spring.damping = 36.0;
+                spring.retarget(target)
+            }
+            None => *spring = Some(Spring::new(*scroll, target, 260.0, 36.0)),
         }
     }
 
@@ -464,9 +479,16 @@ impl App {
         }
     }
 
-    /// Nudges a panel's scroll target by `delta` pixels.
+    /// Nudges a panel's scroll target by `delta` pixels, with
+    /// rubber-band resistance past either end (matching the
+    /// document scroll spring).
     pub(crate) fn queue_panel_scroll(&mut self, side: PanelSide, delta: f32) {
-        let target = self.panel_scroll_target(side) + delta;
+        match side {
+            PanelSide::Left => self.last_left_scroll_input = Some(Instant::now()),
+            PanelSide::Right => self.last_right_scroll_input = Some(Instant::now()),
+        }
+        let max = self.panel_max_scroll(side);
+        let target = renderer::rubberize_target(self.panel_scroll_target(side), delta, max);
         self.set_panel_scroll_target(side, target);
     }
 
@@ -499,8 +521,18 @@ impl App {
             return;
         };
         let row_h = SIDEBAR_ROW_H;
-        // Rows live below the toolbar, starting 8px under it.
-        let view_h = (self.logical_window_height() - renderer::TOOLBAR_H).max(100.0);
+        // Rows live below the header (and the Explorer action
+        // row on the left), starting 8px under them.
+        let action_h = if side == PanelSide::Left {
+            renderer::PANEL_ACTION_ROW_H
+        } else {
+            0.0
+        };
+        let view_h = (self.logical_window_height()
+            - renderer::TOOLBAR_H
+            - renderer::PANEL_HEADER_H
+            - action_h)
+            .max(100.0);
         let y = index as f32 * row_h + 8.0;
         let scroll = self.panel_scroll_target(side);
         // Always center the selected row in the viewport.
@@ -554,7 +586,7 @@ impl App {
                     node_id: node.node_id.clone(),
                     label,
                     depth: node.depth,
-                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H + 8.0,
                     selected: self.selected_node.as_ref() == Some(&node.node_id),
                     icon: node.icon,
                     chevron_down: node.chevron_down,
@@ -579,7 +611,7 @@ impl App {
                     node_id: dep.node_id.clone(),
                     label: dep.label.clone(),
                     depth: dep.depth,
-                    y: dep.frac * row_h - scroll + renderer::TOOLBAR_H + 8.0,
+                    y: dep.frac * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H + 8.0,
                     selected: dep.selected,
                     icon: dep.icon,
                     chevron_down: dep.chevron_down,
@@ -634,33 +666,6 @@ impl App {
     /// Toggles expansion with accordion animation: newly revealed
     /// rows unfold from the parent with a stagger; disappearing rows
     /// are retained briefly as they fold back into the parent.
-    pub(crate) fn assign_rows(&self, side: PanelSide) -> Vec<SidebarRowView> {
-        let selected = match side {
-            PanelSide::Left => self.left_empty_selected,
-            PanelSide::Right => self.right_empty_selected,
-        };
-        self.unassigned_items()
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| SidebarRowView {
-                node_id: format!("assign:{}", item.name()),
-                label: item.display_name().to_owned(),
-                depth: 0,
-                y: renderer::TOOLBAR_H + 8.0 + i as f32 * SIDEBAR_ROW_H,
-                selected: i == selected,
-                icon: None,
-                chevron_down: None,
-                chevron_p: 0.0,
-                hovered: false,
-                hover_p: 0.0,
-                alpha: 1.0,
-                y_offset: 0.0,
-                deletable: false,
-                caret: None,
-            })
-            .collect()
-    }
-
     pub(crate) fn toggle_expand(&mut self, node_id: &str) {
         let was_expanded = self.expanded_nodes.contains(node_id);
         if !self.expanded_nodes.insert(node_id.to_owned()) {
@@ -717,6 +722,27 @@ impl App {
         }
     }
 
+    /// Explorer create-file icon: new .templ document in the
+    /// currently selected folder (or its parent folder for
+    /// file/page selections; library root when nothing is
+    /// selected), opened with inline rename started.
+    pub(crate) fn create_file_from_explorer(&mut self) {
+        let Some(dir) = self.sidebar_context_dir() else {
+            return;
+        };
+        self.create_document_in(dir);
+    }
+
+    /// Explorer create-folder icon / Ctrl+Shift+N: folders are
+    /// root-only — always created at the library root, never
+    /// nested inside another folder.
+    pub(crate) fn create_folder_at_root(&mut self) {
+        let Some(root) = self.library_dir.clone() else {
+            return;
+        };
+        self.create_folder_in(root);
+    }
+
     pub(crate) fn create_document_in(&mut self, dir: PathBuf) {
         let mut candidate = dir.join("Untitled.templ");
         let mut counter = 2u32;
@@ -726,9 +752,262 @@ impl App {
         }
         if self.open_storage_at(candidate.clone()) {
             self.rebuild_library_tree();
-            self.selected_node = Some(format!("file:{}", candidate.display()));
+            let node_id = format!("file:{}", candidate.display());
+            self.selected_node = Some(node_id.clone());
             self.sidebar_version += 1;
+            // Inline rename right away (like folder creation):
+            // the buffer is the file stem; committing renames
+            // the .templ file (and the page title follows via
+            // the normal rename propagation for the open file).
+            if self.begin_modal_field() {
+                self.rename_glide.clear();
+                let stem = candidate
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".to_owned());
+                self.sidebar_edit = Some(SidebarEditState {
+                    node_id,
+                    buffer: stem,
+                    sel: None,
+                    history: FieldHistory::default(),
+                });
+            }
         }
+    }
+
+    /// Tree file drag motion: past a threshold the row lifts
+    /// into the GPU-captured ghost (shared drag springs with
+    /// the block gutter drag); the drop target under the
+    /// pointer (folder row highlighted, dwell auto-expands,
+    /// empty panel area = root) is tracked live.
+    pub(crate) fn handle_tree_drag_motion(&mut self, lx: f32, ly: f32) {
+        // Snapshot drag fields first (scoped borrows throughout,
+        // so self method calls below never fight the drag borrow).
+        let (start_x, start_y, row_rect, was_dragging) = {
+            let Some(d) = &self.tree_drag else {
+                return;
+            };
+            (d.start_x, d.start_y, d.row_rect, d.dragging)
+        };
+        let mut grab_x = self.tree_drag.as_ref().map_or(0.0, |d| d.grab_offset_x);
+        let mut grab_y = self.tree_drag.as_ref().map_or(0.0, |d| d.grab_offset_y);
+        if !was_dragging {
+            if (lx - start_x).abs() < 4.0 && (ly - start_y).abs() < 4.0 {
+                return;
+            }
+            grab_y = start_y - row_rect.1;
+            let (rx, ry, rw, rh) = row_rect;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.begin_drag_capture_rect(rx, ry, rx + rw, ry + rh);
+                let (cap_x, _, _, _) = renderer.drag_capture_rect();
+                grab_x = start_x - cap_x;
+            }
+            if let Some(d) = &mut self.tree_drag {
+                d.dragging = true;
+                d.grab_offset_y = grab_y;
+                d.grab_offset_x = grab_x;
+            }
+            // Cancel any in-flight panel spring: from here the
+            // drag drives panel scroll directly (clamped), so
+            // no spring overshoot can creep in mid-drag.
+            if let Some(s) = self.sidebar_scroll_spring.take() {
+                let max = self.panel_max_scroll(PanelSide::Left);
+                self.sidebar_scroll = s.value.clamp(0.0, max);
+            }
+            self.drag_float = Some(Spring::new(row_rect.1, row_rect.1, 650.0, 40.0));
+            self.drag_float_x = Some(Spring::new(0.0, 0.0, 650.0, 40.0));
+            if let Some(window) = &self.window {
+                window.set_cursor(winit::window::CursorIcon::Grabbing);
+            }
+        }
+        if let Some(f) = &mut self.drag_float {
+            f.retarget((ly - grab_y).max(0.0));
+        }
+        let cap = self
+            .renderer
+            .as_ref()
+            .map_or((0.0, 0.0, 0.0, 0.0), |r| r.drag_capture_rect());
+        let win_w = self.logical_window_width();
+        let desired_x = (lx - grab_x - cap.0).clamp(-cap.0, (win_w - cap.0 - cap.2).max(-cap.0));
+        if let Some(f) = &mut self.drag_float_x {
+            f.retarget(desired_x);
+        }
+        // NOTE: no edge autoscroll here — during a tree drag the
+        // panel scrolls by direct clamped offset from
+        // update_animations (steady rate, no spring/rubber at
+        // all), so it can't race ahead or bounce at the ends.
+        let panel_w = self.effective_panel_width(PanelSide::Left);
+        let view_top = renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H;
+        // Resolve the drop target under the pointer.
+        let mut target: Option<TreeDropTarget> = None;
+        let mut target_node: Option<String> = None;
+        if lx < panel_w && ly >= view_top {
+            let hit = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.sidebar_at_point(lx, ly));
+            match hit {
+                Some(node_id) => {
+                    let kind = self
+                        .tree_nodes
+                        .iter()
+                        .find(|n| n.node_id == node_id)
+                        .map(|n| n.kind.clone());
+                    match kind {
+                        Some(TreeKind::Folder(path)) => {
+                            target = Some(TreeDropTarget::Folder(path));
+                            target_node = Some(node_id);
+                        }
+                        _ => target = Some(TreeDropTarget::Root),
+                    }
+                }
+                None => target = Some(TreeDropTarget::Root),
+            }
+        }
+        // Dwell-to-expand on a collapsed folder target (~700ms).
+        let hover_since = self.tree_drag.as_ref().and_then(|d| d.hover_since.clone());
+        match (&target, &hover_since) {
+            (Some(TreeDropTarget::Folder(path)), Some((hp, since)))
+                if hp == path && since.elapsed() > Duration::from_millis(700) => {
+                let dir_id = format!("dir:{}", path.display());
+                if self.expanded_nodes.insert(dir_id) {
+                    self.rebuild_library_tree();
+                }
+                if let Some(d) = &mut self.tree_drag {
+                    d.hover_since = None;
+                }
+            }
+            (Some(TreeDropTarget::Folder(path)), _) => {
+                if hover_since.as_ref().is_none_or(|(hp, _)| hp != path)
+                    && let Some(d) = &mut self.tree_drag
+                {
+                    d.hover_since = Some((path.clone(), Instant::now()));
+                }
+            }
+            _ => {
+                if let Some(d) = &mut self.tree_drag {
+                    d.hover_since = None;
+                }
+            }
+        }
+        if let Some(d) = &mut self.tree_drag {
+            d.target = target;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_tree_drop_target(target_node);
+        }
+        self.request_redraw();
+    }
+
+    /// Tree drag released: a plain click activates the file
+    /// (same as a row click); a completed drag moves the file
+    /// to the resolved target folder/root.
+    pub(crate) fn handle_tree_drag_release(&mut self) {
+        let Some(drag) = self.tree_drag.take() else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_tree_drop_target(None);
+            renderer.end_drag_capture();
+        }
+        self.drag_float = None;
+        self.drag_float_x = None;
+        if let Some(window) = &self.window {
+            window.set_cursor(winit::window::CursorIcon::Default);
+        }
+        if !drag.dragging {
+            self.selected_node = Some(drag.node_id.clone());
+            self.panel_focus = PanelFocus::Left;
+            self.sidebar_version += 1;
+            self.activate_node(&drag.node_id);
+            self.request_redraw();
+            return;
+        }
+        let Some(target) = drag.target else {
+            self.request_redraw();
+            return;
+        };
+        let Some(root) = self.library_dir.clone() else {
+            return;
+        };
+        let target_dir = match target {
+            TreeDropTarget::Folder(path) => path,
+            TreeDropTarget::Root => root,
+        };
+        self.move_tree_file(&drag.path, &target_dir);
+        self.request_redraw();
+    }
+
+    /// Esc during a tree drag: abandon it (no move, no click).
+    pub(crate) fn cancel_tree_drag(&mut self) {
+        let Some(_drag) = self.tree_drag.take() else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_tree_drop_target(None);
+            renderer.end_drag_capture();
+        }
+        self.drag_float = None;
+        self.drag_float_x = None;
+        if let Some(window) = &self.window {
+            window.set_cursor(winit::window::CursorIcon::Default);
+        }
+        self.request_redraw();
+    }
+
+    /// Moves a .templ file into `target_dir` (name auto-uniquified
+    /// on collision). The currently-open file goes through the
+    /// close→rename-trio→reopen machinery so the editor never
+    /// loses it; other files rename their trio on disk directly.
+    fn move_tree_file(&mut self, src: &Path, target_dir: &Path) {
+        if src.parent() == Some(target_dir) {
+            return;
+        }
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_owned());
+        let dest = crate::app_links::unique_templ_path(target_dir, &stem, src);
+        if dest == src {
+            return;
+        }
+        let is_open = self
+            .storage
+            .as_ref()
+            .is_some_and(|s| s.db_path() == src);
+        if is_open {
+            self.rename_open_file(src, &dest);
+            let now_path = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
+            if now_path.as_deref() != Some(dest.as_path()) {
+                return; // rolled back inside rename_open_file
+            }
+        } else {
+            if let Err(e) = std::fs::rename(src, &dest) {
+                eprintln!("Failed to move {} -> {}: {e}", src.display(), dest.display());
+                return;
+            }
+            for suffix in ["-wal", "-shm"] {
+                let old_side = PathBuf::from(format!("{}{suffix}", src.to_string_lossy()));
+                if old_side.exists() {
+                    let new_side = PathBuf::from(format!("{}{suffix}", dest.to_string_lossy()));
+                    if let Err(e) = std::fs::rename(&old_side, &new_side) {
+                        eprintln!("Failed to move sidecar {}: {e}", old_side.display());
+                    }
+                }
+            }
+            if let Some(index) = &mut self.index {
+                let _ = index.remove_file(src);
+                if let Err(e) = index.refresh_file(&dest) {
+                    eprintln!("refresh_file failed: {e}");
+                }
+            }
+        }
+        self.expanded_nodes
+            .insert(format!("dir:{}", target_dir.display()));
+        self.remap_expanded_prefix(src, &dest);
+        self.rebuild_library_tree();
+        self.selected_node = Some(format!("file:{}", dest.display()));
+        self.sidebar_version += 1;
     }
 
     pub(crate) fn create_folder_in(&mut self, parent: PathBuf) {
@@ -1045,9 +1324,38 @@ impl App {
                         eprintln!("Refusing file rename onto existing path: {new_name:?}");
                         return;
                     }
-                    match std::fs::rename(&path, &new_path) {
-                        Ok(()) => self.remap_expanded_prefix(&path, &new_path),
-                        Err(e) => eprintln!("Failed to rename file {}: {e}", path.display()),
+                    let is_current_file = self
+                        .storage
+                        .as_ref()
+                        .is_some_and(|s| s.db_path() == path.as_path());
+                    if is_current_file && new_path != path {
+                        // Currently-open file (e.g. just created
+                        // via the Explorer create icon): full
+                        // propagation — page title follows the
+                        // typed name and the DB trio renames +
+                        // reopens, instead of a bare fs rename
+                        // that would leave title and filename
+                        // diverged.
+                        let title = name.strip_suffix(".templ").unwrap_or(&name).to_owned();
+                        if let Some(page_id) = self.page_id.clone() {
+                            self.apply_page_rename_everywhere(&page_id, &title);
+                        } else {
+                            self.rename_open_file(&path, &new_path);
+                        }
+                        let now_path = self
+                            .storage
+                            .as_ref()
+                            .map(|s| s.db_path().to_path_buf());
+                        if now_path.as_deref() == Some(new_path.as_path()) {
+                            self.remap_expanded_prefix(&path, &new_path);
+                        }
+                    } else if new_path != path {
+                        match std::fs::rename(&path, &new_path) {
+                            Ok(()) => self.remap_expanded_prefix(&path, &new_path),
+                            Err(e) => {
+                                eprintln!("Failed to rename file {}: {e}", path.display())
+                            }
+                        }
                     }
                 }
             }

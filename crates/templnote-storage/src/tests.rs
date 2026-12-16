@@ -970,3 +970,18 @@ fn columns_roundtrip_and_markdown_markers() {
     assert_eq!(cols[1].len(), 2);
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[test]
+fn rename_page_persists_and_bumps_revision() {
+    let (mut ws, dir) = temp_workspace();
+    let page = ws.create_page("Old Name").unwrap();
+    assert_eq!(page.revision, 1);
+    assert!(ws.rename_page(&page.id, "New Name").unwrap());
+    let loaded = ws.get_page(&page.id).unwrap().unwrap();
+    assert_eq!(loaded.title, "New Name");
+    assert_eq!(loaded.revision, 2);
+    assert_eq!(ws.page_revision(&page.id).unwrap(), Some(2));
+    // Missing page reports false (callers must not treat it as saved).
+    assert!(!ws.rename_page("no-such-page", "Ghost").unwrap());
+    std::fs::remove_dir_all(dir).ok();
+}

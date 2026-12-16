@@ -12,7 +12,7 @@ mod app_views;
 mod settings;
 
 use settings::{
-    EDITOR_SIZE_LADDER, PersistedSettings, ZOOM_LADDER, clamp_panel_width, clamp_zoom,
+    EDITOR_SIZE_LADDER, PersistedSettings, ThemeMode, ZOOM_LADDER, clamp_panel_width, clamp_zoom,
     executable_extension_denied, load_settings, open_url, save_settings, snap_editor_size,
 };
 
@@ -23,7 +23,8 @@ use editor_core::{
 use renderer::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
     DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, HeaderHit, PanelSide, Renderer, RightPanelView, RowCaret, RowCaretKind,
+    FontDropdownView, HeaderHit, PanelHeaderButton, PanelSide, Renderer, RightPanelView,
+    RowCaret, RowCaretKind,
     SIDEBAR_ROW_H, SettingsView,
     SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView, TableFocusView,
     ToolbarAction, ToolbarView,
@@ -59,7 +60,18 @@ const MIN_WINDOW_HEIGHT: u32 = 400;
 const DEFAULT_WINDOW_WIDTH: u32 = 800;
 const DEFAULT_WINDOW_HEIGHT: u32 = 600;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Identity of a panel header button: a panel-item switcher
+/// icon, or a File Explorer create action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HeaderButtonId {
+    Switch(PanelItem),
+    /// New .templ document (in the selected folder, else root).
+    CreateFile,
+    /// New folder — always at the library root.
+    CreateFolder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PanelItem {
     FileExplorer,
     Outline,
@@ -79,15 +91,6 @@ impl PanelItem {
         }
     }
 
-    fn display_name(&self) -> &'static str {
-        match self {
-            PanelItem::FileExplorer => "File Explorer",
-            PanelItem::Outline => "Outline",
-            PanelItem::Properties => "Properties",
-            PanelItem::Backlinks => "Backlinks",
-        }
-    }
-
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "file_explorer" => Some(PanelItem::FileExplorer),
@@ -103,6 +106,16 @@ type SavedBlocks = HashMap<String, (u64, BlockDto)>;
 
 // Theme presets are data-driven: see `renderer::themes`
 // (embedded built-ins + user JSON files in the config themes dir).
+
+/// In-flight panel-item switch: outgoing item (None = panel was
+/// empty) crossfades+drifts out while the incoming item fades
+/// in; spring progress 0→1 over ~300ms.
+#[derive(Debug, Clone)]
+struct PanelTransition {
+    from: Option<PanelItem>,
+    to: PanelItem,
+    spring: Spring,
+}
 
 #[derive(Debug, Clone)]
 struct PanelState {
@@ -253,6 +266,44 @@ impl Spring {
 
     fn settled(&self, eps: f32) -> bool {
         (self.value - self.target).abs() <= eps && self.velocity.abs() <= eps * 20.0
+    }
+}
+
+/// Advances a scroll spring one step with rubber-band release
+/// semantics shared by the doc and panel springs. Returns
+/// `(display_offset, clear_spring)`: overscroll shows while in
+/// flight; settled inside bounds hard-snaps to the pixel grid
+/// and clears (no creep tail); from overscroll it retargets
+/// the bound with bouncy underdamped tuning (decaying rebounds
+/// ∝ pull). `idle_beyond` (input quiet ~80ms while past a
+/// bound) starts the bounce immediately instead of waiting
+/// for the overdamped approach to settle first.
+fn step_scroll_spring(
+    spring: &mut Spring,
+    dt: f32,
+    max: f32,
+    scale: f32,
+    idle_beyond: bool,
+) -> (f32, bool) {
+    spring.step(dt);
+    if idle_beyond {
+        spring.stiffness = 120.0;
+        spring.damping = 4.8;
+        spring.retarget(renderer::pixel_snap(spring.target.clamp(0.0, max), scale));
+        return (spring.value, false);
+    }
+    if spring.settled(0.5) {
+        let end = renderer::pixel_snap(spring.value.clamp(0.0, max), scale);
+        if spring.value < 0.0 || spring.value > max {
+            spring.stiffness = 120.0;
+            spring.damping = 4.8;
+            spring.retarget(end);
+            (spring.value, false)
+        } else {
+            (end, true)
+        }
+    } else {
+        (spring.value, false)
     }
 }
 
@@ -1049,6 +1100,51 @@ struct GutterDrag {
     grab_offset: f32,
 }
 
+/// In-progress rubber-band (marquee) block selection: pressed
+/// on empty canvas outside the text tracks, dragged over
+/// blocks. The selection is the live reading-order range from
+/// the start block to the block nearest the pointer.
+struct MarqueeDrag {
+    start_x: f32,
+    start_y: f32,
+    /// Block nearest the press point (range start).
+    start_path: Cursor,
+    /// Caret a plain click (no drag) at the press point would
+    /// place — released-click fallback preserves margin clicks.
+    click_cursor: Cursor,
+    /// Selection before the drag (additive union base, and
+    /// what Esc restores).
+    base_paths: Vec<Cursor>,
+    /// Ctrl/Cmd held at press: union with `base_paths`.
+    additive: bool,
+    dragging: bool,
+}
+
+/// Drop target for a tree file drag: a folder row, or the
+/// library root (empty panel area).
+#[derive(Debug, Clone)]
+enum TreeDropTarget {
+    Folder(PathBuf),
+    Root,
+}
+
+/// In-progress File Explorer row drag: press captured on a
+/// .templ file row; becomes a drag past a small threshold
+/// (GPU-captured row ghost follows the pointer), else a plain
+/// click that activates the file on release.
+struct TreeDrag {
+    node_id: String,
+    path: PathBuf,
+    start_x: f32,
+    start_y: f32,
+    row_rect: (f32, f32, f32, f32),
+    grab_offset_x: f32,
+    grab_offset_y: f32,
+    target: Option<TreeDropTarget>,
+    hover_since: Option<(PathBuf, Instant)>,
+    dragging: bool,
+}
+
 /// In-progress column separator resize drag.
 struct ColumnResizeDrag {
     top: usize,
@@ -1138,6 +1234,15 @@ struct App {
     clipboard: Option<arboard::Clipboard>,
     /// Fallback when the OS clipboard is unavailable.
     internal_clipboard: String,
+    /// Rich internal clipboard: whole blocks copied from a
+    /// multi-block selection (or one block via Copy as
+    /// Markdown). Paste inserts these verbatim (fresh ids);
+    /// any plain-text copy invalidates it.
+    block_clipboard: Option<Vec<editor_core::Block>>,
+    /// Anchor block for Shift+click gutter range extension
+    /// (last Ctrl-clicked block). Path-based; revalidated
+    /// against the live document on use.
+    block_select_anchor: Option<Cursor>,
     /// Block-local x to keep while moving up/down through visual lines.
     desired_column: Option<f32>,
     dragging: bool,
@@ -1207,8 +1312,7 @@ struct App {
     right_version: u64,
     settings_dirty: bool,
     dragging_divider: Option<PanelSide>,
-    left_empty_selected: usize,
-    right_empty_selected: usize,
+
     library_dirty: bool,
     sidebar_edit: Option<SidebarEditState>,
     switcher: Option<SwitcherState>,
@@ -1251,6 +1355,18 @@ struct App {
     cover_drag: Option<CoverDrag>,
     /// Inline page-name editing in the header.
     title_edit: Option<TitleEditState>,
+    /// Debounced title autosave (flushed from `sync_storage`
+    /// beside the block/save + cover persists): the deadline
+    /// pushed out on every observed buffer change.
+    title_persist_deadline: Option<Instant>,
+    /// Last title buffer the autosave loop observed; a change
+    /// vs this (typing, paste, IME, field undo) re-arms the
+    /// debounce without per-keypress hooks.
+    title_last_seen: String,
+    /// The DB title has moved ahead of the .templ filename:
+    /// the file rename/reopen + index/tree sync runs once when
+    /// title editing ends (`finish_title_file_sync`).
+    title_file_dirty: bool,
     /// Title-edit caret glide (mirrors the document caret springs).
     title_glide: CaretGlide,
     /// Backlinks to the current page from the library index.
@@ -1264,6 +1380,10 @@ struct App {
     meta_edit: Option<MetaEditState>,
     block_menu: Option<BlockMenuState>,
     gutter_drag: Option<GutterDrag>,
+    /// Active rubber-band block-selection drag.
+    marquee_drag: Option<MarqueeDrag>,
+    /// Active tree file drag (press captured on a file row).
+    tree_drag: Option<TreeDrag>,
     column_resize: Option<ColumnResizeDrag>,
     hover_gutter_block: Option<renderer::BlockPath>,
     /// Whether the pointer is currently over the window (cleared
@@ -1311,6 +1431,13 @@ struct App {
     /// Active theme preset id (see renderer::themes registry);
     /// default "sepia".
     theme_preset: String,
+    /// Appearance mode (Light/Dark/System) filtering presets
+    /// by family; System follows the portal color-scheme.
+    theme_mode: ThemeMode,
+    /// Last resolved OS preference (portal watcher thread owns
+    /// the shared atomic; `sync_storage` adopts changes).
+    system_light: bool,
+    system_scheme_shared: Arc<std::sync::atomic::AtomicBool>,
     /// App background spec (`none`/`gradient:N`/`wallpaper:/path`).
     background: String,
     background_version: u64,
@@ -1320,6 +1447,11 @@ struct App {
     settings_y_spring: Option<Spring>,
     /// Per-row mouse-hover springs for the settings page rows.
     settings_hover_anims: HashMap<usize, Spring>,
+    /// Toolbar button hover fades (two-way springs; buttons
+    /// have no persistent active-selected background).
+    toolbar_hover_anims: HashMap<renderer::ToolbarAction, Spring>,
+    /// Status-bar gear hover fade (two-way spring).
+    gear_hover_spring: Spring,
     /// Document caret glide (drives the renderer's caret offset).
     doc_glide: CaretGlide,
     /// Caret glides for the remaining text inputs, sampled and
@@ -1341,6 +1473,20 @@ struct App {
     prev_doc_sel: Option<(Cursor, Cursor)>,
     /// Smooth-scroll target, if a wheel/keyboard scroll is settling.
     scroll_spring: Option<Spring>,
+    /// Trackpad flick velocity estimate (px/s, EMA) seeding the
+    /// doc scroll spring's initial velocity for momentum.
+    scroll_vel_ema: f32,
+    last_scroll_queue_t: Option<Instant>,
+    /// Last doc scroll input time (any wheel/trackpad queue):
+    /// ~80ms of quiet past a bound starts the overscroll
+    /// bounce immediately instead of waiting for settle.
+    last_doc_scroll_input: Option<Instant>,
+    last_left_scroll_input: Option<Instant>,
+    last_right_scroll_input: Option<Instant>,
+    /// Last cursor the animated caret-reveal check observed;
+    /// a change triggers a reveal glide if the caret lands
+    /// outside the comfortable viewport margins.
+    last_caret_cursor: Option<Cursor>,
     /// Smooth panel (sidebar) scrolling springs.
     sidebar_scroll_spring: Option<Spring>,
     right_scroll_spring: Option<Spring>,
@@ -1363,6 +1509,11 @@ struct App {
     /// Panel slide animations: (start, from_width, to_width).
     left_panel_anim: Option<Spring>,
     right_panel_anim: Option<Spring>,
+    /// Panel header switcher icon hover fades (two-way springs).
+    panel_header_hover: HashMap<HeaderButtonId, Spring>,
+    /// Panel-item switch crossfade+drift transitions.
+    left_panel_transition: Option<PanelTransition>,
+    right_panel_transition: Option<PanelTransition>,
     settings_selected: usize,
     /// IME composing text, mirrored into the renderer for display.
     ime_preedit: Option<String>,
@@ -1485,38 +1636,217 @@ fn startup_target_from_args() -> StartupTarget {
     StartupTarget::Library(default_library_dir())
 }
 
-/// Native file picker via kdialog (KDE/Wayland), falling back to zenity.
-fn pick_file_dialog(title: &str, filter: Option<&str>) -> Option<PathBuf> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    let mut kdialog = Command::new("kdialog");
-    kdialog
-        .arg("--title")
-        .arg(title)
-        .arg("--getopenfilename")
-        .arg(&home);
-    if let Some(filter) = filter {
-        kdialog.arg(filter);
+/// Watches the portal color-scheme (`org.freedesktop.appearance`)
+/// on a dedicated thread with its own Tokio runtime (ashpd/zbus
+/// is Tokio-based): polls every 2s, publishes changes into the
+/// shared atomic, and wakes the event loop so `sync_storage`
+/// can swap the theme twin live in System mode.
+fn spawn_system_scheme_watcher(
+    proxy: EventLoopProxy<()>,
+    shared: Arc<std::sync::atomic::AtomicBool>,
+) {
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("System theme watcher unavailable: {e}");
+                return;
+            }
+        };
+        rt.block_on(async move {
+            use ashpd::desktop::settings::{ColorScheme, Settings};
+            let settings = match Settings::new().await {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("System theme watcher: settings portal unavailable: {e}");
+                    return;
+                }
+            };
+            let mut logged_err = false;
+            loop {
+                match settings.color_scheme().await {
+                    Ok(scheme) => {
+                        let light = match scheme {
+                            ColorScheme::PreferDark => Some(false),
+                            ColorScheme::PreferLight => Some(true),
+                            ColorScheme::NoPreference => None,
+                        };
+                        if let Some(light) = light {
+                            let prev = shared.swap(light, std::sync::atomic::Ordering::Relaxed);
+                            if prev != light {
+                                let _ = proxy.send_event(());
+                            }
+                        }
+                        logged_err = false;
+                    }
+                    Err(e) => {
+                        if !logged_err {
+                            eprintln!("System theme watcher: {e}");
+                            logged_err = true;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    });
+}
+
+/// File-type presets for [`pick_file_dialog`] (portal filters).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickFilter {
+    /// Image files (cover picker, wallpaper chooser).
+    Images,
+    /// Templnote/Markdown documents (Ctrl+O open dialog).
+    Documents,
+}
+
+/// Native file picker via the XDG Desktop Portal FileChooser
+/// (`org.freedesktop.portal.FileChooser`): every modern Linux
+/// desktop/compositor with a portal backend (KDE, GNOME,
+/// Niri/wlr, …) serves the same dialog, unlike shelling out to
+/// kdialog/zenity which may be absent or broken outside their
+/// home environments. Blocks like the old dialog did; returns
+/// `None` on cancel or when no portal backend answers.
+fn pick_file_dialog(title: &str, filter: Option<PickFilter>) -> Option<PathBuf> {
+    // ashpd/zbus (Tokio feature) needs a real Tokio runtime
+    // context; a per-call current-thread runtime is plenty for
+    // a single modal dialog.
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("File picker runtime unavailable: {e}");
+            return None;
+        }
+    };
+    rt.block_on(pick_file_dialog_portal(title, filter))
+}
+
+async fn pick_file_dialog_portal(title: &str, filter: Option<PickFilter>) -> Option<PathBuf> {
+    use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+
+    let mut request = SelectedFiles::open_file()
+        .title(title)
+        .modal(true)
+        .multiple(false);
+    match filter {
+        Some(PickFilter::Images) => {
+            request = request.filter(FileFilter::new("Images").mimetype("image/*"));
+        }
+        Some(PickFilter::Documents) => {
+            request = request.filter(
+                FileFilter::new("Templnote documents")
+                    .glob("*.templ")
+                    .glob("*.md")
+                    .glob("*.markdown")
+                    .glob("*.txt"),
+            );
+        }
+        None => {}
     }
-    match kdialog.output() {
-        Ok(output) => {
-            if !output.status.success() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            (!text.is_empty()).then(|| PathBuf::from(text))
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    let request = match request.current_folder(home) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("File picker: invalid current folder: {e}");
+            return None;
         }
-        Err(_) => {
-            let output = Command::new("zenity")
-                .arg("--file-selection")
-                .arg(format!("--title={title}"))
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            (!text.is_empty()).then(|| PathBuf::from(text))
+    };
+    let sent = match request.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("File picker portal request failed (no portal backend?): {e}");
+            return None;
         }
+    };
+    let files = match sent.response() {
+        Ok(f) => f,
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+            return None;
+        }
+        Err(e) => {
+            eprintln!("File picker portal failed: {e}");
+            return None;
+        }
+    };
+    files
+        .uris()
+        .first()
+        .and_then(|uri| file_uri_to_path(uri.as_str()))
+}
+
+/// `file://` URI → path (percent-decoded; a non-empty host
+/// segment, which portals don't emit, is dropped).
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_part: &str = if rest.starts_with('/') {
+        // Empty host: rest already is "/abs/path".
+        rest
+    } else {
+        // Host segment present: keep from the first slash on.
+        &rest[rest.find('/')?..]
+    };
+    let bytes = path_part.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(decoded).ok().map(PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod pick_file_dialog_tests {
+    use super::file_uri_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_uri_decodes_paths() {
+        assert_eq!(
+            file_uri_to_path("file:///home/nil/Pictures/cat.png"),
+            Some(PathBuf::from("/home/nil/Pictures/cat.png"))
+        );
+        assert_eq!(
+            file_uri_to_path("file:///home/nil/My%20Docs/a%20b.templ"),
+            Some(PathBuf::from("/home/nil/My Docs/a b.templ"))
+        );
+        // UTF-8 percent-encoded (é = %C3%A9).
+        assert_eq!(
+            file_uri_to_path("file:///tmp/caf%C3%A9.png"),
+            Some(PathBuf::from("/tmp/café.png"))
+        );
+        assert_eq!(file_uri_to_path("https://example.com/x.png"), None);
+        assert_eq!(file_uri_to_path("file:relative"), None);
     }
 }
 
@@ -1648,18 +1978,78 @@ impl App {
                 renderer.set_caret_offset(off);
             }
         }
-        if let Some(spring) = &mut self.scroll_spring {
-            spring.step(dt);
-            if let Some(renderer) = &mut self.renderer {
-                if spring.settled(0.5) {
-                    renderer.set_scroll(spring.target);
+        // Animated caret reveal: when the cursor moves (typing,
+        // arrows, jumps, link navigation) and lands outside the
+        // comfortable margins, glide the scroll spring to it
+        // instead of snapping. Manual wheel scrolling doesn't
+        // move the cursor, so it never fights the reveal.
+        {
+            let cursor_now = self.doc.cursor();
+            if self.last_caret_cursor != Some(cursor_now) {
+                let modal_open = self.title_edit.is_some()
+                    || self.table_edit.is_some()
+                    || self.meta_edit.is_some()
+                    || self.sidebar_edit.is_some()
+                    || self.database_focused
+                    || self.settings_open
+                    || self.switcher.is_some()
+                    || self.block_menu.is_some()
+                    || self.slash_menu.is_some()
+                    || self.link_popup.is_some()
+                    || self.emoji_picker.is_some()
+                    || self.panel_focus != PanelFocus::Editor;
+                if !modal_open {
+                    let reveal_target = self.renderer.as_ref().and_then(|renderer| {
+                        renderer.caret_screen_pos(cursor_now).map(|(_, cy, ch)| {
+                            let margin = 40.0;
+                            let top = renderer::TOOLBAR_H + margin;
+                            let bottom = renderer.logical_height() - renderer::STATUS_H - margin;
+                            let offset = renderer.scroll_offset();
+                            if cy < top {
+                                offset + (cy - top)
+                            } else if cy + ch > bottom {
+                                offset + (cy + ch - bottom)
+                            } else {
+                                offset
+                            }
+                        })
+                    });
+                    if let Some(target) = reveal_target {
+                        self.scroll_to_animated(target);
+                    }
+                    // Only mark seen when the caret position was
+                    // found (or a modal is open): a brand-new
+                    // block isn't in last frame's layout yet, and
+                    // retrying next frame is what makes the
+                    // reveal fire for fresh blocks/lines.
+                    if reveal_target.is_some() {
+                        self.last_caret_cursor = Some(cursor_now);
+                    }
                 } else {
-                    renderer.set_scroll(spring.value.clamp(0.0, renderer.max_scroll()));
+                    self.last_caret_cursor = Some(cursor_now);
                 }
             }
-            if spring.settled(0.5) {
-                self.scroll_spring = None;
+        }
+        // Doc scroll spring: shared settle/bounce step (see
+        // step_scroll_spring), with the ~80ms idle-bounce trigger.
+        let doc_max = self.renderer.as_ref().map_or(0.0, |r| r.max_scroll());
+        let doc_scale = self.renderer.as_ref().map_or(1.0, |r| r.scale());
+        let idle_beyond_doc = self
+            .last_doc_scroll_input
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(80))
+            && self.scroll_spring.as_ref().is_some_and(|s| {
+                s.value < 0.0 || s.value > doc_max || s.target < 0.0 || s.target > doc_max
+            });
+        let mut clear_scroll_spring = false;
+        if let Some(spring) = &mut self.scroll_spring {
+            let (off, clr) = step_scroll_spring(spring, dt, doc_max, doc_scale, idle_beyond_doc);
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_scroll(off);
             }
+            clear_scroll_spring = clr;
+        }
+        if clear_scroll_spring {
+            self.scroll_spring = None;
         }
         // Cover band growth + hover-chrome fade. Hover is sampled
         // from last frame's header rects (renderer hit fields).
@@ -1818,21 +2208,161 @@ impl App {
             db.sel_row_spring.step(dt);
             db.editor_spring.step(dt);
         }
+        // Panel springs: same rubber-band + pixel-snap settle
+        // as the doc spring (overscroll shows while in flight).
+        let scale = self.renderer.as_ref().map_or(1.0, |r| r.scale());
+        let left_max = self.panel_max_scroll(PanelSide::Left);
+        let right_max = self.panel_max_scroll(PanelSide::Right);
+        let mut clear_left_spring = false;
         if let Some(spring) = &mut self.sidebar_scroll_spring {
-            spring.step(dt);
-            self.sidebar_scroll = spring.value.max(0.0);
-            if spring.settled(0.5) {
-                self.sidebar_scroll = spring.target.max(0.0);
-                self.sidebar_scroll_spring = None;
+            let idle_beyond = self
+                .last_left_scroll_input
+                .is_some_and(|t| t.elapsed() > Duration::from_millis(80))
+                && (spring.value < 0.0
+                    || spring.value > left_max
+                    || spring.target < 0.0
+                    || spring.target > left_max);
+            let (off, clr) = step_scroll_spring(spring, dt, left_max, scale, idle_beyond);
+            self.sidebar_scroll = off;
+            clear_left_spring = clr;
+        }
+        if clear_left_spring {
+            self.sidebar_scroll_spring = None;
+        }
+        let mut clear_right_spring = false;
+        if let Some(spring) = &mut self.right_scroll_spring {
+            let idle_beyond = self
+                .last_right_scroll_input
+                .is_some_and(|t| t.elapsed() > Duration::from_millis(80))
+                && (spring.value < 0.0
+                    || spring.value > right_max
+                    || spring.target < 0.0
+                    || spring.target > right_max);
+            let (off, clr) = step_scroll_spring(spring, dt, right_max, scale, idle_beyond);
+            self.right_scroll = off;
+            clear_right_spring = clr;
+        }
+        if clear_right_spring {
+            self.right_scroll_spring = None;
+        }
+        // Tree-drag panel autoscroll: DIRECT clamped offset at a
+        // steady proximity-scaled rate — no spring, no rubber
+        // overscroll while drag & dropping (the per-event spring
+        // queueing raced ahead and bounced at the ends).
+        if self.tree_drag.as_ref().is_some_and(|d| d.dragging) && self.pointer_inside {
+            let (lx, ly) = self.logical_mouse_pos();
+            let panel_w = self.effective_panel_width(PanelSide::Left);
+            if lx < panel_w {
+                let view_top =
+                    renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H;
+                let view_bottom = self.logical_window_height() - renderer::STATUS_H;
+                let max = self.panel_max_scroll(PanelSide::Left);
+                if ly < view_top + 36.0 {
+                    let prox = ((view_top + 36.0 - ly) / 36.0).clamp(0.0, 1.0);
+                    let speed = 160.0 + 520.0 * prox;
+                    self.sidebar_scroll = (self.sidebar_scroll - speed * dt).clamp(0.0, max);
+                    self.sidebar_scroll_spring = None;
+                } else if ly > view_bottom - 36.0 {
+                    let prox = ((ly - (view_bottom - 36.0)) / 36.0).clamp(0.0, 1.0);
+                    let speed = 160.0 + 520.0 * prox;
+                    self.sidebar_scroll = (self.sidebar_scroll + speed * dt).clamp(0.0, max);
+                    self.sidebar_scroll_spring = None;
+                }
             }
         }
-        if let Some(spring) = &mut self.right_scroll_spring {
-            spring.step(dt);
-            self.right_scroll = spring.value.max(0.0);
-            if spring.settled(0.5) {
-                self.right_scroll = spring.target.max(0.0);
-                self.right_scroll_spring = None;
+        // Scrollbar fade/widen drive: hot while dragging or
+        // hovered (pointer over the retained hit rect).
+        let scrollbar_hot = self.dragging_scrollbar.is_some()
+            || (self.pointer_inside
+                && self.renderer.as_ref().is_some_and(|r| {
+                    let (lx, ly) = self.logical_mouse_pos();
+                    r.scrollbar_at_point(lx, ly).is_some()
+                }));
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_scrollbar_hot(scrollbar_hot);
+            renderer.step_scrollbar(dt);
+        }
+        // Panel header icon hover fades (two-way springs).
+        {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hovered_header = if self.pointer_inside {
+                self.renderer
+                    .as_ref()
+                    .and_then(|r| r.panel_header_at_point(lx, ly))
+                    .map(|(_, item)| item)
+            } else {
+                None
+            };
+            for (item, spring) in &mut self.panel_header_hover {
+                spring.retarget(if Some(*item) == hovered_header {
+                    1.0
+                } else {
+                    0.0
+                });
             }
+            if let Some(item) = hovered_header {
+                self.panel_header_hover
+                    .entry(item)
+                    .or_insert_with(Spring::hover)
+                    .retarget(1.0);
+            }
+            app_views::step_hover_anims(&mut self.panel_header_hover, dt);
+        }
+        // Panel-item switch transitions (crossfade+drift).
+        for tr in [&mut self.left_panel_transition, &mut self.right_panel_transition]
+            .into_iter()
+            .flatten()
+        {
+            tr.spring.step(dt);
+        }
+        if self
+            .left_panel_transition
+            .as_ref()
+            .is_some_and(|tr| tr.spring.settled(0.01))
+        {
+            self.left_panel_transition = None;
+        }
+        if self
+            .right_panel_transition
+            .as_ref()
+            .is_some_and(|tr| tr.spring.settled(0.01))
+        {
+            self.right_panel_transition = None;
+        }
+        // Toolbar/gear hover fades: retarget toward the hovered
+        // button each frame (springs fade both in and out), then
+        // step; settled fade-outs are dropped by step_hover_anims.
+        {
+            let (lx, ly) = self.logical_mouse_pos();
+            let toolbar_hovered = if self.pointer_inside {
+                self.renderer
+                    .as_ref()
+                    .and_then(|r| r.toolbar_at_point(lx, ly))
+            } else {
+                None
+            };
+            for (action, spring) in &mut self.toolbar_hover_anims {
+                spring.retarget(if Some(*action) == toolbar_hovered {
+                    1.0
+                } else {
+                    0.0
+                });
+            }
+            if let Some(action) = toolbar_hovered {
+                self.toolbar_hover_anims
+                    .entry(action)
+                    .or_insert_with(Spring::hover)
+                    .retarget(1.0);
+            }
+            app_views::step_hover_anims(&mut self.toolbar_hover_anims, dt);
+            let gear_hovered = self.pointer_inside
+                && self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.settings_button_at_point(lx, ly));
+            self.gear_hover_spring
+                .retarget(if gear_hovered { 1.0 } else { 0.0 });
+            self.gear_hover_spring.step(dt);
         }
         if let Some(spring) = &mut self.settings_alpha_spring {
             spring.step(dt);
@@ -2183,6 +2713,16 @@ impl App {
             || !self.cover_anim.settled(0.001)
             || !self.cover_hover_alpha.settled(0.001)
             || self.scroll_spring.is_some()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.scrollbar_animating())
+            || !self.toolbar_hover_anims.is_empty()
+            || !self.gear_hover_spring.settled(0.001)
+            || !self.panel_header_hover.is_empty()
+            || self.left_panel_transition.is_some()
+            || self.right_panel_transition.is_some()
+            || self.tree_drag.as_ref().is_some_and(|d| d.dragging)
             || !self.row_anims.is_empty()
             || !self.departing_rows.is_empty()
             || self
@@ -2370,6 +2910,13 @@ impl ApplicationHandler for App {
         renderer.set_debug_borders(self.debug_borders);
         // Data-driven preset: palette always follows the preset;
         // backdrop follows it unless a wallpaper overrides.
+        // The appearance mode wins over a mismatched saved
+        // preset (explicit Light/Dark; System is seeded from
+        // the preset itself until the watcher thread polls).
+        self.theme_preset = renderer::themes::twin_id(
+            &self.theme_preset.clone(),
+            self.resolved_light(),
+        );
         {
             let def = renderer::themes::find_preset(&self.theme_preset.clone());
             renderer.set_theme_palette(def.palette.clone());
@@ -2640,10 +3187,18 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                     return;
                 }
+                if self.tree_drag.is_some() {
+                    self.handle_tree_drag_motion(lx, ly);
+                    self.request_redraw();
+                    return;
+                }
                 if self.cover_drag.is_some() {
                     self.handle_cover_motion(lx, ly);
                     self.request_redraw();
                     return;
+                }
+                if self.marquee_drag.is_some() {
+                    self.handle_marquee_motion(lx, ly);
                 }
                 if self.dragging
                     && let Some(cursor) = self
@@ -2719,6 +3274,8 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 self.handle_gutter_release();
+                self.handle_tree_drag_release();
+                self.handle_marquee_release();
                 self.column_resize = None;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_resizing(false);
@@ -2778,13 +3335,13 @@ impl ApplicationHandler for App {
                     // Positive wheel values mean "scroll up"; smooth
                     // towards the queued target in update_animations.
                     match delta {
-                        MouseScrollDelta::LineDelta(_, y) => self.queue_scroll(-y * 30.0),
+                        MouseScrollDelta::LineDelta(_, y) => self.queue_scroll(-y * 30.0, false),
                         MouseScrollDelta::PixelDelta(pos) => {
                             let scale = self
                                 .renderer
                                 .as_ref()
                                 .map_or(1.0, |renderer| renderer.scale());
-                            self.queue_scroll(-(pos.y as f32) / scale)
+                            self.queue_scroll(-(pos.y as f32) / scale, true)
                         }
                     }
                 }
@@ -3047,8 +3604,33 @@ fn main() {
         }
     }
     let event_loop = builder.build().unwrap();
-    let persisted = load_settings();
+    let mut persisted = load_settings();
     let initial_size = persisted.size;
+    // Fixed panel sides: left is always File Explorer; right
+    // cycles Outline/Properties/Backlinks. Migrate any legacy
+    // assignment (an inspector item parked on the left moves
+    // right if that slot is free, else Outline is the default).
+    {
+        let left_prev = persisted.left.item;
+        let right_prev = persisted.right.item;
+        persisted.left.item = Some(PanelItem::FileExplorer);
+        persisted.right.item = match right_prev {
+            Some(p @ (PanelItem::Outline | PanelItem::Properties | PanelItem::Backlinks)) => {
+                Some(p)
+            }
+            _ => match left_prev {
+                Some(p @ (PanelItem::Outline | PanelItem::Properties | PanelItem::Backlinks)) => {
+                    Some(p)
+                }
+                _ => Some(PanelItem::Outline),
+            },
+        };
+    }
+    // System-mode seed: the saved preset's own family, until
+    // the portal watcher reports the OS preference (first poll
+    // lands within a frame or two and flips the twin if needed).
+    let initial_system_light =
+        renderer::themes::find_preset(&persisted.theme_preset).palette.light;
     let mut app = App {
         window: None,
         renderer: None,
@@ -3056,6 +3638,8 @@ fn main() {
         modifiers: ModifiersState::empty(),
         clipboard: arboard::Clipboard::new().ok(),
         internal_clipboard: String::new(),
+        block_clipboard: None,
+        block_select_anchor: None,
         desired_column: None,
         dragging: false,
         dragging_blur: false,
@@ -3096,8 +3680,7 @@ fn main() {
         right_version: 0,
         settings_dirty: false,
         dragging_divider: None,
-        left_empty_selected: 0,
-        right_empty_selected: 0,
+
         library_dirty: false,
         sidebar_edit: None,
         switcher: None,
@@ -3123,6 +3706,9 @@ fn main() {
         cover_hover_alpha: Spring::sel(0.0),
         cover_drag: None,
         title_edit: None,
+        title_persist_deadline: None,
+        title_last_seen: String::new(),
+        title_file_dirty: false,
         title_glide: CaretGlide::default(),
         page_backlinks: Vec::new(),
         broken_link_hrefs: HashSet::new(),
@@ -3131,6 +3717,8 @@ fn main() {
         meta_edit: None,
         block_menu: None,
         gutter_drag: None,
+        marquee_drag: None,
+        tree_drag: None,
         column_resize: None,
         hover_gutter_block: None,
         pointer_inside: false,
@@ -3164,6 +3752,9 @@ fn main() {
         snow_theme: persisted.snow_theme,
         debug_borders: persisted.debug_borders,
         theme_preset: persisted.theme_preset,
+        theme_mode: persisted.theme_mode,
+        system_light: initial_system_light,
+        system_scheme_shared: Arc::new(std::sync::atomic::AtomicBool::new(initial_system_light)),
         background: persisted.background,
         background_version: 0,
         backdrop_blur: persisted.backdrop_blur,
@@ -3171,6 +3762,8 @@ fn main() {
         settings_alpha_spring: None,
         settings_y_spring: None,
         settings_hover_anims: HashMap::new(),
+        toolbar_hover_anims: HashMap::new(),
+        gear_hover_spring: Spring::hover(),
         doc_glide: CaretGlide::default(),
         meta_glide: CaretGlide::default(),
         rename_glide: CaretGlide::default(),
@@ -3183,6 +3776,12 @@ fn main() {
         sel_fade_start: None,
         prev_doc_sel: None,
         scroll_spring: None,
+        scroll_vel_ema: 0.0,
+        last_scroll_queue_t: None,
+        last_doc_scroll_input: None,
+        last_left_scroll_input: None,
+        last_right_scroll_input: None,
+        last_caret_cursor: None,
         sidebar_scroll_spring: None,
         right_scroll_spring: None,
         row_anims: HashMap::new(),
@@ -3199,6 +3798,9 @@ fn main() {
         fade_anim: None,
         left_panel_anim: None,
         right_panel_anim: None,
+        panel_header_hover: HashMap::new(),
+        left_panel_transition: None,
+        right_panel_transition: None,
         settings_selected: 0,
         ime_preedit: None,
         dragging_scrollbar: None,
@@ -3207,6 +3809,9 @@ fn main() {
         page_view_order: std::collections::VecDeque::new(),
         status_counts: None,
     };
+    if let Some(proxy) = app.event_proxy.clone() {
+        spawn_system_scheme_watcher(proxy, app.system_scheme_shared.clone());
+    }
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop exited with error: {e}");
     }

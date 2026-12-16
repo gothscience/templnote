@@ -11,9 +11,24 @@ impl App {
     }
 
     pub(crate) fn copy_selection(&mut self) {
+        // Multi-block selection: Markdown to the OS clipboard,
+        // whole blocks to the rich internal clipboard (paste
+        // inside the app restores kinds/spans/tables verbatim).
+        if self.doc.has_block_selection() {
+            let text = self.doc.selected_blocks_markdown();
+            self.block_clipboard = Some(self.doc.selected_block_clones());
+            self.internal_clipboard = text.clone();
+            if let Some(clipboard) = &mut self.clipboard
+                && let Err(e) = clipboard.set_text(text)
+            {
+                eprintln!("Failed to copy to the OS clipboard: {e}");
+            }
+            return;
+        }
         if !self.doc.has_selection() {
             return;
         }
+        self.block_clipboard = None;
         let text = self.doc.selected_text();
         self.internal_clipboard = text.clone();
         if let Some(clipboard) = &mut self.clipboard
@@ -24,6 +39,13 @@ impl App {
     }
 
     pub(crate) fn cut_selection(&mut self) {
+        if self.doc.has_block_selection() {
+            self.copy_selection();
+            if self.doc.delete_selected_blocks() {
+                self.refresh_media_cache();
+            }
+            return;
+        }
         self.copy_selection();
         self.doc.delete_selection();
     }
@@ -46,6 +68,7 @@ impl App {
     /// Sets both the internal copy and (best-effort) the OS
     /// clipboard. Used by modal-field copy/cut.
     pub(crate) fn set_clipboard_text(&mut self, text: &str) {
+        self.block_clipboard = None;
         self.internal_clipboard = text.to_owned();
         if let Some(clipboard) = &mut self.clipboard
             && let Err(e) = clipboard.set_text(text.to_owned())
@@ -55,6 +78,20 @@ impl App {
     }
 
     pub(crate) fn paste(&mut self) {
+        // Rich internal blocks win over the OS text when they
+        // are the most recent copy (any plain-text copy clears
+        // them): pasting restores the copied blocks verbatim
+        // after the caret block instead of re-parsing Markdown.
+        if let Some(blocks) = self.block_clipboard.clone()
+            && !blocks.is_empty()
+        {
+            let path = self.doc.cursor();
+            if self.doc.insert_blocks_after(&path, blocks) {
+                self.block_select_anchor = None;
+                self.after_text_insert();
+                return;
+            }
+        }
         let text = self.clipboard_text();
         if !text.is_empty() {
             self.doc.insert_text(&text);
@@ -142,6 +179,13 @@ impl App {
     /// Pushes attachment labels/image bytes for the current document
     /// into the renderer.
     pub(crate) fn open_storage_at(&mut self, db_path: PathBuf) -> bool {
+        // Flush a pending cover-title edit against the OLD
+        // file/storage before the swap below — afterwards the
+        // commit would target the wrong database (the switch
+        // gate inside switch_to_page runs too late for this).
+        if self.title_edit.is_some() {
+            self.commit_title_edit();
+        }
         self.pending_history_prev = self.current_entry();
         // Save the outgoing page's view under the *old* file before the
         // storage swap (the inner switch_to_page must not re-save it
@@ -368,7 +412,7 @@ impl App {
                     self.doc.place_cursor(saved_cursor, false);
                     self.caret_after = false;
                     if let Some(renderer) = &mut self.renderer {
-                        renderer.set_scroll(saved_scroll);
+                        renderer.set_scroll(saved_scroll.max(0.0));
                     }
                 }
                 self.videos.clear();
@@ -535,6 +579,7 @@ impl App {
                 backdrop_blur: self.backdrop_blur,
                 debug_borders: self.debug_borders,
                 theme_preset: self.theme_preset.clone(),
+                theme_mode: self.theme_mode,
             });
         }
     }
@@ -546,17 +591,86 @@ impl App {
 
     /// Queues a smooth-scroll delta (settled in `update_animations`).
     /// Repeated notches only retarget the spring, preserving velocity.
-    pub(crate) fn queue_scroll(&mut self, delta: f32) {
+    /// Queues a relative scroll delta into the scroll spring.
+    /// Wheel notches and trackpad pixels both retarget the same
+    /// critically-damped spring (velocity preserved across
+    /// retargets, so repeated events compose into continuous
+    /// motion); targets rubber-band past the ends instead of
+    /// hard-clamping. Trackpad deltas additionally seed the
+    /// spring's initial velocity (momentum tail on flick).
+    pub(crate) fn queue_scroll(&mut self, delta: f32, momentum: bool) {
+        let now = Instant::now();
+        self.last_doc_scroll_input = Some(now);
+        if momentum {
+            if let Some(t) = self.last_scroll_queue_t {
+                let dt = (now - t).as_secs_f32().max(0.001);
+                let inst = (delta / dt).clamp(-4000.0, 4000.0);
+                self.scroll_vel_ema += (inst - self.scroll_vel_ema) * 0.35;
+            } else {
+                // First event of a gesture has no Δt yet; seed
+                // from the delta at a nominal touchpad rate so
+                // the flick direction/speed registers at once.
+                self.scroll_vel_ema = (delta * 90.0).clamp(-3500.0, 3500.0);
+            }
+            self.last_scroll_queue_t = Some(now);
+        } else {
+            self.scroll_vel_ema = 0.0;
+            self.last_scroll_queue_t = None;
+        }
         if let Some(renderer) = &self.renderer {
             let max = renderer.max_scroll();
             match &mut self.scroll_spring {
                 Some(spring) => {
-                    spring.retarget((spring.target + delta).clamp(0.0, max));
+                    // New input retakes control from any bounce
+                    // tuning left by an overscroll settle.
+                    spring.stiffness = 260.0;
+                    spring.damping = 36.0;
+                    let target = renderer::rubberize_target(spring.target, delta, max);
+                    spring.retarget(target);
+                    if momentum {
+                        // Continuous trackpad events: blend the
+                        // spring velocity toward the finger
+                        // velocity so lifting off leaves a real
+                        // momentum tail instead of dying at the
+                        // last target.
+                        let kick = self.scroll_vel_ema.clamp(-3500.0, 3500.0);
+                        spring.velocity = spring.velocity * 0.55 + kick * 0.45;
+                    }
                 }
                 None => {
                     let start = renderer.scroll_offset();
-                    let target = (start + delta).clamp(0.0, max);
-                    self.scroll_spring = Some(Spring::new(start, target, 260.0, 30.0));
+                    let target = renderer::rubberize_target(start, delta, max);
+                    // ζ = 36 / (2√260) ≈ 1.12: overdamped, the
+                    // approach never overshoots its target — the
+                    // old 30 (ζ≈0.93) micro-bounced at every settle.
+                    let mut spring = Spring::new(start, target, 260.0, 36.0);
+                    if momentum {
+                        spring.velocity = self.scroll_vel_ema.clamp(-3500.0, 3500.0);
+                    }
+                    self.scroll_spring = Some(spring);
+                }
+            }
+        }
+    }
+
+    /// Animates an absolute scroll offset (caret reveal, jump
+    /// navigation): snappier tuning than the wheel spring,
+    /// velocity preserved when retargeting mid-flight.
+    pub(crate) fn scroll_to_animated(&mut self, target: f32) {
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let target = target.clamp(0.0, renderer.max_scroll());
+        match &mut self.scroll_spring {
+            Some(spring) => {
+                spring.stiffness = 350.0;
+                spring.damping = 37.0;
+                spring.retarget(target)
+            }
+            None => {
+                let start = renderer.scroll_offset();
+                if (target - start).abs() > 0.01 {
+                    self.scroll_spring = Some(Spring::new(start, target, 350.0, 37.0));
                 }
             }
         }
@@ -704,11 +818,31 @@ impl App {
         if self.storage.is_none() {
             return;
         }
+        // System-mode live follow: adopt portal color-scheme
+        // changes published by the watcher thread (twin swap).
+        let sys_light = self
+            .system_scheme_shared
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if sys_light != self.system_light {
+            self.system_light = sys_light;
+            if self.theme_mode == ThemeMode::System {
+                self.apply_mode_twin();
+            }
+        }
         if self
             .cover_persist_deadline
             .is_some_and(|d| force || Instant::now() >= d)
         {
             self.flush_cover_persist();
+        }
+        // Title autosave (debounced like blocks) runs before
+        // the external-edit check below so its revision bump
+        // is already reflected in `page_revision`.
+        self.flush_title_autosave(force);
+        if force {
+            // A forced sync (quit / manual save) also settles
+            // the deferred .templ filename sync for titles.
+            self.finish_title_file_sync();
         }
         // External-edit detection is throttled: a SQLite revision query
         // on every redraw (every keystroke/video frame) is wasteful;

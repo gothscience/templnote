@@ -449,21 +449,46 @@ impl App {
         let Some(path) = self.block_menu.as_ref().map(|m| m.block_path) else {
             return;
         };
+        // Format submenus apply to the whole multi-block
+        // selection when the menu block belongs to one.
+        let multi = self.doc.has_block_selection()
+            && self.doc.selected_block_count() > 1
+            && self.doc.is_block_selected(&path);
         match action {
             SubmenuAction::TurnInto(kind) => {
-                self.doc.set_block_kind_at(&path, kind);
+                if multi {
+                    self.doc.set_selected_blocks_kind(kind);
+                } else {
+                    self.doc.set_block_kind_at(&path, kind);
+                }
             }
             SubmenuAction::Align(align) => {
-                self.doc.set_block_align_at(&path, align);
+                if multi {
+                    self.doc.set_selected_blocks_align(align);
+                } else {
+                    self.doc.set_block_align_at(&path, align);
+                }
             }
             SubmenuAction::TextColor(color) => {
-                self.doc.set_block_text_color(&path, color);
+                if multi {
+                    self.doc.set_selected_blocks_text_color(color);
+                } else {
+                    self.doc.set_block_text_color(&path, color);
+                }
             }
             SubmenuAction::Highlight(color) => {
-                self.doc.set_block_highlight(&path, color);
+                if multi {
+                    self.doc.set_selected_blocks_highlight(color);
+                } else {
+                    self.doc.set_block_highlight(&path, color);
+                }
             }
             SubmenuAction::Font(font) => {
-                self.doc.set_block_font_at(&path, font);
+                if multi {
+                    self.doc.set_selected_blocks_font(font);
+                } else {
+                    self.doc.set_block_font_at(&path, font);
+                }
             }
             SubmenuAction::MoveToColumn(col) => {
                 self.doc.move_block_to_column(&path, col);
@@ -489,6 +514,71 @@ impl App {
     }
 
     fn execute_block_menu_action(&mut self, action: BlockMenuAction, path: &Cursor) {
+        // Bulk branch: the menu was opened on a block inside a
+        // multi-block selection, so group actions apply to the
+        // whole selection (one undo step each, via the core).
+        let multi = self.doc.has_block_selection()
+            && self.doc.selected_block_count() > 1
+            && self.doc.is_block_selected(path);
+        if multi
+            && matches!(
+                action,
+                BlockMenuAction::Duplicate
+                    | BlockMenuAction::Delete
+                    | BlockMenuAction::MoveUp
+                    | BlockMenuAction::MoveDown
+                    | BlockMenuAction::CopyMarkdown
+            )
+        {
+            match action {
+                BlockMenuAction::Duplicate => {
+                    self.doc.duplicate_selected_blocks();
+                }
+                BlockMenuAction::Delete => {
+                    self.doc.delete_selected_blocks();
+                }
+                BlockMenuAction::MoveUp => {
+                    if let Some((start, _)) = self.doc.selected_block_run(path)
+                        && start > 0
+                    {
+                        let to = Cursor {
+                            block_index: start - 1,
+                            byte_offset: 0,
+                            column: path.column,
+                        };
+                        self.doc.move_selected_blocks_to(path, &to);
+                    }
+                }
+                BlockMenuAction::MoveDown => {
+                    if let Some((_, end)) = self.doc.selected_block_run(path)
+                        && end > 0
+                    {
+                        let last = Cursor {
+                            block_index: end - 1,
+                            byte_offset: 0,
+                            column: path.column,
+                        };
+                        let to = Cursor {
+                            block_index: self.doc.block_subtree_end(&last) + 1,
+                            byte_offset: 0,
+                            column: path.column,
+                        };
+                        self.doc.move_selected_blocks_to(path, &to);
+                    }
+                }
+                BlockMenuAction::CopyMarkdown => {
+                    let text = self.doc.selected_blocks_markdown();
+                    self.block_clipboard = Some(self.doc.selected_block_clones());
+                    self.internal_clipboard = text.clone();
+                    if let Some(clipboard) = &mut self.clipboard {
+                        let _ = clipboard.set_text(text);
+                    }
+                }
+                _ => {}
+            }
+            self.refresh_media_cache();
+            return;
+        }
         match action {
             BlockMenuAction::Duplicate => {
                 self.doc.duplicate_at(path);
@@ -516,8 +606,9 @@ impl App {
                 self.doc.move_block_to(path, &to);
             }
             BlockMenuAction::CopyMarkdown => {
-                if let Some(block) = self.doc.block_at_cursor_path(path) {
-                    let text = editor_core::block_to_markdown(block);
+                if let Some(block) = self.doc.block_at_cursor_path(path).cloned() {
+                    let text = editor_core::block_to_markdown(&block);
+                    self.block_clipboard = Some(vec![block]);
                     self.internal_clipboard = text.clone();
                     if let Some(clipboard) = &mut self.clipboard {
                         let _ = clipboard.set_text(text);
@@ -678,6 +769,8 @@ impl App {
     /// Returns true when the hovered block changed.
     pub(crate) fn update_gutter_hover(&mut self) -> bool {
         let hovered = if self.gutter_drag.is_some()
+            || self.tree_drag.is_some()
+            || self.marquee_drag.is_some()
             || self.settings_open
             || self.block_menu.is_some()
             || !self.pointer_inside
@@ -715,7 +808,9 @@ impl App {
         // Edge autoscroll while dragging: holding the pointer near
         // the viewport top/bottom edges scrolls the document (and
         // the drag target keeps tracking on following frames).
-        if self.gutter_drag.as_ref().is_some_and(|d| d.dragging) && self.pointer_inside {
+        let drag_active = self.gutter_drag.as_ref().is_some_and(|d| d.dragging)
+            || self.marquee_drag.as_ref().is_some_and(|d| d.dragging);
+        if drag_active && self.pointer_inside {
             let (_, ly) = self.logical_mouse_pos();
             if let Some(renderer) = &mut self.renderer {
                 let top_edge = renderer::TOOLBAR_H + 8.0;
@@ -726,6 +821,12 @@ impl App {
                     renderer.scroll_by(((ly - (bottom_edge - 40.0)) * 3.0).min(360.0));
                 }
             }
+            // A marquee's endpoint block moves with the scroll
+            // even without new motion events: recompute it.
+            if self.marquee_drag.as_ref().is_some_and(|d| d.dragging) {
+                let (lx, ly) = self.logical_mouse_pos();
+                self.handle_marquee_motion(lx, ly);
+            }
         }
         let alphas: Vec<(renderer::BlockPath, f32)> = self
             .gutter_hover_anims
@@ -733,6 +834,19 @@ impl App {
             .filter(|(_, sp)| sp.value > 0.001)
             .map(|(i, sp)| (*i, sp.value.clamp(0.0, 1.0)))
             .collect();
+        // Selected blocks keep their gutter handles visible (no
+        // hover spring needed) so the group reads at a glance.
+        let mut alphas = alphas;
+        if self.doc.has_block_selection() {
+            let shown: std::collections::HashSet<renderer::BlockPath> =
+                alphas.iter().map(|(p, _)| *p).collect();
+            for path in self.doc.selected_block_paths() {
+                let rp = renderer::path_from_cursor(&path);
+                if !shown.contains(&rp) {
+                    alphas.push((rp, 0.9));
+                }
+            }
+        }
         let mut offsets: Vec<(String, f32)> = self
             .block_glides
             .iter()
@@ -740,9 +854,11 @@ impl App {
             .map(|(id, sp)| (id.clone(), sp.value))
             .collect();
         // The dragged block floats on its spring instead of gliding
-        // slot-to-slot.
-        if let (Some(drag), Some(float)) = (&self.gutter_drag, &self.drag_float)
-            && drag.dragging
+        // slot-to-slot. Tree file drags feed the same GPU ghost.
+        let gutter_dragging = self.gutter_drag.as_ref().is_some_and(|d| d.dragging);
+        let tree_dragging = self.tree_drag.as_ref().is_some_and(|d| d.dragging);
+        if let Some(float) = &self.drag_float
+            && (gutter_dragging || tree_dragging)
         {
             let float_top = float.value;
             if self.renderer.as_ref().is_some_and(|r| r.drag_active()) {
@@ -756,7 +872,7 @@ impl App {
                             .map_or(0.0, |f| f.value),
                     );
                 }
-            } else {
+            } else if let Some(drag) = &self.gutter_drag {
                 let dragged_id = self
                     .doc
                     .block_at_cursor_path(&drag.block_path)
@@ -934,12 +1050,28 @@ impl App {
                 .as_ref()
                 .and_then(|r| r.drag_target_at_point(lx, ly))
             {
+                // Dragging a block that belongs to a multi-block
+                // selection moves its contiguous selected run as
+                // one segment; pairing into a new column stays a
+                // single-block operation (the group inserts
+                // before the target instead).
+                let group_drag = self.doc.has_block_selection()
+                    && self.doc.selected_block_count() > 1
+                    && self.doc.is_block_selected(&drag.block_path);
                 match target {
                     renderer::DragTarget::Before(p) => {
-                        self.doc.move_block_to(&drag.block_path, &p);
+                        if group_drag {
+                            self.doc.move_selected_blocks_to(&drag.block_path, &p);
+                        } else {
+                            self.doc.move_block_to(&drag.block_path, &p);
+                        }
                     }
                     renderer::DragTarget::NewColumn { target, side } => {
-                        self.doc.pair_columns(&drag.block_path, &target, side);
+                        if group_drag {
+                            self.doc.move_selected_blocks_to(&drag.block_path, &target);
+                        } else {
+                            self.doc.pair_columns(&drag.block_path, &target, side);
+                        }
                     }
                 }
             }
@@ -986,6 +1118,129 @@ impl App {
         }
         self.hover_gutter_block = None;
         self.request_redraw();
+    }
+
+    /// Marquee motion: past a small threshold the press becomes
+    /// a rubber-band drag. The selection is the live
+    /// reading-order range from the start block to the block
+    /// nearest the pointer (reversible; Ctrl at press unions
+    /// it with the pre-drag selection). The document is only
+    /// mutated through selection state, never content.
+    pub(crate) fn handle_marquee_motion(&mut self, lx: f32, ly: f32) {
+        let Some(drag) = &self.marquee_drag else {
+            return;
+        };
+        let (start_x, start_y, start_path, additive, base_paths, started) = (
+            drag.start_x,
+            drag.start_y,
+            drag.start_path,
+            drag.additive,
+            drag.base_paths.clone(),
+            drag.dragging,
+        );
+        if !started && (lx - start_x).abs() < 4.0 && (ly - start_y).abs() < 4.0 {
+            return;
+        }
+        if !started {
+            if let Some(d) = &mut self.marquee_drag {
+                d.dragging = true;
+            }
+            self.close_block_menu();
+        }
+        let Some(current_rp) = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.nearest_block_at_point(lx, ly))
+        else {
+            return;
+        };
+        let current = renderer::cursor_from_path(current_rp, 0);
+        self.doc.select_blocks_between(&start_path, &current);
+        if additive && !base_paths.is_empty() {
+            let mut paths = base_paths;
+            paths.extend(self.doc.selected_block_paths());
+            self.doc.set_selected_blocks(&paths);
+        }
+        let rect = (
+            start_x.min(lx),
+            start_y.min(ly),
+            (lx - start_x).abs(),
+            (ly - start_y).abs(),
+        );
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_marquee_rect(Some(rect));
+        }
+        self.request_redraw();
+    }
+
+    /// Marquee released: a completed drag keeps its selection
+    /// (and becomes the Shift+click anchor); a plain click
+    /// falls back to placing the caret where a margin click
+    /// always did.
+    pub(crate) fn handle_marquee_release(&mut self) {
+        let Some(drag) = self.marquee_drag.take() else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_marquee_rect(None);
+        }
+        if drag.dragging {
+            if self.doc.has_block_selection() {
+                self.block_select_anchor = Some(drag.start_path);
+            }
+        } else {
+            self.doc.place_cursor(drag.click_cursor, false);
+            self.block_select_anchor = None;
+        }
+        self.request_redraw();
+    }
+
+    /// Esc during a marquee drag: restore the selection from
+    /// before the drag (content was never touched).
+    pub(crate) fn cancel_marquee_drag(&mut self) {
+        let Some(drag) = self.marquee_drag.take() else {
+            return;
+        };
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_marquee_rect(None);
+        }
+        self.doc.set_selected_blocks(&drag.base_paths);
+        self.request_redraw();
+    }
+
+    /// Moves the contiguous selected run containing the first
+    /// selected block one step up/down in its list (block-menu
+    /// Move up/down and Alt+Shift+Arrow share this). No-op
+    /// without a multi-block selection or at the list boundary.
+    pub(crate) fn move_block_selection(&mut self, down: bool) {
+        let Some(first) = self.doc.selected_block_paths().into_iter().next() else {
+            return;
+        };
+        let Some((start, end)) = self.doc.selected_block_run(&first) else {
+            return;
+        };
+        let to = if down {
+            let last = Cursor {
+                block_index: end - 1,
+                byte_offset: 0,
+                column: first.column,
+            };
+            Cursor {
+                block_index: self.doc.block_subtree_end(&last) + 1,
+                byte_offset: 0,
+                column: first.column,
+            }
+        } else {
+            if start == 0 {
+                return;
+            }
+            Cursor {
+                block_index: start - 1,
+                byte_offset: 0,
+                column: first.column,
+            }
+        };
+        self.doc.move_selected_blocks_to(&first, &to);
     }
 
     pub(crate) fn toggle_settings(&mut self) {
@@ -2021,6 +2276,18 @@ impl App {
             }
             return;
         }
+        if self.tree_drag.is_some() {
+            if matches!(logical_key, Key::Named(NamedKey::Escape)) {
+                self.cancel_tree_drag();
+            }
+            return;
+        }
+        if self.marquee_drag.is_some() {
+            if matches!(logical_key, Key::Named(NamedKey::Escape)) {
+                self.cancel_marquee_drag();
+            }
+            return;
+        }
         if self.block_menu.is_some() {
             self.handle_block_menu_key(logical_key);
             return;
@@ -2139,7 +2406,13 @@ impl App {
         if command {
             match &logical_key {
                 Key::Character(s) => match s.to_lowercase().as_str() {
-                    "a" => self.doc.select_all(),
+                    "a" => {
+                        if self.doc.has_block_selection() {
+                            self.doc.select_all_blocks();
+                        } else {
+                            self.doc.select_all();
+                        }
+                    }
                     "c" => self.copy_selection(),
                     "x" => self.cut_selection(),
                     "v" => self.paste(),
@@ -2156,7 +2429,12 @@ impl App {
                     "p" => self.open_switcher(),
                     "d" if alt && !extend => {
                         if !self.database_focused {
-                            self.doc.duplicate_block();
+                            if self.doc.has_block_selection() {
+                                self.doc.duplicate_selected_blocks();
+                                self.refresh_media_cache();
+                            } else {
+                                self.doc.duplicate_block();
+                            }
                             self.desired_column = None;
                         }
                     }
@@ -2170,10 +2448,9 @@ impl App {
                     "o" if extend => self.open_outline_panel(),
                     "o" => self.open_file_dialog(),
                     "n" if extend => {
-                        let dir = self.sidebar_context_dir();
-                        if let Some(dir) = dir {
-                            self.create_folder_in(dir);
-                        }
+                        // Folders are root-only (matches the
+                        // Explorer create-folder icon).
+                        self.create_folder_at_root();
                     }
                     "n" => {
                         if self.panel_focus != PanelFocus::Editor {
@@ -2207,11 +2484,30 @@ impl App {
                     _ => {}
                 },
                 Key::Named(NamedKey::Backspace) if alt && !self.database_focused => {
-                    self.doc.delete_block();
+                    if self.doc.has_block_selection() {
+                        self.doc.delete_selected_blocks();
+                        self.refresh_media_cache();
+                    } else {
+                        self.doc.delete_block();
+                    }
                     self.desired_column = None;
                 }
-                Key::Named(NamedKey::Backspace) => self.doc.delete_word_left(),
-                Key::Named(NamedKey::Delete) => self.doc.delete_word_right(),
+                Key::Named(NamedKey::Backspace) => {
+                    if self.doc.has_block_selection() {
+                        self.doc.delete_selected_blocks();
+                        self.refresh_media_cache();
+                    } else {
+                        self.doc.delete_word_left();
+                    }
+                }
+                Key::Named(NamedKey::Delete) => {
+                    if self.doc.has_block_selection() {
+                        self.doc.delete_selected_blocks();
+                        self.refresh_media_cache();
+                    } else {
+                        self.doc.delete_word_right();
+                    }
+                }
                 Key::Named(NamedKey::ArrowLeft) => {
                     self.caret_after = false;
                     self.doc.move_word_left(extend);
@@ -2264,15 +2560,23 @@ impl App {
         if self.modifiers.alt_key() {
             match &logical_key {
                 Key::Named(NamedKey::ArrowUp) if extend => {
-                    self.doc.reorder_block_up();
+                    if self.doc.has_block_selection() {
+                        self.move_block_selection(false);
+                    } else {
+                        self.doc.reorder_block_up();
+                    }
                     self.desired_column = None;
                 }
                 Key::Named(NamedKey::ArrowDown) if extend => {
-                    self.doc.reorder_block_down();
+                    if self.doc.has_block_selection() {
+                        self.move_block_selection(true);
+                    } else {
+                        self.doc.reorder_block_down();
+                    }
                     self.desired_column = None;
                 }
-                Key::Named(NamedKey::ArrowUp) => self.queue_scroll(-90.0),
-                Key::Named(NamedKey::ArrowDown) => self.queue_scroll(90.0),
+                Key::Named(NamedKey::ArrowUp) => self.queue_scroll(-90.0, false),
+                Key::Named(NamedKey::ArrowDown) => self.queue_scroll(90.0, false),
                 Key::Named(NamedKey::ArrowLeft) => self.go_back(),
                 Key::Named(NamedKey::ArrowRight) => self.go_forward(),
                 _ => {}
@@ -2302,10 +2606,22 @@ impl App {
                 self.after_text_insert();
             }
             Key::Named(NamedKey::Backspace) => {
-                self.doc.backspace();
+                if self.doc.has_block_selection() {
+                    self.doc.delete_selected_blocks();
+                    self.refresh_media_cache();
+                } else {
+                    self.doc.backspace();
+                }
                 self.after_text_insert();
             }
-            Key::Named(NamedKey::Delete) => self.doc.delete_forward(),
+            Key::Named(NamedKey::Delete) => {
+                if self.doc.has_block_selection() {
+                    self.doc.delete_selected_blocks();
+                    self.refresh_media_cache();
+                } else {
+                    self.doc.delete_forward();
+                }
+            }
             Key::Named(NamedKey::ArrowLeft) => {
                 self.caret_after = false;
                 self.doc.move_left(extend);
@@ -2347,7 +2663,10 @@ impl App {
                     self.doc.press_tab()
                 }
             }
-            Key::Named(NamedKey::Escape) => self.doc.clear_selection(),
+            Key::Named(NamedKey::Escape) => {
+                self.doc.clear_selection();
+                self.block_select_anchor = None;
+            }
             Key::Character(s) => {
                 // While IME composition is active, text arrives via
                 // Ime::Commit instead of character key events.
@@ -2489,11 +2808,45 @@ impl App {
             }
         }
         // Gutter press: capture for click (menu) vs drag (reorder).
+        // Ctrl/Cmd+click toggles the block in the multi-block
+        // selection, Shift+click extends a contiguous range from
+        // the last toggled block (or the caret block); neither
+        // starts a drag or opens the menu.
         if let Some(path) = self
             .renderer
             .as_ref()
             .and_then(|renderer| renderer.gutter_at_point(lx, ly))
         {
+            let block_path = renderer::cursor_from_path(path, 0);
+            let command = self.modifiers.control_key() || self.modifiers.super_key();
+            if command {
+                let now_selected = self.doc.toggle_block_selected(&block_path);
+                self.block_select_anchor = if now_selected {
+                    Some(block_path)
+                } else if self.doc.has_block_selection() {
+                    self.block_select_anchor
+                } else {
+                    None
+                };
+                self.request_redraw();
+                return;
+            }
+            if self.modifiers.shift_key() {
+                let anchor = self
+                    .block_select_anchor
+                    .filter(|a| self.doc.block_at_cursor_path(a).is_some())
+                    .unwrap_or_else(|| self.doc.cursor());
+                self.doc.select_blocks_between(&anchor, &block_path);
+                self.request_redraw();
+                return;
+            }
+            // Plain press: grabbing an unselected block leaves
+            // multi-block mode (its menu/drag acts on it alone);
+            // grabbing a selected one keeps the group active.
+            if self.doc.has_block_selection() && !self.doc.is_block_selected(&block_path) {
+                self.doc.clear_block_selection();
+                self.block_select_anchor = None;
+            }
             self.gutter_drag = Some(GutterDrag {
                 block_path: renderer::cursor_from_path(path, 0),
                 start_x: lx,
@@ -2698,6 +3051,33 @@ impl App {
             return;
         }
 
+        // Panel header buttons: switcher icons switch the
+        // side's item (crossfade+drift; clicking the active
+        // item's icon does nothing); Explorer create actions
+        // make a document (selected folder, else root) or a
+        // folder (always root).
+        if let Some((side, button)) = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.panel_header_at_point(lx, ly))
+        {
+            match button {
+                HeaderButtonId::Switch(item) => {
+                    let current = match side {
+                        PanelSide::Left => self.left_panel.item,
+                        PanelSide::Right => self.right_panel.item,
+                    };
+                    if current != Some(item) {
+                        self.assign_item_to(side, item);
+                    }
+                }
+                HeaderButtonId::CreateFile => self.create_file_from_explorer(),
+                HeaderButtonId::CreateFolder => self.create_folder_at_root(),
+            }
+            self.request_redraw();
+            return;
+        }
+
         // Right panel clicks: the hover trash deletes immediately,
         // otherwise select and activate.
         if self.right_panel.open
@@ -2716,13 +3096,6 @@ impl App {
                 .as_ref()
                 .and_then(|renderer| renderer.right_at_point(lx, ly))
         {
-            if let Some(item_name) = node_id.strip_prefix("assign:")
-                && let Some(item) = PanelItem::from_name(item_name)
-            {
-                self.assign_item_to(PanelSide::Right, item);
-                self.request_redraw();
-                return;
-            }
             if let Some(path) = Self::outline_path_from_node(&node_id) {
                 self.jump_to_outline_block(&path);
                 self.request_redraw();
@@ -2760,10 +3133,40 @@ impl App {
                 .as_ref()
                 .and_then(|renderer| renderer.sidebar_at_point(lx, ly))
             {
-                if let Some(item_name) = node_id.strip_prefix("assign:")
-                    && let Some(item) = PanelItem::from_name(item_name)
-                {
-                    self.assign_item_to(PanelSide::Left, item);
+                // Tree file drag: capture the press on a file
+                // row; activation is deferred to release (plain
+                // click) so a drag can lift the row into a ghost.
+                let file_path = self
+                    .tree_nodes
+                    .iter()
+                    .find(|n| n.node_id == node_id)
+                    .and_then(|n| match &n.kind {
+                        TreeKind::File(p) => Some(p.clone()),
+                        _ => None,
+                    });
+                if let Some(path) = file_path {
+                    let row_rect = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|r| r.sidebar_hit_rect(&node_id))
+                        .unwrap_or((
+                            0.0,
+                            ly,
+                            self.effective_panel_width(PanelSide::Left),
+                            renderer::SIDEBAR_ROW_H,
+                        ));
+                    self.tree_drag = Some(TreeDrag {
+                        node_id: node_id.clone(),
+                        path,
+                        start_x: lx,
+                        start_y: ly,
+                        row_rect,
+                        grab_offset_x: 0.0,
+                        grab_offset_y: 0.0,
+                        target: None,
+                        hover_since: None,
+                        dragging: false,
+                    });
                     self.request_redraw();
                     return;
                 }
@@ -2994,6 +3397,40 @@ impl App {
             self.request_redraw();
             return;
         }
+        // Rubber-band marquee: a press on empty canvas (outside
+        // every block's text track: margins, gaps, below the
+        // content) may become a block-selection drag. Presses
+        // on text keep the caret/text-selection flow below;
+        // gutter-icon presses were already captured above.
+        if count == 1 && !self.database_focused {
+            let eligible = self.renderer.as_ref().is_some_and(|r| {
+                !r.point_in_text_track(lx, ly)
+                    && ly >= renderer::TOOLBAR_H
+                    && ly < r.logical_height() - renderer::STATUS_H
+            });
+            if eligible
+                && let Some(start_rp) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.nearest_block_at_point(lx, ly))
+                && let Some(click_cursor) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.cursor_at_point(lx, ly))
+            {
+                self.marquee_drag = Some(MarqueeDrag {
+                    start_x: lx,
+                    start_y: ly,
+                    start_path: renderer::cursor_from_path(start_rp, 0),
+                    click_cursor,
+                    base_paths: self.doc.selected_block_paths(),
+                    additive: self.modifiers.control_key() || self.modifiers.super_key(),
+                    dragging: false,
+                });
+                self.request_redraw();
+                return;
+            }
+        }
         let Some(cursor) = self
             .renderer
             .as_ref()
@@ -3129,19 +3566,56 @@ impl App {
         self.mark_settings_dirty();
     }
 
-    /// Cycles the Theme row through all registry presets
-    /// (palette + native gradient bundled; wallpaper overrides
-    /// the backdrop in any preset, blur stays independent).
+    /// The light/dark family currently in effect: the mode
+    /// itself for explicit Light/Dark, the portal preference
+    /// (watcher-fed) for System.
+    pub(crate) fn resolved_light(&self) -> bool {
+        match self.theme_mode {
+            ThemeMode::Light => true,
+            ThemeMode::Dark => false,
+            ThemeMode::System => self.system_light,
+        }
+    }
+
+    /// Swaps the current preset to its same-family twin of the
+    /// resolved mode (dark gradient ↔ light gradient, family
+    /// preserved) and applies it.
+    pub(crate) fn apply_mode_twin(&mut self) {
+        let twin = renderer::themes::twin_id(&self.theme_preset.clone(), self.resolved_light());
+        if twin != self.theme_preset {
+            self.theme_preset = twin;
+        }
+        self.apply_theme_preset();
+    }
+
+    /// Cycles the Appearance row (Light → Dark → System); the
+    /// resolved family re-filters the preset cycle and swaps
+    /// the current preset to its twin in that family.
+    pub(crate) fn cycle_theme_mode(&mut self, forward: bool) {
+        self.theme_mode = self.theme_mode.cycle(forward);
+        self.apply_mode_twin();
+        self.mark_settings_dirty();
+    }
+
+    /// Cycles the Theme row through the registry presets of
+    /// the resolved mode only (dark gradients in dark mode,
+    /// light gradients in light mode; wallpaper overrides the
+    /// backdrop in any preset, blur stays independent).
     pub(crate) fn cycle_theme_preset(&mut self, forward: bool) {
-        let reg = renderer::themes::registry();
-        let cur = renderer::themes::preset_index(&self.theme_preset);
-        let len = reg.len();
+        let filtered = renderer::themes::presets_for_light(self.resolved_light());
+        if filtered.is_empty() {
+            return;
+        }
+        let cur = filtered
+            .iter()
+            .position(|d| d.id == self.theme_preset)
+            .unwrap_or(0);
         let next = if forward {
-            (cur + 1) % len
+            (cur + 1) % filtered.len()
         } else {
-            (cur + len - 1) % len
+            (cur + filtered.len() - 1) % filtered.len()
         };
-        self.theme_preset = reg[next].id.clone();
+        self.theme_preset = filtered[next].id.clone();
         self.apply_theme_preset();
     }
 
@@ -3150,7 +3624,7 @@ impl App {
     /// it, restoring the preset's native background.
     pub(crate) fn activate_wallpaper_row(&mut self, forward: bool) {
         if forward {
-            if let Some(path) = pick_file_dialog("Choose wallpaper", None) {
+            if let Some(path) = pick_file_dialog("Choose wallpaper", Some(PickFilter::Images)) {
                 self.apply_background(format!("wallpaper:{}", path.display()));
             }
         } else if self.background.starts_with("wallpaper:") {
@@ -3170,7 +3644,7 @@ impl App {
     pub(crate) fn activate_settings_row(&mut self, forward: bool) {
         // Clamp after dynamic row changes (e.g. Clear row removed
         // when its own activation cleared the wallpaper).
-        let row_count = 13 + usize::from(self.settings_wallpaper_active());
+        let row_count = 14 + usize::from(self.settings_wallpaper_active());
         if self.settings_selected >= row_count {
             self.settings_selected = row_count.saturating_sub(1);
         }
@@ -3220,6 +3694,7 @@ impl App {
                 self.mark_settings_dirty();
             }
             12 => self.cycle_theme_preset(forward),
+            13 => self.cycle_theme_mode(forward),
             8 => {
                 self.snow_theme = !self.snow_theme;
                 if let Some(renderer) = &mut self.renderer {
