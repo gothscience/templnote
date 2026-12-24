@@ -1655,6 +1655,21 @@ impl App {
             "w" | "write" => {
                 self.sync_storage(true);
             }
+            "wa" | "wall" | "writeall" => {
+                let _ = self.save_all_open_panes();
+            }
+            "qa" | "qall" | "quitall" => {
+                if self.has_unsaved_page_changes() {
+                    self.close_warning = true;
+                    if let Some(window) = &self.window {
+                        window.set_title(
+                            "Templnote — unsaved changes; use :writeall before quitting",
+                        );
+                    }
+                } else {
+                    self.quit_requested = true;
+                }
+            }
             "wq" | "x" | "xit" => {
                 self.sync_storage(true);
                 self.vim_close_pane_or_quit();
@@ -1696,8 +1711,14 @@ impl App {
 
     pub(crate) fn vim_close_pane_or_quit(&mut self) {
         if !self.pane_close_active() {
-            self.sync_storage(true);
-            self.quit_requested = true;
+            if self.has_unsaved_page_changes() {
+                self.close_warning = true;
+                if let Some(window) = &self.window {
+                    window.set_title("Templnote — unsaved changes; use :write before quitting");
+                }
+            } else {
+                self.quit_requested = true;
+            }
         }
     }
 

@@ -138,7 +138,7 @@ pub struct Theme {
 /// presets: true AMOLED black for dark presets, softened
 /// soft-white for light presets. Preset hues never reach it.
 pub(crate) const EDITOR_SURFACE_DARK: [f32; 3] = [0.0, 0.0, 0.0];
-pub(crate) const EDITOR_SURFACE_LIGHT: [f32; 3] = [0.980, 0.980, 0.969];
+pub(crate) const EDITOR_SURFACE_LIGHT: [f32; 3] = [0.9804, 0.9569, 0.9294];
 
 impl Theme {
     pub fn dark() -> Self {
@@ -257,6 +257,39 @@ impl Theme {
             (140, 205, 255) => self.link,
             (220, 225, 235) => self.text,
             _ => rgb,
+        }
+    }
+    /// Popup text gets an extra contrast lift in light appearances.
+    /// Accent colors remain unchanged; only neutral text roles are
+    /// darkened, and dark-mode colors pass through as-is.
+    pub fn popup_text(&self, rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+        let mapped = self.remap(rgb);
+        let neutral = [
+            self.text,
+            self.text_bright,
+            self.text_muted,
+            self.text_faint,
+            (218, 225, 234),
+            (242, 245, 250),
+        ]
+        .contains(&rgb)
+            || matches!(
+                rgb,
+                (240, 243, 248)
+                    | (233, 239, 247)
+                    | (235, 240, 248)
+                    | (235, 238, 242)
+                    | (212, 220, 230)
+                    | (200, 210, 226)
+                    | (176, 186, 204)
+                    | (220, 225, 235)
+                    | (154, 163, 177)
+            );
+        if self.light && neutral {
+            let darken = |c: u8| (c as f32 * 0.78).round() as u8;
+            (darken(mapped.0), darken(mapped.1), darken(mapped.2))
+        } else {
+            mapped
         }
     }
 }
@@ -388,7 +421,7 @@ pub(crate) const EDITOR_LIGHT: EditorPalette = EditorPalette {
     selection: [0.55, 0.70, 0.95, 0.50],
     flash_rgb: [0.30, 0.50, 0.90],
     drag_wash: [0.35, 0.50, 0.90, 0.10],
-    code_panel: ([0.90, 0.90, 0.91, 1.0], [0.95, 0.95, 0.96, 1.0]),
+    code_panel: ([0.9804, 0.9569, 0.9294, 1.0], [0.9804, 0.9569, 0.9294, 1.0]),
     math_panel: ([0.91, 0.89, 0.92, 1.0], [0.96, 0.95, 0.97, 1.0]),
     diagram_panel: ([0.89, 0.91, 0.90, 1.0], [0.95, 0.96, 0.95, 1.0]),
     callout_bg: [
@@ -408,7 +441,7 @@ pub(crate) const EDITOR_LIGHT: EditorPalette = EditorPalette {
     quote_bar: [0.45, 0.52, 0.62, 1.0],
     divider: [0.72, 0.72, 0.70, 1.0],
     bullet: [0.45, 0.47, 0.50, 1.0],
-    code_span_bg: [0.90, 0.90, 0.91, 1.0],
+    code_span_bg: [0.9804, 0.9569, 0.9294, 1.0],
     table_header: [0.93, 0.93, 0.92, 0.95],
     table_sep: [0.78, 0.78, 0.76, 1.0],
     table_focus: [0.25, 0.50, 0.85, 1.0],
@@ -1156,6 +1189,7 @@ struct SceneKey {
     scale_bits: u32,
     ime_hash: u64,
     status_version: u64,
+    unsaved_dialog_tick: u8,
 }
 
 /// Rust mirror of the `MediaQuad` struct in `media.wgsl`.
@@ -2411,6 +2445,7 @@ pub struct Renderer {
     /// Panel header switcher hits from the last frame:
     /// (side, item, x, y, w, h) in screen coords.
     last_panel_header_hits: Vec<(PanelSide, crate::HeaderButtonId, f32, f32, f32, f32)>,
+    last_unsaved_hits: Vec<(f32, f32, f32, f32, u8)>,
     last_link_hits: Vec<(f32, f32, f32, f32, String)>,
     /// (x, thumb_y, w, thumb_h, track_top, track_h)
     last_scrollbar: Option<(f32, f32, f32, f32, f32, f32)>,
@@ -2881,6 +2916,7 @@ impl Renderer {
             last_right_trash_hits: Vec::new(),
             last_toolbar_hits: Vec::new(),
             last_panel_header_hits: Vec::new(),
+            last_unsaved_hits: Vec::new(),
             last_link_hits: Vec::new(),
             last_scrollbar: None,
             scrollbar_alpha: Spring::hover(),
@@ -4025,6 +4061,8 @@ impl Renderer {
         header: Option<&HeaderView>,
         column_hover: Option<(usize, usize)>,
         table_focus: Option<&TableFocusView>,
+        unsaved_warning: bool,
+        save_all_visible: bool,
     ) -> SceneKey {
         SceneKey {
             revision: doc.revision(),
@@ -4264,6 +4302,7 @@ impl Renderer {
                 hasher.finish()
             },
             status_version: status.version,
+            unsaved_dialog_tick: (unsaved_warning as u8) | ((save_all_visible as u8) << 1),
         }
     }
 
@@ -4351,6 +4390,13 @@ impl Renderer {
             return Some(HeaderHit::CoverBand);
         }
         None
+    }
+
+    pub fn unsaved_dialog_at_point(&self, x: f32, y: f32) -> Option<u8> {
+        self.last_unsaved_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, action)| *action)
     }
 
     /// Whether the point is inside the visible cover band.
@@ -5368,6 +5414,15 @@ impl Renderer {
             tint: [1.0, 1.0, 1.0, alpha],
         });
         media_draws.push((format!("icon:{name}:{color}"), media_instances.len() - 1));
+    }
+
+    fn page_divider_color(&self) -> [f32; 4] {
+        if self.theme.light {
+            let (r, g, b) = self.theme.text_faint;
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 0.72]
+        } else {
+            self.theme.border4(0.5)
+        }
     }
 
     /// Returns an already-decoded texture; decoding happens on the
@@ -7278,7 +7333,7 @@ impl Renderer {
         // text color only, never by bold.
         let attrs = Attrs::new()
             .family(Family::Name(&self.ui_font))
-            .color(faded(self.theme.remap(rgb), alpha));
+            .color(faded(self.theme.popup_text(rgb), alpha));
         buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
         let w = buf
@@ -7296,7 +7351,7 @@ impl Renderer {
             x,
             y,
             bounds,
-            faded(self.theme.remap(spec_rgb), alpha),
+            faded(self.theme.popup_text(spec_rgb), alpha),
         ));
         w
     }
@@ -9020,6 +9075,8 @@ impl Renderer {
         table_focus: Option<&TableFocusView>,
         header: Option<&HeaderView>,
         column_hover: Option<(usize, usize)>,
+        unsaved_warning: bool,
+        save_all_visible: bool,
     ) {
         if self.backdrop.poll(&self.device, &self.queue) {
             self.scene_epoch += 1;
@@ -9145,6 +9202,8 @@ impl Renderer {
             header,
             column_hover,
             table_focus,
+            unsaved_warning,
+            save_all_visible,
         );
         if self.scene_texture.is_some()
             && self.scene_key == Some(key.clone())
@@ -9490,7 +9549,7 @@ impl Renderer {
                     page_divider_quads.push(QuadInstance {
                         pos: [*_pane_base_x, divider_y],
                         size: [*_pane_column_width, 1.0],
-                        color: self.theme.border4(0.5),
+                        color: self.page_divider_color(),
                     });
                 }
                 for tag in &header_layout.tags {
@@ -10159,7 +10218,7 @@ impl Renderer {
                 page_divider_quads.push(QuadInstance {
                     pos: [base_x, divider_y],
                     size: [column_width, 1.0],
-                    color: self.theme.border4(0.5),
+                    color: self.page_divider_color(),
                 });
             }
             let zone_top = hl.cover_ghost_row.map(|(t, _)| t).unwrap_or(hl.title_top);
@@ -10424,6 +10483,83 @@ impl Renderer {
         // Extra ephemeral buffers (table cells, sidebar rows, switcher
         // rows): collect them (behind Rc) first, then build TextAreas.
         let mut overlay_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
+        self.last_unsaved_hits.clear();
+        if unsaved_warning {
+            overlay_quads.push(QuadInstance {
+                pos: [0.0, 0.0],
+                size: [self.logical_width(), self.logical_height()],
+                color: [0.0, 0.0, 0.0, 0.48],
+            });
+            let w = if save_all_visible { 410.0 } else { 360.0 };
+            let h = 148.0;
+            let x = (self.logical_width() - w) * 0.5;
+            let y = (self.logical_height() - h) * 0.5;
+            self.push_popup_panel(&mut shadow_quads, &mut overlay_quads, x, y, w, h, 1.0);
+            let bounds = TextBounds {
+                left: x as i32,
+                top: y as i32,
+                right: (x + w) as i32,
+                bottom: (y + h) as i32,
+            };
+            self.push_overlay_text(
+                &mut overlay_specs,
+                "Unsaved changes",
+                x + 20.0,
+                y + 20.0,
+                bounds,
+                self.theme.text_bright,
+                self.theme.text_bright,
+                1.0,
+                19.0,
+                24.0,
+                w - 40.0,
+            );
+            self.push_overlay_text(
+                &mut overlay_specs,
+                "Save your changes before leaving?",
+                x + 20.0,
+                y + 54.0,
+                bounds,
+                self.theme.text,
+                self.theme.text,
+                1.0,
+                15.0,
+                20.0,
+                w - 40.0,
+            );
+            let bw = if save_all_visible { 104.0 } else { 96.0 };
+            let gap = 8.0;
+            let labels: &[(u8, &str)] = if save_all_visible {
+                &[(0, "Save"), (1, "Save All"), (2, "Cancel")]
+            } else {
+                &[(0, "Save"), (2, "Cancel")]
+            };
+            let total = labels.len() as f32 * bw + (labels.len() as f32 - 1.0) * gap;
+            let mut bx = x + w - 18.0 - total;
+            let by = y + h - 44.0;
+            for (action, label) in labels {
+                overlay_quads.push(QuadInstance {
+                    pos: [bx, by],
+                    size: [bw, 28.0],
+                    color: self.theme.raised4(1.0),
+                });
+                self.last_unsaved_hits.push((bx, by, bw, 28.0, *action));
+                self.push_overlay_text(
+                    &mut overlay_specs,
+                    label,
+                    bx + 10.0,
+                    by + 6.0,
+                    bounds,
+                    self.theme.text_bright,
+                    self.theme.text_bright,
+                    1.0,
+                    14.0,
+                    18.0,
+                    bw - 20.0,
+                );
+                bx += bw + gap;
+            }
+        }
 
         if let Some(db) = database
             && settings.is_none()
@@ -10659,8 +10795,13 @@ impl Renderer {
                         (panel_x + 16.0, panel_y + 10.0, 24.0)
                     } else {
                         let ui_font = self.ui_font.clone();
-                        let qbuf =
-                            self.label_buffer(&sw.query, 17.0, Color::rgb(240, 243, 248), &ui_font);
+                        let query_rgb = self.theme.popup_text((240, 243, 248));
+                        let qbuf = self.label_buffer(
+                            &sw.query,
+                            17.0,
+                            Color::rgb(query_rgb.0, query_rgb.1, query_rgb.2),
+                            &ui_font,
+                        );
                         self.push_range_quads(
                             &qbuf,
                             panel_x + 16.0,
@@ -10745,19 +10886,16 @@ impl Renderer {
                     buf.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
                         glyphon::cosmic_text::EllipsizeHeightLimit::Lines(1),
                     ));
+                    let row_rgb = if is_header {
+                        (242, 245, 250)
+                    } else if is_selected || sw.hover_p.get(i).copied().unwrap_or(0.0) > 0.5 {
+                        (240, 243, 248)
+                    } else {
+                        (235, 240, 248)
+                    };
                     let mut attrs = Attrs::new()
                         .family(Family::Name(&self.ui_font))
-                        .color(faded(
-                            if is_header {
-                                (242, 245, 250)
-                            } else if is_selected || sw.hover_p.get(i).copied().unwrap_or(0.0) > 0.5
-                            {
-                                (240, 243, 248)
-                            } else {
-                                (235, 240, 248)
-                            },
-                            sw.alpha,
-                        ));
+                        .color(faded(self.theme.popup_text(row_rgb), sw.alpha));
                     if is_header {
                         attrs = attrs.weight(Weight::BOLD);
                     }
@@ -10812,7 +10950,7 @@ impl Renderer {
                             right: (panel_x + panel_w) as i32,
                             bottom: (y + 28.0) as i32,
                         },
-                        faded(self.theme.text, sw.alpha),
+                        faded(self.theme.popup_text(self.theme.text), sw.alpha),
                     ));
                 }
             }
@@ -11176,7 +11314,10 @@ impl Renderer {
                         shortcut,
                         &Attrs::new()
                             .family(Family::Name(&self.ui_font))
-                            .color(faded(self.theme.text_faint, menu.alpha)),
+                            .color(faded(
+                                self.theme.popup_text(self.theme.text_faint),
+                                menu.alpha,
+                            )),
                         Shaping::Advanced,
                         None,
                     );
@@ -11191,7 +11332,7 @@ impl Renderer {
                         px + pw - 12.0 - swd,
                         ry + 4.0,
                         bounds,
-                        faded(self.theme.text_faint, menu.alpha),
+                        faded(self.theme.popup_text(self.theme.text_faint), menu.alpha),
                     ));
                 }
             }
@@ -11300,7 +11441,10 @@ impl Renderer {
                 &query_text,
                 &Attrs::new()
                     .family(Family::Name(&self.ui_font))
-                    .color(faded(self.theme.text_bright, ev.alpha)),
+                    .color(faded(
+                        self.theme.popup_text(self.theme.text_bright),
+                        ev.alpha,
+                    )),
                 Shaping::Advanced,
                 None,
             );
@@ -11355,7 +11499,7 @@ impl Renderer {
                 px + 12.0,
                 py + 12.0,
                 panel_bounds,
-                faded(self.theme.text_bright, ev.alpha),
+                faded(self.theme.popup_text(self.theme.text_bright), ev.alpha),
             ));
             if ev.cells.is_empty() {
                 let mut empty_buf = Buffer::new(&mut self.font_system, Metrics::new(16.0, 24.0));
@@ -11364,7 +11508,7 @@ impl Renderer {
                     "No emojis match",
                     &Attrs::new()
                         .family(Family::Name(&self.ui_font))
-                        .color(faded(self.theme.text, ev.alpha)),
+                        .color(faded(self.theme.popup_text(self.theme.text), ev.alpha)),
                     Shaping::Advanced,
                     None,
                 );
@@ -11374,7 +11518,7 @@ impl Renderer {
                     px + 12.0,
                     py + 48.0,
                     panel_bounds,
-                    faded(self.theme.text, ev.alpha),
+                    faded(self.theme.popup_text(self.theme.text), ev.alpha),
                 ));
             }
             for (i, ch) in ev.cells.iter().enumerate() {
@@ -11402,7 +11546,7 @@ impl Renderer {
                     cell_x + (40.0 - w) / 2.0,
                     cell_y + 4.0,
                     panel_bounds,
-                    faded(self.theme.text_bright, ev.alpha),
+                    faded(self.theme.popup_text(self.theme.text_bright), ev.alpha),
                 ));
             }
         }
@@ -12190,6 +12334,8 @@ impl Renderer {
             header,
             column_hover,
             table_focus,
+            unsaved_warning,
+            save_all_visible,
         ));
         self.note_frame(true);
         self.atlas.trim();
@@ -12509,6 +12655,13 @@ mod theme_tests {
         let sepia = &find_preset("sepia").palette;
         assert_eq!(sepia.remap((240, 243, 248)), sepia.text_bright);
         assert_eq!(sepia.remap((255, 139, 139)), sepia.danger);
+        let light = &find_preset("default-light").palette;
+        let popup_ink = light.popup_text((240, 243, 248));
+        assert!(popup_ink.0 < light.text_bright.0);
+        assert!(popup_ink.1 < light.text_bright.1);
+        assert!(popup_ink.2 < light.text_bright.2);
+        assert_eq!(light.popup_text((140, 205, 255)), light.link);
+        assert_eq!(base_dark.popup_text((240, 243, 248)), (240, 243, 248));
     }
 }
 

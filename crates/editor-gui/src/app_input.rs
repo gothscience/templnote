@@ -2703,6 +2703,37 @@ impl App {
         };
         self.last_click = Some((now, pos, count));
         let (lx, ly) = self.logical_mouse_pos();
+        if self.close_warning {
+            let action = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.unsaved_dialog_at_point(lx, ly));
+            match action {
+                Some(0) => {
+                    self.sync_storage(true);
+                    if !self.has_unsaved_page_changes() {
+                        self.close_warning = false;
+                        self.quit_requested = true;
+                    }
+                }
+                Some(1) => {
+                    if self.save_all_open_panes() {
+                        self.close_warning = false;
+                        self.quit_requested = true;
+                    }
+                }
+                Some(2) => {
+                    self.close_warning = false;
+                    self.quit_requested = false;
+                    if let Some(window) = &self.window {
+                        window.set_title("Templnote");
+                    }
+                }
+                _ => {}
+            }
+            self.request_redraw();
+            return;
+        }
         // Status-bar settings gear button (topmost status-bar hit).
         if self
             .renderer

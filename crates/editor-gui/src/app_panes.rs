@@ -48,6 +48,7 @@ pub(crate) struct PaneRect {
 /// truth for the focused pane.
 pub(crate) struct PaneState {
     pub doc: Document,
+    pub saved_doc_revision: u64,
     pub vim: VimEngine,
     pub visual: Option<VimVisualState>,
     pub last_find: Option<(char, bool, bool)>,
@@ -194,6 +195,7 @@ impl super::App {
     fn pane_snapshot(&self) -> PaneState {
         PaneState {
             doc: self.doc.clone(),
+            saved_doc_revision: self.saved_doc_revision,
             vim: self.doc_vim.clone(),
             visual: self.vim_visual,
             last_find: self.vim_last_find,
@@ -962,6 +964,7 @@ mod tests {
         let cursor = Cursor::new(0, 0);
         let mut pane = PaneState {
             doc: Document::new(),
+            saved_doc_revision: 0,
             vim: VimEngine::new(),
             visual: None,
             last_find: None,

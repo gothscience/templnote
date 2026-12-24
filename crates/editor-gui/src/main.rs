@@ -1206,6 +1206,7 @@ struct App {
     pane_prefix: bool,
     pane_divider_drag: Option<(f32, f32)>,
     quit_requested: bool,
+    close_warning: bool,
     /// Reusable Vim engine state for the main document editor.
     doc_vim: vim::VimEngine,
     /// Active Visual-mode anchor/active endpoints (mirrored into
@@ -2956,13 +2957,39 @@ impl ApplicationHandler<AppUserEvent> for App {
     }
 
     fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.close_warning {
+            match &event {
+                WindowEvent::MouseWheel { .. } => return,
+                WindowEvent::KeyboardInput {
+                    event:
+                        KeyEvent {
+                            logical_key: winit::keyboard::Key::Named(NamedKey::Escape),
+                            state: ElementState::Pressed,
+                            ..
+                        },
+                    ..
+                } => {
+                    self.close_warning = false;
+                    self.quit_requested = false;
+                    self.request_redraw();
+                    return;
+                }
+                WindowEvent::KeyboardInput { .. } => return,
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::CloseRequested => {
-                // Flush any pending debounced save (document and window
-                // size) before exiting so the last changes aren't lost.
-                self.sync_storage(true);
-                self.flush_window_size();
-                _event_loop.exit();
+                if self.has_unsaved_page_changes() {
+                    self.close_warning = true;
+                    if let Some(window) = &self.window {
+                        window.set_title("Templnote — unsaved changes; use :write before quitting");
+                    }
+                    self.request_redraw();
+                } else {
+                    self.flush_window_size();
+                    _event_loop.exit();
+                }
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = &mut self.renderer {
@@ -3422,6 +3449,8 @@ impl ApplicationHandler<AppUserEvent> for App {
                         table_focus.as_ref(),
                         header.as_ref(),
                         column_hover,
+                        self.close_warning,
+                        self.close_warning && !self.panes.inactive.is_empty(),
                     );
                 }
                 self.sample_caret_after_render();
@@ -3477,8 +3506,16 @@ impl ApplicationHandler<AppUserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit_requested {
-            self.sync_storage(true);
-            event_loop.exit();
+            if self.has_unsaved_page_changes() {
+                self.quit_requested = false;
+                self.close_warning = true;
+                if let Some(window) = &self.window {
+                    window.set_title("Templnote — unsaved changes; use :write before quitting");
+                }
+                self.request_redraw();
+            } else {
+                event_loop.exit();
+            }
             return;
         }
         // Learn the display refresh rate once winit has the modes
@@ -3660,6 +3697,7 @@ fn main() {
         pane_prefix: false,
         pane_divider_drag: None,
         quit_requested: false,
+        close_warning: false,
         doc_vim: vim::VimEngine::new(),
         vim_visual: None,
         vim_last_find: None,

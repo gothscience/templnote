@@ -4,6 +4,73 @@
 use super::*;
 
 impl App {
+    pub(crate) fn save_all_open_panes(&mut self) -> bool {
+        self.sync_storage(true);
+        let snapshots: Vec<_> = self
+            .panes
+            .inactive
+            .values()
+            .map(|pane| (pane.file.clone(), pane.page_id.clone(), pane.doc.clone()))
+            .collect();
+        let mut all_saved = true;
+        for (path, page_id, doc) in snapshots {
+            let (Some(path), Some(page_id)) = (path, page_id) else {
+                all_saved = false;
+                continue;
+            };
+            let Ok(mut workspace) = Workspace::open(&path) else {
+                all_saved = false;
+                continue;
+            };
+            let Ok(Some(revision)) = workspace.page_revision(&page_id) else {
+                all_saved = false;
+                continue;
+            };
+            let Ok(old_blocks) = workspace.get_blocks(&page_id) else {
+                all_saved = false;
+                continue;
+            };
+            let deleted: Vec<&str> = old_blocks.iter().map(|block| block.id.as_str()).collect();
+            let entries = Self::flat_save_entries(&doc);
+            let upserts: Vec<BlockUpsert> = entries
+                .iter()
+                .map(|(block, parent, column, pos)| {
+                    let mut dto = block_to_dto(block);
+                    dto.parent_id = parent.clone();
+                    dto.column = *column;
+                    BlockUpsert {
+                        block: dto,
+                        pos: *pos as f64 * 1024.0,
+                    }
+                })
+                .collect();
+            if workspace
+                .apply_block_changes(&page_id, &upserts, &deleted, Some(revision))
+                .is_err()
+            {
+                all_saved = false;
+            }
+        }
+        if all_saved {
+            for pane in self.panes.inactive.values_mut() {
+                pane.saved_doc_revision = pane.doc.revision();
+            }
+        }
+        all_saved && !self.has_unsaved_page_changes()
+    }
+
+    pub(crate) fn has_unsaved_page_changes(&self) -> bool {
+        self.doc.revision() != self.saved_doc_revision
+            || self
+                .panes
+                .inactive
+                .values()
+                .any(|pane| pane.doc.revision() != pane.saved_doc_revision)
+            || self.title_persist_deadline.is_some()
+            || self.title_file_dirty
+            || self.cover_persist_deadline.is_some()
+    }
+
     pub(crate) fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -828,16 +895,13 @@ impl App {
                 self.apply_mode_twin();
             }
         }
-        if self
-            .cover_persist_deadline
-            .is_some_and(|d| force || Instant::now() >= d)
-        {
+        if force && self.cover_persist_deadline.is_some() {
             self.flush_cover_persist();
         }
-        // Title autosave (debounced like blocks) runs before
-        // the external-edit check below so its revision bump
-        // is already reflected in `page_revision`.
-        self.flush_title_autosave(force);
+        // Page titles are saved only by an explicit write.
+        if force {
+            self.flush_title_autosave(true);
+        }
         if force {
             // A forced sync (quit / manual save) also settles
             // the deferred .templ filename sync for titles.
@@ -883,31 +947,21 @@ impl App {
                 }
             }
         }
-        self.save_pending_blocks(force, now);
+        if force {
+            self.save_pending_blocks(true, now);
+        }
     }
 
     /// The debounced-save tail of `sync_storage`, split out so
     /// page switches can flush pending edits (with `force`)
     /// without the external-reload branch recursing through
     /// `reload_from_storage`.
-    fn save_pending_blocks(&mut self, force: bool, now: Instant) {
+    fn save_pending_blocks(&mut self, _force: bool, _now: Instant) {
         let Some(page_id) = self.page_id.clone() else {
             return;
         };
         if self.doc.revision() == self.saved_doc_revision {
             self.save_deadline = None;
-            return;
-        }
-        // Debounce: push the deadline out on each new edit so a burst of
-        // keystrokes becomes a single incremental save.
-        if self.doc.revision() != self.last_seen_doc_revision {
-            self.last_seen_doc_revision = self.doc.revision();
-            self.save_deadline = Some(now + SAVE_DEBOUNCE);
-        }
-        if !force
-            && let Some(deadline) = self.save_deadline
-            && now < deadline
-        {
             return;
         }
         let (upserts, deleted, new_saved, new_order) = self.compute_incremental_save();
