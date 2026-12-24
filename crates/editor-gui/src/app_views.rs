@@ -1226,7 +1226,17 @@ impl App {
             .settings_alpha_spring
             .as_ref()
             .is_none_or(|spring| spring.target == 0.0 && spring.settled(0.001));
-        if !self.settings_open && closing_settled {
+        let closing = self
+            .settings_alpha_spring
+            .as_ref()
+            .is_some_and(|spring| spring.target == 0.0);
+        if !self.settings_open && closing && closing_settled && self.settings_pane.is_some() {
+            self.settings_pane = None;
+            self.settings_alpha_spring = None;
+            self.settings_y_spring = None;
+            return None;
+        }
+        if self.settings_pane.is_none() && !self.settings_open && closing_settled {
             self.settings_alpha_spring = None;
             self.settings_y_spring = None;
             return None;
@@ -1237,6 +1247,7 @@ impl App {
             ^ ((self.left_panel.open as u64) << 32)
             ^ ((self.right_panel.open as u64) << 33)
             ^ ((selected as u64) << 40);
+        version ^= self.settings_pane.map_or(0, |id| id.0.rotate_left(19));
         version ^= (self.snow_theme as u64) << 36;
         version ^= (self.debug_borders as u64) << 37;
         version ^= (renderer::themes::preset_index(&self.theme_preset) as u64) << 38;
@@ -1305,12 +1316,22 @@ impl App {
         let blur = Some((self.blur_settings_row(), self.backdrop_blur));
         // Keep the selected settings row centered when the page is
         // too short to show every row.
-        let visible_rows =
-            (((self.logical_window_height() - renderer::TOOLBAR_H - renderer::STATUS_H - 96.0)
-                .max(34.0))
-                / 34.0) as usize;
+        let (left, top, width, height) = self.pane_work_rect();
+        let settings_height = self
+            .settings_pane
+            .and_then(|id| {
+                self.panes
+                    .tree
+                    .layout(left, top, width, height)
+                    .into_iter()
+                    .find(|rect| rect.id == id)
+                    .map(|rect| rect.height)
+            })
+            .unwrap_or(height);
+        let visible_rows = ((settings_height - 96.0).max(34.0) / 34.0) as usize;
         let first_row = center_window_start(selected, rows.len(), visible_rows);
         Some(SettingsView {
+            pane_id: self.settings_pane.unwrap_or(self.panes.active).0,
             rows,
             selected,
             first_row,

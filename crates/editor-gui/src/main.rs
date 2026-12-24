@@ -1408,6 +1408,9 @@ struct App {
     font_dropdown: Option<FontDropdownState>,
     /// Whether the settings popup (from the status-bar gear) is open.
     settings_open: bool,
+    /// Pane displaying the Settings page; unlike the input-focus flag,
+    /// this remains set while that pane is inactive or closing.
+    settings_pane: Option<app_panes::PaneId>,
     /// Trial 3D snow theme on/off (Settings row).
     snow_theme: bool,
     /// Debug block borders overlay on/off (Settings row, persisted).
@@ -1445,9 +1448,6 @@ struct App {
     switcher_glide: CaretGlide,
     emoji_glide: CaretGlide,
     db_glide: CaretGlide,
-    /// Last input activity (key/mouse/IME/glide); drives the
-    /// smooth caret blink (solid while active, fading when idle).
-    caret_activity: Instant,
     /// Active insert flashes: (field, start instant, byte range).
     field_flashes: Vec<(FieldKind, Instant, usize, usize)>,
     /// Previous live buffers per field for flash diffing.
@@ -2056,16 +2056,9 @@ impl App {
         self.switcher_glide.step(dt);
         self.emoji_glide.step(dt);
         self.db_glide.step(dt);
-        // Caret blink (solid while gliding/active), selection
-        // fade-in, and per-field insert flashes.
-        let any_glide = self.any_caret_glide_active();
-        if any_glide {
-            self.caret_activity = now;
-        }
-        let blink_alpha = self.caret_blink_alpha(now, any_glide);
+        // Selection fade-in and per-field insert flashes.
         let sel_alpha = self.selection_fade_alpha(now);
         if let Some(renderer) = &mut self.renderer {
-            renderer.set_caret_alpha(blink_alpha);
             renderer.set_selection_alpha(sel_alpha);
         }
         self.update_field_flashes(now);
@@ -2366,6 +2359,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|spring| spring.target == 0.0 && spring.settled(0.001))
         {
+            self.settings_pane = None;
             self.settings_alpha_spring = None;
             self.settings_y_spring = None;
         }
@@ -2508,78 +2502,6 @@ impl App {
         } else {
             renderer.caret_screen_pos(self.doc.cursor())
         }
-    }
-
-    fn any_caret_glide_active(&self) -> bool {
-        self.doc_glide.active()
-            || self.title_glide.active()
-            || self.meta_glide.active()
-            || self.rename_glide.active()
-            || self.switcher_glide.active()
-            || self.emoji_glide.active()
-            || self.db_glide.active()
-    }
-
-    /// Smooth caret blink alpha: solid while active, then a
-    /// fades-out/holds/fades-in cycle (1.2s period, 250ms fades).
-    fn caret_blink_alpha(&self, now: Instant, any_glide: bool) -> f32 {
-        if any_glide {
-            return 1.0;
-        }
-        let idle = now.duration_since(self.caret_activity).as_secs_f64();
-        if idle < 0.6 {
-            return 1.0;
-        }
-        let phase = (idle - 0.6) % 1.2;
-        let smooth = |t: f64| {
-            let t = t.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
-        if phase < 0.25 {
-            (1.0 - 0.88 * smooth(phase / 0.25)) as f32
-        } else if phase < 0.65 {
-            0.12
-        } else if phase < 0.9 {
-            (0.12 + 0.88 * smooth((phase - 0.65) / 0.25)) as f32
-        } else {
-            1.0
-        }
-    }
-
-    fn caret_visible(&self) -> bool {
-        self.title_edit.is_some()
-            || self.meta_edit.is_some()
-            || self.sidebar_edit.is_some()
-            || self.switcher.is_some()
-            || self.emoji_picker.is_some()
-            || self.table_edit.is_some()
-            || self
-                .database
-                .as_ref()
-                .is_some_and(|db| db.editing.is_some())
-            || (self.database.is_none() && !self.settings_open)
-    }
-
-    /// Next blink-driven wake deadline (None when the caret is
-    /// solid, gliding, or not visible).
-    fn caret_blink_deadline(&self) -> Option<Instant> {
-        if !self.caret_visible() || self.any_caret_glide_active() {
-            return None;
-        }
-        let idle = self.caret_activity.elapsed().as_secs_f64();
-        if idle < 0.6 {
-            return Some(self.caret_activity + Duration::from_secs_f64(0.6));
-        }
-        let phase = (idle - 0.6) % 1.2;
-        let in_fade = phase < 0.25 || (0.65..0.9).contains(&phase);
-        if in_fade {
-            return Some(Instant::now() + Duration::from_millis(16));
-        }
-        let next = [0.25, 0.65, 0.9, 1.2]
-            .into_iter()
-            .find(|&b| b > phase)
-            .unwrap_or(1.2);
-        Some(Instant::now() + Duration::from_secs_f64(next - phase))
     }
 
     /// Selection highlight fade-in alpha (0.35 -> 1 over 180ms
@@ -3076,7 +2998,6 @@ impl ApplicationHandler<AppUserEvent> for App {
                         }
                     }
                     Ime::Preedit(text, _selection) => {
-                        self.caret_activity = Instant::now();
                         self.ime_preedit = if text.is_empty() { None } else { Some(text) };
                         if let Some(renderer) = &mut self.renderer {
                             renderer.set_ime_preedit(self.ime_preedit.clone());
@@ -3087,7 +3008,6 @@ impl ApplicationHandler<AppUserEvent> for App {
                         if let Some(renderer) = &mut self.renderer {
                             renderer.set_ime_preedit(None);
                         }
-                        self.caret_activity = Instant::now();
                         self.route_ime_commit(&text);
                     }
                 }
@@ -3300,7 +3220,6 @@ impl ApplicationHandler<AppUserEvent> for App {
                 self.pane_divider_drag = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                self.caret_activity = Instant::now();
                 let (lx, ly) = self.logical_mouse_pos();
                 let left = if self.left_panel.open {
                     self.effective_panel_width(PanelSide::Left)
@@ -3316,8 +3235,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                 let work_h =
                     (self.logical_window_height() - renderer::TOOLBAR_H - renderer::STATUS_H)
                         .max(0.0);
-                if !self.settings_open
-                    && self.switcher.is_none()
+                if self.switcher.is_none()
                     && self.emoji_picker.is_none()
                     && self.slash_menu.is_none()
                     && self.link_popup.is_none()
@@ -3440,6 +3358,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                     .filter(|(id, _)| self.panes.tree.contains(**id))
                     .map(|(id, state)| renderer::PaneDocView {
                         id: id.0,
+                        settings_page: self.settings_pane == Some(*id),
                         doc: &state.doc,
                         title: &state.title,
                         tags: &state.tags,
@@ -3680,16 +3599,6 @@ impl ApplicationHandler<AppUserEvent> for App {
                 None => deadline,
             });
         }
-        if let Some(deadline) = self.caret_blink_deadline() {
-            if deadline <= now {
-                self.request_redraw();
-            } else {
-                wake = Some(match wake {
-                    Some(existing) => existing.min(deadline),
-                    None => deadline,
-                });
-            }
-        }
         match wake {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
@@ -3869,6 +3778,7 @@ fn main() {
         editor_font_size: persisted.editor_font_size,
         font_dropdown: None,
         settings_open: false,
+        settings_pane: None,
         snow_theme: persisted.snow_theme,
         debug_borders: persisted.debug_borders,
         theme_preset: persisted.theme_preset,
@@ -3890,7 +3800,6 @@ fn main() {
         switcher_glide: CaretGlide::default(),
         emoji_glide: CaretGlide::default(),
         db_glide: CaretGlide::default(),
-        caret_activity: Instant::now(),
         field_flashes: Vec::new(),
         field_prev_buffers: Vec::new(),
         sel_fade_start: None,

@@ -144,7 +144,15 @@ impl PaneSet {
 }
 
 impl super::App {
-    fn pane_work_rect(&self) -> (f32, f32, f32, f32) {
+    fn sync_settings_focus(&mut self, id: PaneId) {
+        let still_open = self
+            .settings_alpha_spring
+            .as_ref()
+            .is_none_or(|spring| spring.target > 0.0);
+        self.settings_open = self.settings_pane == Some(id) && still_open;
+    }
+
+    pub(crate) fn pane_work_rect(&self) -> (f32, f32, f32, f32) {
         let left = if self.left_panel.open {
             self.effective_panel_width(super::PanelSide::Left)
         } else {
@@ -261,6 +269,7 @@ impl super::App {
         let new_id = self.panes.split_active(orientation);
         self.panes.inactive.insert(old_id, snapshot);
         self.panes.active = new_id;
+        self.sync_settings_focus(new_id);
         new_id
     }
 
@@ -305,6 +314,7 @@ impl super::App {
             // reloading from storage; restore this pane's own caret
             // and scroll position.
             self.panes.active = id;
+            self.sync_settings_focus(id);
             self.doc.place_cursor(incoming.cursor, false);
             self.caret_after = incoming.caret_after;
             self.desired_column = None;
@@ -358,6 +368,7 @@ impl super::App {
         self.caret_after = incoming.caret_after;
         self.source_blocks = incoming.source_blocks;
         self.panes.active = id;
+        self.sync_settings_focus(id);
         self.desired_column = None;
         self.scroll_spring = None;
         self.scroll_vel_ema = 0.0;
@@ -409,15 +420,40 @@ impl super::App {
         self.clear_active_document_selection();
         self.sync_linked_panes();
         let old = self.panes.active;
+        let (left, top, width, height) = self.pane_work_rect();
+        let old_rect = self
+            .panes
+            .tree
+            .layout(left, top, width, height)
+            .into_iter()
+            .find(|rect| rect.id == old);
         let active_file = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
         let active_page = self.page_id.clone();
         self.panes.inactive.insert(old, self.pane_snapshot());
         if !self.panes.close_active() {
             return false;
         }
-        let target = self.panes.active;
-        // close_active chooses the first leaf; switching uses the same
-        // snapshot path as keyboard/mouse focus.
+        let (left, top, width, height) = self.pane_work_rect();
+        let remaining = self.panes.tree.layout(left, top, width, height);
+        let target = old_rect
+            .map(|old_rect| {
+                let ox = old_rect.x + old_rect.width * 0.5;
+                let oy = old_rect.y + old_rect.height * 0.5;
+                remaining
+                    .iter()
+                    .min_by(|a, b| {
+                        let distance = |r: &PaneRect| {
+                            let dx = r.x + r.width * 0.5 - ox;
+                            let dy = r.y + r.height * 0.5 - oy;
+                            dx * dx + dy * dy
+                        };
+                        distance(a).total_cmp(&distance(b))
+                    })
+                    .map_or(self.panes.active, |rect| rect.id)
+            })
+            .unwrap_or(self.panes.active);
+        self.panes.active = target;
+        // Restore the nearest surviving pane, not the first leaf.
         let incoming = self.panes.inactive.remove(&target);
         if let Some(incoming) = incoming {
             if incoming.file == active_file && incoming.page_id == active_page {
@@ -461,6 +497,13 @@ impl super::App {
                 }
             }
         }
+        self.sync_settings_focus(target);
+        if self.settings_pane == Some(old) {
+            self.settings_pane = None;
+            self.settings_open = false;
+            self.settings_alpha_spring = None;
+            self.settings_y_spring = None;
+        }
         self.panes.inactive.remove(&old);
         true
     }
@@ -470,6 +513,12 @@ impl super::App {
         let keep = self.panes.active;
         self.panes.inactive.clear();
         self.panes.tree.only(keep);
+        if self.settings_pane.is_some_and(|id| id != keep) {
+            self.settings_pane = None;
+            self.settings_open = false;
+            self.settings_alpha_spring = None;
+            self.settings_y_spring = None;
+        }
     }
 }
 

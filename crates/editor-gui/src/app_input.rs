@@ -1238,6 +1238,7 @@ impl App {
             return;
         }
         self.settings_open = true;
+        self.settings_pane = Some(self.panes.active);
         self.close_link_popup();
         self.close_block_menu();
         // Mutual exclusion: opening Settings closes the other
@@ -2169,7 +2170,6 @@ impl App {
     }
 
     pub(crate) fn handle_key(&mut self, logical_key: Key) {
-        self.caret_activity = Instant::now();
         if self.pane_prefix {
             self.pane_prefix = false;
             if let Key::Character(s) = &logical_key {
@@ -2690,7 +2690,6 @@ impl App {
     }
 
     pub(crate) fn handle_mouse_press(&mut self) {
-        self.caret_activity = Instant::now();
         let pos = self.cursor_pos;
         let now = Instant::now();
         let count = match self.last_click {

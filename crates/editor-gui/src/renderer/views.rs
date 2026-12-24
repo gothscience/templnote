@@ -90,6 +90,8 @@ pub struct StatusView {
 
 /// Settings popup rows: (label, current value) pairs.
 pub struct SettingsView {
+    /// Pane which owns this settings page.
+    pub pane_id: u64,
     pub rows: Vec<(String, String)>,
     pub selected: usize,
     pub version: u64,
@@ -395,6 +397,7 @@ pub struct TableFocusView {
 /// decoration pipeline as the active editor document.
 pub struct PaneDocView<'a> {
     pub id: u64,
+    pub settings_page: bool,
     pub doc: &'a editor_core::Document,
     pub title: &'a str,
     pub tags: &'a [String],

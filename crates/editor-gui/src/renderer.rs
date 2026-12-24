@@ -2457,7 +2457,7 @@ pub struct Renderer {
     fade_uniform: wgpu::Buffer,
     /// Transient caret-slide offset (logical px), (0,0) when idle.
     caret_offset: (f32, f32),
-    /// Smooth caret-blink alpha multiplier (1.0 while active).
+    /// Fixed translucent caret alpha; never blink.
     caret_alpha: f32,
     /// Selection highlight fade-in alpha multiplier.
     selection_alpha: f32,
@@ -2891,7 +2891,7 @@ impl Renderer {
             media_tick: 0,
             fade_uniform,
             caret_offset: (0.0, 0.0),
-            caret_alpha: 1.0,
+            caret_alpha: 0.55,
             selection_alpha: 1.0,
             prev_active_block: None,
             insert_flash: None,
@@ -3032,19 +3032,13 @@ impl Renderer {
         self.caret_offset = offset;
     }
 
-    /// Sets the smooth caret-blink alpha multiplier (1 = solid).
-    pub fn set_caret_alpha(&mut self, alpha: f32) {
-        self.caret_alpha = alpha.clamp(0.0, 1.0);
-    }
-
     /// Sets the selection-highlight fade-in alpha multiplier.
     pub fn set_selection_alpha(&mut self, alpha: f32) {
         self.selection_alpha = alpha.clamp(0.0, 1.0);
     }
 
-    /// Caret color: follows the preset accent (the one editor
-    /// surface element allowed to take preset hues); the blink
-    /// alpha and any surface fade scale it.
+    /// Caret color follows the preset accent at a steady translucent
+    /// alpha, with caller-provided opacity for popup transitions.
     fn caret_color(&self, alpha: f32) -> [f32; 4] {
         self.theme.accent4(alpha * self.caret_alpha)
     }
@@ -7423,7 +7417,9 @@ impl Renderer {
         self.last_block_menu_panels = (None, None);
         self.last_blur_slider = None;
         self.last_toggle_hits.clear();
-        let show_doc = database.is_none() && settings.is_none();
+        let settings_pane_id = settings.map(|view| view.pane_id);
+        let active_settings = settings_pane_id == self.active_pane_id;
+        let show_doc = database.is_none() && !active_settings;
         // Top toolbar (full width, above the panels). Its
         // background draws ON TOP of doc content (frost bars
         // in the overlay pass; the flat bar is deferred to
@@ -8611,23 +8607,39 @@ impl Renderer {
                 });
             }
         }
-        // Settings page: fills the center panel (between the side
-        // panels, below the toolbar) whenever settings are open.
+        // Settings page belongs to one pane; other panes retain their
+        // documents and independent layout.
         let mut settings_rect: Option<(f32, f32, f32, f32)> = None;
         if let Some(sv) = settings {
-            let page_x = if sidebar.open { sidebar.width } else { 0.0 };
-            let page_right = self.logical_width() - if right.open { right.width } else { 0.0 };
-            let page_w = (page_right - page_x).max(0.0);
-            let page_h = self.logical_height() - STATUS_H - TOOLBAR_H;
+            let (page_x, page_y, page_w, page_h) = self
+                .pane_rects
+                .iter()
+                .find(|pane| pane.0 == sv.pane_id)
+                .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
+                .unwrap_or_else(|| {
+                    let x = if sidebar.open { sidebar.width } else { 0.0 };
+                    let right_edge =
+                        self.logical_width() - if right.open { right.width } else { 0.0 };
+                    (
+                        x,
+                        TOOLBAR_H,
+                        (right_edge - x).max(0.0),
+                        self.logical_height() - STATUS_H - TOOLBAR_H,
+                    )
+                });
+            let settings_column_width = 720.0f32.min((page_w - 2.0 * MARGIN_LEFT).max(100.0));
+            let settings_base_x =
+                page_x + ((page_w - settings_column_width) / 2.0).max(MARGIN_LEFT);
+            let settings_content_top = page_y + MARGIN_TOP;
             if self.backdrop_on() {
                 self.pending_frost.push(QuadInstance {
-                    pos: [page_x, TOOLBAR_H],
+                    pos: [page_x, page_y],
                     size: [page_w, page_h],
                     color: self.theme.raised4(sv.alpha),
                 });
             } else {
                 quads.push(QuadInstance {
-                    pos: [page_x, TOOLBAR_H],
+                    pos: [page_x, page_y],
                     size: [page_w, page_h],
                     color: self.theme.panel4(sv.alpha),
                 });
@@ -8640,22 +8652,26 @@ impl Renderer {
                 if hp <= 0.001 {
                     continue;
                 }
-                let y = content_top + 56.0 + (i - sv.first_row) as f32 * 34.0 + sv.y_offset;
-                if y > self.logical_height() - STATUS_H - 30.0 {
+                let y =
+                    settings_content_top + 56.0 + (i - sv.first_row) as f32 * 34.0 + sv.y_offset;
+                if y > page_y + page_h - 30.0 {
                     break;
                 }
                 quads.push(QuadInstance {
-                    pos: [base_x, y],
-                    size: [column_width, 30.0],
+                    pos: [settings_base_x, y],
+                    size: [settings_column_width, 30.0],
                     color: self.theme.hover_color(sv.alpha * hp),
                 });
             }
             if sv.selected < sv.rows.len() {
                 let sel_slide = clamped_sel_slide(sv.sel_y, sv.selected, sv.rows.len());
-                let y = content_top + 56.0 + (sel_slide - sv.first_row as f32) * 34.0 + sv.y_offset;
+                let y = settings_content_top
+                    + 56.0
+                    + (sel_slide - sv.first_row as f32) * 34.0
+                    + sv.y_offset;
                 quads.push(QuadInstance {
-                    pos: [base_x, y],
-                    size: [column_width, 30.0],
+                    pos: [settings_base_x, y],
+                    size: [settings_column_width, 30.0],
                     color: self.theme.sel_color(sv.alpha),
                 });
             }
@@ -8663,8 +8679,9 @@ impl Renderer {
                 && brow < sv.rows.len()
             {
                 let track_w = 120.0;
-                let track_x = base_x + column_width - 12.0 - track_w;
-                let row_y = content_top + 56.0 + (brow - sv.first_row) as f32 * 34.0 + sv.y_offset;
+                let track_x = settings_base_x + settings_column_width - 12.0 - track_w;
+                let row_y =
+                    settings_content_top + 56.0 + (brow - sv.first_row) as f32 * 34.0 + sv.y_offset;
                 let track_y = row_y + 15.0;
                 let frac = level.clamp(0.0, 1.0);
                 self.last_blur_slider = Some((track_x, row_y, track_w, 34.0));
@@ -8687,7 +8704,7 @@ impl Renderer {
                     color: self.theme.raised4(sv.alpha),
                 });
             }
-            settings_rect = Some((page_x, TOOLBAR_H, page_w, page_h));
+            settings_rect = Some((page_x, page_y, page_w, page_h));
         }
         self.last_settings_rect = settings_rect;
         // Emoji picker popup (centered, like the switcher).
@@ -8887,20 +8904,26 @@ impl Renderer {
         if let Some(sv) = settings
             && let Some(dd) = &sv.dropdown
         {
-            let panel_w = column_width.min(420.0);
+            let (page_x, page_y, page_w, page_h) =
+                settings_rect.unwrap_or((base_x, content_top, column_width, 0.0));
+            let settings_column_width = 720.0f32.min((page_w - 2.0 * MARGIN_LEFT).max(100.0));
+            let settings_base_x =
+                page_x + ((page_w - settings_column_width) / 2.0).max(MARGIN_LEFT);
+            let settings_content_top = page_y + MARGIN_TOP;
+            let panel_w = settings_column_width.min(420.0);
             let full_h = dd.options.len() as f32 * 24.0 + 8.0;
-            let x = base_x + column_width - panel_w;
-            let row_top = content_top
+            let x = settings_base_x + settings_column_width - panel_w;
+            let row_top = settings_content_top
                 + 56.0
                 + dd.row_index.saturating_sub(sv.first_row) as f32 * 34.0
                 + sv.y_offset;
             let row_bottom = row_top + 34.0;
-            let page_bottom = self.logical_height() - STATUS_H;
+            let page_bottom = page_y + page_h;
             let drawn_h = full_h * dd.grow.clamp(0.0, 1.2);
             let y = if row_bottom + 4.0 + full_h <= page_bottom - 8.0 {
                 row_bottom + 4.0
             } else {
-                (row_top - 4.0 - drawn_h).max(TOOLBAR_H + 4.0)
+                (row_top - 4.0 - drawn_h).max(page_y + 4.0)
             };
             let alpha = sv.alpha * dd.alpha.clamp(0.0, 1.0);
             self.push_popup_panel(shadow_quads, overlay_quads, x, y, panel_w, drawn_h, alpha);
@@ -8987,7 +9010,8 @@ impl Renderer {
             // frost blend animates instead of freezing.
             self.scene_epoch += 1;
         }
-        let show_doc = database.is_none() && settings.is_none();
+        let settings_pane_id = settings.map(|view| view.pane_id);
+        let show_doc = database.is_none() && settings_pane_id != self.active_pane_id;
         // Field-caret raw positions are rebuilt by this frame's
         // draw; clear up front so fast-path frames (which skip
         // the draw sections) can't leave stale samples behind.
@@ -9015,6 +9039,8 @@ impl Renderer {
         let mut pane_signature = 0xcbf29ce484222325u64;
         for pane in inactive_panes {
             pane_signature ^= pane.id;
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            pane_signature ^= pane.settings_page as u64;
             pane_signature = pane_signature.wrapping_mul(0x100000001b3);
             pane_signature ^= pane.doc.revision();
             pane_signature = pane_signature.wrapping_mul(0x100000001b3);
@@ -9241,7 +9267,7 @@ impl Renderer {
                     base_x: pane_base_x,
                     column_width: pane_column_width,
                     content_top: py + MARGIN_TOP,
-                    show_doc,
+                    show_doc: !pane.settings_page,
                     header: Some(&pane_header),
                     surface_left: px,
                     surface_top: py,
@@ -9373,7 +9399,7 @@ impl Renderer {
             pane_layout,
         ) in &inactive_layouts
         {
-            if !show_doc {
+            if settings.is_some_and(|view| view.pane_id == *_id) {
                 continue;
             }
             let start = quads.len();
@@ -9727,6 +9753,9 @@ impl Renderer {
             pane_layout,
         ) in &inactive_layouts
         {
+            if settings.is_some_and(|view| view.pane_id == *_id) {
+                continue;
+            }
             let clip = pane_scissor_rect(
                 *x,
                 *y,
@@ -10939,6 +10968,9 @@ impl Renderer {
         // document column of the center panel).
         self.last_settings_hits.clear();
         if let (Some(sv), Some((px, py, pw, ph))) = (settings, settings_rect) {
+            let settings_column_width = 720.0f32.min((pw - 2.0 * MARGIN_LEFT).max(100.0));
+            let settings_base_x = px + ((pw - settings_column_width) / 2.0).max(MARGIN_LEFT);
+            let settings_content_top = py + MARGIN_TOP;
             let page_bounds = TextBounds {
                 left: px as i32,
                 top: py as i32,
@@ -10946,7 +10978,7 @@ impl Renderer {
                 bottom: (py + ph) as i32,
             };
             let mut title_buf = Buffer::new(&mut self.font_system, Metrics::new(26.0, 34.0));
-            title_buf.set_size(Some(column_width), None);
+            title_buf.set_size(Some(settings_column_width), None);
             title_buf.set_text(
                 "Settings",
                 &Attrs::new()
@@ -10959,8 +10991,8 @@ impl Renderer {
             title_buf.shape_until_scroll(&mut self.font_system, false);
             extra_specs.push((
                 Rc::new(title_buf),
-                base_x + 12.0,
-                content_top + 8.0 + sv.y_offset,
+                settings_base_x + 12.0,
+                settings_content_top + 8.0 + sv.y_offset,
                 page_bounds,
                 faded(self.theme.text_bright, sv.alpha),
             ));
@@ -10968,8 +11000,9 @@ impl Renderer {
                 if i < sv.first_row {
                     continue;
                 }
-                let y = content_top + 56.0 + (i - sv.first_row) as f32 * 34.0 + sv.y_offset;
-                if y > self.logical_height() - STATUS_H - 30.0 {
+                let y =
+                    settings_content_top + 56.0 + (i - sv.first_row) as f32 * 34.0 + sv.y_offset;
+                if y > py + ph - 30.0 {
                     break;
                 }
                 // Rows covered by the open font dropdown still draw
@@ -10982,8 +11015,13 @@ impl Renderer {
                     // Hit height is the full 34px row pitch (the
                     // 30px selection bar leaves a 4px dead band
                     // that was neither clickable nor hoverable).
-                    self.last_settings_hits
-                        .push((base_x, y, column_width, 34.0, i));
+                    self.last_settings_hits.push((
+                        settings_base_x,
+                        y,
+                        settings_column_width,
+                        34.0,
+                        i,
+                    ));
                 }
                 let selected = i == sv.selected;
                 let color = if selected || sv.hover_p.get(i).copied().unwrap_or(0.0) > 0.5 {
@@ -10995,12 +11033,12 @@ impl Renderer {
                     .family(Family::Name(&self.ui_font))
                     .color(color);
                 let mut label_buf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
-                label_buf.set_size(Some(column_width), None);
+                label_buf.set_size(Some(settings_column_width), None);
                 label_buf.set_text(label, &attrs, Shaping::Advanced, None);
                 label_buf.shape_until_scroll(&mut self.font_system, false);
                 extra_specs.push((
                     Rc::new(label_buf),
-                    base_x + 12.0,
+                    settings_base_x + 12.0,
                     y + 5.0,
                     page_bounds,
                     color,
@@ -11008,7 +11046,7 @@ impl Renderer {
                 if !covered_by_dropdown {
                     let mut value_buf =
                         Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
-                    value_buf.set_size(Some(column_width), None);
+                    value_buf.set_size(Some(settings_column_width), None);
                     value_buf.set_text(value, &attrs, Shaping::Advanced, None);
                     value_buf.shape_until_scroll(&mut self.font_system, false);
                     let value_w = value_buf
@@ -11023,7 +11061,7 @@ impl Renderer {
                     };
                     extra_specs.push((
                         Rc::new(value_buf),
-                        base_x + column_width - value_inset - value_w,
+                        settings_base_x + settings_column_width - value_inset - value_w,
                         y + 5.0,
                         page_bounds,
                         color,
