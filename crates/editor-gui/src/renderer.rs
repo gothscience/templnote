@@ -2176,6 +2176,8 @@ struct HeaderLayout {
     tag_ghost_row: Option<(f32, f32)>,
     /// Unscrolled bottom of the tags area (title-zone extent).
     tags_bottom: f32,
+    copy_button: (f32, f32, f32, f32),
+    divider_y: f32,
 }
 
 struct CoverGeom {
@@ -2228,6 +2230,7 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         "sliders-horizontal" => include_str!("../assets/icons/sliders-horizontal.svg"),
         "file" => include_str!("../assets/icons/file.svg"),
         "file-text" => include_str!("../assets/icons/file-text.svg"),
+        "copy" => include_str!("../assets/icons/copy.svg"),
         "database" => include_str!("../assets/icons/database.svg"),
         "table" => include_str!("../assets/icons/table.svg"),
         "search" => include_str!("../assets/icons/search.svg"),
@@ -2259,6 +2262,7 @@ pub struct Renderer {
     viewport: Viewport,
     quad_pipeline: wgpu::RenderPipeline,
     fade_pipeline: wgpu::RenderPipeline,
+    page_divider_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
@@ -2289,6 +2293,7 @@ pub struct Renderer {
     last_cover_buttons: Vec<(f32, f32, f32, f32, HeaderHit)>,
     last_title_rect_screen: Option<(f32, f32, f32, f32)>,
     last_title_zone_screen: Option<(f32, f32, f32, f32)>,
+    last_page_copy_hit: Option<(f32, f32, f32, f32)>,
     last_tag_hits_screen: Vec<(f32, f32, f32, f32, usize)>,
     last_add_cover_screen: Option<(f32, f32, f32, f32)>,
     last_add_tag_screen: Option<(f32, f32, f32, f32)>,
@@ -2710,6 +2715,13 @@ impl Renderer {
             include_str!("fade.wgsl"),
             "Fade",
         );
+        let page_divider_pipeline = create_instanced_quad_pipeline(
+            &device,
+            config.format,
+            &globals_layout,
+            include_str!("page_divider.wgsl"),
+            "Page Divider",
+        );
         let shadow_pipeline = create_instanced_quad_pipeline(
             &device,
             config.format,
@@ -2768,6 +2780,7 @@ impl Renderer {
             viewport,
             quad_pipeline,
             fade_pipeline,
+            page_divider_pipeline,
             shadow_pipeline,
             globals_buffer,
             globals_bind_group,
@@ -2791,6 +2804,7 @@ impl Renderer {
             last_cover_buttons: Vec::new(),
             last_title_rect_screen: None,
             last_title_zone_screen: None,
+            last_page_copy_hit: None,
             last_tag_hits_screen: Vec::new(),
             last_add_cover_screen: None,
             last_add_tag_screen: None,
@@ -4301,6 +4315,9 @@ impl Renderer {
     pub fn header_hit_at_point(&self, x: f32, y: f32) -> Option<HeaderHit> {
         let inside =
             |r: &(f32, f32, f32, f32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
+        if self.last_page_copy_hit.as_ref().is_some_and(inside) {
+            return Some(HeaderHit::CopyPage);
+        }
         if let Some((_, _, _, _, hit)) = self
             .last_cover_buttons
             .iter()
@@ -5884,7 +5901,9 @@ impl Renderer {
             y += 28.0;
         }
         let tags_bottom = y;
-        y += 18.0;
+        let copy_button = (base_x + column_width - 24.0, y + 2.0, 22.0, 22.0);
+        let divider_y = y + 30.0;
+        y += 44.0;
         Some(HeaderLayout {
             height: y - surface_top,
             cover,
@@ -5895,6 +5914,8 @@ impl Renderer {
             cover_ghost_row,
             tag_ghost_row,
             tags_bottom,
+            copy_button,
+            divider_y,
         })
     }
 
@@ -9312,6 +9333,7 @@ impl Renderer {
         //    strikethrough), selection highlights, quote bars, dividers,
         //    then the caret. All are drawn behind the text.
         let mut quads: Vec<QuadInstance> = Vec::new();
+        let mut page_divider_quads: Vec<QuadInstance> = Vec::new();
         let mut extra_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
         let mut media_instances: Vec<MediaQuad> = Vec::new();
         let mut media_draws: Vec<(String, usize)> = Vec::new();
@@ -9452,6 +9474,25 @@ impl Renderer {
                     text_bounds,
                     doc_color_for(self.theme.light),
                 ));
+                let (copy_x, copy_y, copy_w, copy_h) = header_layout.copy_button;
+                self.push_icon(
+                    "copy",
+                    "#A9B3C2",
+                    copy_x + (copy_w - 16.0) * 0.5,
+                    copy_y - *pane_scroll + (copy_h - 16.0) * 0.5,
+                    16.0,
+                    0.78,
+                    &mut media_instances,
+                    &mut media_draws,
+                );
+                let divider_y = header_layout.divider_y - *pane_scroll;
+                if divider_y >= *py && divider_y < *py + *ph {
+                    page_divider_quads.push(QuadInstance {
+                        pos: [*_pane_base_x, divider_y],
+                        size: [*_pane_column_width, 1.0],
+                        color: self.theme.border4(0.5),
+                    });
+                }
                 for tag in &header_layout.tags {
                     let screen_y = tag.y - *pane_scroll;
                     quads.push(QuadInstance {
@@ -9976,6 +10017,7 @@ impl Renderer {
         self.last_cover_buttons.clear();
         self.last_title_rect_screen = None;
         self.last_title_zone_screen = None;
+        self.last_page_copy_hit = None;
         self.last_tag_hits_screen.clear();
         self.last_add_cover_screen = None;
         self.last_add_tag_screen = None;
@@ -10099,6 +10141,27 @@ impl Renderer {
             ));
             self.last_title_rect_screen =
                 Some((base_x, title_screen_top, column_width, hl.title_height));
+            let (copy_x, copy_y, copy_w, copy_h) = hl.copy_button;
+            let copy_screen_y = copy_y - scroll;
+            self.push_icon(
+                "copy",
+                "#A9B3C2",
+                copy_x + (copy_w - 16.0) * 0.5,
+                copy_screen_y + (copy_h - 16.0) * 0.5,
+                16.0,
+                0.78,
+                &mut media_instances,
+                &mut media_draws,
+            );
+            self.last_page_copy_hit = Some((copy_x, copy_screen_y, copy_w, copy_h));
+            let divider_y = hl.divider_y - scroll;
+            if divider_y >= pane_top && divider_y < pane_top + _pane_height {
+                page_divider_quads.push(QuadInstance {
+                    pos: [base_x, divider_y],
+                    size: [column_width, 1.0],
+                    color: self.theme.border4(0.5),
+                });
+            }
             let zone_top = hl.cover_ghost_row.map(|(t, _)| t).unwrap_or(hl.title_top);
             let zone_bottom = hl.tags_bottom;
             self.last_title_zone_screen = Some((
@@ -11495,6 +11558,18 @@ impl Renderer {
                 .write_buffer(buffer, 0, bytemuck::cast_slice(&quads));
             self.quad_buffer.clone()
         };
+        let page_divider_buffer = if page_divider_quads.is_empty() {
+            None
+        } else {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Page Divider Buffer"),
+                        contents: bytemuck::cast_slice(&page_divider_quads),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        };
 
         // Reuse one media instance buffer, growing it only when needed.
         let media_buffer_handle = if media_instances.is_empty() {
@@ -11778,6 +11853,13 @@ impl Renderer {
                     pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
                     pass.draw(0..6, cursor as u32..quads.len() as u32);
                 }
+            }
+            if let Some(page_divider_buffer) = &page_divider_buffer {
+                pass.set_pipeline(&self.page_divider_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_vertex_buffer(0, page_divider_buffer.slice(..));
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                pass.draw(0..6, 0..page_divider_quads.len() as u32);
             }
 
             // Cover image + bottom fade: drawn after panels/

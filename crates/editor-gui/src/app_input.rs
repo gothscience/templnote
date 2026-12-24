@@ -3275,6 +3275,23 @@ impl App {
             .and_then(|r| r.header_hit_at_point(lx, ly))
         {
             match hit {
+                HeaderHit::CopyPage => {
+                    let body = self
+                        .doc
+                        .blocks()
+                        .iter()
+                        .map(editor_core::block_to_markdown)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let markdown = if self.page_title.trim().is_empty() {
+                        body
+                    } else if body.is_empty() {
+                        format!("# {}", self.page_title)
+                    } else {
+                        format!("# {}\n\n{body}", self.page_title)
+                    };
+                    self.set_clipboard_text(&markdown);
+                }
                 HeaderHit::ChangeCover | HeaderHit::AddCover => self.pick_cover_image(),
                 HeaderHit::RemoveCover => self.remove_cover(),
                 HeaderHit::AddTag | HeaderHit::Tag(_) => {

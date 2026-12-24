@@ -67,6 +67,7 @@ pub struct HeaderView {
 /// A hit on the page header (cover band, its buttons, title, tags).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderHit {
+    CopyPage,
     ChangeCover,
     RemoveCover,
     AddCover,
