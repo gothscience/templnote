@@ -222,10 +222,7 @@ impl BlockDto {
                 self.checked && kind == BlockKind::Todo,
                 if matches!(
                     kind,
-                    BlockKind::Code
-                        | BlockKind::Diagram
-                        | BlockKind::Footnote
-                        | BlockKind::Math
+                    BlockKind::Code | BlockKind::Diagram | BlockKind::Footnote | BlockKind::Math
                 ) {
                     self.language.clone()
                 } else {

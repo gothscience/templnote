@@ -28,12 +28,14 @@ impl LinkTarget {
         let href = href.trim();
         if let Some(rest) = href.strip_prefix("page:") {
             if let Some((page, block)) = rest.split_once("#block:")
-                && !page.is_empty() && !block.is_empty() {
-                    return LinkTarget::PageBlock {
-                        page: page.to_owned(),
-                        block: block.to_owned(),
-                    };
-                }
+                && !page.is_empty()
+                && !block.is_empty()
+            {
+                return LinkTarget::PageBlock {
+                    page: page.to_owned(),
+                    block: block.to_owned(),
+                };
+            }
             if !rest.is_empty() {
                 return LinkTarget::Page(rest.to_owned());
             }
@@ -46,9 +48,10 @@ impl LinkTarget {
                 return LinkTarget::Attachment(rest.to_owned());
             }
         } else if let Some(rest) = href.strip_prefix("cite:")
-            && !rest.is_empty() {
-                return LinkTarget::Citation(rest.to_owned());
-            }
+            && !rest.is_empty()
+        {
+            return LinkTarget::Citation(rest.to_owned());
+        }
         LinkTarget::External(href.to_owned())
     }
 

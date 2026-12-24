@@ -97,8 +97,7 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
 
     fn math_block(body: Vec<String>) -> BlockDto {
         let text = body.join("\n");
-        let language =
-            editor_core::math_label(&text).map(|label| format!("eq:{label}"));
+        let language = editor_core::math_label(&text).map(|label| format!("eq:{label}"));
         BlockDto {
             id: generate_id(),
             kind: "math".into(),
@@ -148,7 +147,11 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
                 let is_mermaid = language.as_deref() == Some("mermaid");
                 blocks.push(BlockDto {
                     id: generate_id(),
-                    kind: if is_mermaid { "diagram".into() } else { "code".into() },
+                    kind: if is_mermaid {
+                        "diagram".into()
+                    } else {
+                        "code".into()
+                    },
                     level: 0,
                     checked: false,
                     language,
@@ -335,7 +338,11 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
         let is_mermaid = language.as_deref() == Some("mermaid");
         blocks.push(BlockDto {
             id: generate_id(),
-            kind: if is_mermaid { "diagram".into() } else { "code".into() },
+            kind: if is_mermaid {
+                "diagram".into()
+            } else {
+                "code".into()
+            },
             level: 0,
             checked: false,
             language,

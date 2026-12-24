@@ -1,15 +1,20 @@
 mod renderer;
 
 mod app_database;
+mod app_fields;
 mod app_input;
 mod app_links;
 mod app_media;
 mod app_panels;
+mod app_panes;
 mod app_storage;
 mod app_table;
 mod app_tree;
 mod app_views;
+mod app_vim;
+mod media_cache;
 mod settings;
+mod vim;
 
 use settings::{
     EDITOR_SIZE_LADDER, PersistedSettings, ThemeMode, ZOOM_LADDER, clamp_panel_width, clamp_zoom,
@@ -22,12 +27,10 @@ use editor_core::{
 };
 use renderer::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
-    DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, HeaderHit, PanelHeaderButton, PanelSide, Renderer, RightPanelView,
-    RowCaret, RowCaretKind,
-    SIDEBAR_ROW_H, SettingsView,
-    SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView, TableFocusView,
-    ToolbarAction, ToolbarView,
+    CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS,
+    EmojiView, FontDropdownView, HeaderHit, PanelHeaderButton, PanelSide, Renderer, RightPanelView,
+    RowCaret, RowCaretKind, SIDEBAR_ROW_H, SettingsView, SidebarRowView, SidebarView, StatusView,
+    SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -40,9 +43,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use templnote_storage::{
-    BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, LinkRef, PropertyDef,
-    Workspace, block_to_dto, default_library_dir, import_markdown_file,
-    migrate_and_remove_legacy_workspace, resolve_workspace_db, scan_templ_files,
+    BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, LinkRef, PropertyDef, Workspace,
+    block_to_dto, default_library_dir, import_markdown_file, migrate_and_remove_legacy_workspace,
+    resolve_workspace_db, scan_templ_files,
 };
 use winit::{
     application::ApplicationHandler,
@@ -59,6 +62,14 @@ const MIN_WINDOW_WIDTH: u32 = 640;
 const MIN_WINDOW_HEIGHT: u32 = 400;
 const DEFAULT_WINDOW_WIDTH: u32 = 800;
 const DEFAULT_WINDOW_HEIGHT: u32 = 600;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AppUserEvent {
+    StorageChanged,
+    TreeBuilt,
+    ThemeChanged,
+    MediaDecoded,
+}
 
 /// Identity of a panel header button: a panel-item switcher
 /// icon, or a File Explorer create action.
@@ -150,8 +161,10 @@ struct TreeNode {
 struct SidebarEditState {
     node_id: String,
     buffer: String,
+    caret: usize,
     sel: Option<(usize, usize)>,
     history: FieldHistory,
+    vim: app_fields::FieldVim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,7 +421,9 @@ struct EmojiPickerState {
     sel_spring: Spring,
     /// Query selection (Ctrl+A) + field-local undo history.
     sel: Option<(usize, usize)>,
+    caret: usize,
     history: FieldHistory,
+    vim: app_fields::FieldVim,
     /// Per-cell mouse-hover springs (keyed by absolute result index).
     hover_anims: HashMap<usize, Spring>,
     closing: bool,
@@ -424,7 +439,9 @@ struct SwitcherState {
     query: String,
     /// Query selection (Ctrl+A) + field-local undo history.
     sel: Option<(usize, usize)>,
+    caret: usize,
     history: FieldHistory,
+    vim: app_fields::FieldVim,
     results: Vec<GlobalHit>,
     selected: usize,
     start: usize,
@@ -454,6 +471,7 @@ struct TableEditState {
     anchor: Option<usize>,
     original_spans: Vec<editor_core::InlineSpan>,
     history: FieldHistory,
+    vim: app_fields::FieldVim,
 }
 
 struct DatabaseState {
@@ -469,7 +487,9 @@ struct DatabaseState {
     editing: Option<String>,
     /// Cell-editor selection (Ctrl+A) + field-local undo history.
     edit_sel: Option<(usize, usize)>,
+    edit_caret: usize,
     edit_history: FieldHistory,
+    vim: app_fields::FieldVim,
     scroll_x: f32,
     scroll_y: f32,
     version: u64,
@@ -889,12 +909,7 @@ impl FieldHistory {
         self.last = None;
     }
 
-    fn undo(
-        &mut self,
-        buffer: &mut String,
-        caret: &mut usize,
-        anchor: &mut Option<usize>,
-    ) -> bool {
+    fn undo(&mut self, buffer: &mut String, caret: &mut usize, anchor: &mut Option<usize>) -> bool {
         let Some((text, pos, anch)) = self.undo.pop() else {
             return false;
         };
@@ -906,12 +921,7 @@ impl FieldHistory {
         true
     }
 
-    fn redo(
-        &mut self,
-        buffer: &mut String,
-        caret: &mut usize,
-        anchor: &mut Option<usize>,
-    ) -> bool {
+    fn redo(&mut self, buffer: &mut String, caret: &mut usize, anchor: &mut Option<usize>) -> bool {
         let Some((text, pos, anch)) = self.redo.pop() else {
             return false;
         };
@@ -931,6 +941,7 @@ fn sel_range(caret: usize, anchor: Option<usize>) -> Option<(usize, usize)> {
 
 /// Deletes the caret+anchor selection in place (caret lands at
 /// its start, anchor cleared). Returns true if there was one.
+#[cfg(test)]
 fn take_caret_selection(
     buffer: &mut String,
     caret: &mut usize,
@@ -948,6 +959,7 @@ fn take_caret_selection(
 
 /// Deletes an append-field selection range. Returns true if one
 /// was active.
+#[cfg(test)]
 fn take_range_selection(buffer: &mut String, sel: &mut Option<(usize, usize)>) -> bool {
     let Some((start, end)) = sel.take() else {
         return false;
@@ -983,56 +995,12 @@ fn inserted_range(prev: &str, new: &str) -> Option<(usize, usize)> {
     (start < end).then_some((start, end))
 }
 
-/// Text of a caret+anchor selection ("" when collapsed).
-fn caret_selection_text(buffer: &str, caret: usize, anchor: Option<usize>) -> String {
-    match sel_range(caret, anchor) {
-        Some((s, e)) => buffer[s..e].to_owned(),
-        None => String::new(),
-    }
-}
-
-/// Text of an append-field selection range ("" when none).
-fn range_selection_text(buffer: &str, sel: Option<(usize, usize)>) -> String {
-    match sel {
-        Some((s, e)) => buffer[s..e.min(buffer.len())].to_owned(),
-        None => String::new(),
-    }
-}
-
 /// Single-line paste form (newlines become spaces): modal
 /// fields are one-line buffers.
 fn single_line(text: &str) -> String {
     text.chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
         .collect()
-}
-
-/// Inserts text at a caret field's caret, replacing any
-/// selection (records history first).
-fn caret_field_insert(
-    buffer: &mut String,
-    caret: &mut usize,
-    anchor: &mut Option<usize>,
-    history: &mut FieldHistory,
-    text: &str,
-) {
-    history.record(buffer, *caret, *anchor, FieldEditKind::Insert);
-    take_caret_selection(buffer, caret, anchor);
-    buffer.insert_str(*caret, text);
-    *caret += text.len();
-}
-
-/// Appends text to an append-only field, replacing any
-/// selection (records history first).
-fn append_field_insert(
-    buffer: &mut String,
-    sel: &mut Option<(usize, usize)>,
-    history: &mut FieldHistory,
-    text: &str,
-) {
-    history.record(buffer, buffer.len(), sel.map(|(s, _)| s), FieldEditKind::Insert);
-    take_range_selection(buffer, sel);
-    buffer.push_str(text);
 }
 
 /// Word-left target (document-editor semantics): skip non-word
@@ -1084,6 +1052,7 @@ struct TitleEditState {
     caret: usize,
     anchor: Option<usize>,
     history: FieldHistory,
+    vim: app_fields::FieldVim,
 }
 
 /// In-progress gutter drag (press captured on a block's gutter
@@ -1201,8 +1170,10 @@ struct LinkPreviewState {
 struct MetaEditState {
     key: String,
     buffer: String,
+    caret: usize,
     sel: Option<(usize, usize)>,
     history: FieldHistory,
+    vim: app_fields::FieldVim,
     /// Editor spring (fade/slide in on open, out on commit — the
     /// row's edited value crossfades via the panel version bump).
     alpha_spring: Spring,
@@ -1230,6 +1201,18 @@ struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     doc: Document,
+    /// Split topology and snapshots for unfocused document panes.
+    panes: app_panes::PaneSet,
+    pane_prefix: bool,
+    pane_divider_drag: Option<(f32, f32)>,
+    quit_requested: bool,
+    /// Reusable Vim engine state for the main document editor.
+    doc_vim: vim::VimEngine,
+    /// Active Visual-mode anchor/active endpoints (mirrored into
+    /// `doc`'s selection for rendering and copy).
+    vim_visual: Option<app_vim::VimVisualState>,
+    /// Last `f`/`t`/`F`/`T` search for `;`/`,`.
+    vim_last_find: Option<(char, bool, bool)>,
     modifiers: ModifiersState,
     clipboard: Option<arboard::Clipboard>,
     /// Fallback when the OS clipboard is unavailable.
@@ -1254,7 +1237,7 @@ struct App {
     page_title: String,
     page_revision: u64,
     saved_doc_revision: u64,
-    event_proxy: Option<EventLoopProxy<()>>,
+    event_proxy: Option<EventLoopProxy<AppUserEvent>>,
     /// File the storage watcher thread currently watches;
     /// respawned only when the open file changes (each switch
     /// otherwise leaks a parked watcher thread + inotify instance.
@@ -1301,6 +1284,7 @@ struct App {
     library_dir: Option<PathBuf>,
     index: Option<LibraryIndex>,
     tree_nodes: Vec<TreeNode>,
+    tree_build_rx: Option<Receiver<(Vec<TreeNode>, Vec<TreeNode>)>>,
     expanded_nodes: HashSet<String>,
     selected_node: Option<String>,
     left_panel: PanelState,
@@ -1642,7 +1626,7 @@ fn startup_target_from_args() -> StartupTarget {
 /// shared atomic, and wakes the event loop so `sync_storage`
 /// can swap the theme twin live in System mode.
 fn spawn_system_scheme_watcher(
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<AppUserEvent>,
     shared: Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
@@ -1677,7 +1661,7 @@ fn spawn_system_scheme_watcher(
                         if let Some(light) = light {
                             let prev = shared.swap(light, std::sync::atomic::Ordering::Relaxed);
                             if prev != light {
-                                let _ = proxy.send_event(());
+                                let _ = proxy.send_event(AppUserEvent::ThemeChanged);
                             }
                         }
                         logged_err = false;
@@ -2142,9 +2126,11 @@ impl App {
             edit.alpha_spring.step(dt);
         }
         // Meta edit finished fading out (commit or cancel).
-        if self.meta_edit.as_ref().is_some_and(|edit| {
-            edit.alpha_spring.target == 0.0 && edit.alpha_spring.settled(0.001)
-        }) {
+        if self
+            .meta_edit
+            .as_ref()
+            .is_some_and(|edit| edit.alpha_spring.target == 0.0 && edit.alpha_spring.settled(0.001))
+        {
             self.meta_edit = None;
         }
         if let Some(picker) = &mut self.emoji_picker {
@@ -2309,9 +2295,12 @@ impl App {
             app_views::step_hover_anims(&mut self.panel_header_hover, dt);
         }
         // Panel-item switch transitions (crossfade+drift).
-        for tr in [&mut self.left_panel_transition, &mut self.right_panel_transition]
-            .into_iter()
-            .flatten()
+        for tr in [
+            &mut self.left_panel_transition,
+            &mut self.right_panel_transition,
+        ]
+        .into_iter()
+        .flatten()
         {
             tr.spring.step(dt);
         }
@@ -2411,12 +2400,12 @@ impl App {
         if let Some(spring) = &mut self.fade_anim {
             spring.step(dt);
             if let Some(renderer) = &self.renderer {
-                renderer.set_fade(spring.value.clamp(0.0, 1.0));
+                renderer.set_scene_blend(spring.value.clamp(0.0, 1.0));
             }
             if spring.settled(0.005) {
                 self.fade_anim = None;
                 if let Some(renderer) = &self.renderer {
-                    renderer.set_fade(1.0);
+                    renderer.set_scene_blend(1.0);
                 }
             }
         }
@@ -2596,42 +2585,15 @@ impl App {
     /// Selection highlight fade-in alpha (0.35 -> 1 over 180ms
     /// after a new selection appears; resets the fade on change).
     fn selection_fade_alpha(&mut self, now: Instant) -> f32 {
-        let cur = self.doc.selection_range();
-        if cur != self.prev_doc_sel {
-            if cur.is_some() {
-                self.sel_fade_start = Some(now);
-            }
-            self.prev_doc_sel = cur;
-        }
-        if cur.is_none() {
-            self.sel_fade_start = None;
-        }
-        match self.sel_fade_start {
-            Some(t) => {
-                let e = now.duration_since(t).as_secs_f32();
-                if e >= 0.18 {
-                    self.sel_fade_start = None;
-                    1.0
-                } else {
-                    0.35 + 0.65 * (e / 0.18)
-                }
-            }
-            None => 1.0,
-        }
+        let _ = now;
+        1.0
     }
 
     /// Live insert-flash for a field: (byte range, alpha factor
     /// 1->0 over 300ms), mirroring the document insert flash.
     fn field_flash(&self, kind: FieldKind) -> Option<(usize, usize, f32)> {
-        let (_, at, start, end) = self
-            .field_flashes
-            .iter()
-            .find(|(k, _, _, _)| *k == kind)?;
-        let e = at.elapsed().as_secs_f32();
-        if e >= 0.3 {
-            return None;
-        }
-        Some((*start, *end, 1.0 - e / 0.3))
+        let _ = kind;
+        None
     }
 
     /// Diffs each active field's live buffer against last frame's
@@ -2695,6 +2657,44 @@ impl App {
         });
         self.field_prev_buffers = prev_buffers;
         self.field_flashes = flashes;
+    }
+
+    fn clear_unfocused_selections(&mut self) {
+        if self.panel_focus != PanelFocus::Editor && self.title_edit.is_some() {
+            self.commit_title_edit();
+        }
+        if self.panel_focus != PanelFocus::Left
+            && let Some(edit) = &mut self.sidebar_edit
+        {
+            edit.sel = None;
+        }
+        if self.panel_focus != PanelFocus::Right
+            && let Some(edit) = &mut self.meta_edit
+        {
+            edit.sel = None;
+        }
+        let editor_focused = self.panel_focus == PanelFocus::Editor
+            && !self.database_focused
+            && !self.settings_open
+            && self.title_edit.is_none()
+            && self.switcher.is_none()
+            && self.emoji_picker.is_none()
+            && self.sidebar_edit.is_none()
+            && self.meta_edit.is_none();
+        if !editor_focused && (self.doc.selection_anchor().is_some() || self.vim_visual.is_some()) {
+            self.clear_active_document_selection();
+        }
+    }
+
+    pub(crate) fn clear_active_document_selection(&mut self) {
+        self.doc.clear_selection();
+        self.vim_visual = None;
+        if matches!(
+            self.doc_vim.mode(),
+            vim::VimMode::Visual | vim::VimMode::VisualLine
+        ) {
+            self.doc_vim.set_mode(vim::VimMode::Normal);
+        }
     }
 
     fn animations_active(&self) -> bool {
@@ -2887,7 +2887,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppUserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
             .with_title("Mini GPU Editor")
@@ -2902,7 +2902,11 @@ impl ApplicationHandler for App {
 
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
-        let mut renderer = Renderer::new(window.clone(), &|| event_loop.owned_display_handle());
+        let mut renderer = Renderer::new(
+            window.clone(),
+            &|| event_loop.owned_display_handle(),
+            self.event_proxy.clone(),
+        );
         renderer.set_zoom(self.zoom);
         renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
         renderer.set_editor_font_size(self.editor_font_size);
@@ -2913,10 +2917,8 @@ impl ApplicationHandler for App {
         // The appearance mode wins over a mismatched saved
         // preset (explicit Light/Dark; System is seeded from
         // the preset itself until the watcher thread polls).
-        self.theme_preset = renderer::themes::twin_id(
-            &self.theme_preset.clone(),
-            self.resolved_light(),
-        );
+        self.theme_preset =
+            renderer::themes::twin_id(&self.theme_preset.clone(), self.resolved_light());
         {
             let def = renderer::themes::find_preset(&self.theme_preset.clone());
             renderer.set_theme_palette(def.palette.clone());
@@ -2929,12 +2931,8 @@ impl ApplicationHandler for App {
                         stops,
                         band_color,
                         band_strength,
-                    } => {
-                        renderer.set_backdrop_gradient(*stops, *band_color, *band_strength)
-                    }
-                    renderer::themes::BgDef::Solid => {
-                        renderer.set_background("none")
-                    }
+                    } => renderer.set_backdrop_gradient(*stops, *band_color, *band_strength),
+                    renderer::themes::BgDef::Solid => renderer.set_background("none"),
                 }
             }
         }
@@ -2990,6 +2988,9 @@ impl ApplicationHandler for App {
                     match storage.load_document(&page_id) {
                         Ok(Some((_title, doc, revision))) => {
                             self.doc = doc;
+                            self.doc_vim.reset_transient();
+                            self.doc_vim.set_mode(vim::VimMode::Normal);
+                            self.vim_visual = None;
                             self.page_revision = revision;
                             self.saved_doc_revision = self.doc.revision();
                             self.last_seen_doc_revision = self.doc.revision();
@@ -3167,6 +3168,11 @@ impl ApplicationHandler for App {
                     self.request_redraw();
                     return;
                 }
+                if self.pane_divider_drag.is_some() {
+                    self.pane_divider_drag_to(lx, ly);
+                    self.request_redraw();
+                    return;
+                }
                 if let Some(side) = self.dragging_divider {
                     let window_width = self.logical_window_width();
                     let width = match side {
@@ -3242,10 +3248,7 @@ impl ApplicationHandler for App {
                 // Cover/title-zone hover fades the header chrome in.
                 if self.left_panel.open
                     || self.right_panel.open
-                    || self
-                        .renderer
-                        .as_ref()
-                        .is_some_and(|r| {
+                    || self.renderer.as_ref().is_some_and(|r| {
                         r.point_in_cover_band(lx, ly)
                             || r.point_in_title_zone(lx, ly)
                             || r.separator_at_point(lx, ly).is_some()
@@ -3294,9 +3297,45 @@ impl ApplicationHandler for App {
                 if self.dragging_divider.take().is_some() {
                     self.mark_settings_dirty();
                 }
+                self.pane_divider_drag = None;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 self.caret_activity = Instant::now();
+                let (lx, ly) = self.logical_mouse_pos();
+                let left = if self.left_panel.open {
+                    self.effective_panel_width(PanelSide::Left)
+                } else {
+                    0.0
+                };
+                let right = if self.right_panel.open {
+                    self.effective_panel_width(PanelSide::Right)
+                } else {
+                    0.0
+                };
+                let work_w = (self.logical_window_width() - left - right).max(0.0);
+                let work_h =
+                    (self.logical_window_height() - renderer::TOOLBAR_H - renderer::STATUS_H)
+                        .max(0.0);
+                if !self.settings_open
+                    && self.switcher.is_none()
+                    && self.emoji_picker.is_none()
+                    && self.slash_menu.is_none()
+                    && self.link_popup.is_none()
+                {
+                    if let Some(target) = self
+                        .panes
+                        .tree
+                        .layout(left, renderer::TOOLBAR_H, work_w, work_h)
+                        .into_iter()
+                        .find(|r| {
+                            lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height
+                        })
+                        .map(|r| r.id)
+                        && target != self.panes.active
+                    {
+                        self.pane_focus(target);
+                    }
+                }
                 if self
                     .emoji_picker
                     .as_ref()
@@ -3353,6 +3392,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 self.last_frame_instant = Some(Instant::now());
                 self.sync_storage(false);
+                self.clear_unfocused_selections();
+                self.sync_linked_panes();
+                self.apply_decoded_cover_trims();
                 self.poll_videos();
                 if self.library_dirty
                     && self
@@ -3391,12 +3433,61 @@ impl ApplicationHandler for App {
                         .as_ref()
                         .and_then(|r| r.separator_at_point(lx, ly))
                 };
+                let mut inactive_views: Vec<_> = self
+                    .panes
+                    .inactive
+                    .iter()
+                    .filter(|(id, _)| self.panes.tree.contains(**id))
+                    .map(|(id, state)| renderer::PaneDocView {
+                        id: id.0,
+                        doc: &state.doc,
+                        title: &state.title,
+                        tags: &state.tags,
+                        cover_id: state.cover_id.as_deref(),
+                        cover_trim: state.cover_trim,
+                        cover_focal_x: state.cover_focal_x,
+                        cover_focal_y: state.cover_focal_y,
+                        cover_zoom: state.cover_zoom,
+                        cover_anim: state.cover_anim,
+                        scroll: state.scroll,
+                        caret_style: match state.vim.mode() {
+                            vim::VimMode::Insert | vim::VimMode::Replace => CaretStyle::Line,
+                            _ => CaretStyle::Block,
+                        },
+                        caret_after: state.caret_after,
+                        source_blocks: &state.source_blocks,
+                    })
+                    .collect();
+                inactive_views.sort_by_key(|pane| pane.id);
                 if let Some(renderer) = &mut self.renderer {
+                    let left = if sidebar.open { sidebar.width } else { 0.0 };
+                    let right = if right_panel.open {
+                        right_panel.width
+                    } else {
+                        0.0
+                    };
+                    let work_w = (renderer.logical_width() - left - right).max(0.0);
+                    let work_h =
+                        (renderer.logical_height() - renderer::TOOLBAR_H - renderer::STATUS_H)
+                            .max(0.0);
+                    let panes = self
+                        .panes
+                        .tree
+                        .layout(left, renderer::TOOLBAR_H, work_w, work_h)
+                        .into_iter()
+                        .map(|r| (r.id.0, r.x, r.y, r.width, r.height))
+                        .collect();
+                    renderer.set_pane_layout(self.panes.active.0, panes);
                     renderer.set_caret_after(self.caret_after);
+                    renderer.set_doc_caret_style(match self.doc_vim.mode() {
+                        vim::VimMode::Insert | vim::VimMode::Replace => CaretStyle::Line,
+                        _ => CaretStyle::Block,
+                    });
                     renderer.set_source_blocks(&self.source_blocks);
                     renderer.set_broken_hrefs(&self.broken_link_hrefs);
                     renderer.render(
                         &self.doc,
+                        &inactive_views,
                         &sidebar,
                         &right_panel,
                         &toolbar,
@@ -3442,15 +3533,35 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
-        // Storage/library watcher fired (external/MCP edit): redraw,
-        // which runs sync_storage() and reloads if the revision changed;
-        // the library tree is rebuilt from the index too.
-        self.library_dirty = true;
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppUserEvent) {
+        match event {
+            AppUserEvent::StorageChanged => {
+                // External/MCP edit: redraw, sync the open page and
+                // rebuild the library view from the refreshed index.
+                self.library_dirty = true;
+            }
+            AppUserEvent::TreeBuilt => {
+                let result = self
+                    .tree_build_rx
+                    .as_ref()
+                    .and_then(|receiver| receiver.try_recv().ok());
+                if let Some((nodes, before)) = result {
+                    self.tree_build_rx = None;
+                    self.finish_tree_rebuild(nodes, &before);
+                }
+            }
+            AppUserEvent::ThemeChanged => {}
+            AppUserEvent::MediaDecoded => {}
+        }
         self.request_redraw();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.quit_requested {
+            self.sync_storage(true);
+            event_loop.exit();
+            return;
+        }
         // Learn the display refresh rate once winit has the modes
         // (unavailable at right after window creation); retrying
         // stops as soon as the renderer knows it.
@@ -3592,7 +3703,7 @@ fn main() {
     // backend instead of letting it fall back to X11. On an X11-only
     // session nothing is forced and winit uses X11 as before.
     #[allow(unused_mut)]
-    let mut builder = EventLoop::builder();
+    let mut builder = EventLoop::<AppUserEvent>::with_user_event();
     #[cfg(target_os = "linux")]
     {
         use winit::platform::wayland::EventLoopBuilderExtWayland;
@@ -3629,12 +3740,20 @@ fn main() {
     // System-mode seed: the saved preset's own family, until
     // the portal watcher reports the OS preference (first poll
     // lands within a frame or two and flips the twin if needed).
-    let initial_system_light =
-        renderer::themes::find_preset(&persisted.theme_preset).palette.light;
+    let initial_system_light = renderer::themes::find_preset(&persisted.theme_preset)
+        .palette
+        .light;
     let mut app = App {
         window: None,
         renderer: None,
         doc: Document::new(),
+        panes: app_panes::PaneSet::new(),
+        pane_prefix: false,
+        pane_divider_drag: None,
+        quit_requested: false,
+        doc_vim: vim::VimEngine::new(),
+        vim_visual: None,
+        vim_last_find: None,
         modifiers: ModifiersState::empty(),
         clipboard: arboard::Clipboard::new().ok(),
         internal_clipboard: String::new(),
@@ -3669,6 +3788,7 @@ fn main() {
         library_dir: None,
         index: None,
         tree_nodes: Vec::new(),
+        tree_build_rx: None,
         expanded_nodes: HashSet::new(),
         selected_node: None,
         left_panel: persisted.left,

@@ -167,11 +167,10 @@ pub struct PersistedSettings {
 /// are refused outright.
 pub(crate) fn executable_extension_denied(path: &Path) -> bool {
     const DENIED: &[&str] = &[
-        "desktop", "sh", "bash", "zsh", "fish", "csh", "ksh", "ps1", "bat", "cmd", "com",
-        "exe", "msi", "scr", "pif", "jar", "war", "app", "workflow", "dmg", "pkg", "deb",
-        "rpm", "run", "py", "pl", "rb", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta",
-        "reg", "lnk", "url", "gadget", "sct", "ins", "isp", "mde", "msc", "msp", "mst",
-        "vb",
+        "desktop", "sh", "bash", "zsh", "fish", "csh", "ksh", "ps1", "bat", "cmd", "com", "exe",
+        "msi", "scr", "pif", "jar", "war", "app", "workflow", "dmg", "pkg", "deb", "rpm", "run",
+        "py", "pl", "rb", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta", "reg", "lnk", "url",
+        "gadget", "sct", "ins", "isp", "mde", "msc", "msp", "mst", "vb",
     ];
     let ext = path
         .extension()
@@ -189,13 +188,12 @@ pub(crate) fn open_url(url: &str) {
     // document link fields cannot smuggle surprises into
     // downstream desktop handlers. Passed as a single argv (no
     // shell) — these checks are defense in depth.
-    let scheme_ok = url.starts_with("https://")
-        || url.starts_with("http://")
-        || url.starts_with("mailto:");
+    let scheme_ok =
+        url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:");
     let clean = url.len() <= 4096
-        && !url
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\'));
+        && !url.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\\')
+        });
     if scheme_ok
         && clean
         && let Err(e) = std::process::Command::new("xdg-open").arg(url).spawn()

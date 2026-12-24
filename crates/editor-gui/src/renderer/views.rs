@@ -1,6 +1,20 @@
 //! View-model structs passed from the app layer (`main.rs`) into the
 //! renderer each frame: plain data, no behaviour.
 
+/// Visual style of a text caret. Vim Normal/Visual modes use a
+/// glyph-width block, Insert/Replace use a thin line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaretStyle {
+    Block,
+    Line,
+}
+
+impl Default for CaretStyle {
+    fn default() -> Self {
+        CaretStyle::Line
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolbarAction {
     ToggleLeft,
@@ -41,6 +55,8 @@ pub struct HeaderView {
     /// Glide offset for the inline-edit caret (spring-animated,
     /// mirroring the document caret).
     pub caret_offset: (f32, f32),
+    /// Caret shape for the inline title editor.
+    pub caret_style: CaretStyle,
     /// Pointer is over the cover band (enables drag/zoom affordances).
     pub hover_cover: bool,
     /// Pointer is over the title zone (enables add-cover/add-tag ghosts).
@@ -64,6 +80,8 @@ pub enum HeaderHit {
 pub struct StatusView {
     pub left: String,
     pub right: String,
+    /// Short active Vim mode label (`NORMAL`, `INSERT`, ...).
+    pub mode: String,
     pub version: u64,
     /// Gear hover fade (0..1), animated both directions; no
     /// persistent active-selected background on the gear.
@@ -185,6 +203,8 @@ pub struct RowCaret {
     pub byte: usize,
     pub offset: (f32, f32),
     pub kind: RowCaretKind,
+    /// Caret shape for this inline editor.
+    pub style: CaretStyle,
     /// Selection range (byte offsets into the label), if any.
     pub sel: Option<(usize, usize)>,
     /// Insert-flash range + alpha factor, if recently typed.
@@ -286,6 +306,10 @@ pub struct SwitcherRowView {
 
 pub struct SwitcherView {
     pub query: String,
+    /// Caret shape for the query input.
+    pub caret_style: CaretStyle,
+    /// Query caret byte offset (len = end).
+    pub caret_byte: usize,
     /// Query caret glide offset (0 when settled).
     pub caret_offset: (f32, f32),
     /// Query selection range (byte offsets), if any.
@@ -359,10 +383,31 @@ pub struct TableFocusView {
     pub col: usize,
     /// (text, caret byte offset) while a cell edit is active.
     pub editing: Option<(String, usize)>,
+    /// Caret shape for the active cell editor.
+    pub caret_style: CaretStyle,
     /// Cell-edit selection range (byte offsets), if any.
     pub sel: Option<(usize, usize)>,
     /// Insert-flash range + alpha factor for the cell buffer.
     pub flash: Option<(usize, usize, f32)>,
+}
+
+/// A non-focused document pane rendered with the same block layout and
+/// decoration pipeline as the active editor document.
+pub struct PaneDocView<'a> {
+    pub id: u64,
+    pub doc: &'a editor_core::Document,
+    pub title: &'a str,
+    pub tags: &'a [String],
+    pub cover_id: Option<&'a str>,
+    pub cover_trim: Option<[f32; 4]>,
+    pub cover_focal_x: f32,
+    pub cover_focal_y: f32,
+    pub cover_zoom: f32,
+    pub cover_anim: f32,
+    pub scroll: f32,
+    pub caret_style: CaretStyle,
+    pub caret_after: bool,
+    pub source_blocks: &'a std::collections::HashSet<String>,
 }
 
 pub struct DatabaseView {
@@ -370,6 +415,10 @@ pub struct DatabaseView {
     /// Formatted cell strings (shared with app state; see
     /// `DatabaseState::view_rows`).
     pub rows: std::rc::Rc<Vec<Vec<String>>>,
+    /// Caret shape for the active cell editor.
+    pub caret_style: CaretStyle,
+    /// Cell-editor caret byte offset.
+    pub caret_byte: usize,
     /// Cell-editor caret glide offset (0 when settled).
     pub caret_offset: (f32, f32),
     /// Cell-editor selection range (byte offsets), if any.
@@ -401,6 +450,10 @@ pub const EMOJI_VISIBLE_ROWS: usize = 6;
 /// Emoji picker popup content (visible window of the filtered list).
 pub struct EmojiView {
     pub query: String,
+    /// Caret shape for the query input.
+    pub caret_style: CaretStyle,
+    /// Query caret byte offset (len = end).
+    pub caret_byte: usize,
     /// Query caret glide offset (0 when settled).
     pub caret_offset: (f32, f32),
     /// Query selection range (byte offsets), if any.

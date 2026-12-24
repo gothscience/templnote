@@ -154,7 +154,7 @@ impl App {
                     if last.elapsed() >= Duration::from_millis(150) {
                         *last = Instant::now();
                         drop(last);
-                        let _ = proxy_cb.send_event(());
+                        let _ = proxy_cb.send_event(AppUserEvent::StorageChanged);
                     }
                 }) {
                     Ok(watcher) => watcher,
@@ -299,12 +299,7 @@ impl App {
         out
     }
 
-    fn flat_fingerprint(
-        block: &Block,
-        pos: usize,
-        parent: &Option<String>,
-        column: u32,
-    ) -> u64 {
+    fn flat_fingerprint(block: &Block, pos: usize, parent: &Option<String>, column: u32) -> u64 {
         use std::hash::Hash;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         block_fingerprint(block, pos).hash(&mut hasher);
@@ -392,7 +387,14 @@ impl App {
         };
         match loaded {
             Ok(Some((title, doc, revision))) => {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.begin_scene_transition();
+                }
+                self.fade_anim = Some(Spring::new(0.0, 1.0, 200.0, 26.0));
                 self.doc = doc;
+                self.doc_vim.reset_transient();
+                self.doc_vim.set_mode(vim::VimMode::Normal);
+                self.vim_visual = None;
                 self.page_id = Some(page_id.to_owned());
                 self.page_title = title.clone();
                 self.page_revision = revision;
@@ -461,17 +463,13 @@ impl App {
                     window.set_title(&format!("Mini GPU Editor — {title}"));
                 }
                 self.refresh_media_cache();
-                // Page crossfade-in (and cancel any smooth scroll).
+                // Start the GPU scene blend and cancel any smooth scroll.
                 self.scroll_spring = None;
                 self.doc_glide.clear();
                 self.prev_doc_sel = None;
                 self.sel_fade_start = None;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_caret_offset((0.0, 0.0));
-                }
-                self.fade_anim = Some(Spring::new(0.0, 1.0, 200.0, 26.0));
-                if let Some(renderer) = &self.renderer {
-                    renderer.set_fade(0.0);
                 }
                 let prev = self.pending_history_prev.take().or(entry_prev);
                 if self.suppress_history {
@@ -511,7 +509,7 @@ impl App {
             if index.reindex_all(&dir).is_err() {
                 return;
             }
-            let _ = proxy.send_event(());
+            let _ = proxy.send_event(AppUserEvent::StorageChanged);
             let (tx, rx) = std::sync::mpsc::channel::<PathBuf>();
             use notify::Watcher as _;
             let mut watcher =
@@ -549,7 +547,7 @@ impl App {
                         eprintln!("reindex_file failed: {e}");
                     }
                 }
-                let _ = proxy.send_event(());
+                let _ = proxy.send_event(AppUserEvent::StorageChanged);
             }
         });
     }
@@ -717,7 +715,8 @@ impl App {
         };
         let key = (storage.db_path().to_path_buf(), page_id.clone());
         let scroll = self.renderer.as_ref().map_or(0.0, |r| r.scroll_offset());
-        self.page_views.insert(key.clone(), (self.doc.cursor(), scroll));
+        self.page_views
+            .insert(key.clone(), (self.doc.cursor(), scroll));
         // LRU order maintenance + hard cap (512 entries).
         self.page_view_order.retain(|k| k != &key);
         self.page_view_order.push_back(key);

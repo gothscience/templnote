@@ -1,3 +1,4 @@
+use crate::Spring;
 use editor_core::{
     BlockKind, CalloutKind, CellAlign, Cursor, Document, InlineSpan, NamedColor, TableData,
 };
@@ -10,7 +11,6 @@ use std::hash::{Hash, Hasher};
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
-use crate::Spring;
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt as _;
 use winit::event_loop::OwnedDisplayHandle;
@@ -25,12 +25,11 @@ mod views;
 use highlight::highlight_code_spans;
 pub use views::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
-    DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
-    FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView, PanelHeaderButton,
-    PanelSide, RightPanelView, SettingsView,
-    RowCaret, RowCaretKind, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView,
-    SwitcherView,
-    TableFocusView, ToolbarAction, ToolbarView,
+    CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS,
+    EmojiView, FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView,
+    PaneDocView, PanelHeaderButton, PanelSide, RightPanelView, RowCaret, RowCaretKind,
+    SettingsView, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView,
+    SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
 };
 
 /// Bundled font faces as static slices (zero-copy fontdb sources).
@@ -136,9 +135,9 @@ pub struct Theme {
 }
 
 /// The one and only editor-surface pair, identical across ALL
-/// presets: softened near-black for dark presets, softened
+/// presets: true AMOLED black for dark presets, softened
 /// soft-white for light presets. Preset hues never reach it.
-pub(crate) const EDITOR_SURFACE_DARK: [f32; 3] = [0.039, 0.039, 0.039];
+pub(crate) const EDITOR_SURFACE_DARK: [f32; 3] = [0.0, 0.0, 0.0];
 pub(crate) const EDITOR_SURFACE_LIGHT: [f32; 3] = [0.980, 0.980, 0.969];
 
 impl Theme {
@@ -146,10 +145,10 @@ impl Theme {
         Self {
             sepia: false,
             light: false,
-            panel: [0.07, 0.08, 0.1],
-            panel_dark: [0.1, 0.11, 0.13],
-            raised: [0.04, 0.05, 0.08],
-            border: [0.22, 0.24, 0.3],
+            panel: [0.0, 0.0, 0.0],
+            panel_dark: [0.0, 0.0, 0.0],
+            raised: [0.0, 0.0, 0.0],
+            border: [0.16, 0.16, 0.18],
             text: (235, 238, 242),
             text_bright: (240, 243, 248),
             text_muted: (212, 220, 230),
@@ -188,7 +187,12 @@ impl Theme {
         [self.panel[0], self.panel[1], self.panel[2], a]
     }
     pub fn panel_dark4(&self, a: f32) -> [f32; 4] {
-        [self.panel_dark[0], self.panel_dark[1], self.panel_dark[2], a]
+        [
+            self.panel_dark[0],
+            self.panel_dark[1],
+            self.panel_dark[2],
+            a,
+        ]
     }
     pub fn raised4(&self, a: f32) -> [f32; 4] {
         [self.raised[0], self.raised[1], self.raised[2], a]
@@ -329,7 +333,12 @@ impl EditorPalette {
         [self.flash_rgb[0], self.flash_rgb[1], self.flash_rgb[2], a]
     }
     pub fn focus4(&self, a: f32) -> [f32; 4] {
-        [self.table_focus[0], self.table_focus[1], self.table_focus[2], a]
+        [
+            self.table_focus[0],
+            self.table_focus[1],
+            self.table_focus[2],
+            a,
+        ]
     }
     pub fn callout_colors(&self, kind: CalloutKind) -> ([f32; 4], [f32; 4]) {
         let i = match kind {
@@ -491,7 +500,12 @@ fn span_rgb_f32(span: &InlineSpan, light: bool) -> [f32; 4] {
         }
         None => {
             let t = if light { DOC_TEXT_LIGHT } else { DOC_TEXT };
-            [t.0 as f32 / 255.0, t.1 as f32 / 255.0, t.2 as f32 / 255.0, 1.0]
+            [
+                t.0 as f32 / 255.0,
+                t.1 as f32 / 255.0,
+                t.2 as f32 / 255.0,
+                1.0,
+            ]
         }
     }
 }
@@ -887,6 +901,7 @@ fn nearest_block_path_in(
 /// window height — content scrolls underneath the frosted
 /// toolbar/status bars and shows through their blur instead
 /// of being clipped at the bar edges.
+#[cfg(test)]
 fn center_pane_bounds(left: f32, right: f32, logical_h: f32, scale: f32) -> TextBounds {
     TextBounds {
         left: (left * scale).max(0.0) as i32,
@@ -974,12 +989,32 @@ fn center_pane_scissor_rect(
     let sy = ((TOOLBAR_H * scale) as u32).min(phys_h);
     let ex = ((right * scale).max(0.0) as u32).min(phys_w);
     let ey = (((logical_h - STATUS_H) * scale) as u32).min(phys_h);
-    (
-        sx,
-        sy,
-        ex.saturating_sub(sx),
-        ey.saturating_sub(sy),
-    )
+    (sx, sy, ex.saturating_sub(sx), ey.saturating_sub(sy))
+}
+
+fn pane_scissor_rect(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    scale: f32,
+    phys_w: u32,
+    phys_h: u32,
+) -> (u32, u32, u32, u32) {
+    let sx = (x * scale).max(0.0).min(phys_w as f32) as u32;
+    let sy = (y * scale).max(0.0).min(phys_h as f32) as u32;
+    let ex = ((x + width) * scale).max(0.0).min(phys_w as f32) as u32;
+    let ey = ((y + height) * scale).max(0.0).min(phys_h as f32) as u32;
+    (sx, sy, ex.saturating_sub(sx), ey.saturating_sub(sy))
+}
+
+/// Thumb height for a scrollbar track, clamped to the track even
+/// when a short split pane makes it smaller than the usual minimum.
+fn scrollbar_thumb_height(track: f32, content: f32, min_thumb: f32) -> f32 {
+    if track <= 0.0 || content <= track {
+        return track.max(0.0);
+    }
+    (track * track / content).clamp(min_thumb.min(track), track)
 }
 
 /// Column separator geometry (unscrolled coordinates).
@@ -1140,6 +1175,173 @@ struct MediaTexture {
     height: u32,
 }
 
+/// Work item for the background media worker. Newly added media
+/// carries its in-memory bytes so display never waits on a DB read;
+/// existing attachments are read from a read-only workspace.
+enum MediaRequest {
+    Bytes {
+        id: String,
+        filename: String,
+        data: Vec<u8>,
+        db_path: std::path::PathBuf,
+    },
+    FromDb {
+        id: String,
+        db_path: std::path::PathBuf,
+    },
+}
+
+/// First message uploads the decoded image; the trim follows in a
+/// separate message so the first visible frame is never delayed by
+/// scanning for transparent borders.
+enum DecodedMedia {
+    Image {
+        id: String,
+        filename: String,
+        rgba: Vec<u8>,
+        w: u32,
+        h: u32,
+    },
+    Trim {
+        id: String,
+        rect: [f32; 4],
+    },
+    Failed {
+        id: String,
+    },
+}
+
+/// Offloads both SQLite blob reads and image decoding from the UI
+/// thread. A single worker processes requests in order and wakes the
+/// event loop as soon as an image is ready, so a cover shows up
+/// without blocking or waiting for an unrelated redraw.
+struct MediaDecoder {
+    tx: Option<std::sync::mpsc::Sender<MediaRequest>>,
+    rx: std::sync::mpsc::Receiver<DecodedMedia>,
+}
+
+impl MediaDecoder {
+    fn new(waker: Option<winit::event_loop::EventLoopProxy<crate::AppUserEvent>>) -> Self {
+        let (tx, req_rx) = std::sync::mpsc::channel::<MediaRequest>();
+        let (res_tx, rx) = std::sync::mpsc::channel::<DecodedMedia>();
+        if std::thread::Builder::new()
+            .name("media-decode".into())
+            .spawn(move || {
+                let wake = || {
+                    let _ = waker
+                        .as_ref()
+                        .map(|w| w.send_event(crate::AppUserEvent::MediaDecoded));
+                };
+                for req in req_rx {
+                    let (id, db_path, inline) = match req {
+                        MediaRequest::Bytes {
+                            id,
+                            filename,
+                            data,
+                            db_path,
+                        } => (id, db_path, Some((filename, data))),
+                        MediaRequest::FromDb { id, db_path } => (id, db_path, None),
+                    };
+                    // Fast path: raw decoded pixels already cached.
+                    // No SQLite blob read, no PNG/JPEG decompression.
+                    if let Some(cached) = crate::media_cache::load(&db_path, &id) {
+                        let filename = match inline {
+                            Some((name, _)) => name,
+                            None => templnote_storage::Workspace::open_read_only(&db_path)
+                                .ok()
+                                .and_then(|ws| ws.get_attachment_info(&id).ok().flatten())
+                                .map(|(name, _)| name)
+                                .unwrap_or_else(|| id.clone()),
+                        };
+                        let _ = res_tx.send(DecodedMedia::Image {
+                            id: id.clone(),
+                            filename,
+                            rgba: cached.rgba,
+                            w: cached.w,
+                            h: cached.h,
+                        });
+                        wake();
+                        if cached.trim != [0.0, 0.0, 1.0, 1.0] {
+                            let _ = res_tx.send(DecodedMedia::Trim {
+                                id,
+                                rect: cached.trim,
+                            });
+                            wake();
+                        }
+                        continue;
+                    }
+                    // Cache miss: use in-memory bytes from insert or
+                    // read the compressed blob from SQLite off-thread.
+                    let (filename, data) = match inline {
+                        Some(x) => x,
+                        None => match templnote_storage::Workspace::open_read_only(&db_path)
+                            .ok()
+                            .and_then(|ws| ws.get_attachment(&id).ok().flatten())
+                        {
+                            Some(att) => (att.filename, att.data),
+                            None => {
+                                let _ = res_tx.send(DecodedMedia::Failed { id });
+                                wake();
+                                continue;
+                            }
+                        },
+                    };
+                    let Some((rgba, w, h)) = decode_media_bytes(&data) else {
+                        let _ = res_tx.send(DecodedMedia::Failed { id });
+                        wake();
+                        continue;
+                    };
+                    let rect = crate::app_media::transparent_trim_rgba(&rgba, w, h);
+                    let _ = crate::media_cache::store(&db_path, &id, w, h, rect, &rgba);
+                    let _ = res_tx.send(DecodedMedia::Image {
+                        id: id.clone(),
+                        filename,
+                        rgba,
+                        w,
+                        h,
+                    });
+                    wake();
+                    if rect != [0.0, 0.0, 1.0, 1.0] {
+                        let _ = res_tx.send(DecodedMedia::Trim { id, rect });
+                        wake();
+                    }
+                }
+            })
+            .is_err()
+        {
+            return Self { tx: None, rx };
+        }
+        Self { tx: Some(tx), rx }
+    }
+}
+
+fn decode_media_bytes(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    // Header-only dimension guard before allocating the full bitmap
+    // (decompression-bomb protection for untrusted attachments).
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if dims.0 > 8192 || dims.1 > 8192 || (dims.0 as u64) * (dims.1 as u64) > 32_000_000 {
+        return None;
+    }
+    let decoded = image::load_from_memory(bytes).ok()?.to_rgba8();
+    // Display caps at the ~720px column; decode beyond ~2x that is
+    // pure memory waste (a 12MP photo is ~48MB at full res).
+    const MAX_DIM: u32 = 1440;
+    let image = if decoded.width() > MAX_DIM || decoded.height() > MAX_DIM {
+        let scale = (MAX_DIM as f32 / decoded.width().max(decoded.height()) as f32).min(1.0);
+        let w = (decoded.width() as f32 * scale).round().max(1.0) as u32;
+        let h = (decoded.height() as f32 * scale).round().max(1.0) as u32;
+        image::imageops::resize(&decoded, w, h, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let (w, h) = (image.width(), image.height());
+    Some((image.into_raw(), w, h))
+}
+
 /// Rust mirror of the `QuadInstance` struct in `quad.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -1273,7 +1475,9 @@ fn compute_cursor_pos(
 fn fold_row_carets(mut version: u64, rows: &[SidebarRowView]) -> u64 {
     for row in rows {
         if let Some(c) = &row.caret {
-            version = version.wrapping_mul(1_000_003) ^ (c.byte as u64);
+            version = version.wrapping_mul(1_000_003)
+                ^ (c.byte as u64)
+                ^ ((matches!(c.style, CaretStyle::Block) as u64) << 24);
             if let Some((s, e)) = &c.sel {
                 version ^= ((*s as u64) << 32) ^ ((*e as u64) << 48);
             }
@@ -1298,18 +1502,69 @@ fn compute_cursor_positions(buffer: &Buffer, offsets: &[usize]) -> Vec<(f32, f32
         .collect()
 }
 
-/// Caret quad with horizontal stretch toward the glide target:
-/// while a glide trails behind a jump, the quad extends from
-/// its drawn position toward the raw caret (capped at 28px),
-/// reading as motion rather than a step. Callers pass `raw_x`
-/// already adjusted (e.g. -1px) and `raw_y` with the y-offset
-/// applied; only the x offset is interpreted here.
-fn caret_quad(raw_x: f32, raw_y: f32, h: f32, off: (f32, f32), color: [f32; 4]) -> QuadInstance {
+/// Half-width fallback for a block caret when there is no glyph
+/// under it (empty input or EOL).
+fn caret_block_fallback_width(h: f32) -> f32 {
+    (h * 0.28).clamp(3.0, 12.0)
+}
+
+/// Width of the glyph (grapheme cluster) starting at `byte_offset`
+/// in a shaped buffer. Falls back to half a cell at EOL/empty.
+fn glyph_width_at(buffer: &Buffer, byte_offset: usize, is_empty: bool, h: f32) -> f32 {
+    let fallback = caret_block_fallback_width(h);
+    if is_empty {
+        return fallback;
+    }
+    let starts = buffer_line_starts(buffer);
+    let (line, local) = global_to_line_cursor(byte_offset, &starts);
+    for run in buffer.layout_runs() {
+        if run.line_i != line {
+            continue;
+        }
+        for glyph in run.glyphs {
+            if local >= glyph.start && local < glyph.end {
+                return glyph.w.max(1.0);
+            }
+        }
+        // EOL: half of the previous glyph's advance, else fallback.
+        if let Some(last) = run.glyphs.last() {
+            let half = last.w * 0.5;
+            if half > 0.5 {
+                return half;
+            }
+        }
+        return fallback;
+    }
+    fallback
+}
+
+fn caret_block_width(buffer: Option<&Buffer>, byte_offset: usize, is_empty: bool, h: f32) -> f32 {
+    match buffer {
+        Some(buf) => glyph_width_at(buf, byte_offset, is_empty, h),
+        None => caret_block_fallback_width(h),
+    }
+}
+
+/// Style-aware caret quad. `raw_x` is the true caret x; `width`
+/// is the measured block width (ignored for `CaretStyle::Line`).
+fn caret_quad_styled(
+    raw_x: f32,
+    raw_y: f32,
+    h: f32,
+    off: (f32, f32),
+    color: [f32; 4],
+    style: CaretStyle,
+    width: f32,
+) -> QuadInstance {
+    let (base_x, base_w) = match style {
+        CaretStyle::Line => (raw_x - 1.0, 2.0),
+        CaretStyle::Block => (raw_x, width.max(1.0)),
+    };
     let stretch = off.0.abs().min(28.0);
-    let x = if off.0 < 0.0 { raw_x + off.0 } else { raw_x };
+    let x = if off.0 < 0.0 { base_x + off.0 } else { base_x };
     QuadInstance {
         pos: [x, raw_y],
-        size: [2.0 + stretch, h],
+        size: [base_w + stretch, h],
         color,
     }
 }
@@ -1432,7 +1687,12 @@ fn create_instanced_quad_pipeline(
 fn create_blit_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
-) -> (wgpu::RenderPipeline, wgpu::BindGroupLayout, wgpu::Sampler) {
+) -> (
+    wgpu::RenderPipeline,
+    wgpu::BindGroupLayout,
+    wgpu::BindGroupLayout,
+    wgpu::Sampler,
+) {
     // Fullscreen textured-triangle blit of the cached scene.
     let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("Blit Shader"),
@@ -1469,9 +1729,52 @@ fn create_blit_pipeline(
             },
         ],
     });
+    // Scene blit also binds the previous scene texture so the
+    // fullscreen pass can crossfade old -> new without dimming.
+    let scene_blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Scene Blit Bind Group Layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(16),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    multisampled: false,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                },
+                count: None,
+            },
+        ],
+    });
     let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("Blit Pipeline Layout"),
-        bind_group_layouts: &[Some(&blit_layout)],
+        bind_group_layouts: &[Some(&scene_blit_layout)],
         immediate_size: 0,
     });
     let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1506,7 +1809,7 @@ fn create_blit_pipeline(
         cache: None,
     });
 
-    (blit_pipeline, blit_layout, blit_sampler)
+    (blit_pipeline, blit_layout, scene_blit_layout, blit_sampler)
 }
 
 /// Textured instanced quads for image/video blocks.
@@ -1681,6 +1984,12 @@ pub(crate) fn cover_band_height(surface_w: f32) -> f32 {
     (surface_w * 0.24).clamp(150.0, 300.0)
 }
 
+fn pane_cover_band_height(surface_w: f32, surface_h: f32) -> f32 {
+    // Reserve room for the title/tags chrome and a usable scroll
+    // area below the cover, even in short horizontal split panes.
+    cover_band_height(surface_w).min((surface_h - 180.0).max(90.0))
+}
+
 /// UV window into the cover image for the given band/focal/zoom,
 /// plus the draggable pixel ranges per axis. The image is scaled
 /// to cover the band (overflow cropped by the band edges), then
@@ -1733,7 +2042,16 @@ fn cover_uv_rect_trimmed(
     parallax_px: f32,
 ) -> ([f32; 2], [f32; 2], f32, f32) {
     let Some(t) = trim else {
-        return cover_uv_rect(img_w, img_h, band_w, band_h, focal_x, focal_y, zoom, parallax_px);
+        return cover_uv_rect(
+            img_w,
+            img_h,
+            band_w,
+            band_h,
+            focal_x,
+            focal_y,
+            zoom,
+            parallax_px,
+        );
     };
     let tw = ((t[2] - t[0]).clamp(0.001, 1.0)) * img_w;
     let th = ((t[3] - t[1]).clamp(0.001, 1.0)) * img_h;
@@ -1799,7 +2117,9 @@ struct LayoutCtx<'a> {
     /// Editor surface (center pane) geometry: the cover band spans
     /// this width edge to edge.
     surface_left: f32,
+    surface_top: f32,
     surface_width: f32,
+    surface_height: f32,
     /// Real document cursor for active-block detection (child
     /// column layouts receive the parent document's cursor).
     active_cursor: Option<Cursor>,
@@ -1859,14 +2179,12 @@ struct HeaderLayout {
 }
 
 struct CoverGeom {
-    /// Draw rect: always the full editor width (0..window width),
-    /// drawn under the side panels.
+    /// Draw rect for this page pane, sized to its visible surface.
     x0: f32,
     top: f32,
     width: f32,
     height: f32,
-    /// Visible surface rect (between panels) for hit-testing and
-    /// button placement.
+    /// Visible pane surface rect for hit-testing and button placement.
     vis_x0: f32,
     vis_width: f32,
     img_w: f32,
@@ -1988,17 +2306,28 @@ pub struct Renderer {
     caret_buffer: Option<wgpu::Buffer>,
     blit_pipeline: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
+    scene_blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     blit_bind_group: Option<wgpu::BindGroup>,
     media_pipeline: wgpu::RenderPipeline,
     drag_pipeline: wgpu::RenderPipeline,
-    pending_media: HashMap<String, Vec<u8>>,
+    media_decoder: MediaDecoder,
+    /// Attachments queued for background blob read + decoding.
+    media_in_flight: HashSet<String>,
+    /// IDs that should be retained (kept in sync with `prune_media`).
+    media_wanted: HashSet<String>,
+    /// Cover trim rects computed off-thread, consumed by the app.
+    decoded_cover_trims: Vec<(String, [f32; 4])>,
     media_labels: HashMap<String, String>,
     media_textures: HashMap<String, MediaTexture>,
     media_bind_groups: HashMap<String, wgpu::BindGroup>,
     media_buffer: Option<wgpu::Buffer>,
     media_capacity: usize,
     scene_epoch: u64,
+    /// Center-area split layout supplied by the app (pane id, rect).
+    pane_rects: Vec<(u64, f32, f32, f32, f32)>,
+    active_pane_id: Option<u64>,
+    pane_content_signature: u64,
     last_sidebar_hits: Vec<(f32, f32, f32, f32, String)>,
     /// Sidebar row highlighted as the current tree-drag drop target.
     tree_drop_node: Option<String>,
@@ -2062,8 +2391,9 @@ pub struct Renderer {
     last_table_focus: Option<TableFocusView>,
     /// (x, y, w, h, block_index) toggle chevron hit rects (screen coords).
     last_toggle_hits: Vec<(f32, f32, f32, f32, BlockPath)>,
-    /// Edit-caret positions from the last layout: (block,row,col) -> (x,y,h) unscrolled.
-    table_carets: HashMap<(usize, usize, usize), (f32, f32, f32)>,
+    /// Edit-caret positions from the last layout:
+    /// (block,row,col) -> (x,y,h,glyph-width) unscrolled.
+    table_carets: HashMap<(usize, usize, usize), (f32, f32, f32, f32)>,
     /// Table cell-edit selection rects (x, y, w, h) unscrolled.
     table_sels: TableRects,
     /// Table cell insert-flash rects (x, y, w, h, alpha factor).
@@ -2094,6 +2424,7 @@ pub struct Renderer {
     last_left_divider_x: Option<f32>,
     last_right_divider_x: Option<f32>,
     scene_texture: Option<wgpu::Texture>,
+    previous_scene_texture: Option<wgpu::Texture>,
     scene_key: Option<SceneKey>,
     stats_enabled: bool,
     full_frames: u64,
@@ -2146,6 +2477,8 @@ pub struct Renderer {
     /// Caret affinity at soft-wrap boundaries: true = after (caret
     /// sticks to the following line when arriving via Right/Down).
     caret_after: bool,
+    /// Caret shape for the document editor (Vim mode).
+    doc_caret_style: CaretStyle,
     /// IME composing text shown at the caret (not part of the document).
     ime_preedit: Option<String>,
     /// Trial 3D snow theme (own pass after the blit; see snow3d.rs).
@@ -2292,7 +2625,11 @@ fn monitor_frame_interval(window: &Window) -> Option<std::time::Duration> {
 }
 
 impl Renderer {
-    pub fn new(window: Arc<Window>, make_display_handle: &dyn Fn() -> OwnedDisplayHandle) -> Self {
+    pub fn new(
+        window: Arc<Window>,
+        make_display_handle: &dyn Fn() -> OwnedDisplayHandle,
+        media_waker: Option<winit::event_loop::EventLoopProxy<crate::AppUserEvent>>,
+    ) -> Self {
         // Tie the wgpu instance to winit's display connection (Wayland when
         // available, see main()). wgpu needs this to pick the right native
         // presentation platform, notably for EGL on Wayland.
@@ -2359,10 +2696,28 @@ impl Renderer {
 
         let (globals_buffer, globals_layout, globals_bind_group) =
             create_globals(&device, width, height);
-        let quad_pipeline = create_instanced_quad_pipeline(&device, config.format, &globals_layout, include_str!("quad.wgsl"), "Quad");
-        let fade_pipeline = create_instanced_quad_pipeline(&device, config.format, &globals_layout, include_str!("fade.wgsl"), "Fade");
-        let shadow_pipeline = create_instanced_quad_pipeline(&device, config.format, &globals_layout, include_str!("shadow.wgsl"), "Shadow");
-        let (blit_pipeline, blit_layout, blit_sampler) =
+        let quad_pipeline = create_instanced_quad_pipeline(
+            &device,
+            config.format,
+            &globals_layout,
+            include_str!("quad.wgsl"),
+            "Quad",
+        );
+        let fade_pipeline = create_instanced_quad_pipeline(
+            &device,
+            config.format,
+            &globals_layout,
+            include_str!("fade.wgsl"),
+            "Fade",
+        );
+        let shadow_pipeline = create_instanced_quad_pipeline(
+            &device,
+            config.format,
+            &globals_layout,
+            include_str!("shadow.wgsl"),
+            "Shadow",
+        );
+        let (blit_pipeline, blit_layout, scene_blit_layout, blit_sampler) =
             create_blit_pipeline(&device, config.format);
         let media_pipeline =
             create_media_pipeline(&device, config.format, &blit_layout, &globals_layout);
@@ -2451,17 +2806,24 @@ impl Renderer {
             caret_buffer: None,
             blit_pipeline,
             blit_layout,
+            scene_blit_layout,
             blit_sampler,
             blit_bind_group: None,
             media_pipeline,
             drag_pipeline,
-            pending_media: HashMap::new(),
+            media_decoder: MediaDecoder::new(media_waker),
+            media_in_flight: HashSet::new(),
+            media_wanted: HashSet::new(),
+            decoded_cover_trims: Vec::new(),
             media_labels: HashMap::new(),
             media_textures: HashMap::new(),
             media_bind_groups: HashMap::new(),
             media_buffer: None,
             media_capacity: 0,
             scene_epoch: 0,
+            pane_rects: Vec::new(),
+            active_pane_id: None,
+            pane_content_signature: 0,
             last_sidebar_hits: Vec::new(),
             tree_drop_node: None,
             last_gutter_hits: Vec::new(),
@@ -2517,6 +2879,7 @@ impl Renderer {
             last_left_divider_x: None,
             last_right_divider_x: None,
             scene_texture: None,
+            previous_scene_texture: None,
             scene_key: None,
             stats_enabled: std::env::var("RENDER_STATS")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
@@ -2546,6 +2909,7 @@ impl Renderer {
             zoom: 1.0,
             scale: os_scale,
             caret_after: false,
+            doc_caret_style: CaretStyle::Line,
             ime_preedit: None,
             snow,
             bloom,
@@ -2576,10 +2940,13 @@ impl Renderer {
         self.config.height as f32 / self.scale
     }
 
-    /// Height available to the document viewport (total height minus
-    /// the status bar).
+    /// Height available to the active pane's document viewport.
     pub fn view_height(&self) -> f32 {
-        (self.logical_height() - STATUS_H).max(100.0)
+        self.active_pane_id
+            .and_then(|id| self.pane_rects.iter().find(|pane| pane.0 == id))
+            .map(|pane| pane.4)
+            .unwrap_or_else(|| (self.logical_height() - TOOLBAR_H - STATUS_H).max(1.0))
+            .max(1.0)
     }
 
     /// Updates the OS display scale (window moved to another monitor /
@@ -2716,15 +3083,58 @@ impl Renderer {
 
     /// Sets the page-crossfade alpha for the blit (1.0 = opaque).
     pub fn insert_flash_active(&self) -> bool {
-        self.insert_flash
-            .is_some_and(|(_, _, _, t)| t.elapsed().as_secs_f32() < 0.3)
+        false
     }
 
-    pub fn set_fade(&self, alpha: f32) {
+    /// Preserve the currently displayed scene and begin a GPU-only
+    /// blend to the next rendered scene.
+    pub fn begin_scene_transition(&mut self) {
+        let Some(current) = self.scene_texture.as_ref() else {
+            return;
+        };
+        let previous = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Previous Scene"),
+            size: wgpu::Extent3d {
+                width: self.config.width,
+                height: self.config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Capture Previous Scene"),
+            });
+        encoder.copy_texture_to_texture(
+            current.as_image_copy(),
+            previous.as_image_copy(),
+            wgpu::Extent3d {
+                width: self.config.width,
+                height: self.config.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.previous_scene_texture = Some(previous);
+        self.blit_bind_group = None;
         self.queue.write_buffer(
             &self.fade_uniform,
             0,
-            bytemuck::bytes_of(&[alpha.clamp(0.0, 1.0), 0.0, 0.0, 0.0]),
+            bytemuck::bytes_of(&[0.0f32, 0.0, 0.0, 0.0]),
+        );
+    }
+
+    pub fn set_scene_blend(&self, t: f32) {
+        self.queue.write_buffer(
+            &self.fade_uniform,
+            0,
+            bytemuck::bytes_of(&[t.clamp(0.0, 1.0), 0.0, 0.0, 0.0]),
         );
     }
 
@@ -2743,6 +3153,14 @@ impl Renderer {
 
     pub fn bump_scene_epoch(&mut self) {
         self.scene_epoch += 1;
+    }
+
+    pub fn set_pane_layout(&mut self, active: u64, panes: Vec<(u64, f32, f32, f32, f32)>) {
+        if self.active_pane_id != Some(active) || self.pane_rects != panes {
+            self.active_pane_id = Some(active);
+            self.pane_rects = panes;
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
     }
 
     pub fn backdrop_transitioning(&self) -> bool {
@@ -2927,6 +3345,14 @@ impl Renderer {
         self.caret_after = after;
     }
 
+    /// Sets the document editor's caret shape (Vim mode).
+    pub fn set_doc_caret_style(&mut self, style: CaretStyle) {
+        if self.doc_caret_style != style {
+            self.doc_caret_style = style;
+            self.scene_epoch += 1;
+        }
+    }
+
     /// (block, alpha) gutter-icon fades for this frame (hover
     /// springs from the app layer; the dragged block is forced to
     /// full alpha at draw time).
@@ -2983,13 +3409,7 @@ impl Renderer {
 
     /// Captures an arbitrary screen rect (logical coords) from
     /// the scene texture as the floating drag ghost (tree rows).
-    pub fn begin_drag_capture_rect(
-        &mut self,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-    ) -> bool {
+    pub fn begin_drag_capture_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
         if self.drag_capture_active {
             return true;
         }
@@ -3182,7 +3602,6 @@ impl Renderer {
         candidates.first().map(|b| b.path)
     }
 
-
     /// (screen top, height) of a block in the last frame.
     pub fn frame_block_geometry(&self, path: &BlockPath) -> Option<(f32, f32)> {
         self.frame_blocks
@@ -3221,9 +3640,7 @@ impl Renderer {
                 .iter()
                 .position(|b| b.top > y)
                 .map(|i| col_blocks[i].path.index)
-                .unwrap_or_else(|| {
-                    col_blocks.last().map(|b| b.path.index + 1).unwrap_or(0)
-                });
+                .unwrap_or_else(|| col_blocks.last().map(|b| b.path.index + 1).unwrap_or(0));
             return Some(DragTarget::Before(Cursor {
                 block_index: ins,
                 byte_offset: 0,
@@ -3243,11 +3660,7 @@ impl Renderer {
             }
         }
         let fb = target.or_else(|| self.frame_blocks.last())?;
-        if fb.path.column.is_none()
-            && fb.height > 0.0
-            && y >= fb.top
-            && y < fb.top + fb.height
-        {
+        if fb.path.column.is_none() && fb.height > 0.0 && y >= fb.top && y < fb.top + fb.height {
             if x < fb.prefix_left + 28.0 {
                 return Some(DragTarget::NewColumn {
                     target: cursor_from_path(fb.path, 0),
@@ -3264,11 +3677,7 @@ impl Renderer {
         // Insert before the first block starting below y (or
         // append after the last block of its list).
         let last = self.frame_blocks.last()?;
-        let before = self
-            .frame_blocks
-            .iter()
-            .find(|b| b.top > y)
-            .unwrap_or(last);
+        let before = self.frame_blocks.iter().find(|b| b.top > y).unwrap_or(last);
         if before.top > y {
             Some(DragTarget::Before(cursor_from_path(before.path, 0)))
         } else {
@@ -3293,9 +3702,7 @@ impl Renderer {
     pub fn separator_at_point(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         self.last_separator_hits_screen
             .iter()
-            .find(|(hx, hy, hw, hh, _, _)| {
-                x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh
-            })
+            .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
             .map(|(_, _, _, _, top, boundary)| (*top, *boundary))
     }
 
@@ -3499,8 +3906,7 @@ impl Renderer {
             .iter()
             .enumerate()
             .filter(|(_, l)| {
-                !in_column
-                    || (l.path.top == cur_path.top && l.path.column == cur_path.column)
+                !in_column || (l.path.top == cur_path.top && l.path.column == cur_path.column)
             })
             .map(|(i, _)| i)
             .collect();
@@ -3532,10 +3938,7 @@ impl Renderer {
             // Boundary within the (column) line list: line start/end,
             // then cross to the flat neighbour block.
             let line = self.frame_lines[idx];
-            let block = self
-                .frame_blocks
-                .iter()
-                .find(|b| b.path == line.path)?;
+            let block = self.frame_blocks.iter().find(|b| b.path == line.path)?;
             if block.is_empty {
                 return Some((flat_neighbour(line_delta > 0).unwrap_or(cursor), used_x));
             }
@@ -3555,10 +3958,7 @@ impl Renderer {
             return Some((flat_neighbour(line_delta > 0).unwrap_or(cursor), used_x));
         }
         let line = self.frame_lines[lines[target_fc]];
-        let block = self
-            .frame_blocks
-            .iter()
-            .find(|b| b.path == line.path)?;
+        let block = self.frame_blocks.iter().find(|b| b.path == line.path)?;
         if block.is_empty {
             return Some((cursor_from_path(line.path, 0), used_x));
         }
@@ -3718,15 +4118,17 @@ impl Renderer {
                 // order-independent sum of per-entry hashes.
                 fn path_hash(p: &BlockPath) -> u64 {
                     let mut h = 0xcbf2_9ce4_8422_2325u64;
-                    for v in [p.top as u64, p.column.map_or(u64::MAX, |c| c as u64), p.index as u64] {
+                    for v in [
+                        p.top as u64,
+                        p.column.map_or(u64::MAX, |c| c as u64),
+                        p.index as u64,
+                    ] {
                         h ^= v.wrapping_add(0x9e37_79b9_7f4a_7c15);
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     }
                     h
                 }
-                let mut tick = self
-                    .drag_gutter_block
-                    .map_or(0, |p| path_hash(&p) | 2048);
+                let mut tick = self.drag_gutter_block.map_or(0, |p| path_hash(&p) | 2048);
                 for (p, a) in &self.gutter_alphas {
                     let e = path_hash(p) ^ ((a.clamp(0.0, 1.0) * 2048.0).round() as u64);
                     tick = tick.wrapping_add(e.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -3743,14 +4145,11 @@ impl Renderer {
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     }
                     // Commutative fold (no sort): order-free sum.
-                    tick = tick.wrapping_add(
-                        h ^ ((q as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-                    );
+                    tick = tick.wrapping_add(h ^ ((q as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
                 }
                 tick
             },
-            column_tick: column_hover
-                .map_or(0, |(top, b)| ((top as u64) << 16) | b as u64),
+            column_tick: column_hover.map_or(0, |(top, b)| ((top as u64) << 16) | b as u64),
             header_tick: {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 use std::hash::Hash;
@@ -3767,10 +4166,8 @@ impl Renderer {
                         ((hv.focal_x * 4096.0).round() as i64).hash(&mut hasher);
                         ((hv.focal_y * 4096.0).round() as i64).hash(&mut hasher);
                         ((hv.zoom * 4096.0).round() as i64).hash(&mut hasher);
-                        ((hv.cover_anim.clamp(0.0, 1.0) * 512.0).round() as i64)
-                            .hash(&mut hasher);
-                        ((hv.hover_alpha.clamp(0.0, 1.0) * 512.0).round() as i64)
-                            .hash(&mut hasher);
+                        ((hv.cover_anim.clamp(0.0, 1.0) * 512.0).round() as i64).hash(&mut hasher);
+                        ((hv.hover_alpha.clamp(0.0, 1.0) * 512.0).round() as i64).hash(&mut hasher);
                         ((hv.caret_offset.0 * 32.0).round() as i64).hash(&mut hasher);
                         ((hv.caret_offset.1 * 32.0).round() as i64).hash(&mut hasher);
                         if let Some((fs, fe, fa)) = &hv.flash {
@@ -3779,6 +4176,7 @@ impl Renderer {
                             ((fa * 64.0).round() as i64).hash(&mut hasher);
                         }
                         hv.sel.hash(&mut hasher);
+                        hv.caret_style.hash(&mut hasher);
                         hv.hover_cover.hash(&mut hasher);
                         hv.hover_title.hash(&mut hasher);
                         hv.dragging_cover.hash(&mut hasher);
@@ -3806,7 +4204,8 @@ impl Renderer {
                     // flash) never freeze on the cached frame.
                     t ^= ((tf.block_index as u64) << 8)
                         ^ ((tf.row as u64) << 20)
-                        ^ ((tf.col as u64) << 32);
+                        ^ ((tf.col as u64) << 32)
+                        ^ ((matches!(tf.caret_style, CaretStyle::Block) as u64) << 7);
                     if let Some((text, caret)) = &tf.editing {
                         use std::hash::{Hash, Hasher};
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3906,9 +4305,8 @@ impl Renderer {
     /// Page-header hit test (screen coordinates): buttons and
     /// ghosts first, then tag chips, title, and the cover band.
     pub fn header_hit_at_point(&self, x: f32, y: f32) -> Option<HeaderHit> {
-        let inside = |r: &(f32, f32, f32, f32)| {
-            x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
-        };
+        let inside =
+            |r: &(f32, f32, f32, f32)| x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3;
         if let Some((_, _, _, _, hit)) = self
             .last_cover_buttons
             .iter()
@@ -3926,9 +4324,11 @@ impl Renderer {
         {
             return Some(HeaderHit::AddTag);
         }
-        if let Some((_, _, _, _, i)) = self.last_tag_hits_screen.iter().find(|(hx, hy, hw, hh, _)| {
-            x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh
-        }) {
+        if let Some((_, _, _, _, i)) = self
+            .last_tag_hits_screen
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+        {
             return Some(HeaderHit::Tag(*i));
         }
         if let Some(r) = &self.last_title_rect_screen
@@ -3952,9 +4352,8 @@ impl Renderer {
     /// Whether the point is inside the title zone (title row plus
     /// the ghost-pill margin above/below it).
     pub fn point_in_title_zone(&self, x: f32, y: f32) -> bool {
-        self.last_title_zone_screen.is_some_and(|(bx, by, bw, bh)| {
-            x >= bx && x < bx + bw && y >= by && y < by + bh
-        })
+        self.last_title_zone_screen
+            .is_some_and(|(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh)
     }
 
     /// Draggable pixel ranges of the cover image at the current
@@ -4117,12 +4516,20 @@ impl Renderer {
             quads,
         );
         let color = self.caret_color(row.alpha.clamp(0.0, 1.0));
-        quads.push(caret_quad(
-            raw.0 - 1.0,
+        let width = caret_block_width(
+            Some(buf),
+            caret.byte.min(row.label.len()),
+            row.label.is_empty(),
+            h,
+        );
+        quads.push(caret_quad_styled(
+            raw.0,
             raw.1 + caret.offset.1,
             h,
             caret.offset,
             color,
+            caret.style,
+            width,
         ));
     }
 
@@ -4144,11 +4551,7 @@ impl Renderer {
 
     /// Like `link_at_point` but returns the full rect (for anchoring
     /// the hover preview card).
-    pub fn link_rect_at_point(
-        &self,
-        x: f32,
-        y: f32,
-    ) -> Option<(f32, f32, f32, f32, String)> {
+    pub fn link_rect_at_point(&self, x: f32, y: f32) -> Option<(f32, f32, f32, f32, String)> {
         self.last_link_hits
             .iter()
             .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
@@ -4273,7 +4676,7 @@ impl Renderer {
                 && block.path.column.is_none()
                 && tf.block_index == block.path.top
             {
-                if let Some((ex, ey, eh)) =
+                if let Some((ex, ey, eh, _)) =
                     self.table_carets.get(&(block.path.top, tf.row, tf.col))
                 {
                     return Some((*ex, ey - self.scroll_offset, *eh));
@@ -4474,6 +4877,7 @@ impl Renderer {
             }));
             self.scene_key = None;
             self.blit_bind_group = None;
+            self.previous_scene_texture = None;
         }
         self.scene_texture.clone().unwrap()
     }
@@ -4484,9 +4888,14 @@ impl Renderer {
         }
         let texture = self.scene_texture.as_ref()?;
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let previous_view = self
+            .previous_scene_texture
+            .as_ref()
+            .unwrap_or(texture)
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Blit Bind Group"),
-            layout: &self.blit_layout,
+            layout: &self.scene_blit_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -4499,6 +4908,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.fade_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&previous_view),
                 },
             ],
         });
@@ -4537,54 +4950,188 @@ impl Renderer {
             .iter()
             .find(|b| b.path == path_from_cursor(&cursor))?;
         let color = self.caret_color(1.0);
+        let style = self.doc_caret_style;
+        let (line_y_off, line_h) = match style {
+            CaretStyle::Block => (0.0, block.line_height.max(1.0)),
+            CaretStyle::Line => (2.0, (block.line_height - 4.0).max(1.0)),
+        };
         if block.kind == BlockKind::Table {
             let (x, y, h) = self.caret_screen_pos(cursor)?;
-            return Some(caret_quad(
+            let table_tf = self
+                .last_table_focus
+                .as_ref()
+                .filter(|tf| block.path.column.is_none() && tf.block_index == block.path.top);
+            let style = table_tf.map_or(style, |tf| tf.caret_style);
+            let width = table_tf
+                .and_then(|tf| {
+                    self.table_carets
+                        .get(&(block.path.top, tf.row, tf.col))
+                        .map(|(_, _, _, w)| *w)
+                })
+                .unwrap_or_else(|| caret_block_fallback_width(h));
+            return Some(caret_quad_styled(
                 x,
-                y + 2.0 + self.caret_offset.1,
-                (h - 4.0).max(1.0),
+                y + match style {
+                    CaretStyle::Block => self.caret_offset.1,
+                    CaretStyle::Line => 2.0 + self.caret_offset.1,
+                },
+                match style {
+                    CaretStyle::Block => h.max(1.0),
+                    CaretStyle::Line => (h - 4.0).max(1.0),
+                },
                 self.caret_offset,
                 color,
+                style,
+                width,
             ));
         }
         let (cx, cy) = self.cursor_local_pos(cursor)?;
-        Some(caret_quad(
+        let width = caret_block_width(
+            Some(&block.buffer),
+            cursor.byte_offset,
+            block.is_empty,
+            block.line_height,
+        );
+        Some(caret_quad_styled(
             block.left + cx,
-            block.top + cy + 2.0 + self.caret_offset.1,
-            (block.line_height - 4.0).max(1.0),
+            block.top + cy + line_y_off + self.caret_offset.1,
+            line_h,
             self.caret_offset,
             color,
+            style,
+            width,
         ))
     }
 
-    /// Registers attachment bytes for lazy image decoding and its
-    /// display label (original filename).
-    pub fn set_media_bytes(&mut self, id: String, filename: String, data: Vec<u8>) {
-        self.media_labels.insert(id.clone(), filename);
+    fn enqueue_media_request(&mut self, id: String, req: MediaRequest) {
         self.touch_media(&id);
-        self.pending_media.insert(id, data);
-        // Bound total queued-but-undecoded bytes: a document with
-        // hundreds of offscreen images otherwise holds every blob
-        // in RAM until they scroll into view. Evicted images show
-        // a placeholder until the next page switch re-queues them.
-        const PENDING_BUDGET: usize = 128 * 1024 * 1024;
-        loop {
-            let total: usize = self.pending_media.values().map(|v| v.len()).sum();
-            if total <= PENDING_BUDGET {
-                break;
-            }
-            let victim = self
-                .media_last_used
-                .iter()
-                .filter(|(vid, _)| {
-                    self.pending_media.contains_key(*vid) && !self.media_textures.contains_key(*vid)
-                })
-                .min_by_key(|(_, tick)| **tick)
-                .map(|(vid, _)| vid.clone());
-            let Some(victim) = victim else { break };
-            self.pending_media.remove(&victim);
-            self.media_last_used.remove(&victim);
+        self.media_wanted.insert(id.clone());
+        if self.media_textures.contains_key(&id) || self.media_in_flight.contains(&id) {
+            return;
         }
+        // Bound concurrent queued jobs so a document with many
+        // offscreen images cannot pile up unbounded work.
+        const MAX_IN_FLIGHT: usize = 16;
+        if self.media_in_flight.len() >= MAX_IN_FLIGHT {
+            return;
+        }
+        let Some(tx) = &self.media_decoder.tx else {
+            return;
+        };
+        if tx.send(req).is_ok() {
+            self.media_in_flight.insert(id);
+        }
+    }
+
+    /// Queues in-memory bytes from a newly added attachment directly
+    /// to the decoder, skipping the SQLite read-back on the hot path.
+    pub fn queue_media_bytes(
+        &mut self,
+        id: String,
+        filename: String,
+        data: Vec<u8>,
+        db_path: std::path::PathBuf,
+    ) {
+        self.enqueue_media_request(
+            id.clone(),
+            MediaRequest::Bytes {
+                id,
+                filename,
+                data,
+                db_path,
+            },
+        );
+    }
+
+    /// Queues an existing attachment for background blob read + decoding.
+    /// Neither the SQLite read nor the decode touches the UI thread.
+    pub fn queue_attachment(&mut self, id: String, db_path: std::path::PathBuf) {
+        self.enqueue_media_request(id.clone(), MediaRequest::FromDb { id, db_path });
+    }
+
+    /// Uploads finished background decodes and returns true when a
+    /// new texture or trim became available (invalidates cached scene).
+    pub fn poll_decoded_media(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.media_decoder.rx.try_recv() {
+            match msg {
+                DecodedMedia::Image {
+                    id,
+                    filename,
+                    rgba,
+                    w,
+                    h,
+                } => {
+                    self.media_in_flight.remove(&id);
+                    if !self.media_wanted.contains(&id) {
+                        continue;
+                    }
+                    self.media_labels.insert(id.clone(), filename);
+                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Media Image"),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w * 4),
+                            rows_per_image: Some(h),
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.media_textures.insert(
+                        id.clone(),
+                        MediaTexture {
+                            texture: texture.clone(),
+                            width: w,
+                            height: h,
+                        },
+                    );
+                    self.touch_media(&id);
+                    self.evict_media_over_budget(&id);
+                    changed = true;
+                }
+                DecodedMedia::Trim { id, rect } => {
+                    if self.media_wanted.contains(&id) {
+                        self.decoded_cover_trims.push((id, rect));
+                        changed = true;
+                    }
+                }
+                DecodedMedia::Failed { id } => {
+                    self.media_in_flight.remove(&id);
+                }
+            }
+        }
+        if changed {
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Cover trim rects computed on the decode worker.
+    pub fn take_decoded_cover_trims(&mut self) -> Vec<(String, [f32; 4])> {
+        std::mem::take(&mut self.decoded_cover_trims)
     }
 
     pub fn set_media_label(&mut self, id: &str, label: &str) {
@@ -4675,14 +5222,13 @@ impl Renderer {
             let Some(victim) = victim else { break };
             self.media_textures.remove(&victim);
             self.media_bind_groups.remove(&victim);
-            self.pending_media.remove(&victim);
             self.media_last_used.remove(&victim);
         }
     }
 
-    /// Whether decoded bytes or a texture are already held for `id`.
+    /// Whether a decoded texture or an in-flight decode exists for `id`.
     pub fn has_media(&self, id: &str) -> bool {
-        self.media_textures.contains_key(id) || self.pending_media.contains_key(id)
+        self.media_textures.contains_key(id) || self.media_in_flight.contains(id)
     }
 
     pub fn has_media_label(&self, id: &str) -> bool {
@@ -4690,19 +5236,26 @@ impl Renderer {
     }
 
     /// Drops every cached media asset whose id is not in `keep`
-    /// (called on page switches).
+    /// (called when the set of live panes changes).
     pub fn prune_media(&mut self, keep: &HashSet<String>) {
         // Icons (and the drag capture) live in the same maps but
         // are page-independent: retaining them avoids re-parsing
         // and re-uploading every icon on every page switch.
-        let retained = |id: &String| {
-            keep.contains(id) || id.starts_with("icon:") || id == "__drag__"
-        };
+        let retained =
+            |id: &String| keep.contains(id) || id.starts_with("icon:") || id == "__drag__";
+        let before = self.media_textures.len();
+        let before_pending = self.media_in_flight.len();
         self.media_textures.retain(|id, _| retained(id));
         self.media_bind_groups.retain(|id, _| retained(id));
-        self.pending_media.retain(|id, _| retained(id));
         self.media_labels.retain(|id, _| retained(id));
         self.media_last_used.retain(|id, _| retained(id));
+        self.media_wanted.retain(|id| retained(id));
+        self.media_in_flight.retain(|id| retained(id));
+        if self.media_textures.len() != before || self.media_in_flight.len() != before_pending {
+            // Invalidate the cached scene so a pruned image doesn't
+            // linger or flicker until an unrelated cache bust.
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
     }
 
     /// Rasterizes a vendored Lucide SVG (tinted) into a cached texture
@@ -4806,81 +5359,13 @@ impl Renderer {
         media_draws.push((format!("icon:{name}:{color}"), media_instances.len() - 1));
     }
 
+    /// Returns an already-decoded texture; decoding happens on the
+    /// background worker via `set_media_bytes` / `poll_decoded_media`.
     fn image_texture(&mut self, id: &str) -> Option<(wgpu::Texture, u32, u32)> {
-        if let Some(entry) = self.media_textures.get(id) {
-            let result = (entry.texture.clone(), entry.width, entry.height);
-            self.touch_media(id);
-            return Some(result);
-        }
-        let bytes = self.pending_media.remove(id)?;
-        // Header-only dimension guard before allocating the full
-        // bitmap (decompression-bomb protection for attachments
-        // decoded from untrusted documents).
-        let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
-            .with_guessed_format()
-            .ok()?
-            .into_dimensions()
-            .ok()?;
-        if dims.0 > 8192 || dims.1 > 8192 || (dims.0 as u64) * (dims.1 as u64) > 32_000_000 {
-            return None;
-        }
-        let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
-        // Display caps at the ~720px column; decode beyond ~2x that is
-        // pure memory waste (a 12MP photo is ~48MB at full res).
-        const MAX_DIM: u32 = 1440;
-        let image = if decoded.width() > MAX_DIM || decoded.height() > MAX_DIM {
-            let scale = (MAX_DIM as f32 / decoded.width().max(decoded.height()) as f32).min(1.0);
-            let w = (decoded.width() as f32 * scale).round().max(1.0) as u32;
-            let h = (decoded.height() as f32 * scale).round().max(1.0) as u32;
-            image::imageops::resize(&decoded, w, h, image::imageops::FilterType::Triangle)
-        } else {
-            decoded
-        };
-        let (width, height) = (image.width(), image.height());
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Media Image"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &image,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.media_textures.insert(
-            id.to_owned(),
-            MediaTexture {
-                texture: texture.clone(),
-                width,
-                height,
-            },
-        );
+        let entry = self.media_textures.get(id)?;
+        let result = (entry.texture.clone(), entry.width, entry.height);
         self.touch_media(id);
-        self.evict_media_over_budget(id);
-        Some((texture, width, height))
+        Some(result)
     }
 
     fn media_bind_group(&mut self, id: &str) -> Option<wgpu::BindGroup> {
@@ -4978,16 +5463,36 @@ impl Renderer {
             pass.set_bind_group(0, &blit_bind_group, &[]);
             pass.draw(0..3, 0..1);
             if show_caret {
-                // The live caret clips to the center pane like
-                // all other doc content.
-                let (sx, sy, sw, sh) = center_pane_scissor_rect(
-                    self.last_left_divider_x.unwrap_or(0.0),
-                    self.last_right_divider_x.unwrap_or_else(|| self.logical_width()),
-                    self.logical_height(),
-                    self.scale,
-                    self.config.width,
-                    self.config.height,
-                );
+                // The live caret clips to the active split pane
+                // like all other doc content.
+                let (sx, sy, sw, sh) =
+                    self.active_pane_id
+                        .and_then(|id| {
+                            self.pane_rects.iter().find(|pane| pane.0 == id).map(
+                                |(_, x, y, w, h)| {
+                                    pane_scissor_rect(
+                                        *x,
+                                        *y,
+                                        *w,
+                                        *h,
+                                        self.scale,
+                                        self.config.width,
+                                        self.config.height,
+                                    )
+                                },
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            center_pane_scissor_rect(
+                                self.last_left_divider_x.unwrap_or(0.0),
+                                self.last_right_divider_x
+                                    .unwrap_or_else(|| self.logical_width()),
+                                self.logical_height(),
+                                self.scale,
+                                self.config.width,
+                                self.config.height,
+                            )
+                        });
                 pass.set_scissor_rect(sx, sy, sw, sh);
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
@@ -5030,10 +5535,7 @@ impl Renderer {
         // Much tighter and smoother than the old double quad.
         let blur = 9.0 * s;
         let shadows = [QuadInstance {
-            pos: [
-                (cx + dx + 1.0) * s - blur,
-                (self.drag_top + 4.0) * s - blur,
-            ],
+            pos: [(cx + dx + 1.0) * s - blur, (self.drag_top + 4.0) * s - blur],
             size: [cw * s + 2.0 * blur, ch * s + 2.0 * blur],
             color: [blur / 255.0, (9.0 * s) / 255.0, 0.0, 0.32],
         }];
@@ -5249,18 +5751,21 @@ impl Renderer {
         base_x: f32,
         column_width: f32,
         surface_left: f32,
+        surface_top: f32,
         surface_width: f32,
+        surface_height: f32,
     ) -> Option<HeaderLayout> {
-        // The band always spans the full editor width; panels
-        // draw over its edges, hit-testing uses the visible part.
-        let band_w_full = self.logical_width();
-        let band_h_full = cover_band_height(band_w_full);
+        // A page cover belongs to its pane. Size and crop it against
+        // that pane's visible width so splitting never leaves one
+        // app-wide cover behind the individual pages.
+        let band_w = surface_width.max(0.0);
+        let band_h = pane_cover_band_height(band_w, surface_height);
         let cover_anim_h = if hv.cover_id.is_some() {
-            band_h_full * hv.cover_anim.clamp(0.0, 1.0)
+            band_h * hv.cover_anim.clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let mut y = TOOLBAR_H + cover_anim_h;
+        let mut y = surface_top + cover_anim_h;
         let cover = hv.cover_id.as_ref().and_then(|id| {
             // Media textures decode lazily on first draw; request
             // it here so the band geometry exists on frame one.
@@ -5271,13 +5776,13 @@ impl Renderer {
                 let (img_w, img_h) = (tex.width as f32, tex.height as f32);
                 // Subtle parallax: the image lags the scroll by
                 // 22% of it, within whatever range zoom leaves.
-                let parallax = (self.scroll_offset * 0.22).clamp(0.0, band_h_full * 0.5);
+                let parallax = (self.scroll_offset * 0.22).clamp(0.0, band_h * 0.5);
                 let (uv_offset, uv_scale, range_x, range_y) = cover_uv_rect_trimmed(
                     img_w,
                     img_h,
                     hv.cover_trim,
-                    band_w_full,
-                    band_h_full,
+                    band_w,
+                    band_h,
                     hv.focal_x,
                     hv.focal_y,
                     hv.zoom,
@@ -5293,9 +5798,9 @@ impl Renderer {
                     None => (img_w, img_h),
                 };
                 CoverGeom {
-                    x0: 0.0,
-                    top: TOOLBAR_H,
-                    width: band_w_full,
+                    x0: surface_left,
+                    top: surface_top,
+                    width: band_w,
                     height: cover_anim_h,
                     vis_x0: surface_left,
                     vis_width: surface_width,
@@ -5346,11 +5851,7 @@ impl Renderer {
             let mut row_w = 0.0f32;
             for tag in &hv.tags {
                 let buf = self.chip_buffer(tag);
-                let text_w = buf
-                    .layout_runs()
-                    .next()
-                    .map(|r| r.line_w)
-                    .unwrap_or(40.0);
+                let text_w = buf.layout_runs().next().map(|r| r.line_w).unwrap_or(40.0);
                 let w = text_w + 20.0;
                 if !row.is_empty() && row_w + 8.0 + w > column_width {
                     rows.push(std::mem::take(&mut row));
@@ -5391,7 +5892,7 @@ impl Renderer {
         let tags_bottom = y;
         y += 18.0;
         Some(HeaderLayout {
-            height: y - TOOLBAR_H,
+            height: y - surface_top,
             cover,
             title_buffer,
             title_top,
@@ -5453,34 +5954,45 @@ impl Renderer {
         self.scroll_seen_at = Some(now);
         self.scroll_seen_offset = self.scroll_offset;
         let vel_extra = (self.scroll_vel_smooth.abs() * 0.40).clamp(0.0, 1800.0);
-        let shape_top = self.scroll_offset - SHAPE_MARGIN_BEFORE - vel_extra;
-        let shape_bottom =
-            self.scroll_offset + self.view_height() + SHAPE_MARGIN_AFTER + vel_extra;
+        let shape_top = ctx.surface_top + self.scroll_offset - SHAPE_MARGIN_BEFORE - vel_extra;
+        let shape_bottom = ctx.surface_top
+            + self.scroll_offset
+            + ctx.surface_height
+            + SHAPE_MARGIN_AFTER
+            + vel_extra;
         let mut shaped_ids: HashSet<String> = HashSet::new();
         let shaped_cell_local = std::cell::RefCell::new(std::collections::HashSet::new());
         let shaped_cell = ctx.shaped_ids.unwrap_or(&shaped_cell_local);
         // Equation numbers by block id for rendered Math labels.
         let owned_equation_numbers;
-        let equation_numbers: &std::collections::HashMap<String, usize> =
-            match ctx.equation_numbers {
-                Some(m) => m,
-                None => {
-                    owned_equation_numbers = doc.equation_numbers();
-                    &owned_equation_numbers
-                }
-            };
+        let equation_numbers: &std::collections::HashMap<String, usize> = match ctx.equation_numbers
+        {
+            Some(m) => m,
+            None => {
+                owned_equation_numbers = doc.equation_numbers();
+                &owned_equation_numbers
+            }
+        };
         // Page header (cover + title + tags) sits above the blocks;
         // blocks start below it. Its height animates with the
         // cover spring, pushing content down / gliding it up.
         let header_layout: Option<HeaderLayout> = if ctx.show_doc {
             ctx.header.and_then(|hv| {
-                self.layout_header(hv, base_x, column_width, ctx.surface_left, ctx.surface_width)
+                self.layout_header(
+                    hv,
+                    base_x,
+                    column_width,
+                    ctx.surface_left,
+                    ctx.surface_top,
+                    ctx.surface_width,
+                    ctx.surface_height,
+                )
             })
         } else {
             None
         };
         if let Some(hl) = &header_layout {
-            y_cursor = TOOLBAR_H + hl.height;
+            y_cursor = ctx.surface_top + hl.height;
             caret_pos = (base_x, y_cursor);
         }
 
@@ -5518,10 +6030,10 @@ impl Renderer {
                 numbered_counters.clear();
                 prefix_icons.push(None);
                 laid_out.push(LaidOutBlock {
-                path: cur_path,
-                prefix_icon: None,
-                width: column_width,
-                track_left: base_x,
+                    path: cur_path,
+                    prefix_icon: None,
+                    width: column_width,
+                    track_left: base_x,
                     buffer: empty_buffer.clone(),
                     base_top: y_cursor,
                     buffer_top: y_cursor,
@@ -5547,13 +6059,7 @@ impl Renderer {
             // one (hidden/collapsed blocks neither take a gap nor
             // become the "previous" block).
             if let Some((prev_kind, prev_level)) = prev_visible {
-                y_cursor += gap_between(
-                    prev_kind,
-                    prev_level,
-                    block.kind,
-                    block.level,
-                    gap_scale,
-                );
+                y_cursor += gap_between(prev_kind, prev_level, block.kind, block.level, gap_scale);
             }
 
             if block.kind == BlockKind::Columns {
@@ -5590,7 +6096,9 @@ impl Renderer {
                         show_doc: true,
                         header: None,
                         surface_left: ctx.surface_left,
+                        surface_top: ctx.surface_top,
                         surface_width: ctx.surface_width,
+                        surface_height: ctx.surface_height,
                         active_cursor: ctx.active_cursor,
                         path_prefix: Some((idx, c)),
                         equation_numbers: Some(equation_numbers),
@@ -5701,10 +6209,10 @@ impl Renderer {
                     is_active || (y_cursor + est_table_h >= shape_top && y_cursor <= shape_bottom);
                 if !table_in_band {
                     laid_out.push(LaidOutBlock {
-                path: cur_path,
-                prefix_icon: None,
-                width: column_width,
-                track_left: base_x,
+                        path: cur_path,
+                        prefix_icon: None,
+                        width: column_width,
+                        track_left: base_x,
                         buffer: empty_buffer.clone(),
                         base_top: y_cursor + glide,
                         buffer_top: y_cursor + glide,
@@ -5792,7 +6300,14 @@ impl Renderer {
                             base_spans
                         };
                         let cell_w = (col_w - 16.0).max(20.0);
-                        let signature = spans_signature(BlockKind::Paragraph, spans, cell_w, block.align, block.font.as_deref(), self.theme.light);
+                        let signature = spans_signature(
+                            BlockKind::Paragraph,
+                            spans,
+                            cell_w,
+                            block.align,
+                            block.font.as_deref(),
+                            self.theme.light,
+                        );
                         let cache_key = format!("{}:table:{r}:{c}", block.id);
                         let buffer: Rc<Buffer> = match self.buffer_cache.get(&cache_key) {
                             Some(cached)
@@ -5809,8 +6324,8 @@ impl Renderer {
                                     doc_color_for(self.theme.light),
                                     &self.editor_font,
                                     &self.code_font,
-                                self.theme.light,
-                                block.font.as_deref(),
+                                    self.theme.light,
+                                    block.font.as_deref(),
                                 );
                                 let rich: Vec<(String, Attrs)> = spans
                                     .iter()
@@ -5821,8 +6336,8 @@ impl Renderer {
                                             doc_color_for(self.theme.light),
                                             &self.editor_font,
                                             &self.code_font,
-                                        self.theme.light,
-                                        block.font.as_deref(),
+                                            self.theme.light,
+                                            block.font.as_deref(),
                                         );
                                         (span.text.clone(), a)
                                     })
@@ -5888,9 +6403,15 @@ impl Renderer {
                                 focus.as_ref().unwrap().editing.as_ref().unwrap();
                             let (cx, cy) =
                                 compute_cursor_pos(buffer, *caret_byte, text.is_empty(), false);
+                            let caret_width = caret_block_width(
+                                Some(buffer.as_ref()),
+                                *caret_byte,
+                                text.is_empty(),
+                                cell_metrics.line_height,
+                            );
                             self.table_carets.insert(
                                 (idx, r, *c),
-                                (text_x + cx, top + cy, cell_metrics.line_height),
+                                (text_x + cx, top + cy, cell_metrics.line_height, caret_width),
                             );
                             let tf = focus.as_ref().unwrap();
                             if let Some((sel_s, sel_e)) = &tf.sel {
@@ -5940,8 +6461,11 @@ impl Renderer {
                         // Match caret_screen_pos: while editing, the
                         // caret sits at the edit position, not the
                         // cell origin (full/fast paths must agree).
-                        caret_pos = match (tf.editing.as_ref(), self.table_carets.get(&(idx, tf.row, tf.col))) {
-                            (Some(_), Some((ex, ey, _))) => (*ex, *ey),
+                        caret_pos = match (
+                            tf.editing.as_ref(),
+                            self.table_carets.get(&(idx, tf.row, tf.col)),
+                        ) {
+                            (Some(_), Some((ex, ey, _, _))) => (*ex, *ey),
                             _ => (cell.2 + 8.0, cell.3 + 4.0),
                         };
                         placed = true;
@@ -5955,10 +6479,10 @@ impl Renderer {
                 dummy.set_size(Some(column_width), None);
                 dummy.shape_until_scroll(&mut self.font_system, false);
                 laid_out.push(LaidOutBlock {
-                path: cur_path,
-                prefix_icon: None,
-                width: column_width,
-                track_left: base_x,
+                    path: cur_path,
+                    prefix_icon: None,
+                    width: column_width,
+                    track_left: base_x,
                     buffer: Rc::new(dummy),
                     base_top: y_cursor + glide,
                     buffer_top: y_cursor + glide,
@@ -6114,10 +6638,10 @@ impl Renderer {
                     skip_below_level = Some(block.level);
                 }
                 laid_out.push(LaidOutBlock {
-                path: cur_path,
-                prefix_icon: None,
-                width: column_width,
-                track_left: base_x,
+                    path: cur_path,
+                    prefix_icon: None,
+                    width: column_width,
+                    track_left: base_x,
                     buffer: empty_buffer.clone(),
                     base_top: y_cursor + glide,
                     buffer_top: y_cursor + media_offset + glide,
@@ -6190,7 +6714,10 @@ impl Renderer {
                         _ => "File".to_owned(),
                     });
                 label_span = InlineSpan::new(label);
-                (std::slice::from_ref(&label_span), doc_color_for(self.theme.light))
+                (
+                    std::slice::from_ref(&label_span),
+                    doc_color_for(self.theme.light),
+                )
             } else if preview_mode {
                 // View-only rendered preview; the stored source is
                 // untouched and returns when the block activates.
@@ -6267,7 +6794,14 @@ impl Renderer {
             } else {
                 display_spans
             };
-            let signature = spans_signature(block.kind, display_spans, max_width, block.align, block.font.as_deref(), self.theme.light);
+            let signature = spans_signature(
+                block.kind,
+                display_spans,
+                max_width,
+                block.align,
+                block.font.as_deref(),
+                self.theme.light,
+            );
 
             let buffer: Rc<Buffer> = match self.buffer_cache.get(&block.id) {
                 Some(cached) if cached.signature == signature && cached.max_width == max_width => {
@@ -6282,8 +6816,8 @@ impl Renderer {
                         default_color,
                         &self.editor_font,
                         &self.code_font,
-                    self.theme.light,
-                    block.font.as_deref(),
+                        self.theme.light,
+                        block.font.as_deref(),
                     );
                     let highlighted;
                     let effective_spans: &[InlineSpan] = if block.kind == BlockKind::Code
@@ -6305,8 +6839,8 @@ impl Renderer {
                                     default_color,
                                     &self.editor_font,
                                     &self.code_font,
-                                self.theme.light,
-                                block.font.as_deref(),
+                                    self.theme.light,
+                                    block.font.as_deref(),
                                 ),
                             )
                         }),
@@ -6372,10 +6906,8 @@ impl Renderer {
                 let eq_label_owned;
                 let lang_owned;
                 let lang: &str = if preview_mode && block.kind == BlockKind::Math {
-                    eq_label_owned = match (
-                        equation_numbers.get(&block.id),
-                        block.equation_label(),
-                    ) {
+                    eq_label_owned = match (equation_numbers.get(&block.id), block.equation_label())
+                    {
                         (Some(n), Some(label)) => format!("({n}) · {label}"),
                         (Some(n), None) => format!("({n})"),
                         _ => "math".to_owned(),
@@ -6395,7 +6927,12 @@ impl Renderer {
                     }
                 };
                 // Language label at the code panel's top-right.
-                let key = (format!("lang:{lang}"), 13.0f32.to_bits(), 18.0f32.to_bits(), self.theme.light);
+                let key = (
+                    format!("lang:{lang}"),
+                    13.0f32.to_bits(),
+                    18.0f32.to_bits(),
+                    self.theme.light,
+                );
                 let label_buf: Rc<Buffer> = match self.prefix_cache.get(&key) {
                     Some(cached) => cached.clone(),
                     None => {
@@ -6436,8 +6973,8 @@ impl Renderer {
                     && *prev_path == cur_path
                     && *prev_text != new_text
                 {
-                    self.insert_flash =
-                        flash_range(prev_text, &new_text).map(|(a, b)| (cur_path, a, b, Instant::now()));
+                    self.insert_flash = flash_range(prev_text, &new_text)
+                        .map(|(a, b)| (cur_path, a, b, Instant::now()));
                 }
                 self.prev_active_block = Some((cur_path, new_text));
                 let (cx, cy) = compute_cursor_pos(
@@ -6533,17 +7070,13 @@ impl Renderer {
             && real.column.is_some()
             && let Some(lb) = laid_out.iter().find(|l| l.path == path_from_cursor(&real))
         {
-            let (cx, cy) = compute_cursor_pos(
-                &lb.buffer,
-                real.byte_offset,
-                lb.is_empty,
-                self.caret_after,
-            );
+            let (cx, cy) =
+                compute_cursor_pos(&lb.buffer, real.byte_offset, lb.is_empty, self.caret_after);
             caret_pos = (lb.left + cx, lb.buffer_top + cy);
             caret_height = lb.line_height;
         }
 
-        self.content_height = y_cursor + MARGIN_TOP;
+        self.content_height = (y_cursor - ctx.surface_top).max(0.0) + MARGIN_TOP;
         // Caret reveal is animated app-side (scroll spring);
         // layout no longer snaps the offset here.
         let scroll = self.scroll_offset;
@@ -6551,55 +7084,57 @@ impl Renderer {
         // Remember this frame's layout (screen coordinates) for
         // hit-testing and visual-line navigation.
         if ctx.path_prefix.is_none() {
-        self.frame_blocks = laid_out
-            .iter()
-            .filter(|block| block.kind != BlockKind::Columns)
-            .map(|block| FrameBlock {
-                path: block.path,
-                width: block.width,
-                track_left: block.track_left,
-                top: block.base_top - scroll,
-                height: block.height,
-                line_height: block.line_height,
-                media_height: block.media_height,
-                prefix_left: block.prefix_left,
-                attachment_id: block.attachment_id.clone(),
-                is_empty: block.is_empty,
-                kind: block.kind,
-                left: block.left,
-                buffer: block.buffer.clone(),
-                table_cells: block
-                    .table_cells
-                    .iter()
-                    .map(|(r, c, x1, y1, x2, y2)| (*r, *c, *x1, *y1 - scroll, *x2, *y2 - scroll))
-                    .collect(),
-            })
-            .collect();
-        // Cache visual lines once per full frame (nav keys reuse them
-        // instead of re-walking every buffer's runs per keypress).
-        self.frame_lines.clear();
-        for block in &self.frame_blocks {
-            if block.kind == BlockKind::Table {
-                self.frame_lines.push(VisualLine {
+            self.frame_blocks = laid_out
+                .iter()
+                .filter(|block| block.kind != BlockKind::Columns)
+                .map(|block| FrameBlock {
                     path: block.path,
-                    line_top: 0.0,
-                    line_height: block.height,
-                });
-                continue;
+                    width: block.width,
+                    track_left: block.track_left,
+                    top: block.base_top - scroll,
+                    height: block.height,
+                    line_height: block.line_height,
+                    media_height: block.media_height,
+                    prefix_left: block.prefix_left,
+                    attachment_id: block.attachment_id.clone(),
+                    is_empty: block.is_empty,
+                    kind: block.kind,
+                    left: block.left,
+                    buffer: block.buffer.clone(),
+                    table_cells: block
+                        .table_cells
+                        .iter()
+                        .map(|(r, c, x1, y1, x2, y2)| {
+                            (*r, *c, *x1, *y1 - scroll, *x2, *y2 - scroll)
+                        })
+                        .collect(),
+                })
+                .collect();
+            // Cache visual lines once per full frame (nav keys reuse them
+            // instead of re-walking every buffer's runs per keypress).
+            self.frame_lines.clear();
+            for block in &self.frame_blocks {
+                if block.kind == BlockKind::Table {
+                    self.frame_lines.push(VisualLine {
+                        path: block.path,
+                        line_top: 0.0,
+                        line_height: block.height,
+                    });
+                    continue;
+                }
+                for run in block.buffer.layout_runs() {
+                    self.frame_lines.push(VisualLine {
+                        path: block.path,
+                        line_top: run.line_top,
+                        line_height: run.line_height,
+                    });
+                }
             }
-            for run in block.buffer.layout_runs() {
-                self.frame_lines.push(VisualLine {
-                    path: block.path,
-                    line_top: run.line_top,
-                    line_height: run.line_height,
-                });
-            }
-        }
         }
         // Viewport band (with margin) for culling decorations and text
         // areas of off-screen blocks.
-        let view_top = scroll - 240.0;
-        let view_bottom = scroll + self.view_height() + 240.0;
+        let view_top = ctx.surface_top + scroll - 240.0;
+        let view_bottom = ctx.surface_top + scroll + ctx.surface_height + 240.0;
 
         // Prefix icons for top-level entries come from the
         // parallel vec built during the loop (child entries were
@@ -6849,6 +7384,7 @@ impl Renderer {
     fn draw_frame_quads(
         &mut self,
         doc: &Document,
+        show_doc_selection: bool,
         laid_out: &[LaidOutBlock],
         sidebar: &SidebarView,
         right: &RightPanelView,
@@ -7031,7 +7567,7 @@ impl Renderer {
                 } else {
                     self.theme.icon.clone()
                 };
-                let x = 10.0 + row.depth as f32 * 16.0;
+                let x = slide_offset + 10.0 + row.depth as f32 * 16.0;
                 // Kind icon normally; hovering an expandable row
                 // crossfades it into the expand/collapse chevron.
                 // Clipped to the (possibly animating) panel width so
@@ -7300,8 +7836,8 @@ impl Renderer {
                     // box (per-block line height): headings, code
                     // and paragraphs each align to their own first
                     // text line instead of a fixed +3px at block top.
-                    let gutter_y = laid_out.base_top - scroll
-                        + ((laid_out.line_height - 16.0) / 2.0).max(0.0);
+                    let gutter_y =
+                        laid_out.base_top - scroll + ((laid_out.line_height - 16.0) / 2.0).max(0.0);
                     // Only viewport-band blocks need gutter hits:
                     // retaining one entry per block (100k+ on huge
                     // documents) made every mouse-move hit test a
@@ -7309,8 +7845,13 @@ impl Renderer {
                     if laid_out.base_top + laid_out.height >= view_top
                         && laid_out.base_top <= view_bottom
                     {
-                        self.last_gutter_hits
-                            .push((gutter_x - 2.0, gutter_y - 2.0, 28.0, 22.0, laid_out.path));
+                        self.last_gutter_hits.push((
+                            gutter_x - 2.0,
+                            gutter_y - 2.0,
+                            28.0,
+                            22.0,
+                            laid_out.path,
+                        ));
                     }
                     if self.drag_gutter_block == Some(laid_out.path)
                         && !self.is_drag_hidden(laid_out.path)
@@ -7368,7 +7909,8 @@ impl Renderer {
                             "[{}] {} · {}×{}",
                             match laid_out.path.column {
                                 None => laid_out.path.top.to_string(),
-                                Some(c) => format!("{}.{}:{}", laid_out.path.top, c, laid_out.path.index),
+                                Some(c) =>
+                                    format!("{}.{}:{}", laid_out.path.top, c, laid_out.path.index),
                             },
                             kind_display_name(laid_out.kind),
                             w.round() as i64,
@@ -7481,15 +8023,6 @@ impl Renderer {
                                 color: c,
                             });
                         }
-                        if let Some((sx, sy, sw2, sh, fa)) =
-                            self.table_flashes.get(&(laid_out.path.top, tf.row, tf.col))
-                        {
-                            quads.push(QuadInstance {
-                                pos: [*sx, *sy - scroll],
-                                size: [*sw2, *sh],
-                                color: self.editor_palette.flash4(0.3 * fa),
-                            });
-                        }
                     }
                 } else if matches!(
                     laid_out.kind,
@@ -7546,7 +8079,10 @@ impl Renderer {
                             laid_out.prefix_left,
                             top_screen + laid_out.height / 2.0 - 1.0,
                         ],
-                        size: [(laid_out.track_left + laid_out.width - laid_out.prefix_left).max(0.0), 2.0],
+                        size: [
+                            (laid_out.track_left + laid_out.width - laid_out.prefix_left).max(0.0),
+                            2.0,
+                        ],
                         color: self.editor_palette.divider,
                     });
                 }
@@ -7677,13 +8213,11 @@ impl Renderer {
                     seg_pos = seg_end;
                 }
             }
-            if let Some((sel_start, sel_end)) = doc.selection_range() {
+            if show_doc_selection && let Some((sel_start, sel_end)) = doc.selection_range() {
                 let paths = doc.flat_paths();
                 let start_path = path_from_cursor(&sel_start);
                 let end_path = path_from_cursor(&sel_end);
-                let sp = paths
-                    .iter()
-                    .position(|p| path_from_cursor(p) == start_path);
+                let sp = paths.iter().position(|p| path_from_cursor(p) == start_path);
                 let ep = paths.iter().position(|p| path_from_cursor(p) == end_path);
                 if let (Some(sp), Some(ep)) = (sp, ep) {
                     for fp in sp..=ep {
@@ -7703,13 +8237,9 @@ impl Renderer {
                             usize::MAX
                         };
                         let top_screen = lb.buffer_top - scroll;
-                        for (x, y, w, h) in range_rects(
-                            &lb.buffer,
-                            seg_start,
-                            seg_end,
-                            top_screen,
-                            lb.left,
-                        ) {
+                        for (x, y, w, h) in
+                            range_rects(&lb.buffer, seg_start, seg_end, top_screen, lb.left)
+                        {
                             let mut sel_color = self.editor_palette.selection;
                             sel_color[3] *= self.selection_alpha;
                             quads.push(QuadInstance {
@@ -7783,27 +8313,6 @@ impl Renderer {
                     size: [1.5, mh],
                     color: border,
                 });
-            }
-            // Recent-edit flash highlight (fades over 300ms).
-            if let Some((fpath, fa, fb, fstart)) = self.insert_flash {
-                let elapsed = fstart.elapsed().as_secs_f32();
-                if elapsed < 0.3
-                    && let Some(block) = laid_out.iter().find(|l| l.path == fpath)
-                    && block.base_top + block.height >= view_top
-                    && block.base_top <= view_bottom
-                {
-                    let alpha = (1.0 - elapsed / 0.3) * 0.3;
-                    let top_screen = block.buffer_top - scroll;
-                    for (x, y, w, h) in
-                        range_rects(&block.buffer, fa, fb, top_screen, block.left)
-                    {
-                        quads.push(QuadInstance {
-                            pos: [x, y + 1.0],
-                            size: [w, (h - 2.0).max(0.0)],
-                            color: self.editor_palette.flash4(alpha),
-                        });
-                    }
-                }
             }
         } else if let Some(db) = database {
             // Database grid: header, separators, selected-cell border.
@@ -8078,9 +8587,8 @@ impl Renderer {
         if let Some(lp) = link_preview {
             let panel_w = 340.0f32.min(self.logical_width() - 16.0).max(200.0);
             let panel_h = 20.0 + lp.lines.len() as f32 * 20.0;
-            let x = lp
-                .x
-                .clamp(8.0, (self.logical_width() - panel_w - 8.0).max(8.0));
+            let x =
+                lp.x.clamp(8.0, (self.logical_width() - panel_w - 8.0).max(8.0));
             let mut y = lp.y + 6.0 + lp.y_offset;
             if y + panel_h > self.logical_height() - STATUS_H - 8.0 {
                 y = (lp.y - panel_h - 6.0).max(TOOLBAR_H + 4.0);
@@ -8277,7 +8785,9 @@ impl Renderer {
                 overlay_quads.push(QuadInstance {
                     pos: [x, y + 4.0 + sel_slide * row_h],
                     size: [panel_w, row_h],
-                    color: self.theme.sel_color(menu.alpha * if menu.submenu.is_some() { 0.35 } else { 1.0 }),
+                    color: self
+                        .theme
+                        .sel_color(menu.alpha * if menu.submenu.is_some() { 0.35 } else { 1.0 }),
                 });
             }
             for (i, item) in menu.items.iter().enumerate() {
@@ -8450,6 +8960,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         doc: &Document,
+        inactive_panes: &[PaneDocView<'_>],
         sidebar: &SidebarView,
         right: &RightPanelView,
         toolbar: &ToolbarView,
@@ -8469,6 +8980,7 @@ impl Renderer {
         if self.backdrop.poll(&self.device, &self.queue) {
             self.scene_epoch += 1;
         }
+        self.poll_decoded_media();
         self.last_table_focus = table_focus.cloned();
         if self.backdrop.transitioning() {
             // Crossfade in progress: force full renders so the
@@ -8495,8 +9007,69 @@ impl Renderer {
         let hide_doc_caret = header.is_some_and(|hv| hv.title_edit.is_some())
             || switcher.is_some()
             || emoji.is_some()
+            || sidebar.focused
+            || right.focused
             || sidebar.rows.iter().any(|row| row.caret.is_some())
             || right.rows.iter().any(|row| row.caret.is_some());
+        let show_doc_selection = show_doc && !hide_doc_caret && !sidebar.focused && !right.focused;
+        let mut pane_signature = 0xcbf29ce484222325u64;
+        for pane in inactive_panes {
+            pane_signature ^= pane.id;
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            pane_signature ^= pane.doc.revision();
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            pane_signature ^= pane.scroll.to_bits() as u64;
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            let cursor = pane.doc.cursor();
+            pane_signature ^= cursor.block_index as u64;
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            pane_signature ^= cursor.byte_offset as u64;
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            if let Some((top, column)) = cursor.column {
+                pane_signature ^= ((top as u64) << 32) ^ column as u64;
+            }
+            pane_signature ^= matches!(pane.caret_style, CaretStyle::Block) as u64;
+            pane_signature ^= (pane.caret_after as u64) << 1;
+            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            pane_signature ^= pane
+                .title
+                .bytes()
+                .fold(0u64, |h, b| h.wrapping_mul(0x100000001b3) ^ u64::from(b));
+            for tag in pane.tags {
+                pane_signature ^= tag
+                    .bytes()
+                    .fold(0u64, |h, b| h.wrapping_mul(0x100000001b3) ^ u64::from(b));
+                pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            }
+            if let Some(id) = pane.cover_id {
+                pane_signature ^= id
+                    .bytes()
+                    .fold(0u64, |h, b| h.wrapping_mul(0x100000001b3) ^ u64::from(b));
+            }
+            pane_signature ^= pane.cover_focal_x.to_bits() as u64;
+            pane_signature ^= (pane.cover_focal_y.to_bits() as u64).rotate_left(13);
+            pane_signature ^= (pane.cover_zoom.to_bits() as u64).rotate_left(27);
+            pane_signature ^=
+                ((pane.cover_anim.clamp(0.0, 1.0) * 512.0).round() as i64 as u64).rotate_left(41);
+            if let Some(trim) = pane.cover_trim {
+                for value in trim {
+                    pane_signature ^= value.to_bits() as u64;
+                    pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+                }
+            }
+            let mut source_ids: Vec<_> = pane.source_blocks.iter().collect();
+            source_ids.sort();
+            for id in source_ids {
+                pane_signature ^= id
+                    .bytes()
+                    .fold(0u64, |h, b| h.wrapping_mul(0x100000001b3) ^ u64::from(b));
+                pane_signature = pane_signature.wrapping_mul(0x100000001b3);
+            }
+        }
+        if pane_signature != self.pane_content_signature {
+            self.pane_content_signature = pane_signature;
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
         let sidebar_width = if sidebar.open { sidebar.width } else { 0.0 };
         let right_width = if right.open { right.width } else { 0.0 };
         if self
@@ -8536,11 +9109,22 @@ impl Renderer {
             self.present_cached(caret, show_doc && !hide_doc_caret);
             return;
         }
-        let content_top = TOOLBAR_H + MARGIN_TOP;
         // Centered document column within the space between panels.
-        let avail_w = (self.logical_width() - sidebar_width - right_width).max(200.0);
+        let active_rect = self
+            .active_pane_id
+            .and_then(|id| self.pane_rects.iter().find(|p| p.0 == id))
+            .copied();
+        let (pane_left, pane_top, pane_width, _pane_height) =
+            active_rect.map(|(_, x, y, w, h)| (x, y, w, h)).unwrap_or((
+                sidebar_width,
+                TOOLBAR_H,
+                (self.logical_width() - sidebar_width - right_width).max(200.0),
+                self.logical_height() - TOOLBAR_H - STATUS_H,
+            ));
+        let avail_w = pane_width.max(120.0);
         let column_width = 720.0f32.min((avail_w - 2.0 * MARGIN_LEFT).max(100.0));
-        let base_x = sidebar_width + ((avail_w - column_width) / 2.0).max(MARGIN_LEFT);
+        let base_x = pane_left + ((avail_w - column_width) / 2.0).max(MARGIN_LEFT);
+        let content_top = pane_top + MARGIN_TOP;
         self.last_base_x = base_x;
         self.last_column_width = column_width;
         self.last_left_divider_x = sidebar.open.then_some(sidebar.width);
@@ -8554,7 +9138,10 @@ impl Renderer {
         );
 
         // Drop cached buffers for blocks that no longer exist.
-        let live_ids: HashSet<&str> = doc.flat_blocks().iter().map(|b| b.id.as_str()).collect();
+        let mut live_ids: HashSet<&str> = doc.flat_blocks().iter().map(|b| b.id.as_str()).collect();
+        for pane in inactive_panes {
+            live_ids.extend(pane.doc.flat_blocks().iter().map(|b| b.id.as_str()));
+        }
         self.buffer_cache.retain(|id, _| {
             // Plain block buffers are keyed by block id; table-cell
             // buffers by "<id>:table:<row>:<col>".
@@ -8573,8 +9160,10 @@ impl Renderer {
                 content_top,
                 show_doc,
                 header,
-                surface_left: sidebar_width,
-                surface_width: (self.logical_width() - sidebar_width - right_width).max(0.0),
+                surface_left: pane_left,
+                surface_top: pane_top,
+                surface_width: pane_width.max(0.0),
+                surface_height: _pane_height.max(0.0),
                 active_cursor: Some(doc.cursor()),
                 path_prefix: None,
                 equation_numbers: None,
@@ -8594,11 +9183,110 @@ impl Renderer {
         let group_rects = layout.group_rects;
         let view_top = layout.view_top;
         let view_bottom = layout.view_bottom;
+        let active_frame_blocks = std::mem::take(&mut self.frame_blocks);
+        let active_frame_lines = std::mem::take(&mut self.frame_lines);
+        let active_content_height = self.content_height;
+        let active_scroll = self.scroll_offset;
+        let active_scroll_seen_at = self.scroll_seen_at;
+        let active_scroll_seen_offset = self.scroll_seen_offset;
+        let active_scroll_vel_smooth = self.scroll_vel_smooth;
+        let active_caret_after = self.caret_after;
+        let active_source_blocks = self.source_blocks.clone();
+        let active_table_carets = std::mem::take(&mut self.table_carets);
+        let active_table_sels = std::mem::take(&mut self.table_sels);
+        let active_table_flashes = std::mem::take(&mut self.table_flashes);
+        let mut inactive_layouts = Vec::new();
+        for pane in inactive_panes {
+            let Some((_, px, py, pw, ph)) = self
+                .pane_rects
+                .iter()
+                .find(|rect| rect.0 == pane.id)
+                .copied()
+            else {
+                continue;
+            };
+            self.scroll_offset = pane.scroll.max(0.0);
+            self.caret_after = pane.caret_after;
+            self.source_blocks = pane.source_blocks.clone();
+            self.scroll_seen_at = None;
+            self.scroll_seen_offset = self.scroll_offset;
+            self.scroll_vel_smooth = 0.0;
+            self.table_carets.clear();
+            self.table_sels.clear();
+            self.table_flashes.clear();
+            let pane_column_width = 720.0f32.min((pw - 2.0 * MARGIN_LEFT).max(100.0));
+            let pane_base_x = px + ((pw - pane_column_width) / 2.0).max(MARGIN_LEFT);
+            let pane_header = HeaderView {
+                title: pane.title.to_owned(),
+                title_edit: None,
+                sel: None,
+                flash: None,
+                tags: pane.tags.to_vec(),
+                cover_id: pane.cover_id.map(str::to_owned),
+                cover_trim: pane.cover_trim,
+                focal_x: pane.cover_focal_x,
+                focal_y: pane.cover_focal_y,
+                zoom: pane.cover_zoom,
+                cover_anim: pane.cover_anim,
+                hover_alpha: 0.0,
+                caret_offset: (0.0, 0.0),
+                caret_style: pane.caret_style,
+                hover_cover: false,
+                hover_title: false,
+                dragging_cover: false,
+            };
+            let pane_layout = self.layout_document(
+                pane.doc,
+                &LayoutCtx {
+                    base_x: pane_base_x,
+                    column_width: pane_column_width,
+                    content_top: py + MARGIN_TOP,
+                    show_doc,
+                    header: Some(&pane_header),
+                    surface_left: px,
+                    surface_top: py,
+                    surface_width: pw,
+                    surface_height: ph,
+                    active_cursor: Some(pane.doc.cursor()),
+                    path_prefix: None,
+                    equation_numbers: None,
+                    shaped_ids: None,
+                },
+            );
+            inactive_layouts.push((
+                pane.id,
+                pane.doc,
+                pane.title,
+                pane.cover_id,
+                pane.caret_style,
+                pane.scroll.max(0.0),
+                px,
+                py,
+                pw,
+                ph,
+                pane_base_x,
+                pane_column_width,
+                pane_layout,
+            ));
+        }
+        self.frame_blocks = active_frame_blocks;
+        self.frame_lines = active_frame_lines;
+        self.content_height = active_content_height;
+        self.scroll_offset = active_scroll;
+        self.scroll_seen_at = active_scroll_seen_at;
+        self.scroll_seen_offset = active_scroll_seen_offset;
+        self.scroll_vel_smooth = active_scroll_vel_smooth;
+        self.caret_after = active_caret_after;
+        self.source_blocks = active_source_blocks;
+        self.table_carets = active_table_carets;
+        self.table_sels = active_table_sels;
+        self.table_flashes = active_table_flashes;
 
         // 2. Inline decorations (highlight/code backgrounds, underline,
         //    strikethrough), selection highlights, quote bars, dividers,
         //    then the caret. All are drawn behind the text.
         let mut quads: Vec<QuadInstance> = Vec::new();
+        let mut extra_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
         let mut media_instances: Vec<MediaQuad> = Vec::new();
         let mut media_draws: Vec<(String, usize)> = Vec::new();
         let mut overlay_quads: Vec<QuadInstance> = Vec::new();
@@ -8607,6 +9295,7 @@ impl Renderer {
         let mut shadow_quads: Vec<QuadInstance> = Vec::new();
         let mut fade_instances: Vec<QuadInstance> = Vec::new();
         let mut cover_instance_idx: Option<usize> = None;
+        let mut cover_fade_idx: Option<usize> = None;
         let mut cover_att_id: Option<String> = None;
         let mut cover_vis_rect: Option<(f32, f32, f32, f32)> = None;
         self.last_link_hits.clear();
@@ -8623,6 +9312,7 @@ impl Renderer {
             doc_media,
         ) = self.draw_frame_quads(
             doc,
+            show_doc_selection,
             &laid_out,
             sidebar,
             right,
@@ -8632,37 +9322,307 @@ impl Renderer {
             link_popup,
             link_preview,
             database,
-                settings,
-                emoji,
-                block_menu,
-                &prefix_icons,
-                table_focus_arg.as_ref(),
-                base_x,
-                column_width,
-                content_top,
-                scroll,
-                view_top,
-                view_bottom,
-                &mut quads,
-                &mut media_instances,
-                &mut media_draws,
-                &mut overlay_quads,
-                &mut overlay_media_instances,
-                &mut overlay_media_draws,
-                &mut shadow_quads,
+            settings,
+            emoji,
+            block_menu,
+            &prefix_icons,
+            table_focus_arg.as_ref(),
+            base_x,
+            column_width,
+            content_top,
+            scroll,
+            view_top,
+            view_bottom,
+            &mut quads,
+            &mut media_instances,
+            &mut media_draws,
+            &mut overlay_quads,
+            &mut overlay_media_instances,
+            &mut overlay_media_draws,
+            &mut shadow_quads,
+        );
+        let mut doc_media = doc_media;
+        let mut inactive_cover_fades = HashMap::new();
+        let mut inactive_cover_draws: Vec<(String, usize, (u32, u32, u32, u32))> = Vec::new();
+        let mut pane_doc_ranges = vec![(
+            doc_quad_range,
+            pane_scissor_rect(
+                pane_left,
+                pane_top,
+                pane_width,
+                _pane_height,
+                self.scale,
+                self.config.width,
+                self.config.height,
+            ),
+        )];
+        let mut inactive_media_scissors = HashMap::new();
+        for (
+            _id,
+            _pane_doc,
+            _title,
+            cover_id,
+            _caret_style,
+            pane_scroll,
+            px,
+            py,
+            pw,
+            ph,
+            _pane_base_x,
+            _pane_column_width,
+            pane_layout,
+        ) in &inactive_layouts
+        {
+            if !show_doc {
+                continue;
+            }
+            let start = quads.len();
+            let clip = pane_scissor_rect(
+                *px,
+                *py,
+                *pw,
+                *ph,
+                self.scale,
+                self.config.width,
+                self.config.height,
             );
+            if let Some(header_layout) = &pane_layout.header {
+                let text_bounds = TextBounds {
+                    left: clip.0 as i32,
+                    top: clip.1 as i32,
+                    right: clip.0.saturating_add(clip.2) as i32,
+                    bottom: clip.1.saturating_add(clip.3) as i32,
+                };
+                if let (Some(cover), Some(att_id)) = (header_layout.cover.as_ref(), cover_id)
+                    && cover.height > 0.5
+                    && self.media_textures.contains_key(*att_id)
+                {
+                    let screen_top = cover.top - *pane_scroll;
+                    let media_index = media_instances.len();
+                    media_instances.push(MediaQuad {
+                        pos: [cover.x0, screen_top],
+                        size: [cover.width, cover.height],
+                        uv_offset: cover.uv_offset,
+                        uv_scale: cover.uv_scale,
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                    });
+                    media_draws.push(((*att_id).to_owned(), media_index));
+                    doc_media.insert(media_index);
+                    inactive_media_scissors.insert(media_index, clip);
+                    inactive_cover_draws.push(((*att_id).to_owned(), media_index, clip));
+                    let fade_index = fade_instances.len();
+                    let surface = self.theme.editor_surface();
+                    fade_instances.push(QuadInstance {
+                        pos: [cover.x0, screen_top],
+                        size: [cover.width, cover.height],
+                        color: [surface[0], surface[1], surface[2], 0.55],
+                    });
+                    inactive_cover_fades.insert(media_index, fade_index);
+                }
+                extra_specs.push((
+                    header_layout.title_buffer.clone(),
+                    *_pane_base_x,
+                    header_layout.title_top - *pane_scroll,
+                    text_bounds,
+                    doc_color_for(self.theme.light),
+                ));
+                for tag in &header_layout.tags {
+                    let screen_y = tag.y - *pane_scroll;
+                    quads.push(QuadInstance {
+                        pos: [tag.x, screen_y],
+                        size: [tag.w, tag.h],
+                        color: self.editor_palette.code_span_bg,
+                    });
+                    let text_w = tag
+                        .buffer
+                        .layout_runs()
+                        .next()
+                        .map(|run| run.line_w)
+                        .unwrap_or(0.0);
+                    let line_h = tag
+                        .buffer
+                        .layout_runs()
+                        .next()
+                        .map(|run| run.line_height)
+                        .unwrap_or(16.0);
+                    extra_specs.push((
+                        tag.buffer.clone(),
+                        tag.x + (tag.w - text_w) / 2.0,
+                        screen_y + (tag.h - line_h) / 2.0,
+                        text_bounds,
+                        doc_color_for(self.theme.light),
+                    ));
+                }
+            }
+            for block in pane_layout.laid_out.iter().filter(|block| {
+                block.base_top + block.height >= pane_layout.view_top
+                    && block.base_top <= pane_layout.view_bottom
+            }) {
+                let y = block.base_top - *pane_scroll;
+                if let Some(icon) = block.prefix_icon {
+                    let before = media_instances.len();
+                    self.push_icon(
+                        icon,
+                        &self.theme.icon.clone(),
+                        block.prefix_left + 8.0,
+                        y + (block.line_height - 16.0) / 2.0,
+                        16.0,
+                        1.0,
+                        &mut media_instances,
+                        &mut media_draws,
+                    );
+                    for index in before..media_instances.len() {
+                        doc_media.insert(index);
+                        inactive_media_scissors.insert(index, clip);
+                    }
+                }
+                match block.kind {
+                    BlockKind::Code | BlockKind::Math | BlockKind::Diagram => {
+                        quads.push(QuadInstance {
+                            pos: [block.track_left, y],
+                            size: [block.width, block.height],
+                            color: self.theme.panel4(0.42),
+                        });
+                    }
+                    BlockKind::Divider => {
+                        quads.push(QuadInstance {
+                            pos: [block.track_left, y + block.height * 0.5],
+                            size: [block.width, 1.0],
+                            color: self.editor_palette.divider,
+                        });
+                    }
+                    _ => {}
+                }
+                for (_, _, x1, y1, x2, y2) in &block.table_cells {
+                    let x1 = *x1;
+                    let y1 = *y1 - *pane_scroll;
+                    let x2 = *x2;
+                    let y2 = *y2 - *pane_scroll;
+                    let border = self.theme.border4(0.9);
+                    quads.extend([
+                        QuadInstance {
+                            pos: [x1, y1],
+                            size: [(x2 - x1).max(0.0), 1.0],
+                            color: border,
+                        },
+                        QuadInstance {
+                            pos: [x1, y2 - 1.0],
+                            size: [(x2 - x1).max(0.0), 1.0],
+                            color: border,
+                        },
+                        QuadInstance {
+                            pos: [x1, y1],
+                            size: [1.0, (y2 - y1).max(0.0)],
+                            color: border,
+                        },
+                        QuadInstance {
+                            pos: [x2 - 1.0, y1],
+                            size: [1.0, (y2 - y1).max(0.0)],
+                            color: border,
+                        },
+                    ]);
+                }
+                if block.media_texture.is_some()
+                    && let Some(att_id) = &block.attachment_id
+                {
+                    let index = media_instances.len();
+                    doc_media.insert(index);
+                    inactive_media_scissors.insert(index, clip);
+                    media_instances.push(MediaQuad {
+                        pos: [block.prefix_left, y],
+                        size: [block.media_width, (block.media_height - 8.0).max(0.0)],
+                        uv_offset: [0.0, 0.0],
+                        uv_scale: [1.0, 1.0],
+                        tint: [1.0, 1.0, 1.0, 1.0],
+                    });
+                    media_draws.push((att_id.clone(), index));
+                }
+            }
+            for separator in &pane_layout.separators {
+                quads.push(QuadInstance {
+                    pos: [separator.x, separator.top - *pane_scroll],
+                    size: [1.0, separator.height],
+                    color: self.editor_palette.divider,
+                });
+            }
+            let scroll_top = pane_layout
+                .header
+                .as_ref()
+                .map_or(*py + MARGIN_TOP, |header| *py + header.height + 8.0);
+            let scroll_height = (*py + *ph - scroll_top).max(0.0);
+            let content_height = (pane_layout.end_y - scroll_top + MARGIN_TOP).max(scroll_height);
+            if scroll_height > 0.0 && content_height > scroll_height + 1.0 {
+                let thumb_height = scrollbar_thumb_height(scroll_height, content_height, 28.0);
+                let travel = (scroll_height - thumb_height).max(0.0);
+                let max_scroll = (content_height - scroll_height).max(1.0);
+                let thumb_y = scroll_top + (*pane_scroll / max_scroll * travel).clamp(0.0, travel);
+                quads.push(QuadInstance {
+                    pos: [*px + *pw - 8.0, scroll_top],
+                    size: [4.0, scroll_height],
+                    color: self.editor_palette.scroll_track,
+                });
+                quads.push(QuadInstance {
+                    pos: [*px + *pw - 8.0, thumb_y],
+                    size: [4.0, thumb_height],
+                    color: self.editor_palette.scroll_thumb,
+                });
+            }
+            let end = quads.len();
+            pane_doc_ranges.push(((start, end), clip));
+        }
 
+        // Draw only the thin shared dividers between panes. Focus
+        // does not add an outline around the active pane.
+        for i in 0..self.pane_rects.len() {
+            let (_, ax, ay, aw, ah) = self.pane_rects[i];
+            for &(_, bx, by, bw, bh) in &self.pane_rects[i + 1..] {
+                let color = self.editor_palette.divider;
+                if (ax + aw - bx).abs() <= 0.5 || (bx + bw - ax).abs() <= 0.5 {
+                    let top = ay.max(by);
+                    let bottom = (ay + ah).min(by + bh);
+                    if bottom > top {
+                        let x = if (ax + aw - bx).abs() <= 0.5 {
+                            (ax + aw + bx) * 0.5
+                        } else {
+                            (bx + bw + ax) * 0.5
+                        };
+                        quads.push(QuadInstance {
+                            pos: [x - 0.5, top],
+                            size: [1.0, bottom - top],
+                            color,
+                        });
+                    }
+                }
+                if (ay + ah - by).abs() <= 0.5 || (by + bh - ay).abs() <= 0.5 {
+                    let left = ax.max(bx);
+                    let right = (ax + aw).min(bx + bw);
+                    if right > left {
+                        let y = if (ay + ah - by).abs() <= 0.5 {
+                            (ay + ah + by) * 0.5
+                        } else {
+                            (by + bh + ay) * 0.5
+                        };
+                        quads.push(QuadInstance {
+                            pos: [left, y - 0.5],
+                            size: [right - left, 1.0],
+                            color,
+                        });
+                    }
+                }
+            }
+        }
         // Document scrollbar in the center pane's right edge.
         // Fades out when idle (hit rect retained so hover can
         // wake it) and widens while hot (hover/drag).
         {
             let track_w = if self.scrollbar_hot { 10.0 } else { 6.0 };
-            let track_x = self.logical_width() - right_width - 12.0 - (track_w - 6.0);
+            let track_x = pane_left + pane_width - 12.0 - (track_w - 6.0);
             let track_top = content_top + 8.0;
-            let track_h = (self.view_height() - track_top - 8.0).max(0.0);
-            let view_h = self.view_height() - content_top;
+            let pane_bottom = pane_top + _pane_height;
+            let track_h = (pane_bottom - track_top - 8.0).max(0.0);
+            let view_h = (pane_bottom - content_top).max(0.0);
             if self.content_height > view_h && track_h > 0.0 {
-                let thumb_h = (view_h * view_h / self.content_height).clamp(32.0, track_h);
+                let thumb_h = scrollbar_thumb_height(track_h, self.content_height, 32.0);
                 let thumb_y = track_top
                     + (self.scroll_offset / self.content_height * (track_h - thumb_h))
                         .clamp(0.0, track_h - thumb_h);
@@ -8751,7 +9711,64 @@ impl Renderer {
         // in the present pass below.
 
         // Layout is logical; GPU quads are physical.
-        let mut extra_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
+        for (
+            _id,
+            _pane_doc,
+            _title,
+            _cover_id,
+            _caret_style,
+            pane_scroll,
+            x,
+            y,
+            width,
+            height,
+            _pane_base_x,
+            _pane_column_width,
+            pane_layout,
+        ) in &inactive_layouts
+        {
+            let clip = pane_scissor_rect(
+                *x,
+                *y,
+                *width,
+                *height,
+                self.scale,
+                self.config.width,
+                self.config.height,
+            );
+            let bounds = TextBounds {
+                left: clip.0 as i32,
+                top: clip.1 as i32,
+                right: clip.0.saturating_add(clip.2) as i32,
+                bottom: clip.1.saturating_add(clip.3) as i32,
+            };
+            for block in &pane_layout.laid_out {
+                extra_specs.push((
+                    block.buffer.clone(),
+                    block.left,
+                    block.buffer_top - *pane_scroll,
+                    bounds,
+                    self.theme.text_color(),
+                ));
+            }
+            for (buffer, left, top) in pane_layout
+                .prefix_buffers
+                .iter()
+                .chain(pane_layout.table_buffers.iter())
+                .chain(pane_layout.code_labels.iter())
+                .filter(|(_, _, top)| {
+                    *top >= pane_layout.view_top - 40.0 && *top <= pane_layout.view_bottom
+                })
+            {
+                extra_specs.push((
+                    buffer.clone(),
+                    *left,
+                    *top - *pane_scroll,
+                    bounds,
+                    self.theme.text_color(),
+                ));
+            }
+        }
 
         // Column separators: 1px edges between tracks (widened +
         // accented on hover/drag), plus group rects for drag-drop
@@ -8831,11 +9848,7 @@ impl Renderer {
                             .find(|g| g.top_index == sep.top_index)
                             .map(|g| {
                                 let l = g.tracks.get(sep.boundary).map(|t| t.1).unwrap_or(0.0);
-                                let r = g
-                                    .tracks
-                                    .get(sep.boundary + 1)
-                                    .map(|t| t.1)
-                                    .unwrap_or(0.0);
+                                let r = g.tracks.get(sep.boundary + 1).map(|t| t.1).unwrap_or(0.0);
                                 format!("{}px · {}px", l.round() as i64, r.round() as i64)
                             })
                             .unwrap_or_default()
@@ -8843,11 +9856,7 @@ impl Renderer {
                         "Drag to resize · Double-click to equalize".to_owned()
                     };
                     let buf = self.label_buffer(&label, 12.5, Color::rgb(255, 255, 255), &ui_font);
-                    let tw = buf
-                        .layout_runs()
-                        .next()
-                        .map(|r| r.line_w)
-                        .unwrap_or(120.0);
+                    let tw = buf.layout_runs().next().map(|r| r.line_w).unwrap_or(120.0);
                     let chip_w = tw + 20.0;
                     let chip_x = (sep.x - chip_w / 2.0)
                         .clamp(4.0, (self.logical_width() - chip_w - 4.0).max(4.0));
@@ -8910,9 +9919,7 @@ impl Renderer {
                         }
                     }
                     DragPreview::NewColumn(target, side) => {
-                        if let Some(fb) =
-                            self.frame_blocks.iter().find(|b| b.path == target)
-                        {
+                        if let Some(fb) = self.frame_blocks.iter().find(|b| b.path == target) {
                             let x = if side < 0 {
                                 fb.track_left - 6.0
                             } else {
@@ -8943,12 +9950,15 @@ impl Renderer {
         self.last_tag_hits_screen.clear();
         self.last_add_cover_screen = None;
         self.last_add_tag_screen = None;
+        let active_header_quad_start = quads.len();
+        let active_header_media_start = media_instances.len();
         if let (Some(hl), Some(hv)) = (&header_layout, header) {
+            let header_clip = pane_doc_ranges[0].1;
             let full_bounds = TextBounds {
-                left: 0,
-                top: 0,
-                right: self.logical_width() as i32,
-                bottom: self.logical_height() as i32,
+                left: header_clip.0 as i32,
+                top: header_clip.1 as i32,
+                right: header_clip.0.saturating_add(header_clip.2) as i32,
+                bottom: header_clip.1.saturating_add(header_clip.3) as i32,
             };
             let white = Color::rgb(255, 255, 255);
             let ui_font = self.ui_font.clone();
@@ -8969,7 +9979,10 @@ impl Renderer {
                     });
                     media_draws.push((cover_id.clone(), media_instances.len() - 1));
                     cover_instance_idx = Some(media_instances.len() - 1);
-                    cover_vis_rect = Some((cov.vis_x0, screen_top, cov.vis_width, cov.height));
+                    // Keep the scissor fixed to the pane as the cover
+                    // scrolls; clipping to the moving cover rect lets it
+                    // paint into the neighbouring pane.
+                    cover_vis_rect = Some((pane_left, pane_top, pane_width, _pane_height));
                     cover_att_id = Some(cover_id.clone());
                     // GPU bottom fade into the surface color
                     // (per-pixel smoothstep + dither; drawn right
@@ -8980,16 +9993,12 @@ impl Renderer {
                         size: [cov.width, cov.height],
                         color: [surf[0], surf[1], surf[2], 0.55],
                     });
+                    cover_fade_idx = Some(fade_instances.len() - 1);
                 }
                 self.last_cover_band_screen =
                     Some((cov.vis_x0, screen_top, cov.vis_width, cov.height));
                 self.last_cover_geom = Some((
-                    cov.img_w,
-                    cov.img_h,
-                    cov.width,
-                    cov.height,
-                    cov.x0,
-                    screen_top,
+                    cov.img_w, cov.img_h, cov.width, cov.height, cov.x0, screen_top,
                 ));
                 self.last_cover_ranges = (cov.range_x, cov.range_y);
                 // Hover buttons: Change / Remove, top-right.
@@ -8998,11 +10007,7 @@ impl Renderer {
                     let btn_y = screen_top + 12.0;
                     let label_w = |this: &mut Self, label: &str| {
                         let buf = this.label_buffer(label, 12.5, white, &ui_font);
-                        let tw = buf
-                            .layout_runs()
-                            .next()
-                            .map(|r| r.line_w)
-                            .unwrap_or(40.0);
+                        let tw = buf.layout_runs().next().map(|r| r.line_w).unwrap_or(40.0);
                         (buf, tw + 16.0 + 6.0 + 22.0)
                     };
                     let (change_buf, change_w) = label_w(self, "Change");
@@ -9011,8 +10016,20 @@ impl Renderer {
                     let remove_x = right_edge - remove_w;
                     let change_x = remove_x - 8.0 - change_w;
                     for (buf, icon, bx, bw, hit) in [
-                        (change_buf, "refresh-ccw", change_x, change_w, HeaderHit::ChangeCover),
-                        (remove_buf, "trash-2", remove_x, remove_w, HeaderHit::RemoveCover),
+                        (
+                            change_buf,
+                            "refresh-ccw",
+                            change_x,
+                            change_w,
+                            HeaderHit::ChangeCover,
+                        ),
+                        (
+                            remove_buf,
+                            "trash-2",
+                            remove_x,
+                            remove_w,
+                            HeaderHit::RemoveCover,
+                        ),
                     ] {
                         quads.push(QuadInstance {
                             pos: [bx, btn_y],
@@ -9037,8 +10054,7 @@ impl Renderer {
                             white,
                         ));
                         if alpha > 0.3 {
-                            self.last_cover_buttons
-                                .push((bx, btn_y, bw, btn_h, hit));
+                            self.last_cover_buttons.push((bx, btn_y, bw, btn_h, hit));
                         }
                     }
                 }
@@ -9052,16 +10068,9 @@ impl Renderer {
                 full_bounds,
                 doc_color_for(self.theme.light),
             ));
-            self.last_title_rect_screen = Some((
-                base_x,
-                title_screen_top,
-                column_width,
-                hl.title_height,
-            ));
-            let zone_top = hl
-                .cover_ghost_row
-                .map(|(t, _)| t)
-                .unwrap_or(hl.title_top);
+            self.last_title_rect_screen =
+                Some((base_x, title_screen_top, column_width, hl.title_height));
+            let zone_top = hl.cover_ghost_row.map(|(t, _)| t).unwrap_or(hl.title_top);
             let zone_bottom = hl.tags_bottom;
             self.last_title_zone_screen = Some((
                 base_x,
@@ -9096,12 +10105,15 @@ impl Renderer {
                     &mut quads,
                 );
                 let caret_color = self.caret_color(1.0);
-                quads.push(caret_quad(
-                    raw_x - 1.0,
+                let caret_width = caret_block_width(Some(&hl.title_buffer), *caret, false, caret_h);
+                quads.push(caret_quad_styled(
+                    raw_x,
                     raw_y + hv.caret_offset.1,
                     caret_h,
                     hv.caret_offset,
                     caret_color,
+                    hv.caret_style,
+                    caret_width,
                 ));
             }
             // Ghost pills (add cover / add tag) on title-zone hover.
@@ -9121,11 +10133,7 @@ impl Renderer {
                          cy: f32|
              -> (f32, f32, f32, f32) {
                 let buf = this.label_buffer(label, 12.5, faint, &ui_font);
-                let tw = buf
-                    .layout_runs()
-                    .next()
-                    .map(|r| r.line_w)
-                    .unwrap_or(60.0);
+                let tw = buf.layout_runs().next().map(|r| r.line_w).unwrap_or(60.0);
                 let w = tw + 16.0 + 6.0 + 22.0;
                 let x = base_x + (column_width - w) / 2.0;
                 quads.push(QuadInstance {
@@ -9212,23 +10220,47 @@ impl Renderer {
                     full_bounds,
                     doc_color_for(self.theme.light),
                 ));
-                self.last_tag_hits_screen
-                    .push((tag.x, sy, tag.w, tag.h, i));
+                self.last_tag_hits_screen.push((tag.x, sy, tag.w, tag.h, i));
             }
         }
-
+        if quads.len() > active_header_quad_start {
+            pane_doc_ranges.push((
+                (active_header_quad_start, quads.len()),
+                pane_scissor_rect(
+                    pane_left,
+                    pane_top,
+                    pane_width,
+                    _pane_height,
+                    self.scale,
+                    self.config.width,
+                    self.config.height,
+                ),
+            ));
+        }
+        for index in active_header_media_start..media_instances.len() {
+            doc_media.insert(index);
+        }
+        pane_doc_ranges.sort_by_key(|(range, _)| range.0);
 
         // 3. Pass all block buffers (and prefix buffers) as TextAreas.
-        // Bounds are the center pane (below the toolbar, above
-        // the status bar, between the side panels): scrolled
-        // doc glyphs clip at the pane edges instead of painting
-        // over the bars/panels.
-        let bounds = center_pane_bounds(
-            if sidebar.open { sidebar.width } else { 0.0 },
-            self.logical_width() - if right.open { right.width } else { 0.0 },
-            self.logical_height(),
+        // Clip active document glyphs to the focused pane. The quad
+        // pass uses the same pane rect; without this, glyphs from the
+        // focused document spill into adjacent split panes.
+        let (bounds_x, bounds_y, bounds_w, bounds_h) = pane_scissor_rect(
+            pane_left,
+            pane_top,
+            pane_width,
+            _pane_height,
             self.scale,
+            self.config.width,
+            self.config.height,
         );
+        let bounds = TextBounds {
+            left: bounds_x as i32,
+            top: bounds_y as i32,
+            right: bounds_x.saturating_add(bounds_w) as i32,
+            bottom: bounds_y.saturating_add(bounds_h) as i32,
+        };
         let mut text_areas: Vec<TextArea> = if show_doc {
             let mut areas: Vec<TextArea> = laid_out
                 .iter()
@@ -9390,9 +10422,10 @@ impl Renderer {
                             w - 16.0,
                         ));
                         if db.selected == (r, c) && db.editing.is_some() {
+                            let caret_byte = db.caret_byte.min(display.len());
                             let (cx, cy) = compute_cursor_pos(
                                 &cell_buf,
-                                display.len(),
+                                caret_byte,
                                 display.is_empty(),
                                 false,
                             );
@@ -9415,12 +10448,20 @@ impl Renderer {
                                 &mut quads,
                             );
                             let color = self.caret_color(row_alpha.clamp(0.0, 1.0));
-                            quads.push(caret_quad(
-                                raw.0 - 1.0,
+                            let width = caret_block_width(
+                                Some(&cell_buf),
+                                caret_byte,
+                                display.is_empty(),
+                                h,
+                            );
+                            quads.push(caret_quad_styled(
+                                raw.0,
                                 raw.1 + db.caret_offset.1,
                                 h,
                                 db.caret_offset,
                                 color,
+                                db.caret_style,
+                                width,
                             ));
                         }
                         extra_specs.push((
@@ -9438,6 +10479,10 @@ impl Renderer {
 
         if sidebar.open {
             self.last_sidebar_hits.clear();
+            // Rows slide horizontally with the panel's moving right
+            // edge, mirroring the right panel's `panel_x` offset:
+            // zero when settled, negative while closing/opening.
+            let slide_offset = sidebar.width - sidebar.target_width;
             for row in &sidebar.rows {
                 self.last_sidebar_hits.push((
                     0.0,
@@ -9447,7 +10492,8 @@ impl Renderer {
                     row.node_id.clone(),
                 ));
                 let mut buf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
-                let text_x = 10.0 + row.depth as f32 * 16.0 + 18.0 + 2.0 * row.hover_p;
+                let text_x =
+                    slide_offset + 10.0 + row.depth as f32 * 16.0 + 18.0 + 2.0 * row.hover_p;
                 let right_pad = if row.deletable { 30.0 } else { 8.0 };
                 buf.set_size(Some((sidebar.width - text_x - right_pad).max(20.0)), None);
                 buf.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
@@ -9463,7 +10509,9 @@ impl Renderer {
                         });
                 buf.set_text(&row.label, &attrs, Shaping::Advanced, None);
                 buf.shape_until_scroll(&mut self.font_system, false);
-                self.push_row_caret(&buf, text_x, row, sidebar.width, &mut quads);
+                if sidebar.focused {
+                    self.push_row_caret(&buf, text_x, row, sidebar.width, &mut quads);
+                }
                 extra_specs.push((
                     Rc::new(buf),
                     text_x,
@@ -9511,6 +10559,7 @@ impl Renderer {
                     panel_w - 32.0,
                 );
                 {
+                    let mut caret_query_buf: Option<Rc<Buffer>> = None;
                     let raw = if sw.query.is_empty() {
                         // No query yet: caret at the placeholder's
                         // start (single-caret rule hides the doc
@@ -9518,12 +10567,8 @@ impl Renderer {
                         (panel_x + 16.0, panel_y + 10.0, 24.0)
                     } else {
                         let ui_font = self.ui_font.clone();
-                        let qbuf = self.label_buffer(
-                            &sw.query,
-                            17.0,
-                            Color::rgb(240, 243, 248),
-                            &ui_font,
-                        );
+                        let qbuf =
+                            self.label_buffer(&sw.query, 17.0, Color::rgb(240, 243, 248), &ui_font);
                         self.push_range_quads(
                             &qbuf,
                             panel_x + 16.0,
@@ -9535,7 +10580,10 @@ impl Renderer {
                             panel_x + panel_w - 8.0,
                             &mut overlay_quads,
                         );
-                        let (cx, _) = compute_cursor_pos(&qbuf, sw.query.len(), false, false);
+                        let caret_byte = sw.caret_byte.min(sw.query.len());
+                        let (cx, _) =
+                            compute_cursor_pos(&qbuf, caret_byte, sw.query.is_empty(), false);
+                        caret_query_buf = Some(qbuf);
                         (
                             (panel_x + 16.0 + cx).min(panel_x + panel_w - 10.0),
                             panel_y + 10.0,
@@ -9543,12 +10591,20 @@ impl Renderer {
                         )
                     };
                     self.last_switcher_caret_screen = Some(raw);
-                    overlay_quads.push(caret_quad(
-                        raw.0 - 1.0,
+                    let width = caret_block_width(
+                        caret_query_buf.as_deref(),
+                        sw.caret_byte.min(sw.query.len()),
+                        sw.query.is_empty(),
+                        24.0,
+                    );
+                    overlay_quads.push(caret_quad_styled(
+                        raw.0,
                         raw.1 + sw.caret_offset.1,
                         raw.2,
                         sw.caret_offset,
                         self.caret_color(sw.alpha.clamp(0.0, 1.0)),
+                        sw.caret_style,
+                        width,
                     ));
                 }
                 // Filter-scope hint line.
@@ -9602,8 +10658,7 @@ impl Renderer {
                         .color(faded(
                             if is_header {
                                 (242, 245, 250)
-                            } else if is_selected
-                                || sw.hover_p.get(i).copied().unwrap_or(0.0) > 0.5
+                            } else if is_selected || sw.hover_p.get(i).copied().unwrap_or(0.0) > 0.5
                             {
                                 (240, 243, 248)
                             } else {
@@ -9702,7 +10757,9 @@ impl Renderer {
                         });
                 row_buf.set_text(&row.label, &attrs, Shaping::Advanced, None);
                 row_buf.shape_until_scroll(&mut self.font_system, false);
-                self.push_row_caret(&row_buf, text_x, row, self.logical_width(), &mut quads);
+                if right.focused {
+                    self.push_row_caret(&row_buf, text_x, row, self.logical_width(), &mut quads);
+                }
                 extra_specs.push((
                     Rc::new(row_buf),
                     text_x,
@@ -9987,9 +11044,7 @@ impl Renderer {
                     (255, 139, 139)
                 } else if item.disabled {
                     (154, 163, 177)
-                } else if i == menu.selected
-                    || menu.hover_p.get(i).copied().unwrap_or(0.0) > 0.5
-                {
+                } else if i == menu.selected || menu.hover_p.get(i).copied().unwrap_or(0.0) > 0.5 {
                     (240, 243, 248)
                 } else {
                     (233, 239, 247)
@@ -10049,13 +11104,12 @@ impl Renderer {
                 {
                     let ry = sy + 4.0 + (i - sub.start) as f32 * 28.0;
                     self.last_block_submenu_hits.push((sx, ry, sw2, 28.0, i));
-                    let base_rgb = if i == sub.selected
-                        || sub.hover_p.get(i).copied().unwrap_or(0.0) > 0.5
-                    {
-                        (240, 243, 248)
-                    } else {
-                        (233, 239, 247)
-                    };
+                    let base_rgb =
+                        if i == sub.selected || sub.hover_p.get(i).copied().unwrap_or(0.0) > 0.5 {
+                            (240, 243, 248)
+                        } else {
+                            (233, 239, 247)
+                        };
                     self.push_overlay_text(
                         &mut overlay_specs,
                         &item.label,
@@ -10153,18 +11207,19 @@ impl Renderer {
             if ev.query.is_empty() {
                 let raw = (px + 12.0, py + 12.0, 24.0);
                 self.last_emoji_caret_screen = Some(raw);
-                overlay_quads.push(caret_quad(
-                    raw.0 - 1.0,
+                let width = caret_block_width(None, 0, true, 24.0);
+                overlay_quads.push(caret_quad_styled(
+                    raw.0,
                     raw.1 + ev.caret_offset.1,
                     raw.2,
                     ev.caret_offset,
                     self.caret_color(ev.alpha.clamp(0.0, 1.0)),
+                    ev.caret_style,
+                    width,
                 ));
             } else {
                 let prefix_len = query_text.len() - ev.query.len();
-                let adj_sel = ev
-                    .sel
-                    .map(|(s, e)| (prefix_len + s, prefix_len + e));
+                let adj_sel = ev.sel.map(|(s, e)| (prefix_len + s, prefix_len + e));
                 let adj_flash = ev
                     .flash
                     .map(|(s, e, a)| (prefix_len + s, prefix_len + e, a));
@@ -10179,16 +11234,19 @@ impl Renderer {
                     px + pw - 8.0,
                     &mut overlay_quads,
                 );
-                let (cx, cy) =
-                    compute_cursor_pos(&query_buf, query_text.len(), false, false);
+                let caret_byte = prefix_len + ev.caret_byte.min(ev.query.len());
+                let (cx, cy) = compute_cursor_pos(&query_buf, caret_byte, false, false);
                 let raw = ((px + 12.0 + cx).min(px + pw - 10.0), py + 12.0 + cy, 24.0);
                 self.last_emoji_caret_screen = Some(raw);
-                overlay_quads.push(caret_quad(
-                    raw.0 - 1.0,
+                let width = caret_block_width(Some(&query_buf), caret_byte, false, 24.0);
+                overlay_quads.push(caret_quad_styled(
+                    raw.0,
                     raw.1 + ev.caret_offset.1,
                     raw.2,
                     ev.caret_offset,
                     self.caret_color(ev.alpha.clamp(0.0, 1.0)),
+                    ev.caret_style,
+                    width,
                 ));
             }
             overlay_specs.push((
@@ -10260,8 +11318,13 @@ impl Renderer {
             };
             let mut left_buf = Buffer::new(&mut self.font_system, status_metrics);
             left_buf.set_size(None, None);
+            let left_text = if status.mode.is_empty() {
+                status.left.clone()
+            } else {
+                format!("{}   {}", status.mode, status.left)
+            };
             left_buf.set_text(
-                &status.left,
+                &left_text,
                 &Attrs::new()
                     .family(Family::Name(&self.ui_font))
                     .color(self.theme.text_color()),
@@ -10599,13 +11662,25 @@ impl Renderer {
         // Doc content clips horizontally to the center pane
         // but extends full-height under the frosted bars
         // (their blur shows the content shapes through).
-        let pane_scissor = center_column_scissor_rect(
-            if sidebar.open { sidebar.width } else { 0.0 },
-            self.logical_width() - if right.open { right.width } else { 0.0 },
-            self.scale,
-            self.config.width,
-            self.config.height,
-        );
+        let pane_scissor = if let Some((_, x, y, w, h)) = active_rect {
+            pane_scissor_rect(
+                x,
+                y,
+                w,
+                h,
+                self.scale,
+                self.config.width,
+                self.config.height,
+            )
+        } else {
+            center_column_scissor_rect(
+                if sidebar.open { sidebar.width } else { 0.0 },
+                self.logical_width() - if right.open { right.width } else { 0.0 },
+                self.scale,
+                self.config.width,
+                self.config.height,
+            )
+        };
         {
             // Full scene (decorations + field carets + text; the
             // document caret is added live at present) into the cache.
@@ -10647,19 +11722,23 @@ impl Renderer {
                 // Three segments: chrome before the doc range
                 // (unscissored), doc/database content scissored
                 // to the center pane, chrome after it unscissored.
-                let (doc_start, doc_end) = doc_quad_range;
-                let doc_start = (doc_start.min(quads.len())) as u32;
-                let doc_end = (doc_end.min(quads.len())) as u32;
-                if doc_start > 0 {
-                    pass.draw(0..6, 0..doc_start);
+                let mut cursor = 0usize;
+                for ((start, end), scissor) in &pane_doc_ranges {
+                    let start = (*start).min(quads.len());
+                    let end = (*end).min(quads.len());
+                    if start > cursor {
+                        pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                        pass.draw(0..6, cursor as u32..start as u32);
+                    }
+                    if end > start {
+                        pass.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
+                        pass.draw(0..6, start as u32..end as u32);
+                    }
+                    cursor = end.max(cursor);
                 }
-                if doc_end > doc_start {
-                    pass.set_scissor_rect(pane_scissor.0, pane_scissor.1, pane_scissor.2, pane_scissor.3);
-                    pass.draw(0..6, doc_start..doc_end);
+                if cursor < quads.len() {
                     pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                }
-                if (doc_end as usize) < quads.len() {
-                    pass.draw(0..6, doc_end..quads.len() as u32);
+                    pass.draw(0..6, cursor as u32..quads.len() as u32);
                 }
             }
 
@@ -10677,7 +11756,8 @@ impl Renderer {
                 let stride = std::mem::size_of::<MediaQuad>() as u64;
                 let sx = (vis.0 * self.scale).max(0.0) as u32;
                 let sy = (vis.1 * self.scale).max(0.0) as u32;
-                let sw = ((vis.2 * self.scale).round() as u32).min(self.config.width.saturating_sub(sx));
+                let sw =
+                    ((vis.2 * self.scale).round() as u32).min(self.config.width.saturating_sub(sx));
                 let sh = (((vis.1 + vis.3) * self.scale) - sy as f32).max(0.0) as u32;
                 let sh = sh.min(self.config.height.saturating_sub(sy));
                 pass.set_scissor_rect(sx, sy, sw, sh);
@@ -10686,16 +11766,43 @@ impl Renderer {
                 pass.set_bind_group(1, &self.globals_bind_group, &[]);
                 pass.set_vertex_buffer(
                     0,
-                    media_buffer.slice(
-                        (cover_idx as u64 * stride)..((cover_idx as u64 + 1) * stride),
-                    ),
+                    media_buffer
+                        .slice((cover_idx as u64 * stride)..((cover_idx as u64 + 1) * stride)),
                 );
                 pass.draw(0..6, 0..1);
-                if let Some(fade_buffer) = &fade_buffer {
+                if let (Some(fade_buffer), Some(fade_idx)) = (&fade_buffer, cover_fade_idx) {
                     pass.set_pipeline(&self.fade_pipeline);
                     pass.set_bind_group(0, &self.globals_bind_group, &[]);
                     pass.set_vertex_buffer(0, fade_buffer.slice(..));
-                    pass.draw(0..6, 0..fade_instances.len() as u32);
+                    pass.draw(0..6, fade_idx as u32..fade_idx as u32 + 1);
+                }
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+            }
+            if let Some(media_buffer) = &media_buffer_handle {
+                let stride = std::mem::size_of::<MediaQuad>() as u64;
+                for (att_id, media_idx, clip) in &inactive_cover_draws {
+                    let Some(bind_group) = self.media_bind_group(att_id) else {
+                        continue;
+                    };
+                    pass.set_scissor_rect(clip.0, clip.1, clip.2, clip.3);
+                    pass.set_pipeline(&self.media_pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.set_bind_group(1, &self.globals_bind_group, &[]);
+                    pass.set_vertex_buffer(
+                        0,
+                        media_buffer.slice(
+                            (*media_idx as u64 * stride)..((*media_idx as u64 + 1) * stride),
+                        ),
+                    );
+                    pass.draw(0..6, 0..1);
+                    if let Some(fade_idx) = inactive_cover_fades.get(media_idx)
+                        && let Some(fade_buffer) = &fade_buffer
+                    {
+                        pass.set_pipeline(&self.fade_pipeline);
+                        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                        pass.set_vertex_buffer(0, fade_buffer.slice(..));
+                        pass.draw(0..6, *fade_idx as u32..*fade_idx as u32 + 1);
+                    }
                 }
                 pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
             }
@@ -10713,7 +11820,9 @@ impl Renderer {
                 let stride = std::mem::size_of::<MediaQuad>() as u64;
                 for (att_id, instance_idx) in &media_draws {
                     // The cover already drew above (under panels).
-                    if Some(*instance_idx) == cover_instance_idx {
+                    if Some(*instance_idx) == cover_instance_idx
+                        || inactive_cover_fades.contains_key(instance_idx)
+                    {
                         continue;
                     }
                     let Some(bind_group) = self.media_bind_group(att_id) else {
@@ -10724,7 +11833,11 @@ impl Renderer {
                     // (toolbar/gutter) stay unscissored.
                     let doc_media = doc_media.contains(instance_idx);
                     if doc_media {
-                        pass.set_scissor_rect(pane_scissor.0, pane_scissor.1, pane_scissor.2, pane_scissor.3);
+                        let clip = inactive_media_scissors
+                            .get(instance_idx)
+                            .copied()
+                            .unwrap_or(pane_scissor);
+                        pass.set_scissor_rect(clip.0, clip.1, clip.2, clip.3);
                     }
                     pass.set_pipeline(&self.media_pipeline);
                     pass.set_bind_group(0, &bind_group, &[]);
@@ -10748,24 +11861,26 @@ impl Renderer {
         // blurred and sampled under the palette surface, so content
         // behind the window shows through heavy frost blur instead
         // of sharp text drawn over the popup.
-        if !overlay_quads.is_empty() || bar_frost_buffer.is_some() || !overlay_media_draws.is_empty() {
+        if !overlay_quads.is_empty()
+            || bar_frost_buffer.is_some()
+            || !overlay_media_draws.is_empty()
+        {
             // Scene blur feeds popup frost and the bar frost;
             // the overlay pass also runs for icons alone, so
             // skip the full-scene pyramid when neither needs it.
-            let scene_frost_bg = if self.pending_overlay_frost.is_empty()
-                && self.pending_bar_frost.is_empty()
-            {
-                None
-            } else {
-                self.backdrop.blur_scene(
-                    &self.device,
-                    &self.queue,
-                    &mut encoder,
-                    &scene_texture,
-                    self.config.width,
-                    self.config.height,
-                )
-            };
+            let scene_frost_bg =
+                if self.pending_overlay_frost.is_empty() && self.pending_bar_frost.is_empty() {
+                    None
+                } else {
+                    self.backdrop.blur_scene(
+                        &self.device,
+                        &self.queue,
+                        &mut encoder,
+                        &scene_texture,
+                        self.config.width,
+                        self.config.height,
+                    )
+                };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Overlay Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -10842,12 +11957,40 @@ impl Renderer {
 
         let caret = {
             let color = self.caret_color(1.0);
-            caret_quad(
+            let cursor = doc.cursor();
+            let cursor_path = path_from_cursor(&cursor);
+            let block = self.frame_blocks.iter().find(|b| b.path == cursor_path);
+            let table_tf = block
+                .filter(|b| b.kind == BlockKind::Table && b.path.column.is_none())
+                .and_then(|b| {
+                    self.last_table_focus
+                        .as_ref()
+                        .filter(|tf| tf.block_index == b.path.top)
+                });
+            let style = table_tf.map_or(self.doc_caret_style, |tf| tf.caret_style);
+            let width = match block {
+                Some(b) if b.kind == BlockKind::Table => table_tf
+                    .and_then(|tf| {
+                        self.table_carets
+                            .get(&(b.path.top, tf.row, tf.col))
+                            .map(|(_, _, _, w)| *w)
+                    })
+                    .unwrap_or_else(|| caret_block_fallback_width(caret_height)),
+                Some(b) => glyph_width_at(&b.buffer, cursor.byte_offset, b.is_empty, b.line_height),
+                None => caret_block_fallback_width(caret_height),
+            };
+            let (y_off, h) = match style {
+                CaretStyle::Block => (self.caret_offset.1, caret_height.max(1.0)),
+                CaretStyle::Line => (2.0 + self.caret_offset.1, (caret_height - 4.0).max(1.0)),
+            };
+            caret_quad_styled(
                 caret_pos.0,
-                caret_pos.1 - scroll + 2.0 + self.caret_offset.1,
-                (caret_height - 4.0).max(1.0),
+                caret_pos.1 - scroll + y_off,
+                h,
                 self.caret_offset,
                 color,
+                style,
+                width,
             )
         };
         self.write_caret(&caret);
@@ -10874,13 +12017,29 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             if show_doc && !hide_doc_caret {
-                let (sx, sy, sw, sh) = center_pane_scissor_rect(
-                    self.last_left_divider_x.unwrap_or(0.0),
-                    self.last_right_divider_x.unwrap_or_else(|| self.logical_width()),
-                    self.logical_height(),
-                    self.scale,
-                    self.config.width,
-                    self.config.height,
+                let (sx, sy, sw, sh) = active_rect.map_or_else(
+                    || {
+                        center_pane_scissor_rect(
+                            self.last_left_divider_x.unwrap_or(0.0),
+                            self.last_right_divider_x
+                                .unwrap_or_else(|| self.logical_width()),
+                            self.logical_height(),
+                            self.scale,
+                            self.config.width,
+                            self.config.height,
+                        )
+                    },
+                    |(_, x, y, width, height)| {
+                        pane_scissor_rect(
+                            x,
+                            y,
+                            width,
+                            height,
+                            self.scale,
+                            self.config.width,
+                            self.config.height,
+                        )
+                    },
                 );
                 pass.set_scissor_rect(sx, sy, sw, sh);
                 pass.set_pipeline(&self.quad_pipeline);
@@ -11043,11 +12202,7 @@ mod gutter_tests {
     #[test]
     fn nearest_block_path_prefers_vertical_then_track() {
         use super::{BlockPath, nearest_block_path_in};
-        let p = |top: usize, column: Option<usize>, index: usize| BlockPath {
-            top,
-            column,
-            index,
-        };
+        let p = |top: usize, column: Option<usize>, index: usize| BlockPath { top, column, index };
         // Two stacked blocks with a gap, plus a column sibling
         // sharing the first band.
         let rects = [
@@ -11061,8 +12216,14 @@ mod gutter_tests {
         // In the gap closer to the column row, right track wins.
         assert_eq!(nearest_block_path_in(&rects, 350.0, 24.0), Some(rects[2].0));
         // Above the first / below the last clamps to the ends.
-        assert_eq!(nearest_block_path_in(&rects, 200.0, -50.0), Some(rects[0].0));
-        assert_eq!(nearest_block_path_in(&rects, 200.0, 500.0), Some(rects[3].0));
+        assert_eq!(
+            nearest_block_path_in(&rects, 200.0, -50.0),
+            Some(rects[0].0)
+        );
+        assert_eq!(
+            nearest_block_path_in(&rects, 200.0, 500.0),
+            Some(rects[3].0)
+        );
         assert_eq!(nearest_block_path_in(&[], 0.0, 0.0), None);
     }
 
@@ -11127,6 +12288,28 @@ mod gutter_tests {
     }
 
     #[test]
+    fn split_pane_scissor_clips_all_four_edges() {
+        use super::pane_scissor_rect;
+        assert_eq!(
+            pane_scissor_rect(100.0, 50.0, 200.0, 300.0, 2.0, 1000, 900),
+            (200, 100, 400, 600)
+        );
+        assert_eq!(
+            pane_scissor_rect(-20.0, -10.0, 100.0, 100.0, 2.0, 100, 100),
+            (0, 0, 100, 100)
+        );
+    }
+
+    #[test]
+    fn scrollbar_thumb_handles_short_split_panes() {
+        use super::scrollbar_thumb_height;
+        assert_eq!(scrollbar_thumb_height(23.440002, 400.0, 28.0), 23.440002);
+        assert_eq!(scrollbar_thumb_height(0.0, 400.0, 28.0), 0.0);
+        assert_eq!(scrollbar_thumb_height(100.0, 400.0, 28.0), 28.0);
+        assert_eq!(scrollbar_thumb_height(100.0, 100.0, 32.0), 100.0);
+    }
+
+    #[test]
     fn rubberize_and_pixel_snap() {
         use super::{RUBBER_MAX_OVERSCROLL, pixel_snap, rubberize_target};
         // In-range motion is untouched.
@@ -11135,7 +12318,10 @@ mod gutter_tests {
         let t = rubberize_target(0.0, -100.0, 1000.0);
         assert!(t < 0.0 && t > -RUBBER_MAX_OVERSCROLL, "{t}");
         let t2 = rubberize_target(t, -100.0, 1000.0);
-        assert!(t < t2 || t2 < t, "further pull moves further out: {t} -> {t2}");
+        assert!(
+            t < t2 || t2 < t,
+            "further pull moves further out: {t} -> {t2}"
+        );
         assert!(t2 > -RUBBER_MAX_OVERSCROLL && t2 < t, "{t2} vs {t}");
         let t3 = rubberize_target(1000.0, 100.0, 1000.0);
         assert!(t3 > 1000.0 && t3 < 1000.0 + RUBBER_MAX_OVERSCROLL, "{t3}");
@@ -11148,13 +12334,12 @@ mod gutter_tests {
         assert_eq!(pixel_snap(123.5, 2.0), 123.5);
         assert_eq!(pixel_snap(-10.2, 2.0), -10.0);
     }
-
 }
 
 #[cfg(test)]
 mod theme_tests {
-    use super::themes::{find_preset, registry};
     use super::Theme;
+    use super::themes::{find_preset, registry};
     use editor_core::NamedColor;
 
     #[test]
@@ -11170,10 +12355,20 @@ mod theme_tests {
             // Editor surface is ONE shared constant per family —
             // preset hues never reach it.
             if def.palette.light {
-                assert_eq!(def.palette.editor_surface(), super::EDITOR_SURFACE_LIGHT, "{} surface", def.id);
+                assert_eq!(
+                    def.palette.editor_surface(),
+                    super::EDITOR_SURFACE_LIGHT,
+                    "{} surface",
+                    def.id
+                );
                 assert!(def.palette.text.0 < 120, "{} ink", def.id);
             } else {
-                assert_eq!(def.palette.editor_surface(), super::EDITOR_SURFACE_DARK, "{} surface", def.id);
+                assert_eq!(
+                    def.palette.editor_surface(),
+                    super::EDITOR_SURFACE_DARK,
+                    "{} surface",
+                    def.id
+                );
                 assert!(def.palette.text.0 > 200, "{} ink", def.id);
             }
         }
@@ -11184,7 +12379,10 @@ mod theme_tests {
         assert_eq!(super::doc_named_rgb(NamedColor::Blue), (95, 155, 250));
         assert_eq!(super::doc_named_rgb(NamedColor::Red), (240, 95, 95));
         assert_eq!(super::DOC_TEXT, (235, 238, 242));
-        assert_eq!(super::doc_named_rgb_for(NamedColor::Blue, true), (25, 85, 170));
+        assert_eq!(
+            super::doc_named_rgb_for(NamedColor::Blue, true),
+            (25, 85, 170)
+        );
         let base_dark = Theme::dark();
         // Remap is identity under Dark-family palettes, maps under Sepia.
         assert_eq!(base_dark.remap((240, 243, 248)), (240, 243, 248));
@@ -11204,7 +12402,10 @@ mod gap_tests {
         let g = |a: BlockKind, al: u32, b: BlockKind, bl: u32| gap_between(a, al, b, bl, 1.0);
         // Same-kind runs tighten (lists/todos/footnotes ≈ touching).
         assert_eq!(g(BlockKind::BulletList, 0, BlockKind::BulletList, 0), 2.0);
-        assert_eq!(g(BlockKind::NumberedList, 0, BlockKind::NumberedList, 0), 2.0);
+        assert_eq!(
+            g(BlockKind::NumberedList, 0, BlockKind::NumberedList, 0),
+            2.0
+        );
         assert_eq!(g(BlockKind::Todo, 0, BlockKind::Todo, 0), 2.0);
         assert_eq!(g(BlockKind::Footnote, 0, BlockKind::Footnote, 0), 2.0);
         assert_eq!(g(BlockKind::Quote, 0, BlockKind::Quote, 0), 4.0);
@@ -11248,8 +12449,14 @@ mod gap_tests {
         // Returning to top level restores the cross-kind gap.
         assert_eq!(g(BlockKind::Paragraph, 1, BlockKind::Paragraph, 0), 6.0);
         // Scale multiplies through (font-size tracking).
-        assert_eq!(gap_between(BlockKind::Paragraph, 0, BlockKind::Heading1, 0, 1.5), 51.0);
-        assert_eq!(gap_between(BlockKind::BulletList, 0, BlockKind::BulletList, 0, 2.0), 4.0);
+        assert_eq!(
+            gap_between(BlockKind::Paragraph, 0, BlockKind::Heading1, 0, 1.5),
+            51.0
+        );
+        assert_eq!(
+            gap_between(BlockKind::BulletList, 0, BlockKind::BulletList, 0, 2.0),
+            4.0
+        );
     }
 }
 
@@ -11257,6 +12464,7 @@ mod gap_tests {
 mod cover_tests {
     use super::{
         cover_band_height, cover_uv_rect, cover_uv_rect_trimmed, cover_zoom_anchor_focal,
+        pane_cover_band_height,
     };
 
     #[test]
@@ -11267,6 +12475,13 @@ mod cover_tests {
     }
 
     #[test]
+    fn pane_cover_height_fits_short_horizontal_splits() {
+        assert_eq!(pane_cover_band_height(2000.0, 700.0), 300.0);
+        assert_eq!(pane_cover_band_height(2000.0, 300.0), 120.0);
+        assert_eq!(pane_cover_band_height(2000.0, 240.0), 90.0);
+    }
+
+    #[test]
     fn uv_window_covers_band_and_pans() {
         // 1600x900 image in a 1200x288 band at fit: width-limited
         // scale 0.75, visible height 384px of the 900.
@@ -11274,7 +12489,11 @@ mod cover_tests {
             cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 1.0, 0.0);
         assert!(range_x.abs() < 0.01, "width exactly fills: {range_x}");
         assert!((range_y - (900.0 - 384.0) * 0.75).abs() < 0.5);
-        assert!(off[1] > 0.28 && off[1] < 0.30, "centered vertically: {}", off[1]);
+        assert!(
+            off[1] > 0.28 && off[1] < 0.30,
+            "centered vertically: {}",
+            off[1]
+        );
         assert!((scale[0] - 1.0).abs() < 0.01);
         // Focal extremes pin the window to the edges.
         let (off0, _, _, _) = cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.0, 1.0, 0.0);
@@ -11282,13 +12501,11 @@ mod cover_tests {
         assert!(off0[1].abs() < 0.001);
         assert!((off1[1] + scale[1] - 1.0).abs() < 0.001);
         // Zoom 2 shrinks the window on both axes.
-        let (_, scale2, rx2, _) =
-            cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 2.0, 0.0);
+        let (_, scale2, rx2, _) = cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 2.0, 0.0);
         assert!((scale2[0] - 0.5).abs() < 0.01);
         assert!(rx2 > 0.0);
         // Parallax shifts the window up but never out of range.
-        let (offp, _, _, _) =
-            cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 1.0, 10_000.0);
+        let (offp, _, _, _) = cover_uv_rect(1600.0, 900.0, 1200.0, 288.0, 0.5, 0.5, 1.0, 10_000.0);
         assert!(offp[1] <= off[1] + 0.001 && offp[1] >= 0.0);
     }
 
@@ -11296,8 +12513,7 @@ mod cover_tests {
     fn zoom_anchor_keeps_cursor_image_point() {
         // Zooming 1x -> 2x anchored at band point (300, 100) must
         // keep the same image point under the cursor.
-        let (img_w, img_h, band_w, band_h): (f32, f32, f32, f32) =
-            (1600.0, 900.0, 1200.0, 288.0);
+        let (img_w, img_h, band_w, band_h): (f32, f32, f32, f32) = (1600.0, 900.0, 1200.0, 288.0);
         let s0 = (band_w / img_w).max(band_h / img_h);
         let point_at = |fx: f32, fy: f32, zoom: f32, cx: f32, cy: f32| {
             let s = s0 * zoom;
@@ -11309,15 +12525,17 @@ mod cover_tests {
             )
         };
         let before = point_at(0.5, 0.5, 1.0, 300.0, 100.0);
-        let (fx, fy) =
-            cover_zoom_anchor_focal(img_w, img_h, band_w, band_h, 0.5, 0.5, 1.0, 2.0, 300.0, 100.0);
+        let (fx, fy) = cover_zoom_anchor_focal(
+            img_w, img_h, band_w, band_h, 0.5, 0.5, 1.0, 2.0, 300.0, 100.0,
+        );
         let after = point_at(fx, fy, 2.0, 300.0, 100.0);
         assert!((before.0 - after.0).abs() < 0.5, "{before:?} vs {after:?}");
         assert!((before.1 - after.1).abs() < 0.5, "{before:?} vs {after:?}");
         // Anchoring at the band center with centered focal keeps
         // the focal at center.
-        let (cx, cy) =
-            cover_zoom_anchor_focal(img_w, img_h, band_w, band_h, 0.5, 0.5, 1.0, 3.0, 600.0, 144.0);
+        let (cx, cy) = cover_zoom_anchor_focal(
+            img_w, img_h, band_w, band_h, 0.5, 0.5, 1.0, 3.0, 600.0, 144.0,
+        );
         assert!((cx - 0.5).abs() < 0.01 && (cy - 0.5).abs() < 0.01);
     }
 
@@ -11330,15 +12548,18 @@ mod cover_tests {
         let trim = [64.0 / 1455.0, 0.0, 1391.0 / 1455.0, 1.0];
         let (off, scale, _, _) =
             cover_uv_rect_trimmed(1455.0, 963.0, Some(trim), 1920.0, 300.0, 0.5, 0.5, 1.0, 0.0);
-        assert!(off[0] >= trim[0] - 0.001, "left edge in content: {}", off[0]);
+        assert!(
+            off[0] >= trim[0] - 0.001,
+            "left edge in content: {}",
+            off[0]
+        );
         assert!(
             off[0] + scale[0] <= trim[2] + 0.001,
             "right edge in content: {}",
             off[0] + scale[0]
         );
         // Without trim the window includes the margins.
-        let (off_full, _, _, _) =
-            cover_uv_rect(1455.0, 963.0, 1920.0, 300.0, 0.5, 0.5, 1.0, 0.0);
+        let (off_full, _, _, _) = cover_uv_rect(1455.0, 963.0, 1920.0, 300.0, 0.5, 0.5, 1.0, 0.0);
         assert!(off_full[0] < trim[0], "untrimmed starts in margin");
         // None trim == plain cover_uv_rect.
         let a = cover_uv_rect_trimmed(800.0, 600.0, None, 1200.0, 300.0, 0.3, 0.7, 1.5, 0.0);

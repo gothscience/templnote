@@ -254,9 +254,7 @@ fn capped_limit(args: &Value, default: usize, max: usize) -> Result<usize, Strin
     match args.get("limit") {
         None | Some(Value::Null) => Ok(default),
         Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or("limit must be a non-negative integer")?;
+            let n = v.as_u64().ok_or("limit must be a non-negative integer")?;
             Ok(usize::try_from(n)
                 .map_err(|_| "limit out of range".to_string())?
                 .clamp(1, max))
@@ -527,7 +525,8 @@ fn insert_after_dto(
 fn dto_tree_count(dtos: &[BlockDto]) -> usize {
     dtos.iter()
         .map(|b| {
-            1 + b.columns
+            1 + b
+                .columns
                 .as_ref()
                 .map(|cols| cols.iter().map(|c| dto_tree_count(c)).sum::<usize>())
                 .unwrap_or(0)
@@ -547,7 +546,8 @@ fn dto_tree_bytes(dtos: &[BlockDto]) -> usize {
                     }
                 }
             }
-            n += b.columns
+            n += b
+                .columns
                 .as_ref()
                 .map(|cols| cols.iter().map(|c| dto_tree_bytes(c)).sum::<usize>())
                 .unwrap_or(0);
@@ -795,8 +795,8 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
             None
         } else {
             let name = align.as_str().ok_or("align must be a string or null")?;
-            let parsed = BlockAlign::from_name(name)
-                .ok_or_else(|| format!("invalid alignment: {name}"))?;
+            let parsed =
+                BlockAlign::from_name(name).ok_or_else(|| format!("invalid alignment: {name}"))?;
             Some(parsed.name().to_owned())
         };
     }
@@ -804,7 +804,11 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         block.font = if font.is_null() {
             None
         } else {
-            Some(font.as_str().ok_or("font must be a string or null")?.to_owned())
+            Some(
+                font.as_str()
+                    .ok_or("font must be a string or null")?
+                    .to_owned(),
+            )
         };
     }
     if args.get("table").is_some() || args.get("rows").is_some() {
@@ -847,7 +851,10 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
     if block.kind != "todo" {
         block.checked = false;
     }
-    if !matches!(block.kind.as_str(), "code" | "math" | "diagram" | "footnote") {
+    if !matches!(
+        block.kind.as_str(),
+        "code" | "math" | "diagram" | "footnote"
+    ) {
         block.language = None;
     }
     if block.kind != "table" {
@@ -983,9 +990,7 @@ fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, S
             _ => Vec::new(),
         };
         if cols.is_empty() || cols.iter().any(|c| c.is_empty()) {
-            return Err(
-                "columns block requires at least one non-empty column".to_string(),
-            );
+            return Err("columns block requires at least one non-empty column".to_string());
         }
         let weights = match input.get("column_weights") {
             Some(v) if !v.is_null() => {
@@ -996,9 +1001,7 @@ fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, S
                 for w in arr {
                     let w = w.as_f64().ok_or("column_weights must be numbers")?;
                     if !w.is_finite() || w <= 0.0 {
-                        return Err(
-                            "column_weights must be positive finite numbers".to_string()
-                        );
+                        return Err("column_weights must be positive finite numbers".to_string());
                     }
                     parsed.push(w as f32);
                 }

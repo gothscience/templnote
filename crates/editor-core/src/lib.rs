@@ -773,7 +773,10 @@ impl Document {
         };
         let mut doc = Self {
             blocks,
-            cursor: Cursor { block_index: 0, column: None, byte_offset: 0,
+            cursor: Cursor {
+                block_index: 0,
+                column: None,
+                byte_offset: 0,
             },
             selection_anchor: None,
             selected_blocks: HashSet::new(),
@@ -879,14 +882,10 @@ impl Document {
             Some(v) => v,
             None => return self.blocks.get(cursor.block_index),
         };
-        self.list_at(top, Some(col))?
-            .get(cursor.block_index)
+        self.list_at(top, Some(col))?.get(cursor.block_index)
     }
 
-    pub fn block_at_cursor_path_mut(
-        &mut self,
-        cursor: &Cursor,
-    ) -> Option<&mut Block> {
+    pub fn block_at_cursor_path_mut(&mut self, cursor: &Cursor) -> Option<&mut Block> {
         let (top, col) = match cursor.column {
             Some(v) => v,
             None => return self.blocks.get_mut(cursor.block_index),
@@ -899,12 +898,7 @@ impl Document {
     /// column index, index within the list). `column: None` with
     /// any index addresses the top-level list (containers
     /// included) — used by the renderer/GUI/menu layer.
-    pub fn block_at_path(
-        &self,
-        top: usize,
-        column: Option<usize>,
-        index: usize,
-    ) -> Option<&Block> {
+    pub fn block_at_path(&self, top: usize, column: Option<usize>, index: usize) -> Option<&Block> {
         match column {
             None => self.blocks.get(index),
             Some(col) => self.list_at(top, Some(col))?.get(index),
@@ -976,9 +970,9 @@ impl Document {
     }
 
     fn flat_pos_in(paths: &[Cursor], cursor: &Cursor) -> Option<usize> {
-        paths.iter().position(|p| {
-            p.block_index == cursor.block_index && p.column == cursor.column
-        })
+        paths
+            .iter()
+            .position(|p| p.block_index == cursor.block_index && p.column == cursor.column)
     }
 
     /// Prunes empty columns from every container and dissolves
@@ -1212,7 +1206,8 @@ impl Document {
             }
             end = next_char_boundary(&text, end);
         }
-        self.selection_anchor = Some(self.same_list_cursor(&self.cursor, self.cursor.block_index, start));
+        self.selection_anchor =
+            Some(self.same_list_cursor(&self.cursor, self.cursor.block_index, start));
         self.cursor = self.same_list_cursor(&self.cursor, self.cursor.block_index, end);
         self.break_undo_group();
     }
@@ -1383,10 +1378,7 @@ impl Document {
         }
         Cursor {
             block_index,
-            byte_offset: clamp_offset_to_boundary(
-                &self.blocks[block_index],
-                cursor.byte_offset,
-            ),
+            byte_offset: clamp_offset_to_boundary(&self.blocks[block_index], cursor.byte_offset),
             column: None,
         }
     }
@@ -1442,7 +1434,8 @@ impl Document {
                 + span.footnote.as_deref().map_or(0, str::len)
         }
         fn block_bytes(block: &Block) -> usize {
-            let mut bytes = 96 + block.id.len()
+            let mut bytes = 96
+                + block.id.len()
                 + block.language.as_deref().map_or(0, str::len)
                 + block.attachment_id.as_deref().map_or(0, str::len)
                 + block.font.as_deref().map_or(0, str::len)
@@ -1591,9 +1584,7 @@ impl Document {
                 self.block_at_cursor_path(p)
                     .is_some_and(|b| is_indentable(b.kind))
             })
-            .all(|p| {
-                self.block_at_cursor_path(p).unwrap().level >= MAX_INDENT_LEVEL
-            })
+            .all(|p| self.block_at_cursor_path(p).unwrap().level >= MAX_INDENT_LEVEL)
         {
             return;
         }
@@ -1632,8 +1623,7 @@ impl Document {
         let paths = self.flat_paths();
         match self.selection_range() {
             Some((start, end)) => {
-                let (Some(sp), Some(ep)) =
-                    (self.flat_pos_of(&start), self.flat_pos_of(&end))
+                let (Some(sp), Some(ep)) = (self.flat_pos_of(&start), self.flat_pos_of(&end))
                 else {
                     return vec![self.cursor];
                 };
@@ -1710,10 +1700,8 @@ impl Document {
                 }
             };
             let idx = self.cursor.block_index;
-            let (left, right) = split_content(
-                &self.cursor_list()[idx].content,
-                self.cursor.byte_offset,
-            );
+            let (left, right) =
+                split_content(&self.cursor_list()[idx].content, self.cursor.byte_offset);
             self.cursor_list_mut()[idx].content = left;
             let mut new_content = part_spans;
             new_content.extend(right);
@@ -1820,10 +1808,8 @@ impl Document {
                     if idx + 1 < self.cursor_list().len() {
                         self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
                     } else {
-                        self.cursor_list_mut().insert(
-                            idx + 1,
-                            Block::new(BlockKind::Paragraph, ""),
-                        );
+                        self.cursor_list_mut()
+                            .insert(idx + 1, Block::new(BlockKind::Paragraph, ""));
                         self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
                     }
                     self.selection_anchor = None;
@@ -2037,7 +2023,9 @@ impl Document {
                 let pick = pick.min(paths2.len() - 1);
                 let mut c = paths2[pick];
                 c.byte_offset = if pos > 0 {
-                    self.block_at_cursor_path(&c).map(|b| b.byte_len()).unwrap_or(0)
+                    self.block_at_cursor_path(&c)
+                        .map(|b| b.byte_len())
+                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -2126,11 +2114,8 @@ impl Document {
                     list[idx - 1].content = merged;
                 }
             }
-            self.cursor = self.same_list_cursor(
-                &cursor,
-                idx - 1,
-                if removed_prev { 0 } else { join_offset },
-            );
+            self.cursor =
+                self.same_list_cursor(&cursor, idx - 1, if removed_prev { 0 } else { join_offset });
             let now = self.cursor;
             self.reset_format_if_empty_path(&now);
             self.selection_anchor = None;
@@ -2168,9 +2153,8 @@ impl Document {
                         cur
                     };
                     let join_offset = self.blocks[prev_path.block_index].byte_len();
-                    let mut merged = std::mem::take(
-                        &mut self.blocks[prev_path.block_index].content,
-                    );
+                    let mut merged =
+                        std::mem::take(&mut self.blocks[prev_path.block_index].content);
                     merged.extend(current.content);
                     normalize_spans(&mut merged);
                     self.blocks[prev_path.block_index].content = merged;
@@ -2236,7 +2220,9 @@ impl Document {
             _ => {}
         }
         let paths = self.flat_paths();
-        let at_end = self.flat_pos_of(&self.cursor).is_some_and(|p| p + 1 >= paths.len())
+        let at_end = self
+            .flat_pos_of(&self.cursor)
+            .is_some_and(|p| p + 1 >= paths.len())
             && self.cursor.byte_offset >= self.block_at_cursor().byte_len();
         if at_end {
             return;
@@ -2371,9 +2357,10 @@ impl Document {
         let idx = path.block_index;
         match path.column {
             None => self.blocks.insert(idx + 1, clone),
-            Some((top, col)) => {
-                self.list_at_mut(top, Some(col)).unwrap().insert(idx + 1, clone)
-            }
+            Some((top, col)) => self
+                .list_at_mut(top, Some(col))
+                .unwrap()
+                .insert(idx + 1, clone),
         }
         self.cursor = self.same_list_cursor(path, idx + 1, offset);
         self.selection_anchor = None;
@@ -2423,7 +2410,9 @@ impl Document {
                 let pick = if pos > 0 { pos - 1 } else { 0 }.min(paths2.len() - 1);
                 let mut c = paths2[pick];
                 c.byte_offset = if pos > 0 {
-                    self.block_at_cursor_path(&c).map(|b| b.byte_len()).unwrap_or(0)
+                    self.block_at_cursor_path(&c)
+                        .map(|b| b.byte_len())
+                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -2485,12 +2474,7 @@ impl Document {
     /// inserts it at `insert_before`, preserving order. The
     /// segment's block ids are unchanged, so id-based selection
     /// and the caret (remapped by id) follow automatically.
-    fn move_block_segment(
-        &mut self,
-        from: &Cursor,
-        end: usize,
-        insert_before: &Cursor,
-    ) -> bool {
+    fn move_block_segment(&mut self, from: &Cursor, end: usize, insert_before: &Cursor) -> bool {
         if self.block_at_cursor_path(from).is_none() {
             return false;
         }
@@ -2525,9 +2509,7 @@ impl Document {
                 None => self.blocks[from.block_index..end]
                     .iter()
                     .any(|b| b.kind == BlockKind::Columns),
-                Some((top, col)) => self
-                    .list_at(top, Some(col))
-                    .unwrap()[from.block_index..end]
+                Some((top, col)) => self.list_at(top, Some(col)).unwrap()[from.block_index..end]
                     .iter()
                     .any(|b| b.kind == BlockKind::Columns),
             };
@@ -2593,11 +2575,10 @@ impl Document {
             }
         }
         self.normalize_columns();
-        if let Some(p) = self
-            .flat_paths()
-            .into_iter()
-            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
-        {
+        if let Some(p) = self.flat_paths().into_iter().find(|p| {
+            self.block_at_cursor_path(p)
+                .is_some_and(|b| b.id == caret_id)
+        }) {
             self.cursor = Cursor {
                 block_index: p.block_index,
                 byte_offset: caret_byte,
@@ -2624,7 +2605,11 @@ impl Document {
             .enumerate()
             .map(|(i, id)| (id.as_str(), i))
             .collect();
-        if self.flat_blocks().iter().any(|b| !pos.contains_key(b.id.as_str())) {
+        if self
+            .flat_blocks()
+            .iter()
+            .any(|b| !pos.contains_key(b.id.as_str()))
+        {
             return;
         }
         self.begin_edit(EditKind::BlockMove);
@@ -2655,11 +2640,10 @@ impl Document {
                 }
             }
         }
-        if let Some(p) = self
-            .flat_paths()
-            .into_iter()
-            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
-        {
+        if let Some(p) = self.flat_paths().into_iter().find(|p| {
+            self.block_at_cursor_path(p)
+                .is_some_and(|b| b.id == caret_id)
+        }) {
             self.cursor = Cursor {
                 block_index: p.block_index,
                 byte_offset: caret_byte,
@@ -2681,7 +2665,9 @@ impl Document {
         let Some(existing_kind) = self.block_at_cursor_path(path).map(|b| b.kind) else {
             return false;
         };
-        if kind == BlockKind::Columns && (existing_kind == BlockKind::Columns || path.column.is_some()) {
+        if kind == BlockKind::Columns
+            && (existing_kind == BlockKind::Columns || path.column.is_some())
+        {
             return false;
         }
         // Same-kind conversion is a no-op: the generic reset below
@@ -2703,7 +2689,9 @@ impl Document {
         let Some(existing_kind) = self.block_at_cursor_path(path).map(|b| b.kind) else {
             return false;
         };
-        if kind == BlockKind::Columns && (existing_kind == BlockKind::Columns || path.column.is_some()) {
+        if kind == BlockKind::Columns
+            && (existing_kind == BlockKind::Columns || path.column.is_some())
+        {
             return false;
         }
         if kind == existing_kind {
@@ -2774,9 +2762,10 @@ impl Document {
             let idx = path.block_index;
             match path.column {
                 None => self.blocks.insert(idx + 1, new_block),
-                Some((top, col)) => {
-                    self.list_at_mut(top, Some(col)).unwrap().insert(idx + 1, new_block)
-                }
+                Some((top, col)) => self
+                    .list_at_mut(top, Some(col))
+                    .unwrap()
+                    .insert(idx + 1, new_block),
             }
             if self.cursor.column == path.column && self.cursor.block_index == idx {
                 self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
@@ -2933,9 +2922,9 @@ impl Document {
     pub fn select_blocks_between(&mut self, from: &Cursor, to: &Cursor) {
         let paths = self.ordered_block_paths();
         let pos_of = |p: &Cursor| {
-            paths.iter().position(|q| {
-                q.block_index == p.block_index && q.column == p.column
-            })
+            paths
+                .iter()
+                .position(|q| q.block_index == p.block_index && q.column == p.column)
         };
         let ids: HashSet<String> = match (pos_of(from), pos_of(to)) {
             (Some(a), Some(b)) => {
@@ -2979,7 +2968,10 @@ impl Document {
             None => (path.block_index, 0),
         };
         let list = self.list_at(top, path.column.map(|(_, c)| c))?;
-        let selected_at = |i: usize| list.get(i).is_some_and(|b| self.selected_blocks.contains(&b.id));
+        let selected_at = |i: usize| {
+            list.get(i)
+                .is_some_and(|b| self.selected_blocks.contains(&b.id))
+        };
         let mut start = path.block_index;
         while start > 0 && selected_at(start - 1) {
             start -= 1;
@@ -3049,9 +3041,7 @@ impl Document {
             .iter()
             .position(|p| self.is_block_selected(p))
             .unwrap_or(0);
-        let id_of = |p: &Cursor| {
-            self.block_at_cursor_path(p).map(|b| b.id.clone())
-        };
+        let id_of = |p: &Cursor| self.block_at_cursor_path(p).map(|b| b.id.clone());
         let prev_survivor = ordered[..first_sel]
             .iter()
             .rev()
@@ -3185,11 +3175,7 @@ impl Document {
     /// run stay put. Selection ids are unchanged, so the whole
     /// multi-selection follows its blocks. Returns false for
     /// no-ops (unselected `from`, drop onto the run itself).
-    pub fn move_selected_blocks_to(
-        &mut self,
-        from: &Cursor,
-        insert_before: &Cursor,
-    ) -> bool {
+    pub fn move_selected_blocks_to(&mut self, from: &Cursor, insert_before: &Cursor) -> bool {
         let Some((start, run_end)) = self.selected_block_run(from) else {
             return false;
         };
@@ -3275,9 +3261,10 @@ impl Document {
             new_block.attachment_id = Some(attachment_id);
             match self.cursor.column {
                 None => self.blocks.insert(idx + 1, new_block),
-                Some((top, col)) => {
-                    self.list_at_mut(top, Some(col)).unwrap().insert(idx + 1, new_block)
-                }
+                Some((top, col)) => self
+                    .list_at_mut(top, Some(col))
+                    .unwrap()
+                    .insert(idx + 1, new_block),
             }
             self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
             self.cursor
@@ -3369,16 +3356,24 @@ impl Document {
                 self.begin_edit(EditKind::Other);
                 let block = &mut self.blocks[top];
                 Self::sanitize_weights(block);
-                block.columns.as_mut().unwrap().push(Document::from_blocks(vec![Block::new(
-                    BlockKind::Paragraph,
-                    "",
-                )]));
+                block
+                    .columns
+                    .as_mut()
+                    .unwrap()
+                    .push(Document::from_blocks(vec![Block::new(
+                        BlockKind::Paragraph,
+                        "",
+                    )]));
                 block.column_weights.push(1.0);
                 true
             }
             None => {
                 let idx = path.block_index;
-                if !self.blocks.get(idx).is_some_and(|b| b.kind != BlockKind::Columns) {
+                if !self
+                    .blocks
+                    .get(idx)
+                    .is_some_and(|b| b.kind != BlockKind::Columns)
+                {
                     return false;
                 }
                 let caret_id = self.block_at_cursor().id.clone();
@@ -3433,7 +3428,11 @@ impl Document {
             }
             None => {
                 let idx = path.block_index;
-                if !self.blocks.get(idx).is_some_and(|b| b.kind != BlockKind::Columns) {
+                if !self
+                    .blocks
+                    .get(idx)
+                    .is_some_and(|b| b.kind != BlockKind::Columns)
+                {
                     return false;
                 }
                 let caret_id = self.block_at_cursor().id.clone();
@@ -3485,9 +3484,7 @@ impl Document {
                 .iter()
                 .map(|b| b.id.clone())
                 .collect(),
-            Some((top, col)) => self
-                .list_at(top, Some(col))
-                .unwrap()[dragged.block_index..seg_end]
+            Some((top, col)) => self.list_at(top, Some(col)).unwrap()[dragged.block_index..seg_end]
                 .iter()
                 .map(|b| b.id.clone())
                 .collect(),
@@ -3566,11 +3563,10 @@ impl Document {
         cols[target].blocks.extend(removed.blocks);
         block.column_weights.remove(col);
         self.normalize_columns();
-        if let Some(p) = self
-            .flat_paths()
-            .into_iter()
-            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
-        {
+        if let Some(p) = self.flat_paths().into_iter().find(|p| {
+            self.block_at_cursor_path(p)
+                .is_some_and(|b| b.id == caret_id)
+        }) {
             self.cursor = Cursor {
                 block_index: p.block_index,
                 byte_offset: caret_byte,
@@ -3610,7 +3606,11 @@ impl Document {
             Some((top, _)) => top,
             None => path.block_index,
         };
-        if !self.blocks.get(top).is_some_and(|b| b.kind == BlockKind::Columns) {
+        if !self
+            .blocks
+            .get(top)
+            .is_some_and(|b| b.kind == BlockKind::Columns)
+        {
             return false;
         }
         let caret_id = self.block_at_cursor().id.clone();
@@ -3629,11 +3629,10 @@ impl Document {
         for (i, b) in blocks.into_iter().enumerate() {
             self.blocks.insert(top + i, b);
         }
-        if let Some(p) = self
-            .flat_paths()
-            .into_iter()
-            .find(|p| self.block_at_cursor_path(p).is_some_and(|b| b.id == caret_id))
-        {
+        if let Some(p) = self.flat_paths().into_iter().find(|p| {
+            self.block_at_cursor_path(p)
+                .is_some_and(|b| b.id == caret_id)
+        }) {
             self.cursor = Cursor {
                 block_index: p.block_index,
                 byte_offset: caret_byte,
@@ -3763,7 +3762,11 @@ impl Document {
                 .map(|b| b.byte_len())
                 .unwrap_or(0);
             let seg_start = if i == 0 { start.byte_offset } else { 0 };
-            let seg_end = if i == ep - sp { end.byte_offset } else { block_len };
+            let seg_end = if i == ep - sp {
+                end.byte_offset
+            } else {
+                block_len
+            };
             if seg_start >= seg_end {
                 continue;
             }
@@ -3824,7 +3827,11 @@ impl Document {
                 .map(|b| b.byte_len())
                 .unwrap_or(0);
             let seg_start = if i == 0 { start.byte_offset } else { 0 };
-            let seg_end = if i == ep - sp { end.byte_offset } else { block_len };
+            let seg_end = if i == ep - sp {
+                end.byte_offset
+            } else {
+                block_len
+            };
             if seg_start < seg_end
                 && let Some(block) = self.block_at_cursor_path_mut(path)
             {
@@ -3889,7 +3896,11 @@ impl Document {
         }
         // Cheap early-out on the spans themselves (this runs on
         // every keystroke): no concatenation unless a `$` exists.
-        if !block.content.iter().any(|s| s.text.as_bytes().contains(&b'$')) {
+        if !block
+            .content
+            .iter()
+            .any(|s| s.text.as_bytes().contains(&b'$'))
+        {
             return false;
         }
         // Ranges already math/code: a `$` inside them is literal.
@@ -3935,7 +3946,10 @@ impl Document {
                 let mathish = inner.contains(['\\', '^', '_', '{', '}'])
                     || (!inner.contains(char::is_whitespace)
                         && inner.chars().count() <= 24
-                        && inner.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '\\'));
+                        && inner
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '\\'));
                 if !inner.is_empty()
                     && !inner.contains('\n')
                     && !inner.starts_with(char::is_whitespace)
@@ -3960,9 +3974,7 @@ impl Document {
             delete_content_range(content, close..close + 1);
             delete_content_range(content, open..open + 1);
             apply_mark_to_range(content, open..close - 1, InlineMark::Math);
-            if self.cursor.block_index == path.block_index
-                && self.cursor.column == path.column
-            {
+            if self.cursor.block_index == path.block_index && self.cursor.column == path.column {
                 if self.cursor.byte_offset > close {
                     self.cursor.byte_offset -= 2;
                 } else if self.cursor.byte_offset > open {
@@ -3978,7 +3990,11 @@ impl Document {
     pub fn equation_numbers(&self) -> std::collections::HashMap<String, usize> {
         let mut out = std::collections::HashMap::new();
         let mut next = 0usize;
-        fn count(blocks: &[Block], out: &mut std::collections::HashMap<String, usize>, next: &mut usize) {
+        fn count(
+            blocks: &[Block],
+            out: &mut std::collections::HashMap<String, usize>,
+            next: &mut usize,
+        ) {
             for block in blocks {
                 if block.kind == BlockKind::Math {
                     *next += 1;
@@ -4112,11 +4128,7 @@ impl Document {
         }
         // Refuse growth past the total-cell cap (rows would
         // otherwise grow unbounded via repeated appends).
-        let cur_cols = block
-            .table
-            .as_ref()
-            .map(|t| t.cols().max(1))
-            .unwrap_or(2);
+        let cur_cols = block.table.as_ref().map(|t| t.cols().max(1)).unwrap_or(2);
         if block
             .table
             .as_ref()
@@ -4244,13 +4256,16 @@ impl Document {
             return false;
         }
         let ids: Vec<String> = self.selected_blocks.iter().cloned().collect();
-        let any_applicable = ids.iter().filter_map(|id| self.path_for_block_id(id)).any(|p| {
-            self.block_at_cursor_path(&p).is_some_and(|b| {
-                b.kind != kind
-                    && !(kind == BlockKind::Columns
-                        && (b.kind == BlockKind::Columns || p.column.is_some()))
-            })
-        });
+        let any_applicable = ids
+            .iter()
+            .filter_map(|id| self.path_for_block_id(id))
+            .any(|p| {
+                self.block_at_cursor_path(&p).is_some_and(|b| {
+                    b.kind != kind
+                        && !(kind == BlockKind::Columns
+                            && (b.kind == BlockKind::Columns || p.column.is_some()))
+                })
+            });
         if !any_applicable {
             return false;
         }
@@ -4411,7 +4426,9 @@ impl Document {
             return;
         }
         let paths = self.flat_paths();
-        let at_last = self.flat_pos_of(&self.cursor).is_some_and(|p| p + 1 >= paths.len());
+        let at_last = self
+            .flat_pos_of(&self.cursor)
+            .is_some_and(|p| p + 1 >= paths.len());
         if at_last && self.cursor.byte_offset >= self.block_at_cursor().byte_len() {
             return;
         }
@@ -4438,10 +4455,7 @@ impl Document {
             .unwrap_or_default();
         if sp == ep {
             if let Some(block) = self.block_at_cursor_path_mut(&start) {
-                delete_content_range(
-                    &mut block.content,
-                    start.byte_offset..end.byte_offset,
-                );
+                delete_content_range(&mut block.content, start.byte_offset..end.byte_offset);
             }
         } else {
             let (_, tail) = split_content(
@@ -4470,7 +4484,8 @@ impl Document {
             .flat_paths()
             .into_iter()
             .find(|p| {
-                self.block_at_cursor_path(p).is_some_and(|b| b.id == start_id)
+                self.block_at_cursor_path(p)
+                    .is_some_and(|b| b.id == start_id)
             })
             .map(|p| Cursor {
                 block_index: p.block_index,
@@ -4495,8 +4510,8 @@ impl Document {
         // that word as its syntax-highlighting language.
         if current_kind == BlockKind::Code {
             let cursor = self.cursor.byte_offset;
-            let whole =
-                self.cursor_list()[idx].byte_len() == cursor && self.cursor_list()[idx].language.is_none();
+            let whole = self.cursor_list()[idx].byte_len() == cursor
+                && self.cursor_list()[idx].language.is_none();
             if whole && cursor > 1 && cursor <= 32 {
                 let before = self.cursor_list()[idx].text_range(0, cursor);
                 if let Some(word) = before.strip_suffix(' ')
@@ -4586,7 +4601,11 @@ impl Document {
         } else if prefix == "- " || prefix == "* " {
             (BlockKind::BulletList, 2, self.cursor_list()[idx].level)
         } else if callout_pattern_len(prefix).is_some() {
-            (BlockKind::Callout, prefix.len(), self.cursor_list()[idx].level)
+            (
+                BlockKind::Callout,
+                prefix.len(),
+                self.cursor_list()[idx].level,
+            )
         } else if prefix == "> " {
             (BlockKind::Quote, 2, self.cursor_list()[idx].level)
         } else if let Some(digits) = prefix.strip_suffix(". ")
@@ -4641,7 +4660,10 @@ impl Document {
         // trigger keystrokes in huge blocks stay cheap. Constructs longer
         // than the window simply don't transform while typing.
         const WINDOW: usize = 8192;
-        let end = self.cursor.byte_offset.min(self.cursor_list()[idx].byte_len());
+        let end = self
+            .cursor
+            .byte_offset
+            .min(self.cursor_list()[idx].byte_len());
         let base = clamp_offset_to_boundary(&self.cursor_list()[idx], end.saturating_sub(WINDOW));
         let plain = self.cursor_list()[idx].text_range(base, end);
         let prefix = plain.as_str();
@@ -4692,7 +4714,10 @@ impl Document {
                 base + inner_start..base + close_start,
                 mark,
             );
-            delete_content_range(&mut self.cursor_list_mut()[idx].content, base + close_start..end);
+            delete_content_range(
+                &mut self.cursor_list_mut()[idx].content,
+                base + close_start..end,
+            );
             delete_content_range(
                 &mut self.cursor_list_mut()[idx].content,
                 base + open..base + inner_start,
@@ -4719,7 +4744,10 @@ impl Document {
                         base + inner_start..base + inner_end,
                         &marks,
                     );
-                    delete_content_range(&mut self.cursor_list_mut()[idx].content, base + attr_brace..end);
+                    delete_content_range(
+                        &mut self.cursor_list_mut()[idx].content,
+                        base + attr_brace..end,
+                    );
                     delete_content_range(
                         &mut self.cursor_list_mut()[idx].content,
                         base + open..base + inner_start,
@@ -4908,10 +4936,7 @@ impl Document {
                 byte_offset: 0,
                 column: prev.column,
             };
-            self.cursor.byte_offset = clamp_offset_to_boundary(
-                self.block_at_cursor(),
-                byte,
-            );
+            self.cursor.byte_offset = clamp_offset_to_boundary(self.block_at_cursor(), byte);
         }
     }
 
@@ -4923,10 +4948,7 @@ impl Document {
                 byte_offset: 0,
                 column: next.column,
             };
-            self.cursor.byte_offset = clamp_offset_to_boundary(
-                self.block_at_cursor(),
-                byte,
-            );
+            self.cursor.byte_offset = clamp_offset_to_boundary(self.block_at_cursor(), byte);
         }
     }
 

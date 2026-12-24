@@ -699,9 +699,7 @@ fn library_index_tracks_links_backlinks_and_broken() {
     let broken = index.broken_links().unwrap();
     assert_eq!(broken.len(), 2, "{broken:?}");
     assert!(broken.iter().any(|l| l.target_ref == "No Such Page"));
-    assert!(broken
-        .iter()
-        .any(|l| l.target_ref.contains("MISSING")));
+    assert!(broken.iter().any(|l| l.target_ref.contains("MISSING")));
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -766,7 +764,10 @@ fn schema_v4_file_migrates_to_v5_page_meta() {
     assert_eq!(ws.list_pages().unwrap().len(), 1);
     drop(ws);
     let ws2 = Workspace::open(&path).unwrap();
-    assert_eq!(ws2.list_page_tags("P1").unwrap(), vec!["legacy".to_string()]);
+    assert_eq!(
+        ws2.list_page_tags("P1").unwrap(),
+        vec!["legacy".to_string()]
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -775,7 +776,10 @@ fn civil_from_unix_known_dates() {
     assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
     assert_eq!(civil_from_unix(946_684_800), (2000, 1, 1, 0, 0, 0));
     assert_eq!(civil_from_unix(1_582_934_400), (2020, 2, 29, 0, 0, 0));
-    assert_eq!(civil_from_unix(1_582_934_400 + 3661), (2020, 2, 29, 1, 1, 1));
+    assert_eq!(
+        civil_from_unix(1_582_934_400 + 3661),
+        (2020, 2, 29, 1, 1, 1)
+    );
     // Pre-epoch handled by euclid division.
     assert_eq!(civil_from_unix(-1), (1969, 12, 31, 23, 59, 59));
 }
@@ -792,15 +796,16 @@ fn move_to_system_trash_at_moves_and_infoses() {
     assert!(!file.exists());
     assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
     assert!(dest.starts_with(trash_dir.join("files")));
-    let info = std::fs::read_to_string(
-        trash_dir.join("info").join(format!(
-            "{}.trashinfo",
-            dest.file_name().unwrap().to_string_lossy()
-        )),
-    )
+    let info = std::fs::read_to_string(trash_dir.join("info").join(format!(
+        "{}.trashinfo",
+        dest.file_name().unwrap().to_string_lossy()
+    )))
     .unwrap();
     assert!(info.contains("[Trash Info]"), "{info}");
-    assert!(info.contains("Path=") && info.contains("Notes.templ"), "{info}");
+    assert!(
+        info.contains("Path=") && info.contains("Notes.templ"),
+        "{info}"
+    );
     assert!(info.contains("DeletionDate="), "{info}");
 
     // Same-name collision gets a distinct destination.
@@ -876,7 +881,10 @@ fn index_remove_tree_and_file_purge_search() {
     let dir = std::env::temp_dir().join(format!("templnote-test-{}", generate_id()));
     let sub = dir.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
-    for (path, title) in [(dir.join("root.templ"), "Root"), (sub.join("leaf.templ"), "Leaf")] {
+    for (path, title) in [
+        (dir.join("root.templ"), "Root"),
+        (sub.join("leaf.templ"), "Leaf"),
+    ] {
         let mut ws = Workspace::open(&path).unwrap();
         ws.create_page(title).unwrap();
     }
@@ -941,12 +949,19 @@ fn columns_roundtrip_and_markdown_markers() {
         font: None,
         parent_id: None,
         column: 0,
-        columns: Some(vec![vec![para("left")], vec![para("right1"), para("right2")]]),
+        columns: Some(vec![
+            vec![para("left")],
+            vec![para("right1"), para("right2")],
+        ]),
         column_weights: vec![2.0, 1.0],
         content: Vec::new(),
     };
-    ws.save_blocks(&page.id, &[para("before"), container, para("after")], Some(1))
-        .unwrap();
+    ws.save_blocks(
+        &page.id,
+        &[para("before"), container, para("after")],
+        Some(1),
+    )
+    .unwrap();
     let (_, doc, _) = ws.load_document(&page.id).unwrap().unwrap();
     assert_eq!(doc.blocks().len(), 3);
     let cols = doc.blocks()[1].columns.as_ref().unwrap();

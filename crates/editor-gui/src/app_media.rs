@@ -8,19 +8,28 @@ use super::*;
 /// screenshot borders) are excluded: stretched across the band
 /// they would otherwise read as dark strips at the edges. Fully
 /// opaque (or fully transparent) images report the full rect.
+#[cfg(test)]
 fn transparent_trim(img: &image::RgbaImage) -> [f32; 4] {
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
+    transparent_trim_rgba(img.as_raw(), img.width(), img.height())
+}
+
+/// Same trim scan over raw RGBA bytes (used on the downscaled
+/// image on the background decode worker).
+pub(crate) fn transparent_trim_rgba(rgba: &[u8], w: u32, h: u32) -> [f32; 4] {
+    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
         return [0.0, 0.0, 1.0, 1.0];
     }
     let (mut min_x, mut min_y) = (w, h);
     let (mut max_x, mut max_y) = (0u32, 0u32);
-    for (x, y, p) in img.enumerate_pixels() {
-        if p[3] >= 250 {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
+    for y in 0..h {
+        let row = (y as usize) * (w as usize) * 4;
+        for x in 0..w {
+            if rgba[row + (x as usize) * 4 + 3] >= 250 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
         }
     }
     if min_x > max_x {
@@ -88,72 +97,58 @@ impl App {
         let Some(storage) = &self.storage else {
             return;
         };
-        // Attachments referenced by the current page (everything else
-        // is pruned from the renderer below).
+        // Every live pane (active + inactive split leaves) needs its
+        // attachments and cover retained; pruning to the active page
+        // alone made unfocused covers vanish and forced slow re-decodes
+        // whenever focus returned to a pane with a different page.
         let mut keep: HashSet<String> = HashSet::new();
-        for block in self.doc.flat_blocks() {
-            if let Some(att_id) = &block.attachment_id {
-                keep.insert(att_id.clone());
+        let mut images: HashSet<String> = HashSet::new();
+        let collect = |doc: &editor_core::Document,
+                       cover_id: Option<&String>,
+                       keep: &mut HashSet<String>,
+                       images: &mut HashSet<String>| {
+            for block in doc.flat_blocks() {
+                if let Some(att_id) = &block.attachment_id {
+                    keep.insert(att_id.clone());
+                    if block.kind == BlockKind::Image {
+                        images.insert(att_id.clone());
+                    }
+                }
+            }
+            if let Some(cover_id) = cover_id {
+                keep.insert(cover_id.clone());
+                images.insert(cover_id.clone());
+            }
+        };
+        collect(&self.doc, self.cover_id.as_ref(), &mut keep, &mut images);
+        for (&id, state) in &self.panes.inactive {
+            if self.panes.tree.contains(id) {
+                collect(&state.doc, state.cover_id.as_ref(), &mut keep, &mut images);
             }
         }
-        if let Some(cover_id) = &self.cover_id {
-            keep.insert(cover_id.clone());
-        }
-        // Stream attachments one at a time: fetch, hand to the
-        // renderer (whose pending-bytes budget then applies),
-        // drop the blob, repeat. Collecting them all first held
-        // the sum of every blob in RAM on page open, bypassing
-        // the renderer's 128 MiB pending budget entirely.
         if let Some(renderer) = &mut self.renderer {
             renderer.prune_media(&keep);
         }
-        let mut seen: HashSet<String> = HashSet::new();
-        for block in self.doc.flat_blocks() {
-            let Some(att_id) = &block.attachment_id else {
-                continue;
-            };
-            if !seen.insert(att_id.clone()) {
-                continue;
-            }
-            // Already decoded/queued: only the label may be missing,
-            // and that never requires reading the blob.
+        // Queue image/cover attachments for the background worker
+        // (which reads the blob and decodes it), or fetch just the
+        // filename for audio/video. No image bytes touch the UI thread.
+        let db_path = storage.db_path().to_path_buf();
+        for att_id in &keep {
             let (has_media, has_label) = self.renderer.as_ref().map_or((false, false), |r| {
                 (r.has_media(att_id), r.has_media_label(att_id))
             });
-            if has_media {
-                if !has_label
-                    && let Ok(Some((filename, _mime))) = storage.get_attachment_info(att_id)
-                    && let Some(renderer) = &mut self.renderer
-                {
-                    renderer.set_media_label(att_id, &filename);
+            if !has_media && images.contains(att_id) {
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.queue_attachment(att_id.clone(), db_path.clone());
                 }
                 continue;
             }
-            if block.kind == BlockKind::Image {
-                if let Ok(Some(data)) = storage.get_attachment(att_id)
-                    && let Some(renderer) = &mut self.renderer
-                {
-                    renderer.set_media_bytes(att_id.clone(), data.filename.clone(), data.data);
-                }
-            } else if let Ok(Some((filename, _mime))) = storage.get_attachment_info(att_id)
+            if !has_label
+                && let Ok(Some((filename, _mime))) = storage.get_attachment_info(att_id)
                 && let Some(renderer) = &mut self.renderer
             {
-                // Labels only: never read full blobs for non-image
-                // attachments just to learn their filenames.
                 renderer.set_media_label(att_id, &filename);
             }
-        }
-        // The cover band renders like an image attachment.
-        if let Some(cover_id) = self.cover_id.clone()
-            && !seen.contains(&cover_id)
-            && !self
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.has_media(&cover_id))
-            && let Ok(Some(data)) = storage.get_attachment(&cover_id)
-            && let Some(renderer) = &mut self.renderer
-        {
-            renderer.set_media_bytes(cover_id, data.filename.clone(), data.data);
         }
     }
 
@@ -198,10 +193,10 @@ impl App {
         self.cover_focal_y = 0.5;
         self.cover_zoom = 1.0;
         self.persist_cover_now();
-        // Measure this image's transparent borders (if any) so
-        // cover-fit frames the content and fills the band.
+        // The background decoder measures transparent borders and
+        // `apply_decoded_cover_trims` persists them; refresh below
+        // queues the new cover for decoding.
         self.page_meta.remove("cover_trim_v2");
-        self.ensure_cover_trim();
         if is_new {
             self.adjust_scroll_for_cover(self.cover_band_height());
             self.cover_anim.retarget(1.0);
@@ -235,7 +230,12 @@ impl App {
         let Some(drag) = &self.cover_drag else {
             return;
         };
-        let (dx, dy, sfx, sfy) = (lx - drag.start_x, ly - drag.start_y, drag.start_focal_x, drag.start_focal_y);
+        let (dx, dy, sfx, sfy) = (
+            lx - drag.start_x,
+            ly - drag.start_y,
+            drag.start_focal_x,
+            drag.start_focal_y,
+        );
         let (range_x, range_y) = self
             .renderer
             .as_ref()
@@ -304,50 +304,61 @@ impl App {
         true
     }
 
-    /// Computes (once per cover) the transparent-border trim rect
-    /// and persists it, so cover-fit frames the visible content —
-    /// screenshots with transparent margins fill the band instead
-    /// of showing surface-colored gaps at the sides. Opaque images
-    /// get the full-rect sentinel (no trim, no re-scan on reload).
-    pub(crate) fn ensure_cover_trim(&mut self) {
-        let Some(id) = self.cover_id.clone() else {
-            self.cover_trim = None;
+    /// Applies transparent-border trim rects measured by the
+    /// background image decoder. Opaque images store the full-rect
+    /// sentinel (no trim, no re-scan on reload); every pane showing
+    /// that cover updates immediately.
+    pub(crate) fn apply_decoded_cover_trims(&mut self) {
+        let Some(trims) = self
+            .renderer
+            .as_mut()
+            .map(|r| r.take_decoded_cover_trims())
+            .filter(|t| !t.is_empty())
+        else {
             return;
         };
-        if self.page_meta.contains_key("cover_trim_v2") {
-            return;
+        for (id, rect) in trims {
+            let trim = if rect == [0.0, 0.0, 1.0, 1.0] {
+                None
+            } else {
+                Some(rect)
+            };
+            let sentinel = trim.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let value = serde_json::json!([sentinel[0], sentinel[1], sentinel[2], sentinel[3]]);
+            let active_owner = self.cover_id.as_deref() == Some(id.as_str());
+            let owner_page = if active_owner {
+                self.page_id.clone()
+            } else {
+                self.panes
+                    .inactive
+                    .values()
+                    .find(|s| s.cover_id.as_deref() == Some(id.as_str()))
+                    .and_then(|s| s.page_id.clone())
+            };
+            if active_owner && !self.page_meta.contains_key("cover_trim_v2") {
+                self.cover_trim = trim;
+                self.page_meta
+                    .insert("cover_trim_v2".to_owned(), value.clone());
+                self.persist_cover();
+            } else if let Some(page_id) = owner_page {
+                // Persist the trim for an inactive page too, so
+                // focusing it later doesn't lose the measured rect.
+                if let Some(storage) = &mut self.storage {
+                    let _ = storage.set_page_meta_batch(
+                        &page_id,
+                        &[("cover_trim_v2".to_owned(), value.clone())],
+                    );
+                }
+            }
+            for state in self.panes.inactive.values_mut() {
+                if state.cover_id.as_deref() == Some(id.as_str()) {
+                    state.cover_trim = trim;
+                }
+            }
+            if active_owner && let Some(renderer) = &mut self.renderer {
+                renderer.bump_scene_epoch();
+            }
         }
-        let Some(data) = self.storage.as_ref().and_then(|s| {
-            s.get_attachment(&id).ok().flatten().map(|a| a.data)
-        }) else {
-            return;
-        };
-        // Same decompression-bomb guard as the renderer decode.
-        let dims = image::ImageReader::new(std::io::Cursor::new(&data))
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.into_dimensions().ok());
-        let Some((w, h)) = dims else {
-            return;
-        };
-        if w > 8192 || h > 8192 || (w as u64) * (h as u64) > 32_000_000 {
-            return;
-        }
-        let Ok(img) = image::load_from_memory(&data) else {
-            return;
-        };
-        let trim = transparent_trim(&img.to_rgba8());
-        self.cover_trim = if trim == [0.0, 0.0, 1.0, 1.0] {
-            None
-        } else {
-            Some(trim)
-        };
-        let sentinel = self.cover_trim.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-        self.page_meta.insert(
-            "cover_trim_v2".to_owned(),
-            serde_json::json!([sentinel[0], sentinel[1], sentinel[2], sentinel[3]]),
-        );
-        self.persist_cover();
     }
 
     pub(crate) fn toggle_audio(&mut self, attachment_id: &str) {
@@ -434,9 +445,11 @@ impl App {
             .extension()
             .map(|ext| format!(".{}", safe(&ext.to_string_lossy())))
             .unwrap_or_else(|| ".media".to_owned());
-        let Some(temp_path) =
-            stage_temp_file(&format!("templnote-video-{}", safe(attachment_id)), &extension, &data)
-        else {
+        let Some(temp_path) = stage_temp_file(
+            &format!("templnote-video-{}", safe(attachment_id)),
+            &extension,
+            &data,
+        ) else {
             eprintln!("Failed to stage video file");
             return;
         };
@@ -541,8 +554,9 @@ impl App {
             .iter()
             .filter(|(_, p)| {
                 !p.playing
-                    && p.paused_since
-                        .is_some_and(|t| now.duration_since(t) >= std::time::Duration::from_secs(10))
+                    && p.paused_since.is_some_and(|t| {
+                        now.duration_since(t) >= std::time::Duration::from_secs(10)
+                    })
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -684,16 +698,32 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "file".to_owned());
-        let Some(storage) = &mut self.storage else {
-            return None;
-        };
-        let attachment = match storage.add_attachment(&filename, mime, &data) {
-            Ok(attachment) => attachment,
-            Err(e) => {
-                eprintln!("Failed to store media file: {e}");
+        let attachment = {
+            let Some(storage) = &mut self.storage else {
                 return None;
+            };
+            match storage.add_attachment(&filename, mime, &data) {
+                Ok(attachment) => attachment,
+                Err(e) => {
+                    eprintln!("Failed to store media file: {e}");
+                    return None;
+                }
             }
         };
+        // Hand the bytes we already have straight to the decoder;
+        // `refresh_media_cache` would otherwise re-read them from
+        // SQLite before the new media can appear.
+        if kind == BlockKind::Image
+            && let Some(renderer) = &mut self.renderer
+            && let Some(storage) = &self.storage
+        {
+            renderer.queue_media_bytes(
+                attachment.id.clone(),
+                filename,
+                data,
+                storage.db_path().to_path_buf(),
+            );
+        }
         Some((kind, attachment.id))
     }
 

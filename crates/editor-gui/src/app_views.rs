@@ -69,9 +69,7 @@ fn apply_index_hover_springs(
     keys.iter()
         .map(|&key| {
             if anims.contains_key(&key) || hovered == Some(key) {
-                let spring = anims
-                    .entry(key)
-                    .or_insert_with(Spring::hover);
+                let spring = anims.entry(key).or_insert_with(Spring::hover);
                 spring.retarget(if hovered == Some(key) { 1.0 } else { 0.0 });
                 spring.value.clamp(0.0, 1.0)
             } else {
@@ -106,8 +104,7 @@ fn hover_version(anims: &HashMap<usize, Spring>) -> u64 {
 /// the cached scene instead of freezing mid-fade.
 fn header_hover_q(header: &[PanelHeaderButton]) -> u64 {
     header.iter().fold(0u64, |acc, b| {
-        acc.wrapping_mul(1_000_003)
-            ^ ((b.hover.clamp(0.0, 1.0) * 2048.0).round() as u64)
+        acc.wrapping_mul(1_000_003) ^ ((b.hover.clamp(0.0, 1.0) * 2048.0).round() as u64)
     })
 }
 
@@ -208,9 +205,8 @@ pub(crate) fn build_block_menu_items(
     // group actions carry the selection count, Move up/down
     // disable on the selected run's boundaries, and the
     // single-block rows (todo/toggle/source) disappear.
-    let multi = doc.has_block_selection()
-        && doc.selected_block_count() > 1
-        && doc.is_block_selected(path);
+    let multi =
+        doc.has_block_selection() && doc.selected_block_count() > 1 && doc.is_block_selected(path);
     let multi_count = if multi { doc.selected_block_count() } else { 0 };
     let multi_run = if multi {
         doc.selected_block_run(path)
@@ -289,8 +285,7 @@ pub(crate) fn build_block_menu_items(
             Some("Alt+Shift+Up"),
             BlockMenuAction::MoveUp,
             false,
-            multi_run.is_some_and(|(start, _)| start == 0)
-                || (!multi && path.block_index == 0),
+            multi_run.is_some_and(|(start, _)| start == 0) || (!multi && path.block_index == 0),
             false,
         ),
         item(
@@ -300,13 +295,11 @@ pub(crate) fn build_block_menu_items(
             false,
             multi_run.is_some_and(|(_, end)| {
                 end == 0
-                    || doc
-                        .block_subtree_end(&Cursor {
-                            block_index: end - 1,
-                            byte_offset: 0,
-                            column: path.column,
-                        })
-                        >= list_len
+                    || doc.block_subtree_end(&Cursor {
+                        block_index: end - 1,
+                        byte_offset: 0,
+                        column: path.column,
+                    }) >= list_len
             }) || (!multi && doc.block_subtree_end(path) >= list_len),
             false,
         ),
@@ -467,11 +460,7 @@ struct PanelViewParts {
 impl App {
     /// Rows for one panel item (shared by both side builders
     /// and the switch-transition outgoing layer).
-    fn panel_rows_for(
-        &self,
-        item: Option<PanelItem>,
-        scroll: f32,
-    ) -> Vec<SidebarRowView> {
+    fn panel_rows_for(&self, item: Option<PanelItem>, scroll: f32) -> Vec<SidebarRowView> {
         match item {
             Some(PanelItem::FileExplorer) => self.visible_tree_rows(scroll),
             Some(PanelItem::Outline) => self.outline_rows(scroll),
@@ -521,10 +510,7 @@ impl App {
         match side {
             // Left (always File Explorer): identity icon only;
             // create actions live in the row below the border.
-            PanelSide::Left => vec![btn(
-                HeaderButtonId::Switch(PanelItem::FileExplorer),
-                8.0,
-            )],
+            PanelSide::Left => vec![btn(HeaderButtonId::Switch(PanelItem::FileExplorer), 8.0)],
             PanelSide::Right => [
                 HeaderButtonId::Switch(PanelItem::Outline),
                 HeaderButtonId::Switch(PanelItem::Properties),
@@ -583,11 +569,7 @@ impl App {
                 self.sidebar_version,
                 self.left_panel.item,
             ),
-            PanelSide::Right => (
-                self.right_scroll,
-                self.right_version,
-                self.right_panel.item,
-            ),
+            PanelSide::Right => (self.right_scroll, self.right_version, self.right_panel.item),
         };
         let incoming = self.panel_rows_for(item, scroll);
         let mut rows = self.blend_panel_transition(side, scroll, incoming);
@@ -907,6 +889,9 @@ impl App {
             }
         };
         let base_version = sw.version;
+        let sw_caret_style = sw.vim.caret_style();
+        let sw_caret_byte = sw.caret.min(sw.query.len());
+        let sw_sel = sw.sel;
         let (sel_y, version, hover_p) = {
             let (lx, ly) = self.logical_mouse_pos();
             let hovered = self
@@ -963,8 +948,10 @@ impl App {
             grow,
             filter_label,
             query,
+            caret_style: sw_caret_style,
+            caret_byte: sw_caret_byte,
             caret_offset: self.switcher_glide.offset,
-            sel: self.switcher.as_ref().and_then(|sw| sw.sel),
+            sel: sw_sel,
             flash: self.field_flash(FieldKind::Switcher),
             rows,
             selected,
@@ -980,7 +967,9 @@ impl App {
         let rows = db.view_rows.clone();
         let selected = db.selected;
         let editing = db.editing.clone();
+        let editing_caret = db.edit_caret.min(editing.as_ref().map_or(0, |s| s.len()));
         let edit_sel = db.edit_sel;
+        let caret_style = db.vim.caret_style();
         let scroll_x = db.scroll_x;
         let scroll_y = db.scroll_y;
         let (editor_alpha, new_row, version) = {
@@ -1006,9 +995,7 @@ impl App {
             ^ ((self.db_glide.offset.0 * 32.0).round() as i64 as u64)
             ^ (((self.db_glide.offset.1 * 32.0).round() as i64 as u64) << 20)
             ^ self.field_flash(FieldKind::Db).map_or(0u64, |(s, e, a)| {
-                ((s as u64) << 32)
-                    ^ ((e as u64) << 48)
-                    ^ (((a * 64.0).round() as i64 as u64) << 8)
+                ((s as u64) << 32) ^ ((e as u64) << 48) ^ (((a * 64.0).round() as i64 as u64) << 8)
             });
         Some(DatabaseView {
             columns,
@@ -1020,6 +1007,8 @@ impl App {
             version,
             editor_alpha,
             new_row,
+            caret_style,
+            caret_byte: editing_caret,
             caret_offset: self.db_glide.offset,
             sel: edit_sel,
             flash: self.field_flash(FieldKind::Db),
@@ -1067,7 +1056,9 @@ impl App {
                 None => "Code".to_string(),
             }
         } else {
-            block.map(|b| b.kind.display_name().to_string()).unwrap_or_default()
+            block
+                .map(|b| b.kind.display_name().to_string())
+                .unwrap_or_default()
         };
         let selected_count = self.doc.selected_block_count();
         StatusView {
@@ -1080,37 +1071,66 @@ impl App {
                 format!("{words} words · {chars} characters · {kind_label}")
             },
             right: format!("{}%", (self.zoom * 100.0).round() as i32),
+            mode: self
+                .doc_vim
+                .command_line_prompt()
+                .map(|prompt| {
+                    format!(
+                        "{prompt}{}",
+                        self.doc_vim.command_line().unwrap_or_default()
+                    )
+                })
+                .unwrap_or_else(|| self.doc_vim.mode().label().to_string()),
             version: revision.wrapping_mul(1_000_003)
                 ^ ((cursor.block_index as u64) << 32)
                 ^ ((self.zoom * 1000.0) as u64)
                 ^ ((self.settings_open as u64) << 40)
                 ^ ((selected_count as u64) << 52)
-                ^ (((self.gear_hover_spring.value.clamp(0.0, 1.0) * 255.0) as u64).rotate_left(56)),
+                ^ (((self.gear_hover_spring.value.clamp(0.0, 1.0) * 255.0) as u64).rotate_left(56))
+                ^ {
+                    let mut h = 0xcbf29ce484222325u64;
+                    let mode = self
+                        .doc_vim
+                        .command_line_prompt()
+                        .map(|prompt| {
+                            format!(
+                                "{prompt}{}",
+                                self.doc_vim.command_line().unwrap_or_default()
+                            )
+                        })
+                        .unwrap_or_else(|| self.doc_vim.mode().label().to_string());
+                    for b in mode.bytes() {
+                        h ^= b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    h.rotate_left(23)
+                },
             gear_hover: self.gear_hover_spring.value.clamp(0.0, 1.0),
         }
     }
 
     /// Settings popup rows: (label, current value).
     pub(crate) fn settings_rows(&self) -> Vec<(String, String)> {
-        let wallpaper_value =
-            if let Some(path) = self.background.strip_prefix("wallpaper:") {
-                let raw_name = std::path::Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Custom".to_string());
-                if raw_name.chars().count() > 26 {
-                    let skip = raw_name.chars().count() - 25;
-                    format!(
-                        "\u{2026}{}",
-                        raw_name.chars().skip(skip).collect::<String>()
-                    )
-                } else {
-                    raw_name
-                }
+        let wallpaper_value = if let Some(path) = self.background.strip_prefix("wallpaper:") {
+            let raw_name = std::path::Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Custom".to_string());
+            if raw_name.chars().count() > 26 {
+                let skip = raw_name.chars().count() - 25;
+                format!(
+                    "\u{2026}{}",
+                    raw_name.chars().skip(skip).collect::<String>()
+                )
             } else {
-                "None".to_string()
-            };
-        let theme_value = renderer::themes::find_preset(&self.theme_preset).name.clone();
+                raw_name
+            }
+        } else {
+            "None".to_string()
+        };
+        let theme_value = renderer::themes::find_preset(&self.theme_preset)
+            .name
+            .clone();
         let mut rows = vec![
             (
                 "Zoom".to_string(),
@@ -1183,10 +1203,7 @@ impl App {
         if self.background.starts_with("wallpaper:") {
             rows.insert(
                 SETTINGS_WALLPAPER_ROW + 1,
-                (
-                    "Clear wallpaper".to_string(),
-                    "Restore preset".to_string(),
-                ),
+                ("Clear wallpaper".to_string(), "Restore preset".to_string()),
             );
         }
         rows
@@ -1270,8 +1287,7 @@ impl App {
         match &mut self.settings_sel_spring {
             Some(spring) => spring.retarget_sel(selected as f32),
             None => {
-                self.settings_sel_spring =
-                    Some(Spring::sel(selected as f32));
+                self.settings_sel_spring = Some(Spring::sel(selected as f32));
             }
         }
         let sel_y = self.settings_sel_spring.as_ref().map_or(0.0, |s| s.value);
@@ -1327,6 +1343,9 @@ impl App {
         );
         let query = picker.query.clone();
         let base_version = picker.version;
+        let emoji_caret_style = picker.vim.caret_style();
+        let emoji_caret_byte = picker.caret.min(picker.query.len());
+        let emoji_sel = picker.sel;
         let n_cells = cells.len();
         let (sel_frac, version, hover_p) = {
             let (lx, ly) = self.logical_mouse_pos();
@@ -1349,8 +1368,10 @@ impl App {
             alpha,
             y_offset,
             query,
+            caret_style: emoji_caret_style,
+            caret_byte: emoji_caret_byte,
             caret_offset: self.emoji_glide.offset,
-            sel: self.emoji_picker.as_ref().and_then(|p| p.sel),
+            sel: emoji_sel,
             flash: self.field_flash(FieldKind::Emoji),
             sel_frac,
             cells,
@@ -1482,8 +1503,7 @@ impl App {
             ((p.top as u64) << 40)
                 ^ ((p.column.map_or(0xFFFF, |c| c as u64)) << 32)
                 ^ ((p.index as u64) << 24)
-        })
-            ^ ((menu.selected as u64) << 32)
+        }) ^ ((menu.selected as u64) << 32)
             ^ ((menu.sub_open as u64) << 31)
             ^ ((menu.sub_selected as u64) << 24)
             ^ (((menu.alpha_spring.value.clamp(0.0, 1.0) * 2048.0).round() as u64) << 8)
@@ -1518,17 +1538,24 @@ impl App {
         let (hover_cover, hover_title) = self.renderer.as_ref().map_or((false, false), |r| {
             (r.point_in_cover_band(lx, ly), r.point_in_title_zone(lx, ly))
         });
+        let title_focused = self.panel_focus == PanelFocus::Editor;
         Some(renderer::HeaderView {
             title: self.page_title.clone(),
-            title_edit: self
-                .title_edit
-                .as_ref()
-                .map(|e| (e.buffer.clone(), e.caret)),
+            title_edit: title_focused
+                .then(|| {
+                    self.title_edit
+                        .as_ref()
+                        .map(|e| (e.buffer.clone(), e.caret))
+                })
+                .flatten(),
             sel: self
                 .title_edit
                 .as_ref()
+                .filter(|_| title_focused)
                 .and_then(|e| sel_range(e.caret, e.anchor)),
-            flash: self.field_flash(FieldKind::Title),
+            flash: title_focused
+                .then(|| self.field_flash(FieldKind::Title))
+                .flatten(),
             tags: self.page_tags.clone(),
             cover_id: self.cover_id.clone(),
             cover_trim: self.cover_trim,
@@ -1538,6 +1565,10 @@ impl App {
             cover_anim: self.cover_anim.value,
             hover_alpha: self.cover_hover_alpha.value,
             caret_offset: self.title_glide.offset,
+            caret_style: self
+                .title_edit
+                .as_ref()
+                .map_or(CaretStyle::Line, |e| e.vim.caret_style()),
             hover_cover,
             hover_title,
             dragging_cover: self.cover_drag.is_some(),
@@ -1551,7 +1582,11 @@ impl App {
     pub(crate) fn properties_rows(&self, scroll: f32) -> Vec<SidebarRowView> {
         let row_h = SIDEBAR_ROW_H;
         let mut all: Vec<(String, String, Option<&'static str>, usize)> = Vec::new();
-        let fav = if self.page_flags.0 { "★ on" } else { "○ off" };
+        let fav = if self.page_flags.0 {
+            "★ on"
+        } else {
+            "○ off"
+        };
         all.push((
             "meta:favorite".to_owned(),
             format!("Favorite · {fav}"),
@@ -1598,12 +1633,7 @@ impl App {
                 0,
             ));
         }
-        all.push((
-            "meta:add".to_owned(),
-            "+ Add property…".to_owned(),
-            None,
-            0,
-        ));
+        all.push(("meta:add".to_owned(), "+ Add property…".to_owned(), None, 0));
         // Live edit buffer replaces its row's label; only that
         // row fades with the edit spring (in on open, out on
         // commit/cancel).
@@ -1627,9 +1657,10 @@ impl App {
             }
         }
         let edit_caret = self.meta_edit.as_ref().map(|edit| RowCaret {
-            byte: edit.buffer.len(),
+            byte: edit.caret.min(edit.buffer.len()),
             offset: self.meta_glide.offset,
             kind: RowCaretKind::Meta,
+            style: edit.vim.caret_style(),
             sel: edit.sel,
             flash: self.field_flash(FieldKind::Meta),
         });
@@ -1654,7 +1685,10 @@ impl App {
                     node_id,
                     label,
                     depth,
-                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + 8.0,
+                    y: i as f32 * row_h - scroll
+                        + renderer::TOOLBAR_H
+                        + renderer::PANEL_HEADER_H
+                        + 8.0,
                     icon,
                     chevron_down: None,
                     chevron_p: 0.0,
@@ -1888,8 +1922,7 @@ fn mark_row_hover(rows: &mut [SidebarRowView], mx: f32, my: f32, panel_w: f32) {
         // Hover follows the drawn position (including accordion
         // y_offset), matching hit rects and glyph placement.
         let drawn_y = row.y + row.y_offset;
-        row.hovered =
-            mx >= 0.0 && mx < panel_w && my >= drawn_y && my < drawn_y + SIDEBAR_ROW_H;
+        row.hovered = mx >= 0.0 && mx < panel_w && my >= drawn_y && my < drawn_y + SIDEBAR_ROW_H;
         if row.hovered {
             break;
         }
@@ -1919,33 +1952,57 @@ mod block_menu_tests {
     #[test]
     fn menu_items_kind_specific_rows() {
         let doc = test_doc();
-        let para = build_block_menu_items(&doc, &editor_core::Cursor::new(0, 0), &std::collections::HashSet::new());
+        let para = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(0, 0),
+            &std::collections::HashSet::new(),
+        );
         assert!(para.iter().all(|i| i.label != "Mark complete"));
         assert!(para.iter().all(|i| i.label != "Collapse"));
 
-        let todo = build_block_menu_items(&doc, &editor_core::Cursor::new(1, 0), &std::collections::HashSet::new());
+        let todo = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(1, 0),
+            &std::collections::HashSet::new(),
+        );
         assert!(todo.iter().any(|i| i.label == "Mark complete"));
 
-        let toggle = build_block_menu_items(&doc, &editor_core::Cursor::new(2, 0), &std::collections::HashSet::new());
+        let toggle = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(2, 0),
+            &std::collections::HashSet::new(),
+        );
         assert!(toggle.iter().any(|i| i.label == "Expand"));
     }
 
     #[test]
     fn menu_items_boundary_disables_and_danger_delete() {
         let doc = test_doc();
-        let first = build_block_menu_items(&doc, &editor_core::Cursor::new(0, 0), &std::collections::HashSet::new());
+        let first = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(0, 0),
+            &std::collections::HashSet::new(),
+        );
         let up = first.iter().find(|i| i.label == "Move up").unwrap();
         assert!(up.disabled);
         let down = first.iter().find(|i| i.label == "Move down").unwrap();
         assert!(!down.disabled);
 
-        let last = build_block_menu_items(&doc, &editor_core::Cursor::new(4, 0), &std::collections::HashSet::new());
+        let last = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(4, 0),
+            &std::collections::HashSet::new(),
+        );
         let down = last.iter().find(|i| i.label == "Move down").unwrap();
         assert!(down.disabled);
 
         // Toggle at 2 has subtree ending at 4 (child at 3): still
         // movable down (past "last"), so not disabled.
-        let toggle = build_block_menu_items(&doc, &editor_core::Cursor::new(2, 0), &std::collections::HashSet::new());
+        let toggle = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(2, 0),
+            &std::collections::HashSet::new(),
+        );
         let down = toggle.iter().find(|i| i.label == "Move down").unwrap();
         assert!(!down.disabled);
 
@@ -1960,13 +2017,21 @@ mod block_menu_tests {
             Block::new(BlockKind::Math, "x^2"),
             Block::new(BlockKind::Table, ""),
         ]);
-        let code_items = build_block_menu_items(&code_doc, &editor_core::Cursor::new(0, 0), &std::collections::HashSet::new());
+        let code_items = build_block_menu_items(
+            &code_doc,
+            &editor_core::Cursor::new(0, 0),
+            &std::collections::HashSet::new(),
+        );
         let code_labels: Vec<&str> = code_items.iter().map(|i| i.label.as_str()).collect();
         assert!(!code_labels.contains(&"Alignment"), "{code_labels:?}");
         assert!(!code_labels.contains(&"Text color"), "{code_labels:?}");
         assert!(!code_labels.contains(&"Font"), "{code_labels:?}");
         // Math/Table: color + highlight only.
-        let math_items = build_block_menu_items(&code_doc, &editor_core::Cursor::new(1, 0), &std::collections::HashSet::new());
+        let math_items = build_block_menu_items(
+            &code_doc,
+            &editor_core::Cursor::new(1, 0),
+            &std::collections::HashSet::new(),
+        );
         let math_labels: Vec<&str> = math_items.iter().map(|i| i.label.as_str()).collect();
         assert!(math_labels.contains(&"Text color"), "{math_labels:?}");
         assert!(!math_labels.contains(&"Alignment"), "{math_labels:?}");
@@ -1984,7 +2049,11 @@ mod block_menu_tests {
         // single-block rows and the Column submenu.
         assert!(doc.toggle_block_selected(&editor_core::Cursor::new(0, 0)));
         assert!(doc.toggle_block_selected(&editor_core::Cursor::new(1, 0)));
-        let items = build_block_menu_items(&doc, &editor_core::Cursor::new(1, 0), &std::collections::HashSet::new());
+        let items = build_block_menu_items(
+            &doc,
+            &editor_core::Cursor::new(1, 0),
+            &std::collections::HashSet::new(),
+        );
         let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
         assert!(labels.contains(&"Duplicate 2 blocks"), "{labels:?}");
         assert!(labels.contains(&"Delete 2 blocks"), "{labels:?}");

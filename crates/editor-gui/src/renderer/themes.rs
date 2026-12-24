@@ -57,7 +57,11 @@ const BUILTIN_JSON: &str = include_str!("themes.json");
 fn sanitize_def(def: &mut ThemeDef) {
     fn clamp01(v: &mut [f32]) {
         for x in v.iter_mut() {
-            *x = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+            *x = if x.is_finite() {
+                x.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
     }
     let p = &mut def.palette;
@@ -255,18 +259,28 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "default-dark", "default-light", "sepia", "sepia-light", "dusk", "dusk-light",
-                "aurora", "aurora-light", "ocean", "ocean-light", "ember", "ember-light"
+                "default-dark",
+                "default-light",
+                "sepia",
+                "sepia-light",
+                "dusk",
+                "dusk-light",
+                "aurora",
+                "aurora-light",
+                "ocean",
+                "ocean-light",
+                "ember",
+                "ember-light"
             ]
         );
         // Default pair: editor-palette presets on solid surfaces.
         let dd = find_preset("default-dark");
         assert!(!dd.palette.light && matches!(dd.background, BgDef::Solid));
-        // Default Dark chrome is the editor surface itself: the
-        // app panels use the same near-black as the editor page.
-        assert_eq!(dd.palette.panel, crate::renderer::EDITOR_SURFACE_DARK);
-        assert_eq!(dd.palette.panel_dark, crate::renderer::EDITOR_SURFACE_DARK);
-        assert_eq!(dd.palette.raised, crate::renderer::EDITOR_SURFACE_DARK);
+        // Default Dark uses a uniform AMOLED-black canvas and panels.
+        assert_eq!(dd.palette.editor_surface(), [0.0, 0.0, 0.0]);
+        assert_eq!(dd.palette.panel_dark, [0.0, 0.0, 0.0]);
+        assert_eq!(dd.palette.panel, [0.0, 0.0, 0.0]);
+        assert_eq!(dd.palette.raised, [0.0, 0.0, 0.0]);
         let dl = find_preset("default-light");
         assert!(dl.palette.light && matches!(dl.background, BgDef::Solid));
         // Sepia family: the dark-sepia preset + its light twin,
@@ -276,9 +290,15 @@ mod tests {
         assert_eq!(sepias.len(), 2);
         assert!(matches!(sepias[0].background, BgDef::Gradient { .. }));
         assert_eq!(sepias[0].id, "sepia");
-        assert!(sepias[0].palette.text.0 > 200, "dark-sepia ink should be light");
+        assert!(
+            sepias[0].palette.text.0 > 200,
+            "dark-sepia ink should be light"
+        );
         assert!(sepias[1].palette.light);
-        assert!(sepias[1].palette.text.0 < 120, "sepia-light ink should be dark");
+        assert!(
+            sepias[1].palette.text.0 < 120,
+            "sepia-light ink should be dark"
+        );
         for id in ["dusk", "aurora", "ocean", "ember"] {
             assert!(
                 matches!(find_preset(id).background, BgDef::Gradient { .. }),
@@ -360,16 +380,20 @@ mod tests {
         for light in [true, false] {
             let list = presets_for_light(light);
             assert!(list.iter().all(|d| d.palette.light == light));
-            assert!(list
-                .iter()
-                .any(|d| d.id == if light { "default-light" } else { "default-dark" }));
+            assert!(list.iter().any(|d| d.id
+                == if light {
+                    "default-light"
+                } else {
+                    "default-dark"
+                }));
             // Dark list carries only dark gradients (all dark
             // built-ins are gradient presets; defaults solid).
             if !light {
-                assert!(list
-                    .iter()
-                    .filter(|d| d.id.starts_with("gradient") || !d.id.contains("default"))
-                    .all(|d| matches!(d.background, BgDef::Gradient { .. })));
+                assert!(
+                    list.iter()
+                        .filter(|d| d.id.starts_with("gradient") || !d.id.contains("default"))
+                        .all(|d| matches!(d.background, BgDef::Gradient { .. }))
+                );
             }
         }
     }

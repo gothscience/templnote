@@ -5,9 +5,8 @@ use super::*;
 impl App {
     pub(crate) fn rebuild_library_tree(&mut self) {
         let before_nodes = self.tree_nodes.clone();
-        self.tree_nodes.clear();
         let Some(dir) = self.library_dir.clone() else {
-            self.sidebar_version += 1;
+            self.finish_tree_rebuild(Vec::new(), &before_nodes);
             return;
         };
         let indexed_pages = self
@@ -133,31 +132,21 @@ impl App {
                 .collect();
             roots.sort_by_cached_key(|p| p.title.to_lowercase());
             for root in roots {
-                push_page(root, depth, &children_map, expanded, db_page_ids, nodes, visited);
+                push_page(
+                    root,
+                    depth,
+                    &children_map,
+                    expanded,
+                    db_page_ids,
+                    nodes,
+                    visited,
+                );
             }
         }
 
-        fn walk_fs(
-            current: &Path,
-            depth: usize,
-            expanded: &HashSet<String>,
-            pages_by_file: &HashMap<String, Vec<templnote_storage::IndexedPage>>,
-            db_page_ids: &HashSet<String>,
-            nodes: &mut Vec<TreeNode>,
-            visited_dirs: &mut HashSet<PathBuf>,
-        ) {
-            // Cycle + depth guard: a symlinked directory loop
-            // under an expanded folder would otherwise recurse
-            // until the path exceeds PATH_MAX (hundreds of frames).
-            if depth > 32 {
-                return;
-            }
-            let canonical = current.canonicalize().unwrap_or_else(|_| current.to_path_buf());
-            if !visited_dirs.insert(canonical) {
-                return;
-            }
+        fn sorted_entries(current: &Path) -> Vec<PathBuf> {
             let Ok(read_dir) = std::fs::read_dir(current) else {
-                return;
+                return Vec::new();
             };
             let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
             entries.sort_by_key(|p| {
@@ -168,6 +157,32 @@ impl App {
                         .unwrap_or_default(),
                 )
             });
+            entries
+        }
+
+        fn walk_fs(
+            current: &Path,
+            depth: usize,
+            expanded: &HashSet<String>,
+            pages_by_file: &HashMap<String, Vec<templnote_storage::IndexedPage>>,
+            db_page_ids: &HashSet<String>,
+            nodes: &mut Vec<TreeNode>,
+            visited_dirs: &mut HashSet<PathBuf>,
+            prefetched: Option<Vec<PathBuf>>,
+        ) {
+            // Cycle + depth guard: a symlinked directory loop
+            // under an expanded folder would otherwise recurse
+            // until the path exceeds PATH_MAX (hundreds of frames).
+            if depth > 32 {
+                return;
+            }
+            let canonical = current
+                .canonicalize()
+                .unwrap_or_else(|_| current.to_path_buf());
+            if !visited_dirs.insert(canonical) {
+                return;
+            }
+            let entries = prefetched.unwrap_or_else(|| sorted_entries(current));
             for path in entries {
                 let name = path
                     .file_name()
@@ -194,17 +209,17 @@ impl App {
                     }
                     let node_id = format!("dir:{}", path.display());
                     let is_open = expanded.contains(&node_id);
-                    let has_visible = std::fs::read_dir(&path).is_ok_and(|mut rd| {
-                        rd.any(|entry| {
-                            let entry_path = entry.map(|e| e.path()).unwrap_or_default();
-                            let entry_name = entry_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            !entry_name.starts_with('.')
-                                && (entry_path.is_dir() && entry_name != "attachments"
-                                    || entry_path.extension().is_some_and(|ext| ext == "templ"))
-                        })
+                    // Read each child directory once and pass the same
+                    // listing into recursion if it is expanded.
+                    let child_entries = sorted_entries(&path);
+                    let has_visible = child_entries.iter().any(|entry_path| {
+                        let entry_name = entry_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        !entry_name.starts_with('.')
+                            && (entry_path.is_dir() && entry_name != "attachments"
+                                || entry_path.extension().is_some_and(|ext| ext == "templ"))
                     });
                     nodes.push(TreeNode {
                         label: name.clone(),
@@ -224,6 +239,7 @@ impl App {
                             db_page_ids,
                             nodes,
                             visited_dirs,
+                            Some(child_entries),
                         );
                     }
                 } else if path.extension().is_some_and(|ext| ext == "templ") {
@@ -263,15 +279,31 @@ impl App {
             }
         }
 
-        walk_fs(
-            &dir,
-            0,
-            &self.expanded_nodes.clone(),
-            &pages_by_file,
-            &db_page_ids,
-            &mut self.tree_nodes,
-            &mut HashSet::new(),
-        );
+        let expanded = self.expanded_nodes.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tree_build_rx = Some(rx);
+        let proxy = self.event_proxy.clone();
+        std::thread::spawn(move || {
+            let mut nodes = Vec::new();
+            walk_fs(
+                &dir,
+                0,
+                &expanded,
+                &pages_by_file,
+                &db_page_ids,
+                &mut nodes,
+                &mut HashSet::new(),
+                None,
+            );
+            let _ = tx.send((nodes, before_nodes));
+            if let Some(proxy) = proxy {
+                let _ = proxy.send_event(AppUserEvent::TreeBuilt);
+            }
+        });
+    }
+
+    pub(crate) fn finish_tree_rebuild(&mut self, nodes: Vec<TreeNode>, before_nodes: &[TreeNode]) {
+        self.tree_nodes = nodes;
         // Safety bound: expansion state for nodes deleted outside
         // the UI (external rm/mv) is pruned on delete/rename
         // paths; this cap keeps even those leaks finite.
@@ -286,7 +318,7 @@ impl App {
             self.selected_node = self.tree_nodes.first().map(|n| n.node_id.clone());
         }
         self.ensure_selected_visible();
-        self.register_tree_diff(&before_nodes);
+        self.register_tree_diff(before_nodes);
         self.sidebar_version += 1;
     }
 
@@ -571,9 +603,10 @@ impl App {
                 Some(edit) if edit.node_id == node.node_id => (
                     edit.buffer.clone(),
                     Some(RowCaret {
-                        byte: edit.buffer.len(),
+                        byte: edit.caret.min(edit.buffer.len()),
                         offset: self.rename_glide.offset,
                         kind: RowCaretKind::Rename,
+                        style: edit.vim.caret_style(),
                         sel: edit.sel,
                         flash: self.field_flash(FieldKind::Rename),
                     }),
@@ -586,7 +619,11 @@ impl App {
                     node_id: node.node_id.clone(),
                     label,
                     depth: node.depth,
-                    y: i as f32 * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H + 8.0,
+                    y: i as f32 * row_h - scroll
+                        + renderer::TOOLBAR_H
+                        + renderer::PANEL_HEADER_H
+                        + renderer::PANEL_ACTION_ROW_H
+                        + 8.0,
                     selected: self.selected_node.as_ref() == Some(&node.node_id),
                     icon: node.icon,
                     chevron_down: node.chevron_down,
@@ -611,7 +648,11 @@ impl App {
                     node_id: dep.node_id.clone(),
                     label: dep.label.clone(),
                     depth: dep.depth,
-                    y: dep.frac * row_h - scroll + renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H + 8.0,
+                    y: dep.frac * row_h - scroll
+                        + renderer::TOOLBAR_H
+                        + renderer::PANEL_HEADER_H
+                        + renderer::PANEL_ACTION_ROW_H
+                        + 8.0,
                     selected: dep.selected,
                     icon: dep.icon,
                     chevron_down: dep.chevron_down,
@@ -765,11 +806,14 @@ impl App {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "Untitled".to_owned());
+                let caret = stem.len();
                 self.sidebar_edit = Some(SidebarEditState {
                     node_id,
                     buffer: stem,
+                    caret,
                     sel: None,
                     history: FieldHistory::default(),
+                    vim: app_fields::FieldVim::new(false),
                 });
             }
         }
@@ -837,7 +881,8 @@ impl App {
         // update_animations (steady rate, no spring/rubber at
         // all), so it can't race ahead or bounce at the ends.
         let panel_w = self.effective_panel_width(PanelSide::Left);
-        let view_top = renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H;
+        let view_top =
+            renderer::TOOLBAR_H + renderer::PANEL_HEADER_H + renderer::PANEL_ACTION_ROW_H;
         // Resolve the drop target under the pointer.
         let mut target: Option<TreeDropTarget> = None;
         let mut target_node: Option<String> = None;
@@ -868,7 +913,8 @@ impl App {
         let hover_since = self.tree_drag.as_ref().and_then(|d| d.hover_since.clone());
         match (&target, &hover_since) {
             (Some(TreeDropTarget::Folder(path)), Some((hp, since)))
-                if hp == path && since.elapsed() > Duration::from_millis(700) => {
+                if hp == path && since.elapsed() > Duration::from_millis(700) =>
+            {
                 let dir_id = format!("dir:{}", path.display());
                 if self.expanded_nodes.insert(dir_id) {
                     self.rebuild_library_tree();
@@ -971,10 +1017,7 @@ impl App {
         if dest == src {
             return;
         }
-        let is_open = self
-            .storage
-            .as_ref()
-            .is_some_and(|s| s.db_path() == src);
+        let is_open = self.storage.as_ref().is_some_and(|s| s.db_path() == src);
         if is_open {
             self.rename_open_file(src, &dest);
             let now_path = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
@@ -983,7 +1026,11 @@ impl App {
             }
         } else {
             if let Err(e) = std::fs::rename(src, &dest) {
-                eprintln!("Failed to move {} -> {}: {e}", src.display(), dest.display());
+                eprintln!(
+                    "Failed to move {} -> {}: {e}",
+                    src.display(),
+                    dest.display()
+                );
                 return;
             }
             for suffix in ["-wal", "-shm"] {
@@ -1025,11 +1072,15 @@ impl App {
                 .insert(format!("dir:{}", parent.display()));
             if self.begin_modal_field() {
                 self.rename_glide.clear();
+                let buffer = "Untitled".to_owned();
+                let caret = buffer.len();
                 self.sidebar_edit = Some(SidebarEditState {
                     node_id,
-                    buffer: "Untitled".to_owned(),
+                    buffer,
+                    caret,
                     sel: None,
                     history: FieldHistory::default(),
+                    vim: app_fields::FieldVim::new(false),
                 });
             }
             self.sidebar_version += 1;
@@ -1084,9 +1135,8 @@ impl App {
         };
         self.page_views.retain(|key, _| valid.contains(key));
         self.page_view_order.retain(|key| valid.contains(key));
-        let keep = |entry: &HistoryEntry| {
-            valid.contains(&(entry.file.clone(), entry.page_id.clone()))
-        };
+        let keep =
+            |entry: &HistoryEntry| valid.contains(&(entry.file.clone(), entry.page_id.clone()));
         self.history_back.retain(keep);
         self.history_forward.retain(keep);
         if self
@@ -1156,8 +1206,7 @@ impl App {
                 // app-private trash folder.
                 let mut targets = vec![path.clone()];
                 for suffix in ["-wal", "-shm"] {
-                    let sidecar =
-                        PathBuf::from(format!("{}{suffix}", path.display()));
+                    let sidecar = PathBuf::from(format!("{}{suffix}", path.display()));
                     if sidecar.exists() {
                         targets.push(sidecar);
                     }
@@ -1171,10 +1220,7 @@ impl App {
                             }
                         }
                         Err(e) => {
-                            eprintln!(
-                                "move_to_system_trash({}): {e}",
-                                target.display()
-                            );
+                            eprintln!("move_to_system_trash({}): {e}", target.display());
                             if i == 0 {
                                 break;
                             }
@@ -1342,10 +1388,7 @@ impl App {
                         } else {
                             self.rename_open_file(&path, &new_path);
                         }
-                        let now_path = self
-                            .storage
-                            .as_ref()
-                            .map(|s| s.db_path().to_path_buf());
+                        let now_path = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
                         if now_path.as_deref() == Some(new_path.as_path()) {
                             self.remap_expanded_prefix(&path, &new_path);
                         }

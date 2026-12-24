@@ -94,7 +94,9 @@ pub fn system_trash_dir() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(data).join("Trash"));
     }
-    if let Ok(home) = std::env::var("HOME") && !home.trim().is_empty() {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
         return Some(PathBuf::from(home).join(".local/share/Trash"));
     }
     None
@@ -520,10 +522,8 @@ impl Workspace {
             )));
         }
         unlink_symlinked_sidecars(&db_path);
-        let conn = Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let conn =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA query_only=ON;")?;
         Ok(Self { conn, db_path })
     }
@@ -699,7 +699,13 @@ impl Workspace {
             .query_row(
                 "SELECT parent_id, title, revision FROM pages WHERE id = ?1",
                 params![page_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)?.max(0) as u64)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
             )
             .optional()?;
         let Some((parent_id, title, revision)) = page else {
@@ -1457,9 +1463,8 @@ impl Workspace {
     pub fn delete_page_meta_batch(&mut self, page_id: &str, keys: &[&str]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare(
-                "DELETE FROM page_meta WHERE page_id = ?1 AND property_id = ?2",
-            )?;
+            let mut stmt =
+                tx.prepare("DELETE FROM page_meta WHERE page_id = ?1 AND property_id = ?2")?;
             for key in keys {
                 stmt.execute(params![page_id, key])?;
             }
@@ -1469,9 +1474,9 @@ impl Workspace {
     }
 
     pub fn list_page_tags(&self, page_id: &str) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT tag FROM page_tags WHERE page_id = ?1 ORDER BY tag COLLATE NOCASE",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM page_tags WHERE page_id = ?1 ORDER BY tag COLLATE NOCASE")?;
         let rows = stmt.query_map(params![page_id], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1545,12 +1550,7 @@ impl Workspace {
             .query_row(
                 "SELECT favorite, archived FROM pages WHERE id = ?1",
                 params![page_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? != 0,
-                        row.get::<_, i64>(1)? != 0,
-                    ))
-                },
+                |row| Ok((row.get::<_, i64>(0)? != 0, row.get::<_, i64>(1)? != 0)),
             )
             .optional()?;
         Ok(flags)
@@ -1726,8 +1726,10 @@ pub fn migrate_legacy_workspace(db_path: &Path, dest_dir: &Path) -> Result<usize
             for f in &created_files {
                 let _ = std::fs::remove_file(f);
                 for suffix in ["-wal", "-shm", "-journal"] {
-                    let _ =
-                        std::fs::remove_file(PathBuf::from(format!("{}{suffix}", f.to_string_lossy())));
+                    let _ = std::fs::remove_file(PathBuf::from(format!(
+                        "{}{suffix}",
+                        f.to_string_lossy()
+                    )));
                 }
             }
             Err(e)
@@ -1812,7 +1814,10 @@ fn migrate_legacy_workspace_inner(
         std::collections::HashMap::new();
     for page in all_pages.values() {
         if let Some(parent) = &page.parent_id {
-            children_of.entry(parent.clone()).or_default().push(page.id.clone());
+            children_of
+                .entry(parent.clone())
+                .or_default()
+                .push(page.id.clone());
         }
     }
     let mut created = 0usize;
@@ -1859,8 +1864,7 @@ fn migrate_legacy_workspace_inner(
                     if let Some(new_att) = att_map.get(old_att) {
                         block.attachment_id = Some(new_att.clone());
                     } else if let Some(data) = src.get_attachment(old_att)? {
-                        attachment_bytes =
-                            attachment_bytes.saturating_add(data.data.len() as u64);
+                        attachment_bytes = attachment_bytes.saturating_add(data.data.len() as u64);
                         if attachment_bytes > MAX_LEGACY_ATTACHMENT_BYTES {
                             return Err(StorageError::Io(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,

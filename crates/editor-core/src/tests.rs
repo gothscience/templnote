@@ -36,7 +36,10 @@ fn split_and_merge() {
     assert_eq!(texts(&doc), ["hel", "lo"]);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 1, column: None, byte_offset: 0
+        Cursor {
+            block_index: 1,
+            column: None,
+            byte_offset: 0
         }
     );
     doc.backspace();
@@ -95,7 +98,10 @@ fn selection_extend_replace_and_text() {
     assert!(!doc.has_selection());
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 0, column: None, byte_offset: 3
+        Cursor {
+            block_index: 0,
+            column: None,
+            byte_offset: 3
         }
     );
 }
@@ -120,7 +126,10 @@ fn set_cursor_clamps_to_boundary() {
     doc.set_cursor(99, 99);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 0, column: None, byte_offset: 2
+        Cursor {
+            block_index: 0,
+            column: None,
+            byte_offset: 2
         }
     );
     doc.set_cursor(0, 1);
@@ -192,7 +201,10 @@ fn undo_split_and_paste_multiline() {
     assert_eq!(texts(&doc), ["ax", "yb"]);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 1, column: None, byte_offset: 1
+        Cursor {
+            block_index: 1,
+            column: None,
+            byte_offset: 1
         }
     );
     assert!(doc.undo());
@@ -376,9 +388,11 @@ fn parse_inline_invalid_openers_do_not_block_later_valid() {
     assert!(spans.iter().any(|s| s.math && s.text == "x"));
     // Outer link whose URL is valid wins over the broken tail.
     let spans = parse_inline_markdown("[a [b](https://example.com)](bad url)");
-    assert!(spans
-        .iter()
-        .any(|s| s.link.as_deref() == Some("https://example.com")));
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.link.as_deref() == Some("https://example.com"))
+    );
 }
 
 #[test]
@@ -413,7 +427,10 @@ fn code_enter_exits_at_end_and_newlines_mid_block() {
     assert_eq!(doc.blocks().len(), 2);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 1, column: None, byte_offset: 0
+        Cursor {
+            block_index: 1,
+            column: None,
+            byte_offset: 0
         }
     );
 
@@ -535,7 +552,10 @@ fn block_reorder_duplicate_delete() {
     assert_eq!(texts(&doc), ["one", "three", "two"]);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 0, column: None, byte_offset: 3
+        Cursor {
+            block_index: 0,
+            column: None,
+            byte_offset: 3
         }
     );
 
@@ -665,7 +685,10 @@ fn arrow_collapses_selection_to_edge() {
     doc.move_left(false);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 0, column: None, byte_offset: 1
+        Cursor {
+            block_index: 0,
+            column: None,
+            byte_offset: 1
         }
     );
     assert!(!doc.has_selection());
@@ -696,14 +719,20 @@ fn word_jump_crosses_block_boundaries() {
     doc.move_word_left(false);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 0, column: None, byte_offset: "first ".len()
+        Cursor {
+            block_index: 0,
+            column: None,
+            byte_offset: "first ".len()
         }
     );
     doc.set_cursor(0, "first block".len());
     doc.move_word_right(false);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 1, column: None, byte_offset: "second".len()
+        Cursor {
+            block_index: 1,
+            column: None,
+            byte_offset: "second".len()
         }
     );
 }
@@ -720,13 +749,19 @@ fn block_jump_moves() {
     doc.move_block_down(false);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 1, column: None, byte_offset: 3
+        Cursor {
+            block_index: 1,
+            column: None,
+            byte_offset: 3
         }
     );
     doc.move_block_up(false);
     assert_eq!(
         doc.cursor(),
-        Cursor { block_index: 1, column: None, byte_offset: 0
+        Cursor {
+            block_index: 1,
+            column: None,
+            byte_offset: 0
         }
     );
     doc.move_block_up(false);
@@ -806,7 +841,10 @@ fn move_block_to_reorders_and_follows_caret() {
     ]);
     // caret on "c"; move it to the top
     doc.place_cursor(
-        Cursor { block_index: 2, column: None, byte_offset: 1,
+        Cursor {
+            block_index: 2,
+            column: None,
+            byte_offset: 1,
         },
         false,
     );
@@ -823,7 +861,10 @@ fn move_block_to_reorders_and_follows_caret() {
     assert_eq!(texts(&doc), ["a", "b", "d", "c"]);
     // caret on another block shifts correctly
     doc.place_cursor(
-        Cursor { block_index: 0, column: None, byte_offset: 0,
+        Cursor {
+            block_index: 0,
+            column: None,
+            byte_offset: 0,
         },
         false,
     );
@@ -1009,7 +1050,12 @@ fn replace_range_with_link_span() {
     let start = doc.cursor().byte_offset - "[[Quant".len();
     let mut span = InlineSpan::new("Quantum");
     span.link = Some(LinkTarget::Page("PAGE1".into()).href());
-    assert!(doc.replace_block_range_with_span(&Cursor::new(0, 0), start, doc.cursor().byte_offset, span));
+    assert!(doc.replace_block_range_with_span(
+        &Cursor::new(0, 0),
+        start,
+        doc.cursor().byte_offset,
+        span
+    ));
     assert_eq!(doc.blocks()[0].plain_text(), "go to Quantum");
     assert_eq!(
         doc.blocks()[0].content[1].link_target(),
@@ -1044,11 +1090,26 @@ fn block_format_setters_apply_to_all_spans() {
     assert!(doc.set_block_font_at(&Cursor::new(0, 0), Some("IBM Plex Sans".into())));
     assert_eq!(doc.blocks()[0].font.as_deref(), Some("IBM Plex Sans"));
     assert!(doc.set_block_text_color(&Cursor::new(0, 0), Some(NamedColor::Red)));
-    assert!(doc.blocks()[0].all_spans().iter().all(|s| s.color == Some(NamedColor::Red)));
+    assert!(
+        doc.blocks()[0]
+            .all_spans()
+            .iter()
+            .all(|s| s.color == Some(NamedColor::Red))
+    );
     assert!(doc.set_block_highlight(&Cursor::new(0, 0), Some(NamedColor::Yellow)));
-    assert!(doc.blocks()[0].all_spans().iter().all(|s| s.highlight == Some(NamedColor::Yellow)));
+    assert!(
+        doc.blocks()[0]
+            .all_spans()
+            .iter()
+            .all(|s| s.highlight == Some(NamedColor::Yellow))
+    );
     assert!(doc.set_block_text_color(&Cursor::new(0, 0), None));
-    assert!(doc.blocks()[0].all_spans().iter().all(|s| s.color.is_none()));
+    assert!(
+        doc.blocks()[0]
+            .all_spans()
+            .iter()
+            .all(|s| s.color.is_none())
+    );
     // Split: the new block starts from defaults (Left + global
     // font); the original keeps its formatting, and text moved
     // into the new block keeps its inline span styles.
@@ -1058,9 +1119,19 @@ fn block_format_setters_apply_to_all_spans() {
     assert_eq!(doc.blocks()[0].font.as_deref(), Some("IBM Plex Sans"));
     assert_eq!(doc.blocks()[1].align, BlockAlign::Left);
     assert_eq!(doc.blocks()[1].font, None);
-    assert!(doc.blocks()[1].all_spans().iter().all(|s| s.highlight == Some(NamedColor::Yellow)));
+    assert!(
+        doc.blocks()[1]
+            .all_spans()
+            .iter()
+            .all(|s| s.highlight == Some(NamedColor::Yellow))
+    );
     // Align names round-trip.
-    for a in [BlockAlign::Left, BlockAlign::Center, BlockAlign::Right, BlockAlign::Justify] {
+    for a in [
+        BlockAlign::Left,
+        BlockAlign::Center,
+        BlockAlign::Right,
+        BlockAlign::Justify,
+    ] {
         assert_eq!(BlockAlign::from_name(a.name()), Some(a));
     }
 }
@@ -1127,7 +1198,12 @@ fn backspace_conversion_and_merge_format_rules() {
     assert_eq!(doc.blocks()[0].plain_text(), "AB");
     assert_eq!(doc.blocks()[0].align, BlockAlign::Left);
     assert_eq!(doc.blocks()[0].font, None);
-    assert!(doc.blocks()[0].all_spans().iter().any(|s| s.color == Some(NamedColor::Red)));
+    assert!(
+        doc.blocks()[0]
+            .all_spans()
+            .iter()
+            .any(|s| s.color == Some(NamedColor::Red))
+    );
 }
 
 #[test]
@@ -1368,12 +1444,7 @@ fn set_block_kind_same_kind_noop_and_container_splice() {
     assert!(!doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Paragraph));
     assert_eq!(texts(&doc), ["hello"]);
     assert!(doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Table));
-    assert!(doc.set_table_cell(
-        &Cursor::new(0, 0),
-        0,
-        0,
-        vec![InlineSpan::new("cell")],
-    ));
+    assert!(doc.set_table_cell(&Cursor::new(0, 0), 0, 0, vec![InlineSpan::new("cell")],));
     assert!(!doc.set_block_kind_at(&Cursor::new(0, 0), BlockKind::Table));
     let cell_text: String = doc.blocks()[0].table.as_ref().unwrap().rows[0][0]
         .iter()
@@ -1536,10 +1607,11 @@ fn duplicate_selected_blocks_copies_below_and_selects_copies() {
     assert_eq!(texts(&doc), ["a", "a", "b", "c", "c", "d"]);
     assert_eq!(selected_texts(&doc), ["a", "c"]);
     // Copies carry fresh ids; none of the selection is original.
-    assert!(doc
-        .selected_block_ids()
-        .iter()
-        .all(|id| !original_ids.contains(id)));
+    assert!(
+        doc.selected_block_ids()
+            .iter()
+            .all(|id| !original_ids.contains(id))
+    );
 }
 
 #[test]
@@ -1549,12 +1621,14 @@ fn move_selected_run_and_bulk_align_are_single_steps() {
     assert!(doc.move_selected_blocks_to(&Cursor::new(2, 0), &Cursor::new(0, 0)));
     assert_eq!(texts(&doc), ["b", "c", "a", "d"]);
     assert_eq!(selected_texts(&doc), ["b", "c"]);
-    assert_eq!(doc.selected_block_run(&doc.selected_block_paths()[0]), Some((0, 2)));
+    assert_eq!(
+        doc.selected_block_run(&doc.selected_block_paths()[0]),
+        Some((0, 2))
+    );
     // Dropping the run onto itself is a no-op.
-    assert!(!doc.move_selected_blocks_to(
-        &doc.selected_block_paths()[0].clone(),
-        &Cursor::new(1, 0)
-    ));
+    assert!(
+        !doc.move_selected_blocks_to(&doc.selected_block_paths()[0].clone(), &Cursor::new(1, 0))
+    );
     assert!(doc.set_selected_blocks_align(BlockAlign::Center));
     assert_eq!(doc.blocks()[0].align, BlockAlign::Center);
     assert_eq!(doc.blocks()[1].align, BlockAlign::Center);
@@ -1577,8 +1651,10 @@ fn insert_blocks_after_uses_fresh_ids() {
     assert!(doc.insert_blocks_after(&Cursor::new(0, 0), payload));
     assert_eq!(texts(&doc), ["a", "x", "h", "b", "c", "d"]);
     assert_eq!(doc.cursor().block_index, 1);
-    assert!(doc.blocks()[1..3]
-        .iter()
-        .all(|b| !payload_ids.contains(&b.id)));
+    assert!(
+        doc.blocks()[1..3]
+            .iter()
+            .all(|b| !payload_ids.contains(&b.id))
+    );
     assert!(!doc.has_block_selection());
 }

@@ -331,7 +331,9 @@ impl Backdrop {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<BgUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -443,9 +445,10 @@ impl Backdrop {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<KawaseUniforms>() as u64,
-                        ),
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            KawaseUniforms,
+                        >()
+                            as u64),
                     },
                     count: None,
                 },
@@ -684,7 +687,10 @@ impl Backdrop {
             &self.uniform_buffer,
             slot * SLOT_STRIDE,
             bytemuck::bytes_of(&KawaseUniforms {
-                texel: [1.0 / dest_dims.0.max(1) as f32, 1.0 / dest_dims.1.max(1) as f32],
+                texel: [
+                    1.0 / dest_dims.0.max(1) as f32,
+                    1.0 / dest_dims.1.max(1) as f32,
+                ],
                 spread,
                 mode,
             }),
@@ -707,7 +713,9 @@ impl Backdrop {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &self.uniform_buffer,
                         offset: slot * SLOT_STRIDE,
-                        size: std::num::NonZeroU64::new(std::mem::size_of::<KawaseUniforms>() as u64),
+                        size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<KawaseUniforms>() as u64
+                        ),
                     }),
                 },
             ],
@@ -735,10 +743,7 @@ impl Backdrop {
 
     /// Pyramid level dims from a base size: level i is base >> i.
     fn level_dim(base: (u32, u32), i: usize) -> (u32, u32) {
-        (
-            (base.0 >> i).max(1),
-            (base.1 >> i).max(1),
-        )
+        ((base.0 >> i).max(1), (base.1 >> i).max(1))
     }
 
     /// Dual-Kawase blur of a rendered source texture (the cached
@@ -866,12 +871,7 @@ impl Backdrop {
     /// Sets a data-driven gradient as the active backdrop
     /// (stops + optional banding tint/strength from theme data).
     /// Any decoded wallpaper stays cached for instant re-use.
-    pub fn set_gradient(
-        &mut self,
-        stops: [[f32; 3]; 3],
-        band_color: [f32; 3],
-        band_strength: f32,
-    ) {
+    pub fn set_gradient(&mut self, stops: [[f32; 3]; 3], band_color: [f32; 3], band_strength: f32) {
         self.stops = stops.map(|s| [s[0], s[1], s[2], 1.0]);
         self.band = [band_color[0], band_color[1], band_color[2], band_strength];
         self.active_image = false;
@@ -1116,7 +1116,9 @@ impl Backdrop {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.uniform_buffer,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
+                            size: std::num::NonZeroU64::new(
+                                std::mem::size_of::<BgUniforms>() as u64
+                            ),
                         }),
                     },
                 ],
@@ -1206,7 +1208,9 @@ impl Backdrop {
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                             buffer: &self.uniform_buffer,
                             offset: 0,
-                            size: std::num::NonZeroU64::new(std::mem::size_of::<BgUniforms>() as u64),
+                            size: std::num::NonZeroU64::new(
+                                std::mem::size_of::<BgUniforms>() as u64
+                            ),
                         }),
                     },
                 ],

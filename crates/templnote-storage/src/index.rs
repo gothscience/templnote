@@ -252,9 +252,7 @@ fn file_signature(path: &Path) -> Option<(i64, u64)> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_millis() as i64)
         {
-            sig_mtime = sig_mtime
-                .wrapping_mul(31)
-                .wrapping_add(wal_modified);
+            sig_mtime = sig_mtime.wrapping_mul(31).wrapping_add(wal_modified);
         }
         sig_size = sig_size.saturating_add(wal_meta.len());
     }
@@ -407,7 +405,10 @@ impl LibraryIndex {
         let path_str = path.to_string_lossy().into_owned();
         let tx = self.conn.transaction()?;
         Self::delete_file_rows(&tx, &path_str)?;
-        tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+        tx.execute(
+            "DELETE FROM library_files WHERE path = ?1",
+            params![path_str],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -473,7 +474,10 @@ impl LibraryIndex {
         {
             let tx = self.conn.transaction()?;
             Self::delete_file_rows(&tx, &path_str)?;
-            tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+            tx.execute(
+                "DELETE FROM library_files WHERE path = ?1",
+                params![path_str],
+            )?;
             tx.commit()?;
             return Ok(());
         }
@@ -484,14 +488,20 @@ impl LibraryIndex {
         if is_hidden_path(&self.root, path) {
             let tx = self.conn.transaction()?;
             Self::delete_file_rows(&tx, &path_str)?;
-            tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+            tx.execute(
+                "DELETE FROM library_files WHERE path = ?1",
+                params![path_str],
+            )?;
             tx.commit()?;
             return Ok(());
         }
         let Some((mtime_ms, size)) = file_signature(path) else {
             let tx = self.conn.transaction()?;
             Self::delete_file_rows(&tx, &path_str)?;
-            tx.execute("DELETE FROM library_files WHERE path = ?1", params![path_str])?;
+            tx.execute(
+                "DELETE FROM library_files WHERE path = ?1",
+                params![path_str],
+            )?;
             tx.commit()?;
             return Ok(());
         };
@@ -539,10 +549,7 @@ impl LibraryIndex {
             // Standalone page properties (page_meta, schema v5) and
             // tags are searchable text too.
             for (sql, prefix) in [
-                (
-                    "SELECT page_id, value_json FROM page_meta",
-                    "",
-                ),
+                ("SELECT page_id, value_json FROM page_meta", ""),
                 ("SELECT page_id, tag FROM page_tags", "#"),
             ] {
                 if let Ok(mut stmt) = conn.prepare(sql)
@@ -585,11 +592,8 @@ impl LibraryIndex {
                         let (page_id, parent_id, title, updated_at, revision, favorite) = row;
                         let mut body = String::new();
                         let mut block_rows: Vec<(String, String)> = Vec::new();
-                        let mut page_links: Vec<(
-                            String,
-                            String,
-                            editor_core::LinkTarget,
-                        )> = Vec::new();
+                        let mut page_links: Vec<(String, String, editor_core::LinkTarget)> =
+                            Vec::new();
                         if let Ok(mut block_stmt) = conn.prepare(
                             "SELECT id, content_json, table_data FROM blocks
                              WHERE page_id = ?1 ORDER BY pos ASC",
@@ -611,8 +615,7 @@ impl LibraryIndex {
                                     for segment in &segments {
                                         text.push_str(&segment.text);
                                         if let Some(href) = &segment.link {
-                                            let target =
-                                                editor_core::LinkTarget::parse(href);
+                                            let target = editor_core::LinkTarget::parse(href);
                                             if target.is_internal() {
                                                 page_links.push((
                                                     block_id.clone(),
@@ -668,15 +671,8 @@ impl LibraryIndex {
                             block_rows.push((String::new(), joined));
                         }
                         pages.push((
-                            page_id,
-                            parent_id,
-                            title,
-                            updated_at,
-                            revision,
-                            favorite,
-                            body,
-                            block_rows,
-                            page_links,
+                            page_id, parent_id, title, updated_at, revision, favorite, body,
+                            block_rows, page_links,
                         ));
                     }
                 }
@@ -888,7 +884,9 @@ impl LibraryIndex {
     }
 
     pub fn database_page_ids(&self) -> Result<std::collections::HashSet<String>> {
-        let mut stmt = self.conn.prepare_cached("SELECT page_id FROM indexed_databases")?;
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT page_id FROM indexed_databases")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = std::collections::HashSet::new();
         for row in rows {
@@ -929,8 +927,7 @@ impl LibraryIndex {
                 target_page_id,
                 target_block_id,
             ) = row?;
-            let href =
-                link_ref_href(&target_kind, &target_ref, &target_page_id, &target_block_id);
+            let href = link_ref_href(&target_kind, &target_ref, &target_page_id, &target_block_id);
             out.push(LinkRef {
                 file_path,
                 source_page_id,
@@ -1069,12 +1066,7 @@ impl LibraryIndex {
         let terms: Vec<String> = query
             .split_whitespace()
             .take(8)
-            .map(|term| {
-                term.trim_matches('"')
-                    .chars()
-                    .take(64)
-                    .collect::<String>()
-            })
+            .map(|term| term.trim_matches('"').chars().take(64).collect::<String>())
             .filter(|term| !term.is_empty() && term.chars().any(|c| c.is_alphanumeric()))
             .collect();
         let mut out: Vec<GlobalHit> = Vec::new();
@@ -1129,8 +1121,9 @@ impl LibraryIndex {
                  ORDER BY bm25(pages_fts, 0.0, 10.0, 1.0)
                  LIMIT ?2",
             )?;
-            let rows =
-                stmt.query_map(params![expression, limit.saturating_mul(6).max(limit) as i64], |row| {
+            let rows = stmt.query_map(
+                params![expression, limit.saturating_mul(6).max(limit) as i64],
+                |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1138,7 +1131,8 @@ impl LibraryIndex {
                         row.get::<_, String>(3)?,
                         row.get::<_, i64>(4)? != 0,
                     ))
-                })?;
+                },
+            )?;
             let mut taken = 0usize;
             for row in rows {
                 if taken >= limit {
@@ -1179,8 +1173,9 @@ impl LibraryIndex {
                  ORDER BY bm25(pages_fts, 0.0, 10.0, 1.0)
                  LIMIT ?2",
             )?;
-            let rows =
-                stmt.query_map(params![expression, limit.saturating_mul(6).max(limit) as i64], |row| {
+            let rows = stmt.query_map(
+                params![expression, limit.saturating_mul(6).max(limit) as i64],
+                |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1189,7 +1184,8 @@ impl LibraryIndex {
                         row.get::<_, String>(4)?,
                         row.get::<_, i64>(5)? != 0,
                     ))
-                })?;
+                },
+            )?;
             let mut taken = 0usize;
             for row in rows {
                 if taken >= limit {

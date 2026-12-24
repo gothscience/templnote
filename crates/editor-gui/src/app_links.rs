@@ -7,6 +7,7 @@
 //! state is dropped only once the springs settle (see
 //! `update_animations` in main.rs).
 use super::*;
+use crate::app_fields::{feed_field_key, field_ctrl_chord};
 use crate::app_views::center_window_start;
 use editor_core::LinkTarget;
 
@@ -116,8 +117,7 @@ impl App {
         if self.wiki_title_cache.len() > 256 {
             self.wiki_title_cache.clear();
         }
-        self.wiki_title_cache
-            .insert(needle, found.clone());
+        self.wiki_title_cache.insert(needle, found.clone());
         found
     }
 
@@ -145,11 +145,7 @@ impl App {
                 let state = self.link_popup.as_ref().unwrap();
                 (state.block_path, state.query_start)
             };
-            if self
-                .link_popup
-                .as_ref()
-                .is_some_and(|state| state.closing)
-            {
+            if self.link_popup.as_ref().is_some_and(|state| state.closing) {
                 return;
             }
             let valid = cursor.block_index == block_path.block_index
@@ -227,13 +223,11 @@ impl App {
             return;
         }
         let text = block.plain_text();
-        let upto = text
-            .get(..cursor.byte_offset.min(text.len()))
-            .unwrap_or("");
+        let upto = text.get(..cursor.byte_offset.min(text.len())).unwrap_or("");
         if !upto.ends_with("[[") {
             return;
         }
-                let version = next_version(&mut self.link_version_counter);
+        let version = next_version(&mut self.link_version_counter);
         self.link_popup = Some(LinkPopupState {
             block_path: cursor,
             query_start: cursor.byte_offset - 2,
@@ -292,7 +286,13 @@ impl App {
         }
         match logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.close_link_popup();
+                if self.doc_vim.mode() == vim::VimMode::Normal {
+                    self.close_link_popup();
+                } else {
+                    // Esc in Insert/Replace (or Visual/pending) returns
+                    // to Normal without dismissing the popup.
+                    self.editor_vim_key(logical_key);
+                }
                 true
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => {
@@ -351,6 +351,37 @@ impl App {
         let path = self.doc.cursor();
         self.doc.convert_inline_math_in_block(&path);
         self.sync_link_popup();
+        self.sync_slash_query();
+    }
+
+    /// Mirrors the document text of the slash-command block (with its
+    /// leading `/`) back into the popup's query so Normal-mode Vim
+    /// edits and IME commits keep the command filter in sync.
+    pub(crate) fn sync_slash_query(&mut self) {
+        if self.slash_menu.as_ref().is_none_or(|state| state.closing) {
+            return;
+        }
+        let cursor = self.doc.cursor();
+        let text = self
+            .doc
+            .block_at_cursor_path(&cursor)
+            .map(|b| b.plain_text())
+            .unwrap_or_default();
+        let query = text.strip_prefix('/').unwrap_or(&text).to_owned();
+        let in_column = cursor.column.is_some();
+        let version = next_version(&mut self.slash_version_counter);
+        if let Some(state) = &mut self.slash_menu {
+            state.query = query;
+            refresh_slash_filter(state, in_column);
+            let len = state.filtered.len();
+            if len == 0 {
+                state.selected = 0;
+            } else {
+                state.selected = state.selected.min(len - 1);
+            }
+            state.start = center_window_start(state.selected, len, 8);
+            state.version = version;
+        }
     }
 
     // ----- Link navigation & preview -----
@@ -384,7 +415,10 @@ impl App {
             && let Some(idx) = self.doc.blocks().iter().position(|b| b.id == block_id)
         {
             self.doc.place_cursor(
-                Cursor { block_index: idx, column: None, byte_offset: 0,
+                Cursor {
+                    block_index: idx,
+                    column: None,
+                    byte_offset: 0,
                 },
                 false,
             );
@@ -431,7 +465,10 @@ impl App {
                 && let Some(idx) = self.doc.blocks().iter().position(|b| b.id == block_id)
             {
                 self.doc.place_cursor(
-                    Cursor { block_index: idx, column: None, byte_offset: 0,
+                    Cursor {
+                        block_index: idx,
+                        column: None,
+                        byte_offset: 0,
                     },
                     false,
                 );
@@ -474,8 +511,7 @@ impl App {
             if self.preview_cache.len() > 32 {
                 self.preview_cache.clear();
             }
-            self.preview_cache
-                .insert(href.to_string(), result.clone());
+            self.preview_cache.insert(href.to_string(), result.clone());
         }
         result
     }
@@ -806,11 +842,14 @@ impl App {
             return;
         }
         self.meta_glide.clear();
+        let caret = buffer.len();
         self.meta_edit = Some(MetaEditState {
             key: key.to_owned(),
             buffer,
+            caret,
             sel: None,
             history: FieldHistory::default(),
+            vim: app_fields::FieldVim::new(false),
             alpha_spring: Spring::popup_in(),
         });
         self.bump_meta_versions();
@@ -833,13 +872,14 @@ impl App {
         } else if let Some(i) = node_id
             .strip_prefix("brokenlink:")
             .and_then(|s| s.parse::<usize>().ok())
-            && let Some(link) = self.broken_links_all.get(i).cloned() {
-                self.open_page_at(
-                    &link.file_path,
-                    &link.source_page_id,
-                    Some(&link.source_block_id),
-                );
-            }
+            && let Some(link) = self.broken_links_all.get(i).cloned()
+        {
+            self.open_page_at(
+                &link.file_path,
+                &link.source_page_id,
+                Some(&link.source_block_id),
+            );
+        }
     }
 
     /// Keyboard navigation for the Properties/Backlinks panels:
@@ -949,9 +989,15 @@ impl App {
             .and_then(|v| v.as_str())
             .map(str::to_owned)
             .filter(|s| !s.is_empty());
-        self.cover_focal_x = get_f(&self.page_meta, "cover_x").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
-        self.cover_focal_y = get_f(&self.page_meta, "cover_y").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
-        self.cover_zoom = get_f(&self.page_meta, "cover_zoom").unwrap_or(1.0).clamp(1.0, 4.0) as f32;
+        self.cover_focal_x = get_f(&self.page_meta, "cover_x")
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0) as f32;
+        self.cover_focal_y = get_f(&self.page_meta, "cover_y")
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0) as f32;
+        self.cover_zoom = get_f(&self.page_meta, "cover_zoom")
+            .unwrap_or(1.0)
+            .clamp(1.0, 4.0) as f32;
         self.cover_trim = self
             .page_meta
             .get("cover_trim_v2")
@@ -973,9 +1019,9 @@ impl App {
         if self.cover_anim.target != target {
             self.cover_anim = Spring::sel(target);
         }
-        // First sight of this cover: measure transparent borders
-        // once and persist the trim (no-op when already stored).
-        self.ensure_cover_trim();
+        // Transparent-border trim is measured on the background
+        // image-decode worker and applied by `apply_decoded_cover_trims`;
+        // never decode a full cover on the UI thread here.
     }
 
     /// Writes cover state back to page meta (or deletes the keys
@@ -1061,6 +1107,7 @@ impl App {
             caret,
             anchor: None,
             history: FieldHistory::default(),
+            vim: app_fields::FieldVim::new(false),
         });
     }
 
@@ -1273,9 +1320,7 @@ impl App {
                 }
             }
         }
-        if !failed
-            && let Ok(ws) = Workspace::open(new_path)
-        {
+        if !failed && let Ok(ws) = Workspace::open(new_path) {
             self.storage = Some(ws);
             // Remap saved views from the old path to the new one.
             let stale: Vec<(PathBuf, String)> = self
@@ -1289,7 +1334,11 @@ impl App {
                     self.page_views.insert((new_path.to_path_buf(), id), v);
                 }
             }
-            for key in self.page_view_order.iter_mut().filter(|(p, _)| p == old_path) {
+            for key in self
+                .page_view_order
+                .iter_mut()
+                .filter(|(p, _)| p == old_path)
+            {
                 key.0 = new_path.to_path_buf();
             }
             // Back/forward history entries reference the file too.
@@ -1331,12 +1380,8 @@ impl App {
 
     /// Inline page-name editing keys (modal, like sidebar rename).
     pub(crate) fn handle_title_edit_key(&mut self, logical_key: Key) {
-        // Ctrl/Super word ops, select-all, and field-local
-        // undo/redo act on the field itself; other Ctrl letters
-        // are swallowed instead of inserting the letter.
-        // Non-word keys (Enter, Esc, Home/End) fall through to
-        // the normal match below.
-        if (self.modifiers.control_key() || self.modifiers.super_key())
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        if ctrl
             && matches!(
                 logical_key,
                 Key::Character(_)
@@ -1348,290 +1393,41 @@ impl App {
                     )
             )
         {
-            match &logical_key {
-                Key::Character(s) => {
-                    let shift = self.modifiers.shift_key();
-                    match s.to_lowercase().as_str() {
-                        "v" => {
-                            let text = single_line(&self.clipboard_text());
-                            if !text.is_empty()
-                                && let Some(edit) = &mut self.title_edit
-                            {
-                                caret_field_insert(
-                                    &mut edit.buffer,
-                                    &mut edit.caret,
-                                    &mut edit.anchor,
-                                    &mut edit.history,
-                                    &text,
-                                );
-                            }
-                        }
-                        "c" => {
-                            let text = self
-                                .title_edit
-                                .as_ref()
-                                .map(|e| caret_selection_text(&e.buffer, e.caret, e.anchor))
-                                .unwrap_or_default();
-                            if !text.is_empty() {
-                                self.set_clipboard_text(&text);
-                            }
-                        }
-                        "x" => {
-                            let text = self
-                                .title_edit
-                                .as_ref()
-                                .map(|e| caret_selection_text(&e.buffer, e.caret, e.anchor))
-                                .unwrap_or_default();
-                            if !text.is_empty() {
-                                self.set_clipboard_text(&text);
-                                if let Some(edit) = &mut self.title_edit {
-                                    edit.history.record(
-                                        &edit.buffer,
-                                        edit.caret,
-                                        edit.anchor,
-                                        FieldEditKind::Delete,
-                                    );
-                                    take_caret_selection(
-                                        &mut edit.buffer,
-                                        &mut edit.caret,
-                                        &mut edit.anchor,
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                    if let Some(edit) = &mut self.title_edit {
-                        match s.to_lowercase().as_str() {
-                            "a" => {
-                                edit.anchor = Some(0);
-                                edit.caret = edit.buffer.len();
-                                edit.history.break_coalescing();
-                            }
-                            "z" if shift => {
-                                let mut caret = edit.caret;
-                                let mut anchor = edit.anchor;
-                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor);
-                                edit.caret = caret;
-                                edit.anchor = anchor;
-                            }
-                            "z" => {
-                                let mut caret = edit.caret;
-                                let mut anchor = edit.anchor;
-                                edit.history.undo(&mut edit.buffer, &mut caret, &mut anchor);
-                                edit.caret = caret;
-                                edit.anchor = anchor;
-                            }
-                            "y" => {
-                                let mut caret = edit.caret;
-                                let mut anchor = edit.anchor;
-                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor);
-                                edit.caret = caret;
-                                edit.anchor = anchor;
-                            }
-                            _ => {}
-                        }
-                    }
-                        }
-                    }
-                }
-                Key::Named(NamedKey::Backspace) => {
-                    if let Some(edit) = &mut self.title_edit {
-                        let from = word_left_offset(&edit.buffer, edit.caret);
-                        if sel_range(edit.caret, edit.anchor).is_some() || from < edit.caret {
-                            edit.history
-                                .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
-                            if !take_caret_selection(
-                                &mut edit.buffer,
-                                &mut edit.caret,
-                                &mut edit.anchor,
-                            ) {
-                                edit.buffer.replace_range(from..edit.caret, "");
-                                edit.caret = from;
-                            }
-                        }
-                    }
-                }
-                Key::Named(NamedKey::Delete) => {
-                    if let Some(edit) = &mut self.title_edit {
-                        let to = word_right_offset(&edit.buffer, edit.caret);
-                        if sel_range(edit.caret, edit.anchor).is_some() || to > edit.caret {
-                            edit.history
-                                .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
-                            if !take_caret_selection(
-                                &mut edit.buffer,
-                                &mut edit.caret,
-                                &mut edit.anchor,
-                            ) {
-                                edit.buffer.replace_range(edit.caret..to, "");
-                            }
-                        }
-                    }
-                }
-                Key::Named(NamedKey::ArrowLeft) => {
-                    if let Some(edit) = &mut self.title_edit {
-                        let extend = self.modifiers.shift_key();
-                        if extend && edit.anchor.is_none() {
-                            edit.anchor = Some(edit.caret);
-                        }
-                        edit.caret = word_left_offset(&edit.buffer, edit.caret);
-                        if !extend {
-                            edit.anchor = None;
-                        }
-                        edit.history.break_coalescing();
-                    }
-                }
-                Key::Named(NamedKey::ArrowRight) => {
-                    if let Some(edit) = &mut self.title_edit {
-                        let extend = self.modifiers.shift_key();
-                        if extend && edit.anchor.is_none() {
-                            edit.anchor = Some(edit.caret);
-                        }
-                        edit.caret = word_right_offset(&edit.buffer, edit.caret);
-                        if !extend {
-                            edit.anchor = None;
-                        }
-                        edit.history.break_coalescing();
-                    }
-                }
-                _ => {}
+            let paste_text = if matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("v"))
+            {
+                single_line(&self.clipboard_text())
+            } else {
+                String::new()
+            };
+            let mut copied: Option<String> = None;
+            if let Some(edit) = &mut self.title_edit {
+                field_ctrl_chord(edit, logical_key, self.modifiers, &paste_text, &mut copied);
+            }
+            if let Some(text) = copied {
+                self.set_clipboard_text(&text);
             }
             return;
         }
         match logical_key {
-            // Enter/Esc end the edit like leaving any page
-            // field: the name already autosaved while typing
-            // (blank saves as "Untitled"); ending flushes the
-            // pending debounce and syncs the filename once.
-            // Esc has no cancel/revert semantics for titles.
             Key::Named(NamedKey::Enter) => {
                 self.commit_title_edit();
             }
             Key::Named(NamedKey::Escape) => {
-                self.commit_title_edit();
-                self.clear_title_caret_anim();
-            }
-            // Space arrives as NamedKey::Space, not Character.
-            Key::Named(NamedKey::Space) => {
-                if let Some(edit) = &mut self.title_edit {
-                    caret_field_insert(
-                        &mut edit.buffer,
-                        &mut edit.caret,
-                        &mut edit.anchor,
-                        &mut edit.history,
-                        " ",
-                    );
+                let close = self
+                    .title_edit
+                    .as_mut()
+                    .is_some_and(app_fields::field_escape);
+                if close {
+                    self.commit_title_edit();
+                    self.clear_title_caret_anim();
                 }
             }
-            Key::Named(NamedKey::Backspace) => {
+            Key::Named(NamedKey::Tab) => {}
+            key => {
                 if let Some(edit) = &mut self.title_edit {
-                    let from = prev_char_boundary(&edit.buffer, edit.caret);
-                    if sel_range(edit.caret, edit.anchor).is_some() || from < edit.caret {
-                        edit.history
-                            .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
-                        if !take_caret_selection(
-                            &mut edit.buffer,
-                            &mut edit.caret,
-                            &mut edit.anchor,
-                        ) {
-                            edit.buffer.replace_range(from..edit.caret, "");
-                            edit.caret = from;
-                        }
-                    }
+                    feed_field_key(edit, &key, self.modifiers);
                 }
             }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(edit) = &mut self.title_edit {
-                    let to = next_char_boundary(&edit.buffer, edit.caret);
-                    if sel_range(edit.caret, edit.anchor).is_some() || to > edit.caret {
-                        edit.history
-                            .record(&edit.buffer, edit.caret, edit.anchor, FieldEditKind::Delete);
-                        if !take_caret_selection(
-                            &mut edit.buffer,
-                            &mut edit.caret,
-                            &mut edit.anchor,
-                        ) {
-                            edit.buffer.replace_range(edit.caret..to, "");
-                        }
-                    }
-                }
-            }
-            Key::Named(NamedKey::ArrowLeft) => {
-                if let Some(edit) = &mut self.title_edit {
-                    let extend = self.modifiers.shift_key();
-                    match sel_range(edit.caret, edit.anchor) {
-                        Some((start, _)) if !extend => {
-                            edit.caret = start;
-                            edit.anchor = None;
-                        }
-                        _ => {
-                            if extend && edit.anchor.is_none() {
-                                edit.anchor = Some(edit.caret);
-                            }
-                            edit.caret = prev_char_boundary(&edit.buffer, edit.caret);
-                        }
-                    }
-                    edit.history.break_coalescing();
-                }
-            }
-            Key::Named(NamedKey::ArrowRight) => {
-                if let Some(edit) = &mut self.title_edit {
-                    let extend = self.modifiers.shift_key();
-                    match sel_range(edit.caret, edit.anchor) {
-                        Some((_, end)) if !extend => {
-                            edit.caret = end;
-                            edit.anchor = None;
-                        }
-                        _ => {
-                            if extend && edit.anchor.is_none() {
-                                edit.anchor = Some(edit.caret);
-                            }
-                            edit.caret = next_char_boundary(&edit.buffer, edit.caret);
-                        }
-                    }
-                    edit.history.break_coalescing();
-                }
-            }
-            Key::Named(NamedKey::Home) => {
-                if let Some(edit) = &mut self.title_edit {
-                    let extend = self.modifiers.shift_key();
-                    if extend && edit.anchor.is_none() {
-                        edit.anchor = Some(edit.caret);
-                    }
-                    edit.caret = 0;
-                    if !extend {
-                        edit.anchor = None;
-                    }
-                    edit.history.break_coalescing();
-                }
-            }
-            Key::Named(NamedKey::End) => {
-                if let Some(edit) = &mut self.title_edit {
-                    let extend = self.modifiers.shift_key();
-                    if extend && edit.anchor.is_none() {
-                        edit.anchor = Some(edit.caret);
-                    }
-                    edit.caret = edit.buffer.len();
-                    if !extend {
-                        edit.anchor = None;
-                    }
-                    edit.history.break_coalescing();
-                }
-            }
-            Key::Character(s) => {
-                if let Some(edit) = &mut self.title_edit {
-                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
-                    if !text.is_empty() {
-                        caret_field_insert(
-                            &mut edit.buffer,
-                            &mut edit.caret,
-                            &mut edit.anchor,
-                            &mut edit.history,
-                            &text,
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1650,11 +1446,8 @@ impl App {
             }
             return;
         }
-        // Ctrl/Super chords: select-all, field-local undo/redo,
-        // and word-left deletion from the end of the buffer
-        // (this editor has no caret; Delete/arrows have nothing
-        // forward to act on).
-        if (self.modifiers.control_key() || self.modifiers.super_key())
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        if ctrl
             && matches!(
                 logical_key,
                 Key::Character(_)
@@ -1666,110 +1459,20 @@ impl App {
                     )
             )
         {
-            if matches!(logical_key, Key::Named(NamedKey::Backspace)) {
-                if let Some(edit) = &mut self.meta_edit {
-                    let from = word_left_offset(&edit.buffer, edit.buffer.len());
-                    if edit.sel.is_some() || from < edit.buffer.len() {
-                        edit.history.record(
-                            &edit.buffer,
-                            edit.buffer.len(),
-                            edit.sel.map(|(s, _)| s),
-                            FieldEditKind::Delete,
-                        );
-                        if !take_range_selection(&mut edit.buffer, &mut edit.sel) {
-                            edit.buffer.truncate(from);
-                        }
-                    }
-                }
-                self.bump_meta_versions();
-            } else if matches!(logical_key, Key::Named(NamedKey::Delete)) {
-                if let Some(edit) = &mut self.meta_edit
-                    && edit.sel.is_some()
-                {
-                    edit.history.record(
-                        &edit.buffer,
-                        edit.buffer.len(),
-                        edit.sel.map(|(s, _)| s),
-                        FieldEditKind::Delete,
-                    );
-                    take_range_selection(&mut edit.buffer, &mut edit.sel);
-                    self.bump_meta_versions();
-                }
-            } else if let Key::Character(s) = &logical_key {
-                let shift = self.modifiers.shift_key();
-                match s.to_lowercase().as_str() {
-                    "v" => {
-                        let text = single_line(&self.clipboard_text());
-                        if !text.is_empty()
-                            && let Some(edit) = &mut self.meta_edit
-                        {
-                            append_field_insert(
-                                &mut edit.buffer,
-                                &mut edit.sel,
-                                &mut edit.history,
-                                &text,
-                            );
-                            self.bump_meta_versions();
-                        }
-                    }
-                    "c" => {
-                        let text = self
-                            .meta_edit
-                            .as_ref()
-                            .map(|e| range_selection_text(&e.buffer, e.sel))
-                            .unwrap_or_default();
-                        if !text.is_empty() {
-                            self.set_clipboard_text(&text);
-                        }
-                    }
-                    "x" => {
-                        let text = self
-                            .meta_edit
-                            .as_ref()
-                            .map(|e| range_selection_text(&e.buffer, e.sel))
-                            .unwrap_or_default();
-                        if !text.is_empty() {
-                            self.set_clipboard_text(&text);
-                            if let Some(edit) = &mut self.meta_edit {
-                                edit.history.record(
-                                    &edit.buffer,
-                                    edit.buffer.len(),
-                                    edit.sel.map(|(st, _)| st),
-                                    FieldEditKind::Delete,
-                                );
-                                take_range_selection(&mut edit.buffer, &mut edit.sel);
-                                self.bump_meta_versions();
-                            }
-                        }
-                    }
-                    _ => {
-                let mut changed = false;
-                if let Some(edit) = &mut self.meta_edit {
-                    match s.to_lowercase().as_str() {
-                        "a" => {
-                            edit.sel = Some((0, edit.buffer.len()));
-                            edit.history.break_coalescing();
-                            changed = true;
-                        }
-                        "z" | "y" => {
-                            let mut caret = edit.buffer.len();
-                            let mut anchor = edit.sel.map(|(st, _)| st);
-                            changed = if s.eq_ignore_ascii_case("z") && !shift {
-                                edit.history.undo(&mut edit.buffer, &mut caret, &mut anchor)
-                            } else {
-                                edit.history.redo(&mut edit.buffer, &mut caret, &mut anchor)
-                            };
-                            edit.sel = anchor.map(|st| (st.min(edit.buffer.len()), edit.buffer.len()));
-                        }
-                        _ => {}
-                    }
-                }
-                if changed {
-                    self.bump_meta_versions();
-                }
-                    }
-                }
+            let paste_text = if matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("v"))
+            {
+                single_line(&self.clipboard_text())
+            } else {
+                String::new()
+            };
+            let mut copied: Option<String> = None;
+            if let Some(edit) = &mut self.meta_edit {
+                field_ctrl_chord(edit, logical_key, self.modifiers, &paste_text, &mut copied);
             }
+            if let Some(text) = copied {
+                self.set_clipboard_text(&text);
+            }
+            self.bump_meta_versions();
             return;
         }
         match logical_key {
@@ -1782,58 +1485,27 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Escape) => {
-                if let Some(edit) = &mut self.meta_edit {
-                    edit.alpha_spring.retarget(0.0);
-                }
-            }
-            Key::Named(NamedKey::Backspace) => {
-                if let Some(edit) = &mut self.meta_edit
-                    && (edit.sel.is_some() || !edit.buffer.is_empty())
-                {
-                    edit.history.record(
-                        &edit.buffer,
-                        edit.buffer.len(),
-                        edit.sel.map(|(s, _)| s),
-                        FieldEditKind::Delete,
-                    );
-                    if !take_range_selection(&mut edit.buffer, &mut edit.sel) {
-                        let from = prev_char_boundary(&edit.buffer, edit.buffer.len());
-                        edit.buffer.truncate(from);
+                let close = self
+                    .meta_edit
+                    .as_mut()
+                    .is_some_and(app_fields::field_escape);
+                if close {
+                    if let Some(edit) = &mut self.meta_edit {
+                        edit.alpha_spring.retarget(0.0);
                     }
-                }
-                self.bump_meta_versions();
-            }
-            // Space arrives as NamedKey::Space, not Character.
-            Key::Named(NamedKey::Space) => {
-                if let Some(edit) = &mut self.meta_edit {
-                    append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, " ");
-                }
-                self.bump_meta_versions();
-            }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(edit) = &mut self.meta_edit
-                    && edit.sel.is_some()
-                {
-                    edit.history.record(
-                        &edit.buffer,
-                        edit.buffer.len(),
-                        edit.sel.map(|(s, _)| s),
-                        FieldEditKind::Delete,
-                    );
-                    take_range_selection(&mut edit.buffer, &mut edit.sel);
+                } else {
                     self.bump_meta_versions();
                 }
             }
-            Key::Character(s) => {
+            Key::Named(NamedKey::Tab) => {}
+            key => {
                 if let Some(edit) = &mut self.meta_edit {
-                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
-                    if !text.is_empty() {
-                        append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &text);
+                    let feed = feed_field_key(edit, &key, self.modifiers);
+                    if feed.changed || feed.mode_changed {
+                        self.bump_meta_versions();
                     }
                 }
-                self.bump_meta_versions();
             }
-            _ => {}
         }
     }
 
@@ -1897,7 +1569,7 @@ impl App {
 /// `None` when nothing usable remains.
 /// Autosave form of a title buffer: trimmed, and a blank title
 /// saves as "Untitled" (page titles are never empty in the DB).
-fn effective_title_name(buffer: &str) -> String {
+pub(crate) fn effective_title_name(buffer: &str) -> String {
     let trimmed = buffer.trim();
     if trimmed.is_empty() {
         "Untitled".to_string()
@@ -1976,7 +1648,10 @@ mod rename_file_tests {
 
     #[test]
     fn stem_sanitizes() {
-        assert_eq!(title_file_stem("Research Notes").as_deref(), Some("Research Notes"));
+        assert_eq!(
+            title_file_stem("Research Notes").as_deref(),
+            Some("Research Notes")
+        );
         assert_eq!(title_file_stem("2026-12-13").as_deref(), Some("2026-12-13"));
         assert_eq!(title_file_stem("a/b\\c").as_deref(), Some("a b c"));
         assert_eq!(title_file_stem("  padded  ").as_deref(), Some("padded"));
@@ -1999,8 +1674,14 @@ mod rename_file_tests {
         // Slashes stay legal in the DB title (the filename stem
         // sanitizes them at file-sync time).
         assert_eq!(effective_title_name("a/b"), "a/b");
-        assert_eq!(title_file_stem(&effective_title_name("a/b")).as_deref(), Some("a b"));
-        assert_eq!(title_file_stem(&effective_title_name("")).as_deref(), Some("Untitled"));
+        assert_eq!(
+            title_file_stem(&effective_title_name("a/b")).as_deref(),
+            Some("a b")
+        );
+        assert_eq!(
+            title_file_stem(&effective_title_name("")).as_deref(),
+            Some("Untitled")
+        );
     }
 
     #[test]

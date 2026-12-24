@@ -2,6 +2,7 @@
 //! shortcuts, editor keys), mouse press/drag, and the switcher /
 //! slash-menu modal logic.
 use super::*;
+use crate::app_fields::{feed_field_key, field_ctrl_chord, field_ime_commit};
 use crate::app_views::{TURN_INTO_KINDS, build_block_menu_items, center_window_start};
 
 /// Moves by `delta` enabled items without wrapping (PageUp/
@@ -221,11 +222,7 @@ impl App {
                 None => return Some(None),
             };
             let get = |s: &editor_core::InlineSpan| {
-                if highlight {
-                    s.highlight
-                } else {
-                    s.color
-                }
+                if highlight { s.highlight } else { s.color }
             };
             if spans.all(|s| get(s) == first) {
                 Some(first)
@@ -237,9 +234,7 @@ impl App {
             BlockMenuAction::TurnIntoParent => {
                 let items: Vec<SubmenuItem> = TURN_INTO_KINDS
                     .iter()
-                    .filter(|(kind, _)| {
-                        *kind != BlockKind::Columns || path.column.is_none()
-                    })
+                    .filter(|(kind, _)| *kind != BlockKind::Columns || path.column.is_none())
                     .map(|(kind, label)| SubmenuItem {
                         label: (*label).to_string(),
                         checked: *kind == block.kind,
@@ -629,11 +624,6 @@ impl App {
                         self.source_blocks.insert(id);
                     }
                 }
-                // Gentle crossfade into the other form.
-                self.fade_anim = Some(Spring::new(0.82, 1.0, 200.0, 26.0));
-                if let Some(renderer) = &self.renderer {
-                    renderer.set_fade(0.82);
-                }
             }
             BlockMenuAction::TurnIntoParent
             | BlockMenuAction::AlignParent
@@ -676,17 +666,20 @@ impl App {
             Key::Named(NamedKey::ArrowRight) => {
                 if !sub_open
                     && let Some(action) = self.block_menu.as_ref().and_then(|m| {
-                        m.items.get(m.selected).filter(|i| {
-                            matches!(
-                                i.action,
-                                BlockMenuAction::TurnIntoParent
-                                    | BlockMenuAction::AlignParent
-                                    | BlockMenuAction::TextColorParent
-                                    | BlockMenuAction::HighlightParent
-                                    | BlockMenuAction::FontParent
-                                    | BlockMenuAction::ColumnParent
-                            )
-                        }).map(|i| i.action)
+                        m.items
+                            .get(m.selected)
+                            .filter(|i| {
+                                matches!(
+                                    i.action,
+                                    BlockMenuAction::TurnIntoParent
+                                        | BlockMenuAction::AlignParent
+                                        | BlockMenuAction::TextColorParent
+                                        | BlockMenuAction::HighlightParent
+                                        | BlockMenuAction::FontParent
+                                        | BlockMenuAction::ColumnParent
+                                )
+                            })
+                            .map(|i| i.action)
                     })
                 {
                     self.open_block_submenu(action);
@@ -866,11 +859,7 @@ impl App {
                 // the float springs; no layout offset needed.
                 if let Some(renderer) = &mut self.renderer {
                     renderer.set_drag_top(float_top - 2.0);
-                    renderer.set_drag_x_offset(
-                        self.drag_float_x
-                            .as_ref()
-                            .map_or(0.0, |f| f.value),
-                    );
+                    renderer.set_drag_x_offset(self.drag_float_x.as_ref().map_or(0.0, |f| f.value));
                 }
             } else if let Some(drag) = &self.gutter_drag {
                 let dragged_id = self
@@ -880,7 +869,9 @@ impl App {
                 let top = self
                     .renderer
                     .as_ref()
-                    .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path)))
+                    .and_then(|r| {
+                        r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path))
+                    })
                     .map(|(t, _)| t);
                 if let (Some(id), Some(top)) = (dragged_id, top) {
                     offsets.retain(|(oid, _)| oid != &id);
@@ -992,16 +983,12 @@ impl App {
                     renderer::DragPreview::Before(renderer::path_from_cursor(&p))
                 }
                 renderer::DragTarget::NewColumn { target, side } => {
-                    renderer::DragPreview::NewColumn(
-                        renderer::path_from_cursor(&target),
-                        side,
-                    )
+                    renderer::DragPreview::NewColumn(renderer::path_from_cursor(&target), side)
                 }
             });
             renderer.set_drag_preview(preview);
             let (cap_x, _, cap_w, _) = renderer.drag_capture_rect();
-            let desired =
-                (lx - grab_x - cap_x).clamp(-cap_x, (win_w - cap_x - cap_w).max(-cap_x));
+            let desired = (lx - grab_x - cap_x).clamp(-cap_x, (win_w - cap_x - cap_w).max(-cap_x));
             if let Some(f) = &mut self.drag_float_x {
                 f.retarget(desired);
             }
@@ -1029,11 +1016,9 @@ impl App {
                 self.doc.block_at_cursor_path(&drag.block_path),
             ) {
                 let id = block.id.clone();
-                if let Some((top, _)) = self
-                    .renderer
-                    .as_ref()
-                    .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path)))
-                {
+                if let Some((top, _)) = self.renderer.as_ref().and_then(|r| {
+                    r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path))
+                }) {
                     let off = float.value - top;
                     if off.abs() > 0.5 {
                         self.glide_spring_insert(id, off);
@@ -1103,11 +1088,9 @@ impl App {
                 self.doc.block_at_cursor_path(&drag.block_path),
             ) {
                 let id = block.id.clone();
-                if let Some((top, _)) = self
-                    .renderer
-                    .as_ref()
-                    .and_then(|r| r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path)))
-                {
+                if let Some((top, _)) = self.renderer.as_ref().and_then(|r| {
+                    r.frame_block_geometry(&renderer::path_from_cursor(&drag.block_path))
+                }) {
                     let off = float.value - top;
                     if off.abs() > 0.5 {
                         self.glide_spring_insert(id, off);
@@ -1294,7 +1277,9 @@ impl App {
             sw.y_spring.retarget(0.0);
             sw.query.clear();
             sw.sel = None;
+            sw.caret = 0;
             sw.history = FieldHistory::default();
+            sw.vim.reset(true);
             sw.filter = None;
             sw.results = results;
             sw.selected = 0;
@@ -1306,7 +1291,9 @@ impl App {
         self.switcher = Some(SwitcherState {
             query: String::new(),
             sel: None,
+            caret: 0,
             history: FieldHistory::default(),
+            vim: app_fields::FieldVim::new(true),
             results,
             selected: 0,
             start: 0,
@@ -1373,7 +1360,13 @@ impl App {
 
     /// Byte range of the first query term in a block's plain text.
     fn term_range_in_block(&self, path: &Cursor, query: &str) -> Option<(usize, usize)> {
-        let text: String = self.doc.block_at_cursor_path(path)?.content.iter().map(|s| s.text.as_str()).collect();
+        let text: String = self
+            .doc
+            .block_at_cursor_path(path)?
+            .content
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
         let lower = text.to_lowercase();
         for term in query.to_lowercase().split_whitespace() {
             if let Some(pos) = lower.find(term) {
@@ -1620,16 +1613,76 @@ impl App {
         if self.switcher.as_ref().is_some_and(|sw| sw.closing) {
             return;
         }
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        // Alt+1..6 jump straight to a filter scope.
+        if self.modifiers.alt_key()
+            && let Key::Character(s) = &logical_key
+            && let Some(filter) = match s.to_lowercase().as_str() {
+                "1" => Some(None),
+                "2" => Some(Some(GlobalHitKind::Page)),
+                "3" => Some(Some(GlobalHitKind::Block)),
+                "4" => Some(Some(GlobalHitKind::DatabaseItem)),
+                "5" => Some(Some(GlobalHitKind::File)),
+                "6" => Some(Some(GlobalHitKind::Folder)),
+                _ => None,
+            }
+        {
+            if let Some(sw) = &mut self.switcher {
+                sw.filter = filter;
+            }
+            self.refresh_switcher();
+            return;
+        }
+        if ctrl
+            && matches!(
+                logical_key,
+                Key::Character(_)
+                    | Key::Named(
+                        NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                    )
+            )
+        {
+            let paste_text = if matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("v"))
+            {
+                single_line(&self.clipboard_text())
+            } else {
+                String::new()
+            };
+            let mut copied: Option<String> = None;
+            let mut changed = false;
+            if let Some(sw) = &mut self.switcher {
+                changed =
+                    field_ctrl_chord(sw, logical_key, self.modifiers, &paste_text, &mut copied);
+            }
+            if let Some(text) = copied {
+                self.set_clipboard_text(&text);
+            }
+            if changed {
+                self.refresh_switcher();
+            }
+            return;
+        }
         match logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.close_switcher();
+                let close = self.switcher.as_mut().is_some_and(app_fields::field_escape);
+                if close {
+                    self.close_switcher();
+                    return;
+                }
+                if let Some(sw) = &mut self.switcher {
+                    sw.version += 1;
+                }
             }
             Key::Named(NamedKey::Enter) => {
-                if self.modifiers.control_key() || self.modifiers.super_key() {
+                if ctrl {
                     self.reveal_switcher_selection();
                 } else {
                     self.activate_switcher_selection();
                 }
+                return;
             }
             Key::Named(NamedKey::Tab) => {
                 if self.modifiers.shift_key() {
@@ -1637,6 +1690,7 @@ impl App {
                 } else {
                     self.cycle_switcher_filter(true);
                 }
+                return;
             }
             Key::Named(NamedKey::ArrowDown) => {
                 if let Some(sw) = &mut self.switcher
@@ -1683,161 +1737,18 @@ impl App {
                     sw.version += 1;
                 }
             }
-            Key::Named(NamedKey::Delete) => {
-                if let Some(sw) = &mut self.switcher
-                    && sw.sel.is_some()
-                {
-                    sw.history.record(
-                        &sw.query,
-                        sw.query.len(),
-                        sw.sel.map(|(st, _)| st),
-                        FieldEditKind::Delete,
-                    );
-                    take_range_selection(&mut sw.query, &mut sw.sel);
+            key => {
+                let mut feed = app_fields::FieldFeed::default();
+                if let Some(sw) = &mut self.switcher {
+                    feed = feed_field_key(sw, &key, self.modifiers);
+                    if (feed.changed || feed.mode_changed) && !feed.text_changed {
+                        sw.version += 1;
+                    }
+                }
+                if feed.text_changed {
                     self.refresh_switcher();
                 }
             }
-            Key::Named(NamedKey::Backspace) => {
-                if let Some(sw) = &mut self.switcher {
-                    let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-                    if sw.sel.is_some() || !sw.query.is_empty() {
-                        sw.history.record(
-                            &sw.query,
-                            sw.query.len(),
-                            sw.sel.map(|(s, _)| s),
-                            FieldEditKind::Delete,
-                        );
-                        if !take_range_selection(&mut sw.query, &mut sw.sel) {
-                            let from = if ctrl {
-                                word_left_offset(&sw.query, sw.query.len())
-                            } else {
-                                prev_char_boundary(&sw.query, sw.query.len())
-                            };
-                            sw.query.truncate(from);
-                        }
-                    }
-                }
-                self.refresh_switcher();
-            }
-            // Space arrives as NamedKey::Space, not Character.
-            Key::Named(NamedKey::Space) => {
-                if let Some(sw) = &mut self.switcher {
-                    append_field_insert(&mut sw.query, &mut sw.sel, &mut sw.history, " ");
-                }
-                self.refresh_switcher();
-            }
-            Key::Character(s) => {
-                // Ctrl+A/Z/Y/V/C/X act on the query field itself;
-                // other Ctrl/Super letters are shortcuts.
-                if self.modifiers.control_key() || self.modifiers.super_key() {
-                    let lowered = s.to_lowercase();
-                    let mut changed = false;
-                    match lowered.as_str() {
-                        "v" => {
-                            let text = single_line(&self.clipboard_text());
-                            if !text.is_empty()
-                                && let Some(sw) = &mut self.switcher
-                            {
-                                append_field_insert(
-                                    &mut sw.query,
-                                    &mut sw.sel,
-                                    &mut sw.history,
-                                    &text,
-                                );
-                                changed = true;
-                            }
-                        }
-                        "c" => {
-                            let text = self
-                                .switcher
-                                .as_ref()
-                                .map(|sw| range_selection_text(&sw.query, sw.sel))
-                                .unwrap_or_default();
-                            if !text.is_empty() {
-                                self.set_clipboard_text(&text);
-                            }
-                        }
-                        "x" => {
-                            let text = self
-                                .switcher
-                                .as_ref()
-                                .map(|sw| range_selection_text(&sw.query, sw.sel))
-                                .unwrap_or_default();
-                            if !text.is_empty() {
-                                self.set_clipboard_text(&text);
-                                if let Some(sw) = &mut self.switcher {
-                                    sw.history.record(
-                                        &sw.query,
-                                        sw.query.len(),
-                                        sw.sel.map(|(st, _)| st),
-                                        FieldEditKind::Delete,
-                                    );
-                                    take_range_selection(&mut sw.query, &mut sw.sel);
-                                    changed = true;
-                                }
-                            }
-                        }
-                        _ => {
-                            if let Some(sw) = &mut self.switcher {
-                                let mut caret = sw.query.len();
-                                let mut anchor = sw.sel.map(|(st, _)| st);
-                                match lowered.as_str() {
-                                    "a" => {
-                                        sw.sel = Some((0, sw.query.len()));
-                                        sw.history.break_coalescing();
-                                    }
-                                    "z" if !self.modifiers.shift_key() => {
-                                        if sw.history.undo(&mut sw.query, &mut caret, &mut anchor) {
-                                            sw.sel = anchor
-                                                .map(|st| (st.min(sw.query.len()), sw.query.len()));
-                                            changed = true;
-                                        }
-                                    }
-                                    "z" | "y"
-                                        if sw.history.redo(&mut sw.query, &mut caret, &mut anchor) =>
-                                    {
-                                        sw.sel = anchor
-                                            .map(|st| (st.min(sw.query.len()), sw.query.len()));
-                                        changed = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    if changed {
-                        self.refresh_switcher();
-                    }
-                    return;
-                }
-                // Alt+1..6 jump straight to a filter scope.
-                if self.modifiers.alt_key() {
-                    let filter = match s.to_lowercase().as_str() {
-                        "1" => None,
-                        "2" => Some(GlobalHitKind::Page),
-                        "3" => Some(GlobalHitKind::Block),
-                        "4" => Some(GlobalHitKind::DatabaseItem),
-                        "5" => Some(GlobalHitKind::File),
-                        "6" => Some(GlobalHitKind::Folder),
-                        _ => None,
-                    };
-                    if matches!(s.to_lowercase().as_str(), "1" | "2" | "3" | "4" | "5" | "6") {
-                        if let Some(sw) = &mut self.switcher {
-                            sw.filter = filter;
-                        }
-                        self.refresh_switcher();
-                        return;
-                    }
-                }
-                if let Some(sw) = &mut self.switcher {
-                    let text: String = s.chars().filter(|c| !c.is_control()).collect();
-                    if !text.is_empty() {
-                        append_field_insert(&mut sw.query, &mut sw.sel, &mut sw.history, &text);
-                    }
-                }
-                self.refresh_switcher();
-            }
-            _ => {}
         }
         if let Some(sw) = &mut self.switcher {
             sw.start = center_window_start(sw.selected, sw.results.len(), 8);
@@ -1944,11 +1855,26 @@ impl App {
         if self.slash_menu.as_ref().is_some_and(|state| state.closing) {
             return;
         }
-        match logical_key {
+        // The slash query is virtual state over the document text in
+        // the popup's block. The document's Vim engine drives it: the
+        // palette opens in Insert, Esc leaves Insert (keeping the
+        // popup), and a second Esc in Normal closes the popup while
+        // list navigation stays intercepted in every mode.
+        let mode = self.doc_vim.mode();
+        match &logical_key {
             Key::Named(NamedKey::Escape) => {
-                self.close_slash_menu();
+                if mode == vim::VimMode::Normal {
+                    self.doc_vim.reset_transient();
+                    self.close_slash_menu();
+                } else {
+                    self.editor_vim_key(logical_key);
+                }
+                return;
             }
-            Key::Named(NamedKey::Enter) => self.activate_slash_selection(),
+            Key::Named(NamedKey::Enter) => {
+                self.activate_slash_selection();
+                return;
+            }
             Key::Named(NamedKey::ArrowDown) => {
                 if let Some(state) = &mut self.slash_menu {
                     refresh_slash_filter(state, self.doc.cursor().column.is_some());
@@ -2019,36 +1945,31 @@ impl App {
                     }
                 }
             }
-            Key::Named(NamedKey::Backspace) => {
-                if let Some(state) = &mut self.slash_menu {
-                    state.query.pop();
-                    state.selected = 0;
-                    state.start = 0;
-                    state.version = next_version(&mut self.slash_version_counter);
-                }
-            }
-            // Space arrives as NamedKey::Space, not Character:
-            // it joins the (virtual) slash query like any char.
-            Key::Named(NamedKey::Space) => {
-                if let Some(state) = &mut self.slash_menu {
-                    state.query.push(' ');
-                    state.selected = 0;
-                    state.start = 0;
-                    state.version = next_version(&mut self.slash_version_counter);
-                }
-            }
-            Key::Character(s) => {
-                if self.modifiers.control_key() || self.modifiers.super_key() {
+            Key::Character(s) if s == "/" || s == "?" || s == ":" => {
+                // In Normal/Visual mode `/` opens Vim search rather
+                // than filtering the command list: close the popup
+                // and hand the key to the document engine.
+                if !matches!(mode, vim::VimMode::Insert | vim::VimMode::Replace) {
+                    self.close_slash_menu();
+                    self.editor_vim_key(logical_key);
                     return;
                 }
-                if let Some(state) = &mut self.slash_menu {
-                    for ch in s.chars().filter(|c| !c.is_control()) {
-                        state.query.push(ch);
-                    }
-                    state.selected = 0;
-                    state.start = 0;
-                    state.version = next_version(&mut self.slash_version_counter);
-                }
+                self.editor_vim_key(logical_key);
+                self.sync_slash_query();
+                return;
+            }
+            Key::Character(_) if self.modifiers.control_key() || self.modifiers.super_key() => {
+                return;
+            }
+            Key::Named(NamedKey::Backspace)
+            | Key::Named(NamedKey::Delete)
+            | Key::Named(NamedKey::Space)
+            | Key::Named(NamedKey::ArrowLeft)
+            | Key::Named(NamedKey::ArrowRight)
+            | Key::Character(_) => {
+                self.editor_vim_key(logical_key);
+                self.sync_slash_query();
+                return;
             }
             _ => {}
         }
@@ -2135,27 +2056,24 @@ impl App {
             return;
         }
         if self.switcher.is_some() {
+            let mut changed = false;
             if let Some(sw) = &mut self.switcher {
                 if sw.closing {
                     return;
                 }
-                append_field_insert(&mut sw.query, &mut sw.sel, &mut sw.history, &clean);
+                changed = field_ime_commit(sw, &clean);
             }
-            self.refresh_switcher();
-            if let Some(sw) = &mut self.switcher {
-                sw.start = center_window_start(sw.selected, sw.results.len(), 8);
+            if changed {
+                self.refresh_switcher();
+                if let Some(sw) = &mut self.switcher {
+                    sw.start = center_window_start(sw.selected, sw.results.len(), 8);
+                }
             }
             return;
         }
         if self.title_edit.is_some() {
             if let Some(edit) = &mut self.title_edit {
-                caret_field_insert(
-                    &mut edit.buffer,
-                    &mut edit.caret,
-                    &mut edit.anchor,
-                    &mut edit.history,
-                    &clean,
-                );
+                field_ime_commit(edit, &clean);
             }
             return;
         }
@@ -2167,22 +2085,20 @@ impl App {
             return;
         }
         if self.meta_edit.is_some() {
+            let mut changed = false;
             if let Some(edit) = &mut self.meta_edit {
-                append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &clean);
+                changed = field_ime_commit(edit, &clean);
             }
-            self.bump_meta_versions();
+            if changed {
+                self.bump_meta_versions();
+            }
             return;
         }
         if self.emoji_picker.is_some() {
             if let Some(picker) = &mut self.emoji_picker
                 && !picker.closing
+                && field_ime_commit(picker, &clean)
             {
-                append_field_insert(
-                    &mut picker.query,
-                    &mut picker.sel,
-                    &mut picker.history,
-                    &clean,
-                );
                 refresh_emoji_picker(picker);
             }
             return;
@@ -2193,24 +2109,22 @@ impl App {
             return;
         }
         if self.sidebar_edit.is_some() {
+            let mut changed = false;
             if let Some(edit) = &mut self.sidebar_edit {
-                append_field_insert(&mut edit.buffer, &mut edit.sel, &mut edit.history, &clean);
+                changed = field_ime_commit(edit, &clean);
             }
-            self.sidebar_version += 1;
+            if changed {
+                self.sidebar_version += 1;
+            }
             return;
         }
         if self.table_edit.is_some() {
             let mut edit = self.table_edit.take().unwrap();
-            edit.caret = grapheme_floor(&edit.text, edit.caret);
-            caret_field_insert(
-                &mut edit.text,
-                &mut edit.caret,
-                &mut edit.anchor,
-                &mut edit.history,
-                &clean,
-            );
+            let changed = field_ime_commit(&mut edit, &clean);
             self.table_edit = Some(edit);
-            self.bump_table_scene();
+            if changed {
+                self.bump_table_scene();
+            }
             return;
         }
         if self
@@ -2218,36 +2132,37 @@ impl App {
             .as_ref()
             .is_some_and(|db| db.editing.is_some())
         {
-            if let Some(db) = &mut self.database
-                && let Some(editing) = &mut db.editing
-            {
-                append_field_insert(editing, &mut db.edit_sel, &mut db.edit_history, &clean);
+            let mut changed = false;
+            if let Some(db) = &mut self.database {
+                changed = field_ime_commit(db, &clean);
             }
-            self.db_touch();
-            return;
-        }
-        if self.slash_menu.is_some() {
-            // Slash query is virtual state over document text:
-            // insert into the document AND mirror into the query
-            // (mirrors handle_slash_key's Character arm).
-            self.doc.insert_str(&clean);
-            self.after_text_insert();
-            self.desired_column = None;
-            self.caret_after = true;
-            if let Some(state) = &mut self.slash_menu {
-                state.query.push_str(&clean);
-                state.selected = 0;
-                state.start = 0;
-                state.version = next_version(&mut self.slash_version_counter);
-                refresh_slash_filter(state, self.doc.cursor().column.is_some());
-                let len = state.filtered.len();
-                state.start = center_window_start(state.selected, len, 8);
+            if changed {
+                self.db_touch();
             }
             return;
         }
-        if self.panel_focus == PanelFocus::Editor && !self.database_focused {
-            self.doc.insert_str(&clean);
-            self.after_text_insert();
+        if self.slash_menu.is_some()
+            || self.link_popup.is_some()
+            || (self.panel_focus == PanelFocus::Editor && !self.database_focused)
+        {
+            // Document-focused text entry only accepts IME commits in
+            // Insert/Replace mode; Normal/Visual ignore them. Feed
+            // character inputs through the engine so insert recording
+            // (`.`) and popup syncing stay consistent.
+            if !matches!(
+                self.doc_vim.mode(),
+                vim::VimMode::Insert | vim::VimMode::Replace
+            ) {
+                return;
+            }
+            for ch in clean.chars() {
+                self.feed_document_vim(vim::VimInput {
+                    key: vim::VimKey::Char(ch),
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                });
+            }
             self.desired_column = None;
             self.caret_after = true;
         }
@@ -2255,6 +2170,53 @@ impl App {
 
     pub(crate) fn handle_key(&mut self, logical_key: Key) {
         self.caret_activity = Instant::now();
+        if self.pane_prefix {
+            self.pane_prefix = false;
+            if let Key::Character(s) = &logical_key {
+                match s.to_ascii_lowercase().as_str() {
+                    "h" => {
+                        self.pane_focus_direction(-1.0, 0.0);
+                        return;
+                    }
+                    "j" => {
+                        self.pane_focus_direction(0.0, 1.0);
+                        return;
+                    }
+                    "k" => {
+                        self.pane_focus_direction(0.0, -1.0);
+                        return;
+                    }
+                    "l" | "w" => {
+                        self.pane_focus_direction(1.0, 0.0);
+                        return;
+                    }
+                    "c" | "q" => {
+                        self.pane_close_active();
+                        return;
+                    }
+                    "o" => {
+                        self.pane_only_active();
+                        return;
+                    }
+                    "s" => {
+                        self.pane_split(app_panes::SplitOrientation::Horizontal);
+                        return;
+                    }
+                    "v" => {
+                        self.pane_split(app_panes::SplitOrientation::Vertical);
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+            return;
+        }
+        if (self.modifiers.control_key() || self.modifiers.super_key())
+            && matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("w"))
+        {
+            self.pane_prefix = true;
+            return;
+        }
         // While IME composition is active, character key events
         // are the romaji/dead-key stream — the committed text
         // arrives via Ime::Commit. Never let modal field
@@ -2308,9 +2270,7 @@ impl App {
             self.handle_meta_edit_key(logical_key.clone());
             return;
         }
-        if self.link_popup.is_some()
-            && self.handle_link_popup_key(logical_key.clone())
-        {
+        if self.link_popup.is_some() && self.handle_link_popup_key(logical_key.clone()) {
             return;
         }
         if self.emoji_picker.is_some() {
@@ -2376,15 +2336,15 @@ impl App {
                 Key::Character(s) => matches!(s.to_lowercase().as_str(), "z" | "y" | "a"),
                 Key::Named(
                     NamedKey::Backspace
-                        | NamedKey::Delete
-                        | NamedKey::ArrowLeft
-                        | NamedKey::ArrowRight
-                        | NamedKey::ArrowUp
-                        | NamedKey::ArrowDown
-                        | NamedKey::Home
-                        | NamedKey::End
-                        | NamedKey::PageUp
-                        | NamedKey::PageDown,
+                    | NamedKey::Delete
+                    | NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowDown
+                    | NamedKey::Home
+                    | NamedKey::End
+                    | NamedKey::PageUp
+                    | NamedKey::PageDown,
                 ) => true,
                 _ => false,
             }
@@ -2425,6 +2385,11 @@ impl App {
                     }
                     "y" => {
                         self.doc.redo();
+                    }
+                    "r" => {
+                        if self.panel_focus == PanelFocus::Editor && !self.database_focused {
+                            self.editor_vim_key(logical_key.clone());
+                        }
                     }
                     "p" => self.open_switcher(),
                     "d" if alt && !extend => {
@@ -2527,7 +2492,10 @@ impl App {
                 Key::Named(NamedKey::Home) => {
                     self.caret_after = false;
                     self.doc.place_cursor(
-                        Cursor { block_index: 0, column: None, byte_offset: 0,
+                        Cursor {
+                            block_index: 0,
+                            column: None,
+                            byte_offset: 0,
                         },
                         extend,
                     );
@@ -2535,7 +2503,10 @@ impl App {
                 Key::Named(NamedKey::End) => {
                     self.caret_after = true;
                     let last = self.doc.blocks().len() - 1;
-                    let target = Cursor { block_index: last, column: None, byte_offset: self.doc.blocks()[last].byte_len(),
+                    let target = Cursor {
+                        block_index: last,
+                        column: None,
+                        byte_offset: self.doc.blocks()[last].byte_len(),
                     };
                     self.doc.place_cursor(target, extend);
                 }
@@ -2547,7 +2518,11 @@ impl App {
                     }
                 }
                 Key::Named(NamedKey::Tab) => self.cycle_page(!extend),
-                _ => {}
+                _ => {
+                    if self.panel_focus == PanelFocus::Editor && !self.database_focused {
+                        self.editor_vim_key(logical_key.clone());
+                    }
+                }
             }
             if !vertical {
                 self.desired_column = None;
@@ -2584,6 +2559,28 @@ impl App {
             return;
         }
 
+        // The main editor is always Vim: every remaining key goes
+        // through the document engine (Normal/Insert/Visual/...)
+        // rather than the legacy direct-edit match below. F6 still
+        // cycles panel focus.
+        if matches!(logical_key, Key::Named(NamedKey::F6)) {
+            self.cycle_panel_focus();
+            return;
+        }
+        // Insert-mode `/` on an empty text block keeps the slash
+        // command menu; Normal-mode `/` is Vim search and reaches
+        // the engine directly.
+        if self.doc_vim.mode() == vim::VimMode::Insert
+            && matches!(&logical_key, Key::Character(s) if s.chars().filter(|c| !c.is_control()).eq(['/']))
+            && self.can_open_slash_menu()
+        {
+            self.editor_vim_key(logical_key);
+            self.open_slash_menu();
+            return;
+        }
+        if self.editor_vim_key(logical_key.clone()) {
+            return;
+        }
         match logical_key {
             Key::Named(NamedKey::F6) => self.cycle_panel_focus(),
             Key::Named(NamedKey::Enter) => {
@@ -2719,6 +2716,38 @@ impl App {
         }
         if ly >= self.logical_window_height() - renderer::STATUS_H {
             return;
+        }
+        if self.pane_divider_hit(lx, ly) {
+            self.pane_divider_drag = Some((lx, ly));
+            self.request_redraw();
+            return;
+        }
+        let left = if self.left_panel.open {
+            self.effective_panel_width(PanelSide::Left)
+        } else {
+            0.0
+        };
+        let right = if self.right_panel.open {
+            self.effective_panel_width(PanelSide::Right)
+        } else {
+            0.0
+        };
+        let pane_width = (self.logical_window_width() - left - right).max(0.0);
+        let pane_height =
+            (self.logical_window_height() - renderer::TOOLBAR_H - renderer::STATUS_H).max(0.0);
+        if let Some(target) = self
+            .panes
+            .tree
+            .layout(left, renderer::TOOLBAR_H, pane_width, pane_height)
+            .into_iter()
+            .find(|r| lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height)
+            .map(|r| r.id)
+        {
+            if target != self.panes.active {
+                self.pane_focus(target);
+                self.request_redraw();
+                return;
+            }
         }
 
         // Scrollbar: grab the thumb to drag, or page on track clicks.
@@ -2875,8 +2904,7 @@ impl App {
                     .unwrap_or(0);
                 if n >= 2 {
                     self.doc.begin_column_resize();
-                    self.doc
-                        .set_column_weights(top, vec![1.0; n]);
+                    self.doc.set_column_weights(top, vec![1.0; n]);
                 }
             } else {
                 let weights = self
@@ -3334,7 +3362,10 @@ impl App {
                 })
         {
             self.doc.place_cursor(
-                Cursor { block_index: def_idx, column: None, byte_offset: 0,
+                Cursor {
+                    block_index: def_idx,
+                    column: None,
+                    byte_offset: 0,
                 },
                 false,
             );
@@ -3389,7 +3420,10 @@ impl App {
                 self.commit_table_edit();
             }
             self.doc.place_cursor(
-                Cursor { block_index: tb, column: None, byte_offset: 0,
+                Cursor {
+                    block_index: tb,
+                    column: None,
+                    byte_offset: 0,
                 },
                 false,
             );
@@ -3552,9 +3586,7 @@ impl App {
                         stops,
                         band_color,
                         band_strength,
-                    } => {
-                        renderer.set_backdrop_gradient(*stops, *band_color, *band_strength)
-                    }
+                    } => renderer.set_backdrop_gradient(*stops, *band_color, *band_strength),
                     renderer::themes::BgDef::Solid => renderer.set_background("none"),
                 }
             }
@@ -3731,23 +3763,23 @@ impl App {
                 (options, selected)
             }
             FontCategory::Editor | FontCategory::Ui | FontCategory::Code => {
-            let current = match category {
-                FontCategory::Editor => self.editor_font.clone(),
-                FontCategory::Ui => self.ui_font.clone(),
-                FontCategory::Code => self.code_font.clone(),
-                // Handled by the outer match arm; value unused.
-                FontCategory::EditorSize => String::new(),
-            };
-            let mut options = self
-                .renderer
-                .as_mut()
-                .map(|renderer| renderer.available_font_families())
-                .unwrap_or_default();
-            if options.is_empty() {
-                options.push(current.clone());
-            }
-            let selected = options.iter().position(|f| f == &current).unwrap_or(0);
-            (options, selected)
+                let current = match category {
+                    FontCategory::Editor => self.editor_font.clone(),
+                    FontCategory::Ui => self.ui_font.clone(),
+                    FontCategory::Code => self.code_font.clone(),
+                    // Handled by the outer match arm; value unused.
+                    FontCategory::EditorSize => String::new(),
+                };
+                let mut options = self
+                    .renderer
+                    .as_mut()
+                    .map(|renderer| renderer.available_font_families())
+                    .unwrap_or_default();
+                if options.is_empty() {
+                    options.push(current.clone());
+                }
+                let selected = options.iter().position(|f| f == &current).unwrap_or(0);
+                (options, selected)
             }
         };
         let scroll = (selected / 8) * 8;
@@ -3883,7 +3915,9 @@ impl App {
             picker.y_spring.retarget(0.0);
             picker.query.clear();
             picker.sel = None;
+            picker.caret = 0;
             picker.history = FieldHistory::default();
+            picker.vim.reset(true);
             picker.results = filter_emoji("");
             picker.selected = 0;
             picker.scroll_row = 0;
@@ -3895,7 +3929,9 @@ impl App {
             y_spring: Spring::popup_y(),
             sel_spring: Spring::sel(0.0),
             sel: None,
+            caret: 0,
             history: FieldHistory::default(),
+            vim: app_fields::FieldVim::new(true),
             hover_anims: HashMap::new(),
             closing: false,
             query: String::new(),
@@ -3924,241 +3960,157 @@ impl App {
         {
             return;
         }
-        enum Action {
-            None,
-            Close,
-            Insert(String),
-        }
-        // Clipboard text for Ctrl+V must be read before the
-        // picker borrow below; copies made inside are handed
-        // back via pending_copy and written after the block.
-        let paste_text = if matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("v"))
-            && (self.modifiers.control_key() || self.modifiers.super_key())
+        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
+        if ctrl
+            && matches!(
+                logical_key,
+                Key::Character(_)
+                    | Key::Named(
+                        NamedKey::Backspace
+                            | NamedKey::Delete
+                            | NamedKey::ArrowLeft
+                            | NamedKey::ArrowRight
+                    )
+            )
         {
-            single_line(&self.clipboard_text())
-        } else {
-            String::new()
-        };
-        let mut pending_copy: Option<String> = None;
-        let action = {
-            let Some(picker) = self.emoji_picker.as_mut() else {
-                return;
+            let paste_text = if matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("v"))
+            {
+                single_line(&self.clipboard_text())
+            } else {
+                String::new()
             };
-            match logical_key {
-                Key::Named(NamedKey::Escape) => Action::Close,
-                Key::Named(NamedKey::Enter) => picker
-                    .results
-                    .get(picker.selected)
-                    .map(|s| Action::Insert(s.to_string()))
-                    .unwrap_or(Action::None),
-                Key::Named(NamedKey::Delete) => {
-                    if picker.sel.is_some() {
-                        picker.history.record(
-                            &picker.query,
-                            picker.query.len(),
-                            picker.sel.map(|(st, _)| st),
-                            FieldEditKind::Delete,
-                        );
-                        take_range_selection(&mut picker.query, &mut picker.sel);
-                        refresh_emoji_picker(picker);
-                    }
-                    Action::None
+            let mut copied: Option<String> = None;
+            if let Some(picker) = &mut self.emoji_picker {
+                let changed = field_ctrl_chord(
+                    picker,
+                    logical_key,
+                    self.modifiers,
+                    &paste_text,
+                    &mut copied,
+                );
+                if changed {
+                    refresh_emoji_picker(picker);
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-                    if picker.sel.is_some() || !picker.query.is_empty() {
-                        picker.history.record(
-                            &picker.query,
-                            picker.query.len(),
-                            picker.sel.map(|(st, _)| st),
-                            FieldEditKind::Delete,
-                        );
-                        if !take_range_selection(&mut picker.query, &mut picker.sel) {
-                            let from = if ctrl {
-                                word_left_offset(&picker.query, picker.query.len())
-                            } else {
-                                prev_char_boundary(&picker.query, picker.query.len())
-                            };
-                            picker.query.truncate(from);
-                        }
-                        refresh_emoji_picker(picker);
-                    }
-                    Action::None
+            }
+            if let Some(text) = copied {
+                self.set_clipboard_text(&text);
+            }
+            return;
+        }
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                let close = self
+                    .emoji_picker
+                    .as_mut()
+                    .is_some_and(app_fields::field_escape);
+                if close {
+                    self.close_emoji_picker();
+                } else if let Some(picker) = &mut self.emoji_picker {
+                    picker.version += 1;
                 }
-                Key::Named(NamedKey::ArrowLeft) => {
-                    if !picker.results.is_empty() {
-                        let len = picker.results.len();
-                        picker.selected = (picker.selected + len - 1) % len;
+            }
+            Key::Named(NamedKey::Enter) => {
+                let chosen = self
+                    .emoji_picker
+                    .as_ref()
+                    .and_then(|p| p.results.get(p.selected).map(|s| s.to_string()));
+                if let Some(chars) = chosen {
+                    self.insert_picker_emoji(&chars);
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if let Some(picker) = &mut self.emoji_picker
+                    && !picker.results.is_empty()
+                {
+                    let len = picker.results.len();
+                    picker.selected = (picker.selected + len - 1) % len;
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if let Some(picker) = &mut self.emoji_picker
+                    && !picker.results.is_empty()
+                {
+                    picker.selected = (picker.selected + 1) % picker.results.len();
+                    adjust_emoji_scroll(picker);
+                    picker.version += 1;
+                }
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                if let Some(picker) = &mut self.emoji_picker
+                    && !picker.results.is_empty()
+                {
+                    let len = picker.results.len();
+                    if picker.selected >= EMOJI_COLS {
+                        picker.selected -= EMOJI_COLS;
+                    } else {
+                        let col = picker.selected % EMOJI_COLS;
+                        let last_row_start = ((len - 1) / EMOJI_COLS) * EMOJI_COLS;
+                        picker.selected = (last_row_start + col).min(len - 1);
                     }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
-                    Action::None
                 }
-                Key::Named(NamedKey::ArrowRight) => {
-                    if !picker.results.is_empty() {
-                        picker.selected = (picker.selected + 1) % picker.results.len();
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                if let Some(picker) = &mut self.emoji_picker
+                    && !picker.results.is_empty()
+                {
+                    if picker.selected + EMOJI_COLS < picker.results.len() {
+                        picker.selected += EMOJI_COLS;
+                    } else {
+                        picker.selected %= EMOJI_COLS;
                     }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
-                    Action::None
                 }
-                Key::Named(NamedKey::ArrowUp) => {
-                    if !picker.results.is_empty() {
-                        let len = picker.results.len();
-                        if picker.selected >= EMOJI_COLS {
-                            picker.selected -= EMOJI_COLS;
-                        } else {
-                            // Wrap to the last row, same column.
-                            let col = picker.selected % EMOJI_COLS;
-                            let last_row_start = ((len - 1) / EMOJI_COLS) * EMOJI_COLS;
-                            picker.selected = (last_row_start + col).min(len - 1);
-                        }
-                    }
-                    adjust_emoji_scroll(picker);
-                    picker.version += 1;
-                    Action::None
-                }
-                Key::Named(NamedKey::ArrowDown) => {
-                    if !picker.results.is_empty() {
-                        if picker.selected + EMOJI_COLS < picker.results.len() {
-                            picker.selected += EMOJI_COLS;
-                        } else {
-                            // Wrap to the first row, same column.
-                            picker.selected %= EMOJI_COLS;
-                        }
-                    }
-                    adjust_emoji_scroll(picker);
-                    picker.version += 1;
-                    Action::None
-                }
-                Key::Named(NamedKey::Home) => {
+            }
+            Key::Named(NamedKey::Home) => {
+                if let Some(picker) = &mut self.emoji_picker {
                     picker.selected = 0;
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
-                    Action::None
                 }
-                Key::Named(NamedKey::End) => {
+            }
+            Key::Named(NamedKey::End) => {
+                if let Some(picker) = &mut self.emoji_picker {
                     if !picker.results.is_empty() {
                         picker.selected = picker.results.len() - 1;
                     }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
-                    Action::None
                 }
-                Key::Named(NamedKey::PageUp) => {
+            }
+            Key::Named(NamedKey::PageUp) => {
+                if let Some(picker) = &mut self.emoji_picker {
                     picker.selected = picker
                         .selected
                         .saturating_sub(EMOJI_COLS * EMOJI_VISIBLE_ROWS);
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
-                    Action::None
                 }
-                Key::Named(NamedKey::PageDown) => {
+            }
+            Key::Named(NamedKey::PageDown) => {
+                if let Some(picker) = &mut self.emoji_picker {
                     if !picker.results.is_empty() {
                         picker.selected = (picker.selected + EMOJI_COLS * EMOJI_VISIBLE_ROWS)
                             .min(picker.results.len() - 1);
                     }
                     adjust_emoji_scroll(picker);
                     picker.version += 1;
-                    Action::None
                 }
-                Key::Named(NamedKey::Space) => {
-                    append_field_insert(
-                        &mut picker.query,
-                        &mut picker.sel,
-                        &mut picker.history,
-                        " ",
-                    );
-                    refresh_emoji_picker(picker);
-                    Action::None
-                }
-                Key::Character(text) => {
-                    if self.modifiers.control_key() || self.modifiers.super_key() {
-                        // Field-local select-all / undo / redo / paste.
-                        match text.to_lowercase().as_str() {
-                            "v" => {
-                                if !paste_text.is_empty() {
-                                    append_field_insert(
-                                        &mut picker.query,
-                                        &mut picker.sel,
-                                        &mut picker.history,
-                                        &paste_text,
-                                    );
-                                    refresh_emoji_picker(picker);
-                                }
-                            }
-                            "c" => {
-                                let copied =
-                                    range_selection_text(&picker.query, picker.sel);
-                                if !copied.is_empty() {
-                                    pending_copy = Some(copied);
-                                }
-                            }
-                            "x" => {
-                                let copied =
-                                    range_selection_text(&picker.query, picker.sel);
-                                if !copied.is_empty() {
-                                    pending_copy = Some(copied);
-                                    picker.history.record(
-                                        &picker.query,
-                                        picker.query.len(),
-                                        picker.sel.map(|(st, _)| st),
-                                        FieldEditKind::Delete,
-                                    );
-                                    take_range_selection(&mut picker.query, &mut picker.sel);
-                                    refresh_emoji_picker(picker);
-                                }
-                            }
-                            "a" => {
-                                picker.sel = Some((0, picker.query.len()));
-                                picker.history.break_coalescing();
-                            }
-                            "z" if !self.modifiers.shift_key() => {
-                                let mut caret = picker.query.len();
-                                let mut anchor = picker.sel.map(|(st, _)| st);
-                                if picker.history.undo(&mut picker.query, &mut caret, &mut anchor) {
-                                    picker.sel =
-                                        anchor.map(|st| (st.min(picker.query.len()), picker.query.len()));
-                                    refresh_emoji_picker(picker);
-                                }
-                            }
-                            "z" | "y" => {
-                                let mut caret = picker.query.len();
-                                let mut anchor = picker.sel.map(|(st, _)| st);
-                                if picker.history.redo(&mut picker.query, &mut caret, &mut anchor) {
-                                    picker.sel =
-                                        anchor.map(|st| (st.min(picker.query.len()), picker.query.len()));
-                                    refresh_emoji_picker(picker);
-                                }
-                            }
-                            _ => {}
-                        }
-                        Action::None
-                    } else {
-                        let inserted: String =
-                            text.chars().filter(|c| !c.is_control()).collect();
-                        if !inserted.is_empty() {
-                            append_field_insert(
-                                &mut picker.query,
-                                &mut picker.sel,
-                                &mut picker.history,
-                                &inserted,
-                            );
-                            refresh_emoji_picker(picker);
-                        }
-                        Action::None
+            }
+            key => {
+                if let Some(picker) = &mut self.emoji_picker {
+                    let feed = feed_field_key(picker, &key, self.modifiers);
+                    if feed.text_changed {
+                        refresh_emoji_picker(picker);
+                    } else if feed.changed || feed.mode_changed {
+                        picker.version += 1;
                     }
                 }
-                _ => Action::None,
             }
-        };
-        if let Some(text) = pending_copy {
-            self.set_clipboard_text(&text);
-        }
-        match action {
-            Action::Close => self.close_emoji_picker(),
-            Action::Insert(chars) => self.insert_picker_emoji(&chars),
-            Action::None => {}
         }
     }
 }
@@ -4256,7 +4208,11 @@ mod sel_spring_tests {
         let mut sp2 = Spring::new(9.0, 9.0, 350.0, 37.0);
         sp2.retarget_sel(0.0);
         assert!((sp2.value - 0.5).abs() < 0.001, "value {}", sp2.value);
-        assert!((sp2.velocity + 4.0).abs() < 0.001, "velocity {}", sp2.velocity);
+        assert!(
+            (sp2.velocity + 4.0).abs() < 0.001,
+            "velocity {}",
+            sp2.velocity
+        );
         for _ in 0..90 {
             sp2.retarget_sel(0.0);
             sp2.step(1.0 / 165.0);
