@@ -3764,7 +3764,7 @@ impl App {
     pub(crate) fn activate_settings_row(&mut self, forward: bool) {
         // Clamp after dynamic row changes (e.g. Clear row removed
         // when its own activation cleared the wallpaper).
-        let row_count = 14 + usize::from(self.settings_wallpaper_active());
+        let row_count = self.settings_rows().len();
         if self.settings_selected >= row_count {
             self.settings_selected = row_count.saturating_sub(1);
         }
@@ -3815,6 +3815,14 @@ impl App {
             }
             12 => self.cycle_theme_preset(forward),
             13 => self.cycle_theme_mode(forward),
+            14 => {
+                self.ruled_lines = !self.ruled_lines;
+                self.mark_settings_dirty();
+            }
+            15 => {
+                self.line_numbers = !self.line_numbers;
+                self.mark_settings_dirty();
+            }
             8 => {
                 self.snow_theme = !self.snow_theme;
                 if let Some(renderer) = &mut self.renderer {

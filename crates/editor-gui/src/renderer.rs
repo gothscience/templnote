@@ -1192,6 +1192,7 @@ struct SceneKey {
     unsaved_dialog_tick: u8,
     unsaved_alpha_tick: u16,
     unsaved_hover: u8,
+    notebook_tick: u8,
 }
 
 /// Rust mirror of the `MediaQuad` struct in `media.wgsl`.
@@ -2489,6 +2490,7 @@ pub struct Renderer {
     /// Fixed binary palette for editor-internal surfaces
     /// (derived from `theme.light` only; see EditorPalette).
     editor_palette: EditorPalette,
+    show_line_numbers: bool,
     /// Selected font families (editor document / UI chrome / code).
     editor_font: String,
     /// Editor body size in points (drives all block metrics).
@@ -2964,6 +2966,7 @@ impl Renderer {
             insert_flash: None,
             theme: Theme::dark(),
             editor_palette: EDITOR_DARK,
+            show_line_numbers: false,
             editor_font: "Charter".to_string(),
             editor_size_pt: 11.0,
             frame_interval,
@@ -4082,6 +4085,8 @@ impl Renderer {
         save_all_visible: bool,
         unsaved_alpha: f32,
         unsaved_hover: u8,
+        ruled_lines: bool,
+        line_numbers: bool,
     ) -> SceneKey {
         SceneKey {
             revision: doc.revision(),
@@ -4324,6 +4329,7 @@ impl Renderer {
             unsaved_dialog_tick: (unsaved_warning as u8) | ((save_all_visible as u8) << 1),
             unsaved_alpha_tick: (unsaved_alpha * 1024.0).round() as u16,
             unsaved_hover,
+            notebook_tick: (ruled_lines as u8) | ((line_numbers as u8) << 1),
         }
     }
 
@@ -5442,6 +5448,88 @@ impl Renderer {
             tint: [1.0, 1.0, 1.0, alpha],
         });
         media_draws.push((format!("icon:{name}:{color}"), media_instances.len() - 1));
+    }
+
+    fn push_notebook_guides(
+        &mut self,
+        blocks: &[LaidOutBlock],
+        base_x: f32,
+        column_width: f32,
+        scroll: f32,
+        pane_top: f32,
+        pane_bottom: f32,
+        rules: bool,
+        numbers: bool,
+        quads: &mut Vec<QuadInstance>,
+        text_specs: &mut Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)>,
+    ) {
+        if !rules && !numbers {
+            return;
+        }
+        let mut lines = Vec::new();
+        for block in blocks {
+            if matches!(
+                block.kind,
+                BlockKind::Table
+                    | BlockKind::Columns
+                    | BlockKind::Divider
+                    | BlockKind::Image
+                    | BlockKind::Audio
+                    | BlockKind::Video
+                    | BlockKind::File
+            ) {
+                continue;
+            }
+            for run in block.buffer.layout_runs() {
+                lines.push((block.buffer_top + run.line_top - scroll, run.line_height));
+            }
+        }
+        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let bounds = TextBounds {
+            left: 0,
+            top: pane_top as i32,
+            right: self.logical_width() as i32,
+            bottom: pane_bottom as i32,
+        };
+        let rule_color = if self.theme.light {
+            [0.56, 0.53, 0.48, 0.42]
+        } else {
+            let mut color = self.editor_palette.divider;
+            color[3] = 0.23;
+            color
+        };
+        for (index, (line_top, line_height)) in lines.into_iter().enumerate() {
+            if line_top + line_height < pane_top || line_top > pane_bottom {
+                continue;
+            }
+            if rules {
+                quads.push(QuadInstance {
+                    pos: [base_x, line_top + line_height - 1.0],
+                    size: [column_width, 1.0],
+                    color: rule_color,
+                });
+            }
+            if numbers {
+                let number_color = self.theme.muted_color();
+                let mut buffer = Buffer::new(
+                    &mut self.font_system,
+                    Metrics::new(11.0, line_height.max(14.0)),
+                );
+                buffer.set_size(Some(28.0), Some(line_height.max(14.0)));
+                buffer.set_text(
+                    &(index + 1).to_string(),
+                    &Attrs::new()
+                        .family(Family::Name(&self.ui_font))
+                        .color(number_color),
+                    Shaping::Advanced,
+                    Some(glyphon::cosmic_text::Align::Right),
+                );
+                buffer.shape_until_scroll(&mut self.font_system, false);
+                let number_x = base_x + 2.0;
+                let y = line_top + ((line_height - 14.0) * 0.5).max(0.0);
+                text_specs.push((Rc::new(buffer), number_x, y, bounds, number_color));
+            }
+        }
     }
 
     fn page_divider_color(&self) -> [f32; 4] {
@@ -6607,7 +6695,8 @@ impl Renderer {
             }
 
             // Indent + prefix geometry.
-            let prefix_left = base_x + block.level as f32 * LEVEL_INDENT;
+            let number_gutter = if self.show_line_numbers { 36.0 } else { 0.0 };
+            let prefix_left = base_x + number_gutter + block.level as f32 * LEVEL_INDENT;
             let (prefix_text, prefix_width): (Option<String>, f32) = match block.kind {
                 // Callout/todo/bullet prefixes are drawn as icons
                 // (see draw_frame_quads), not text.
@@ -7510,6 +7599,9 @@ impl Renderer {
         overlay_media_instances: &mut Vec<MediaQuad>,
         overlay_media_draws: &mut Vec<(String, usize)>,
         shadow_quads: &mut Vec<QuadInstance>,
+        ruled_lines: bool,
+        line_numbers: bool,
+        text_specs: &mut Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)>,
     ) -> PopupRects {
         self.pending_frost.clear();
         self.pending_bar_frost.clear();
@@ -8530,6 +8622,20 @@ impl Renderer {
                 });
             }
         }
+        if show_doc {
+            self.push_notebook_guides(
+                laid_out,
+                base_x,
+                column_width,
+                scroll,
+                view_top + 240.0 - scroll,
+                view_bottom - 240.0 - scroll,
+                ruled_lines,
+                line_numbers,
+                quads,
+                text_specs,
+            );
+        }
         let doc_quad_range = (doc_quad_start, quads.len());
         let mut switcher_rect: Option<(f32, f32, f32, f32)> = None;
         if let Some(sw) = switcher {
@@ -9133,10 +9239,13 @@ impl Renderer {
         unsaved_warning: bool,
         save_all_visible: bool,
         mouse_pos: (f32, f32),
+        ruled_lines: bool,
+        line_numbers: bool,
     ) {
         if self.backdrop.poll(&self.device, &self.queue) {
             self.scene_epoch += 1;
         }
+        self.show_line_numbers = line_numbers;
         if unsaved_warning {
             self.unsaved_save_all_visible = save_all_visible;
         }
@@ -9282,6 +9391,8 @@ impl Renderer {
             save_all_visible,
             unsaved_alpha,
             unsaved_hover,
+            ruled_lines,
+            line_numbers,
         );
         if self.scene_texture.is_some()
             && self.scene_key == Some(key.clone())
@@ -9525,6 +9636,9 @@ impl Renderer {
             &mut overlay_media_instances,
             &mut overlay_media_draws,
             &mut shadow_quads,
+            ruled_lines,
+            line_numbers,
+            &mut extra_specs,
         );
         let mut doc_media = doc_media;
         let mut inactive_cover_fades = HashMap::new();
@@ -9749,6 +9863,18 @@ impl Renderer {
                     color: self.editor_palette.divider,
                 });
             }
+            self.push_notebook_guides(
+                &pane_layout.laid_out,
+                *_pane_base_x,
+                *_pane_column_width,
+                *pane_scroll,
+                *py,
+                *py + *ph,
+                ruled_lines,
+                line_numbers,
+                &mut quads,
+                &mut extra_specs,
+            );
             let scroll_top = pane_layout
                 .header
                 .as_ref()
@@ -12455,6 +12581,8 @@ impl Renderer {
             save_all_visible,
             unsaved_alpha,
             unsaved_hover,
+            ruled_lines,
+            line_numbers,
         ));
         self.note_frame(true);
         self.atlas.trim();

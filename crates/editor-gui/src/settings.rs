@@ -53,6 +53,14 @@ struct WindowSettings {
     /// Absent (older configs) defaults to `"system"`.
     #[serde(default)]
     theme_mode: Option<String>,
+    #[serde(default = "default_true")]
+    ruled_lines: bool,
+    #[serde(default = "default_true")]
+    line_numbers: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Appearance mode (Settings → Appearance). The resolved
@@ -158,6 +166,8 @@ pub struct PersistedSettings {
     /// Appearance mode filtering presets by light/dark family.
     /// Absent in older configs → System (follow the OS portal).
     pub theme_mode: ThemeMode,
+    pub ruled_lines: bool,
+    pub line_numbers: bool,
 }
 
 /// Extensions that must never reach the system opener as-is: a
@@ -267,6 +277,8 @@ fn default_settings() -> PersistedSettings {
         debug_borders: false,
         theme_preset: "sepia".to_string(),
         theme_mode: ThemeMode::System,
+        ruled_lines: true,
+        line_numbers: true,
         size: (DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
         left: PanelState {
             open: false,
@@ -355,6 +367,8 @@ pub(crate) fn load_settings() -> PersistedSettings {
         theme_preset: crate::renderer::themes::normalize_preset_id(settings.theme.as_deref()),
         theme_mode: ThemeMode::from_name(settings.theme_mode.as_deref().unwrap_or_default())
             .unwrap_or_default(),
+        ruled_lines: settings.ruled_lines,
+        line_numbers: settings.line_numbers,
         size: (
             settings.width.max(MIN_WINDOW_WIDTH),
             settings.height.max(MIN_WINDOW_HEIGHT),
@@ -396,6 +410,8 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
         debug_borders: Some(settings.debug_borders),
         theme: Some(settings.theme_preset.clone()),
         theme_mode: Some(settings.theme_mode.name().to_string()),
+        ruled_lines: settings.ruled_lines,
+        line_numbers: settings.line_numbers,
     };
     match serde_json::to_string_pretty(&serialized) {
         Ok(text) => {

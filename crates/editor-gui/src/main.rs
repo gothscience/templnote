@@ -1416,6 +1416,8 @@ struct App {
     snow_theme: bool,
     /// Debug block borders overlay on/off (Settings row, persisted).
     debug_borders: bool,
+    ruled_lines: bool,
+    line_numbers: bool,
     /// Active theme preset id (see renderer::themes registry);
     /// default "sepia".
     theme_preset: String,
@@ -3467,6 +3469,8 @@ impl ApplicationHandler<AppUserEvent> for App {
                         self.close_warning,
                         self.close_warning && !self.panes.inactive.is_empty(),
                         modal_mouse_pos,
+                        self.ruled_lines,
+                        self.line_numbers,
                     );
                 }
                 self.sample_caret_after_render();
@@ -3835,6 +3839,8 @@ fn main() {
         settings_pane: None,
         snow_theme: persisted.snow_theme,
         debug_borders: persisted.debug_borders,
+        ruled_lines: persisted.ruled_lines,
+        line_numbers: persisted.line_numbers,
         theme_preset: persisted.theme_preset,
         theme_mode: persisted.theme_mode,
         system_light: initial_system_light,

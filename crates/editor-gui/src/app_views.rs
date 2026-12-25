@@ -1195,6 +1195,14 @@ impl App {
                     mode => mode.display_name().to_string(),
                 },
             ),
+            (
+                "Ruled lines".to_string(),
+                if self.ruled_lines { "On" } else { "Off" }.to_owned(),
+            ),
+            (
+                "Line numbers".to_string(),
+                if self.line_numbers { "On" } else { "Off" }.to_owned(),
+            ),
         ];
         // While a wallpaper is active, a dedicated Clear row
         // appears right below Wallpaper (shifting Blur/Debug/

@@ -643,6 +643,8 @@ impl App {
                 background: self.background.clone(),
                 backdrop_blur: self.backdrop_blur,
                 debug_borders: self.debug_borders,
+                ruled_lines: self.ruled_lines,
+                line_numbers: self.line_numbers,
                 theme_preset: self.theme_preset.clone(),
                 theme_mode: self.theme_mode,
             });
