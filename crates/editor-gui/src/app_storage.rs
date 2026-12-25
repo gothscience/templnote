@@ -262,6 +262,7 @@ impl App {
         match Workspace::open(&db_path) {
             Ok(ws) => {
                 let opened_path = ws.db_path().to_path_buf();
+                crate::media_cache::migrate_legacy_cache_for_workspace(&opened_path);
                 self.storage = Some(ws);
                 match self.storage.as_mut().unwrap().ensure_default_page() {
                     Ok(page) => {

@@ -500,6 +500,18 @@ pub(crate) fn doc_named_rgb_for(color: NamedColor, light: bool) -> (u8, u8, u8) 
     }
 }
 
+/// Background ramp for inline text highlights. Dark surfaces use
+/// subdued versions of the named colors so near-white document text
+/// stays legible over them; light-surface colors remain unchanged.
+fn doc_highlight_rgb_for(color: NamedColor, light: bool) -> (u8, u8, u8) {
+    if light {
+        return doc_named_rgb_light(color);
+    }
+    let (r, g, b) = doc_named_rgb(color);
+    let darken = |channel: u8| ((channel as f32 * 0.52).round() as u8).max(24);
+    (darken(r), darken(g), darken(b))
+}
+
 /// Document named-color ramp (user-applied colors, highlights,
 /// and code highlighting), fixed across presets.
 pub(crate) fn doc_named_rgb(color: NamedColor) -> (u8, u8, u8) {
@@ -1547,7 +1559,7 @@ fn caret_block_fallback_width(h: f32) -> f32 {
 
 /// Width of the glyph (grapheme cluster) starting at `byte_offset`
 /// in a shaped buffer. Falls back to half a cell at EOL/empty.
-fn glyph_width_at(buffer: &Buffer, byte_offset: usize, is_empty: bool, h: f32) -> f32 {
+fn glyph_width_at(buffer: &Buffer, byte_offset: usize, is_empty: bool, h: f32, after: bool) -> f32 {
     let fallback = caret_block_fallback_width(h);
     if is_empty {
         return fallback;
@@ -1559,25 +1571,57 @@ fn glyph_width_at(buffer: &Buffer, byte_offset: usize, is_empty: bool, h: f32) -
             continue;
         }
         for glyph in run.glyphs {
-            if local >= glyph.start && local < glyph.end {
+            let under_caret = if after {
+                local > glyph.start && local <= glyph.end
+            } else {
+                local >= glyph.start && local < glyph.end
+            };
+            if under_caret {
                 return glyph.w.max(1.0);
             }
         }
-        // EOL: half of the previous glyph's advance, else fallback.
-        if let Some(last) = run.glyphs.last() {
-            let half = last.w * 0.5;
-            if half > 0.5 {
-                return half;
+    }
+    // At the start of a line there is no preceding glyph for an
+    // after-affinity caret. Cover the first glyph instead.
+    if after {
+        for run in buffer.layout_runs() {
+            if run.line_i == line
+                && let Some(glyph) = run
+                    .glyphs
+                    .iter()
+                    .find(|glyph| local >= glyph.start && local < glyph.end)
+            {
+                return glyph.w.max(1.0);
             }
         }
-        return fallback;
+    }
+    let mut last_glyph_width = None;
+    for run in buffer.layout_runs() {
+        if run.line_i != line {
+            continue;
+        }
+        if let Some(last) = run.glyphs.last() {
+            last_glyph_width = Some(last.w);
+        }
+    }
+    // EOL: half of the last glyph in the logical line, else fallback.
+    if let Some(half) = last_glyph_width.map(|width| width * 0.5)
+        && half > 0.5
+    {
+        return half;
     }
     fallback
 }
 
-fn caret_block_width(buffer: Option<&Buffer>, byte_offset: usize, is_empty: bool, h: f32) -> f32 {
+fn caret_block_width(
+    buffer: Option<&Buffer>,
+    byte_offset: usize,
+    is_empty: bool,
+    h: f32,
+    after: bool,
+) -> f32 {
     match buffer {
-        Some(buf) => glyph_width_at(buf, byte_offset, is_empty, h),
+        Some(buf) => glyph_width_at(buf, byte_offset, is_empty, h, after),
         None => caret_block_fallback_width(h),
     }
 }
@@ -4062,6 +4106,35 @@ impl Renderer {
         Some(cursor_from_path(path, byte_offset))
     }
 
+    /// First cursor position on the last rendered visual line of a
+    /// block, including soft-wrapped lines.
+    pub fn last_visual_line_start(&self, cursor: Cursor) -> Option<Cursor> {
+        let path = path_from_cursor(&cursor);
+        let line = self
+            .frame_lines
+            .iter()
+            .rev()
+            .find(|line| line.path == path)?;
+        let block = self.frame_blocks.iter().find(|block| block.path == path)?;
+        if block.is_empty {
+            return Some(cursor_from_path(path, 0));
+        }
+        let run = block
+            .buffer
+            .layout_runs()
+            .find(|run| (run.line_top - line.line_top).abs() < 0.01)?;
+        let line_start = buffer_line_starts(&block.buffer)
+            .get(run.line_i)
+            .copied()
+            .unwrap_or(0);
+        let offset = run
+            .glyphs
+            .first()
+            .map(|glyph| line_start + glyph.start)
+            .unwrap_or_else(|| hit_global_offset(&block.buffer, 0.0, line.line_top).unwrap_or(0));
+        Some(cursor_from_path(path, offset))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn scene_key(
         &self,
@@ -4612,6 +4685,7 @@ impl Renderer {
             caret.byte.min(row.label.len()),
             row.label.is_empty(),
             h,
+            false,
         );
         quads.push(caret_quad_styled(
             raw.0,
@@ -5082,6 +5156,7 @@ impl Renderer {
             cursor.byte_offset,
             block.is_empty,
             block.line_height,
+            self.caret_after,
         );
         Some(caret_quad_styled(
             block.left + cx,
@@ -6594,6 +6669,7 @@ impl Renderer {
                                 *caret_byte,
                                 text.is_empty(),
                                 cell_metrics.line_height,
+                                false,
                             );
                             self.table_carets.insert(
                                 (idx, r, *c),
@@ -8379,7 +8455,7 @@ impl Renderer {
                     if needs_bg || span.underline || span.strikethrough || span.link.is_some() {
                         let bg_color = match span.highlight {
                             Some(named) => {
-                                let (r, g, b) = doc_named_rgb_for(named, self.theme.light);
+                                let (r, g, b) = doc_highlight_rgb_for(named, self.theme.light);
                                 Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
                             }
                             None if span.code => Some(self.editor_palette.code_span_bg),
@@ -10460,7 +10536,8 @@ impl Renderer {
                     &mut quads,
                 );
                 let caret_color = self.caret_color(1.0);
-                let caret_width = caret_block_width(Some(&hl.title_buffer), *caret, false, caret_h);
+                let caret_width =
+                    caret_block_width(Some(&hl.title_buffer), *caret, false, caret_h, true);
                 quads.push(caret_quad_styled(
                     raw_x,
                     raw_y + hv.caret_offset.1,
@@ -10924,6 +11001,7 @@ impl Renderer {
                                 caret_byte,
                                 display.is_empty(),
                                 h,
+                                false,
                             );
                             quads.push(caret_quad_styled(
                                 raw.0,
@@ -11072,6 +11150,7 @@ impl Renderer {
                         sw.caret_byte.min(sw.query.len()),
                         sw.query.is_empty(),
                         24.0,
+                        false,
                     );
                     overlay_quads.push(caret_quad_styled(
                         raw.0,
@@ -11695,7 +11774,7 @@ impl Renderer {
             if ev.query.is_empty() {
                 let raw = (px + 12.0, py + 12.0, 24.0);
                 self.last_emoji_caret_screen = Some(raw);
-                let width = caret_block_width(None, 0, true, 24.0);
+                let width = caret_block_width(None, 0, true, 24.0, false);
                 overlay_quads.push(caret_quad_styled(
                     raw.0,
                     raw.1 + ev.caret_offset.1,
@@ -11726,7 +11805,7 @@ impl Renderer {
                 let (cx, cy) = compute_cursor_pos(&query_buf, caret_byte, false, false);
                 let raw = ((px + 12.0 + cx).min(px + pw - 10.0), py + 12.0 + cy, 24.0);
                 self.last_emoji_caret_screen = Some(raw);
-                let width = caret_block_width(Some(&query_buf), caret_byte, false, 24.0);
+                let width = caret_block_width(Some(&query_buf), caret_byte, false, 24.0, false);
                 overlay_quads.push(caret_quad_styled(
                     raw.0,
                     raw.1 + ev.caret_offset.1,
@@ -11925,6 +12004,25 @@ impl Renderer {
                 quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
             }
         }
+
+        // A single procedural overlay textures all fixed app surfaces.
+        // Floating panels/popups are rendered in later passes and stay
+        // clean; document glyphs and media are also drawn above it.
+        let hatch_color = if self.theme.light {
+            ([0.43, 0.31, 0.34], 0.085)
+        } else {
+            ([0.42, 0.44, 0.49], 0.015)
+        };
+        quads.push(QuadInstance {
+            pos: [0.0, 0.0],
+            size: [self.config.width as f32, self.config.height as f32],
+            color: [
+                hatch_color.0[0],
+                hatch_color.0[1],
+                hatch_color.0[2],
+                -hatch_color.1,
+            ],
+        });
 
         // Reuse one quad vertex buffer, growing it only when needed.
         let quad_buffer = if quads.is_empty() {
@@ -12483,7 +12581,13 @@ impl Renderer {
                             .map(|(_, _, _, w)| *w)
                     })
                     .unwrap_or_else(|| caret_block_fallback_width(caret_height)),
-                Some(b) => glyph_width_at(&b.buffer, cursor.byte_offset, b.is_empty, b.line_height),
+                Some(b) => glyph_width_at(
+                    &b.buffer,
+                    cursor.byte_offset,
+                    b.is_empty,
+                    b.line_height,
+                    self.caret_after,
+                ),
                 None => caret_block_fallback_width(caret_height),
             };
             let (y_off, h) = match style {
@@ -12633,6 +12737,36 @@ mod multiline_tests {
         assert!(off >= 3, "hit offset {off} should be on line 2");
         let off0 = hit_global_offset(&buf, 1.0, 5.0).expect("hit");
         assert!(off0 < 3, "hit offset {off0} should be on line 1");
+    }
+
+    #[test]
+    fn block_caret_width_uses_affinity_on_wrapped_lines() {
+        let mut fs = FontSystem::new();
+        let mut buf = Buffer::new(&mut fs, Metrics::new(22.0, 30.0));
+        buf.set_size(Some(90.0), None);
+        let text = "WiWiWiWiWiWiWiWiWiWiWiWi";
+        buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut fs, false);
+        let runs: Vec<_> = buf.layout_runs().collect();
+        assert!(runs.len() > 1, "test text should wrap");
+        let pair = runs
+            .iter()
+            .skip(1)
+            .find_map(|run| {
+                run.glyphs.windows(2).find(|pair| {
+                    (pair[0].w - pair[1].w).abs() > 0.5 && pair[0].end == pair[1].start
+                })
+            })
+            .expect("wrapped run should contain adjacent glyphs with different widths");
+        let offset = pair[0].end;
+        assert!(
+            (glyph_width_at(&buf, offset, false, 30.0, true) - pair[0].w).abs() < 0.1,
+            "after-affinity caret should cover the preceding glyph"
+        );
+        assert!(
+            (glyph_width_at(&buf, offset, false, 30.0, false) - pair[1].w).abs() < 0.1,
+            "before-affinity caret should cover the following glyph"
+        );
     }
 
     #[test]
@@ -12895,6 +13029,14 @@ mod theme_tests {
         assert_eq!(
             super::doc_named_rgb_for(NamedColor::Blue, true),
             (25, 85, 170)
+        );
+        assert_eq!(
+            super::doc_highlight_rgb_for(NamedColor::Blue, true),
+            (25, 85, 170)
+        );
+        assert_eq!(
+            super::doc_highlight_rgb_for(NamedColor::Blue, false),
+            (49, 81, 130)
         );
         let base_dark = Theme::dark();
         // Remap is identity under Dark-family palettes, maps under Sepia.

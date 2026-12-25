@@ -12,6 +12,7 @@ struct QuadInstance {
 struct VertexOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) pixel_pos: vec2<f32>,
 };
 
 @vertex
@@ -29,10 +30,20 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: QuadInstance) -> VertexOut {
     var out: VertexOut;
     out.clip_pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
     out.color = inst.color;
+    out.pixel_pos = pixel_pos;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    // Negative alpha marks the full-surface procedural hatch overlay.
+    // Keeping it in the regular quad pipeline lets it blend over all
+    // fixed app surfaces while later popup/floating passes remain clean.
+    if in.color.a < 0.0 {
+        let phase = fract((in.pixel_pos.x + in.pixel_pos.y) / 7.0);
+        let distance_to_stripe = min(phase, 1.0 - phase);
+        let stripe = 1.0 - smoothstep(0.06, 0.24, distance_to_stripe);
+        return vec4<f32>(in.color.rgb, stripe * abs(in.color.a));
+    }
     return in.color;
 }

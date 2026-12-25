@@ -263,6 +263,18 @@ fn first_nonblank_offset(doc: &Document, path: &Cursor) -> usize {
     text.len()
 }
 
+fn last_line_first_nonblank_offset(doc: &Document, path: &Cursor) -> usize {
+    let Some(block) = doc.block_at_cursor_path(path) else {
+        return 0;
+    };
+    let text = block.plain_text();
+    let line_start = text.rfind('\n').map_or(0, |idx| idx + 1);
+    text[line_start..]
+        .char_indices()
+        .find_map(|(idx, ch)| (!matches!(ch, ' ' | '\t')).then_some(line_start + idx))
+        .unwrap_or(text.len())
+}
+
 fn last_char_offset(doc: &Document, path: &Cursor) -> usize {
     let Some(block) = doc.block_at_cursor_path(path) else {
         return 0;
@@ -607,7 +619,17 @@ pub(crate) fn vim_motion_target(
                 paths.len().saturating_sub(1)
             };
             let mut c = paths.get(idx).copied().unwrap_or(from);
-            c.byte_offset = first_nonblank_offset(doc, &c);
+            if count == 1
+                && let Some(visual_start) = renderer.and_then(|r| r.last_visual_line_start(c))
+            {
+                c = visual_start;
+            } else {
+                c.byte_offset = if count > 1 {
+                    first_nonblank_offset(doc, &c)
+                } else {
+                    last_line_first_nonblank_offset(doc, &c)
+                };
+            }
             (c, None)
         }
         VimMotion::FindChar { ch, forward, till } => (
@@ -2467,4 +2489,45 @@ fn is_linewise_motion(motion: VimMotion) -> bool {
             | VimMotion::PageDown
             | VimMotion::PageUp
     )
+}
+
+#[cfg(test)]
+mod vim_motion_tests {
+    use editor_core::{Block, BlockKind, Cursor, Document};
+
+    use super::vim_motion_target;
+    use crate::vim::VimMotion;
+
+    #[test]
+    fn doc_end_moves_to_last_line_in_final_block() {
+        let doc = Document::from_blocks(vec![
+            Block::new(BlockKind::Paragraph, "first block"),
+            Block::new(BlockKind::Paragraph, "first line\n  final line"),
+        ]);
+        let from = Cursor::new(0, 0);
+
+        let target = vim_motion_target(&doc, None, VimMotion::DocEnd, 1, from, None, None).0;
+
+        assert_eq!(target.block_index, 1);
+        assert_eq!(target.byte_offset, "first line\n  ".len());
+    }
+
+    #[test]
+    fn doc_end_handles_trailing_empty_line() {
+        let doc = Document::from_blocks(vec![Block::new(BlockKind::Paragraph, "first line\n")]);
+
+        let target = vim_motion_target(
+            &doc,
+            None,
+            VimMotion::DocEnd,
+            1,
+            Cursor::new(0, 0),
+            None,
+            None,
+        )
+        .0;
+
+        assert_eq!(target.block_index, 0);
+        assert_eq!(target.byte_offset, "first line\n".len());
+    }
 }

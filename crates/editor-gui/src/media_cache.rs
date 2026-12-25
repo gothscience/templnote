@@ -1,9 +1,9 @@
 //! Persistent decoded-pixel cache for attachments.
 //!
 //! The workspace DB stores the original compressed bytes; this cache
-//! stores the downscaled RGBA bitmap alongside it so reopening a page
-//! after a restart only reads raw pixels and uploads them to the GPU
-//! — no PNG/JPEG decompression.
+//! stores downscaled RGBA bitmaps in the user's local cache directory
+//! so reopening a page after a restart only reads raw pixels and
+//! uploads them to the GPU — no PNG/JPEG decompression.
 
 use std::path::{Path, PathBuf};
 
@@ -22,10 +22,102 @@ pub(crate) struct DecodedCache {
 }
 
 pub(crate) fn cache_dir(db_path: &Path) -> PathBuf {
-    db_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
+    cache_dir_at(db_path, &user_cache_root())
+}
+
+fn cache_dir_at(db_path: &Path, cache_root: &Path) -> PathBuf {
+    let workspace = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical = workspace.canonicalize().unwrap_or_else(|_| {
+        if workspace.is_absolute() {
+            workspace.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(workspace)
+        }
+    });
+    let key = stable_path_key(&canonical);
+    cache_root
+        .join("templnote")
         .join("media_cache")
+        .join(format!("{key:016x}"))
+}
+
+fn user_cache_root() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        return path;
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        return home.join("Library").join("Caches");
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    if let Some(path) = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        return home.join(".cache");
+    }
+
+    std::env::temp_dir().join("templnote-cache")
+}
+
+fn stable_path_key(path: &Path) -> u64 {
+    // FNV-1a gives a stable workspace directory name across runs and
+    // avoids relying on Rust's intentionally unspecified hashers.
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn migrate_legacy_cache(db_path: &Path, destination: &Path) {
+    let Some(parent) = db_path.parent() else {
+        return;
+    };
+    let legacy = parent.join("media_cache");
+    if !legacy.is_dir() || std::fs::create_dir_all(destination).is_err() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&legacy) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let source = entry.path();
+        if !source
+            .extension()
+            .is_some_and(|extension| extension == "tnmc")
+        {
+            continue;
+        }
+        let Some(name) = source.file_name() else {
+            continue;
+        };
+        let target = destination.join(name);
+        if target.exists() {
+            let _ = std::fs::remove_file(source);
+            continue;
+        }
+        if std::fs::rename(&source, &target).is_err() && std::fs::copy(&source, &target).is_ok() {
+            let _ = std::fs::remove_file(source);
+        }
+    }
+    // Remove only if empty; leave any unrelated user files untouched.
+    let _ = std::fs::remove_dir(legacy);
+}
+
+pub(crate) fn migrate_legacy_cache_for_workspace(db_path: &Path) {
+    let destination = cache_dir(db_path);
+    migrate_legacy_cache(db_path, &destination);
 }
 
 fn cache_file(db_path: &Path, id: &str) -> PathBuf {
@@ -37,7 +129,9 @@ fn cache_file(db_path: &Path, id: &str) -> PathBuf {
 }
 
 pub(crate) fn load(db_path: &Path, id: &str) -> Option<DecodedCache> {
-    let bytes = std::fs::read(cache_file(db_path, id)).ok()?;
+    let dir = cache_dir(db_path);
+    migrate_legacy_cache(db_path, &dir);
+    let bytes = std::fs::read(cache_dir(db_path).join(cache_file_name(id))).ok()?;
     if bytes.len() < HEADER_LEN || &bytes[0..4] != MAGIC || bytes[4] != VERSION {
         return None;
     }
@@ -64,6 +158,7 @@ pub(crate) fn store(
     rgba: &[u8],
 ) -> std::io::Result<()> {
     let dir = cache_dir(db_path);
+    migrate_legacy_cache(db_path, &dir);
     std::fs::create_dir_all(&dir)?;
     let path = cache_file(db_path, id);
     let tmp = path.with_extension("tmp");
@@ -80,6 +175,14 @@ pub(crate) fn store(
     std::fs::rename(&tmp, &path)?;
     let _ = enforce_budget(&dir, &path);
     Ok(())
+}
+
+fn cache_file_name(id: &str) -> String {
+    let safe: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    format!("{safe}.tnmc")
 }
 
 fn enforce_budget(dir: &Path, just_written: &Path) -> std::io::Result<()> {
@@ -135,6 +238,40 @@ mod tests {
             cache_file(&db, "../att-1").parent(),
             Some(cache_dir(&db).as_path())
         );
+        let _ = std::fs::remove_dir_all(cache_dir(&db));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_lives_outside_workspace_and_isolated_by_parent() {
+        let root =
+            std::env::temp_dir().join(format!("templnote-cache-root-{}", std::process::id()));
+        let first = root.join("one").join("library.db");
+        let second = root.join("two").join("library.db");
+        let cache_root = root.join("system-cache");
+        let first_cache = cache_dir_at(&first, &cache_root);
+        let second_cache = cache_dir_at(&second, &cache_root);
+        assert!(first_cache.starts_with(&cache_root));
+        assert_ne!(first_cache, first.parent().unwrap().join("media_cache"));
+        assert_ne!(first_cache, second_cache);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn migrates_legacy_cache_entries_out_of_workspace() {
+        let root =
+            std::env::temp_dir().join(format!("templnote-cache-migration-{}", std::process::id()));
+        let db = root.join("library.db");
+        let legacy = root.join("media_cache");
+        let destination = root.join("local-cache");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("asset.tnmc"), b"cached").unwrap();
+        migrate_legacy_cache(&db, &destination);
+        assert_eq!(
+            std::fs::read(destination.join("asset.tnmc")).unwrap(),
+            b"cached"
+        );
+        assert!(!legacy.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
