@@ -784,44 +784,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "editor-gui"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "ashpd",
- "bytemuck",
- "editor-core",
- "emojis",
- "fontdb 0.23.0",
- "glyphon",
- "image",
- "notify",
- "pollster",
- "resvg",
- "rodio",
- "serde",
- "serde_json",
- "templnote-storage",
- "tokio",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-c",
- "tree-sitter-cpp",
- "tree-sitter-css",
- "tree-sitter-go",
- "tree-sitter-html",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-json",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
- "usvg",
- "wgpu",
- "winit",
-]
-
-[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3626,6 +3588,44 @@ dependencies = [
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "templnote"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "ashpd",
+ "bytemuck",
+ "editor-core",
+ "emojis",
+ "fontdb 0.23.0",
+ "glyphon",
+ "image",
+ "notify",
+ "pollster",
+ "resvg",
+ "rodio",
+ "serde",
+ "serde_json",
+ "templnote-storage",
+ "tokio",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-cpp",
+ "tree-sitter-css",
+ "tree-sitter-go",
+ "tree-sitter-html",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+ "usvg",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

@@ -25,6 +25,13 @@ pub enum ToolbarAction {
     Search,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowControl {
+    Minimize,
+    Maximize,
+    Close,
+}
+
 /// Page header above the document blocks: full-surface-width cover
 /// band, the centered page name (larger than H1), and a centered
 /// tags row. Cover height animates via `cover_anim` (0..=1 spring),
@@ -185,6 +192,7 @@ pub enum BlockMenuHit {
 pub struct ToolbarView {
     pub can_back: bool,
     pub can_forward: bool,
+    pub title: String,
     /// Per-button hover fade (0..1), animated both directions.
     /// There is no persistent active-selected background.
     pub hover: Vec<(ToolbarAction, f32)>,

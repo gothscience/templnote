@@ -270,7 +270,7 @@ pub fn resolve_workspace_db(path: &Path) -> PathBuf {
 
 /// Default library directory: `$TEMPLNOTE_WORKSPACE` if set (a file
 /// path resolves to its parent directory), otherwise
-/// `~/Documents/Templnote` (honouring `XDG_DOCUMENTS_DIR` when absolute).
+/// `~/Documents/templnote` (honouring `XDG_DOCUMENTS_DIR` when absolute).
 pub fn default_library_dir() -> PathBuf {
     if let Ok(value) = std::env::var("TEMPLNOTE_WORKSPACE")
         && !value.is_empty()
@@ -297,7 +297,13 @@ pub fn default_library_dir() -> PathBuf {
                 .map(|home| Path::new(&home).join("Documents"))
         })
         .unwrap_or_else(|| PathBuf::from("."));
-    documents.join("Templnote")
+    let current_name = documents.join("templnote");
+    let legacy_name = documents.join("Templnote");
+    if current_name.exists() || !legacy_name.exists() {
+        current_name
+    } else {
+        legacy_name
+    }
 }
 
 fn now_ms() -> i64 {

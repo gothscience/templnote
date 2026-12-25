@@ -1,7 +1,8 @@
 [package]
-name = "editor-gui"
+name = "templnote"
 version = "0.1.0"
 edition = "2024"
+description = "templnote block editor"
 
 [dependencies]
 arboard = { version = "3.7.0", features = ["wayland-data-control"] }

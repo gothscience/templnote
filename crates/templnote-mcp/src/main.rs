@@ -1,11 +1,11 @@
-//! Basic MCP server for Templnote workspaces over stdio.
+//! Basic MCP server for templnote workspaces over stdio.
 //!
 //! Speaks JSON-RPC 2.0 (newline-delimited) as required by the Model
 //! Context Protocol: `initialize`, `ping`, `tools/list`, `tools/call`.
 //! All diagnostics go to stderr; stdout is protocol-only.
 //!
 //! Usage: templnote-mcp [--workspace <path>]
-//! The workspace defaults to ~/Documents/Templnote (see templnote-storage).
+//! The workspace defaults to ~/Documents/templnote (see templnote-storage).
 
 use base64::Engine;
 use editor_core::{
@@ -162,7 +162,7 @@ fn handle(workspace: &mut Workspace, method: &str, params: &Value) -> Result<Val
                     "name": "templnote-mcp",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Templnote block editor. Read with get_document, \
+                "instructions": "templnote block editor. Read with get_document, \
                     edit with insert_blocks/update_block/delete_blocks/move_block. \
                     Block content is extended Markdown (**bold**, *italic*, `code`, \
                     ~~strike~~, ==highlight==, [span]{color=red,bold}) or a segment array. \

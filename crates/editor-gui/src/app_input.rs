@@ -2726,13 +2726,54 @@ impl App {
                     self.close_warning = false;
                     self.quit_requested = false;
                     if let Some(window) = &self.window {
-                        window.set_title("Templnote");
+                        window.set_title("templnote");
                     }
                 }
                 _ => {}
             }
             self.request_redraw();
             return;
+        }
+        if ly < renderer::TOOLBAR_H {
+            let control = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.window_control_at_point(lx, ly));
+            if let Some(control) = control {
+                if let Some(window) = &self.window {
+                    match control {
+                        renderer::WindowControl::Minimize => window.set_minimized(true),
+                        renderer::WindowControl::Maximize => {
+                            window.set_maximized(!window.is_maximized())
+                        }
+                        renderer::WindowControl::Close => {
+                            if self.has_unsaved_page_changes() {
+                                self.close_warning = true;
+                            } else {
+                                self.quit_requested = true;
+                            }
+                            self.request_redraw();
+                        }
+                    }
+                }
+                return;
+            }
+            let toolbar_button = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.toolbar_at_point(lx, ly))
+                .is_some();
+            if !toolbar_button {
+                if count > 1 {
+                    if let Some(window) = &self.window {
+                        window.set_maximized(!window.is_maximized());
+                    }
+                    self.last_click = None;
+                } else if let Some(window) = &self.window {
+                    let _ = window.drag_window();
+                }
+                return;
+            }
         }
         // Status-bar settings gear button (topmost status-bar hit).
         if self

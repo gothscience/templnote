@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=templnote
+Comment=templnote block editor
+Exec=templnote
+Terminal=false
+Categories=Office;Utility;
+StartupWMClass=templnote

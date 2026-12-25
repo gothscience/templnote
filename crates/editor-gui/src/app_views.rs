@@ -781,7 +781,7 @@ impl App {
             .split_whitespace()
             .map(|t| t.to_owned())
             .collect();
-        // Paths are always shown relative to the Templnote working
+        // Paths are always shown relative to the templnote working
         // directory, never absolute. The library root itself renders
         // as an empty string (a row then shows just its name).
         let rel_display = |path: &str| -> String {
@@ -1424,9 +1424,23 @@ impl App {
                 .map_or(0.0, |s| s.value.clamp(0.0, 1.0));
             version ^= ((v * 255.0) as u64) << (i * 8);
         }
+        let page_title = self
+            .title_edit
+            .as_ref()
+            .map(|edit| crate::app_links::effective_title_name(&edit.buffer))
+            .unwrap_or_else(|| self.page_title.clone());
+        let title = if page_title.trim().is_empty() {
+            "templnote".to_owned()
+        } else {
+            format!("templnote — {page_title}")
+        };
+        version = title.bytes().fold(version, |hash, byte| {
+            hash.wrapping_mul(0x100000001b3) ^ u64::from(byte)
+        });
         ToolbarView {
             can_back: !self.history_back.is_empty(),
             can_forward: !self.history_forward.is_empty(),
+            title,
             hover: self
                 .toolbar_hover_anims
                 .iter()

@@ -738,7 +738,7 @@ impl App {
     }
 
     pub(crate) fn open_file_dialog(&mut self) {
-        let Some(path) = pick_file_dialog("Open Templnote Document", Some(PickFilter::Documents))
+        let Some(path) = pick_file_dialog("Open templnote document", Some(PickFilter::Documents))
         else {
             return;
         };

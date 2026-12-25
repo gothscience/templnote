@@ -527,7 +527,7 @@ impl App {
                 self.refresh_database_state();
                 self.refresh_inspector();
                 if let Some(window) = &self.window {
-                    window.set_title(&format!("Mini GPU Editor — {title}"));
+                    window.set_title(&format!("templnote — {title}"));
                 }
                 self.refresh_media_cache();
                 // Start the GPU scene blend and cancel any smooth scroll.

@@ -1168,7 +1168,7 @@ impl App {
         }
         self.page_title = name.clone();
         if let Some(window) = &self.window {
-            window.set_title(&format!("Mini GPU Editor — {name}"));
+            window.set_title(&format!("templnote — {name}"));
         }
         self.title_file_dirty = true;
         true
@@ -1268,7 +1268,7 @@ impl App {
         if self.page_id.as_deref() == Some(page_id) {
             self.page_title = name.to_owned();
             if let Some(window) = &self.window {
-                window.set_title(&format!("Mini GPU Editor — {name}"));
+                window.set_title(&format!("templnote — {name}"));
             }
         }
         // Synchronous reindex so every index-backed surface shows

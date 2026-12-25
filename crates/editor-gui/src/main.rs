@@ -1685,7 +1685,7 @@ fn spawn_system_scheme_watcher(
 enum PickFilter {
     /// Image files (cover picker, wallpaper chooser).
     Images,
-    /// Templnote/Markdown documents (Ctrl+O open dialog).
+    /// templnote/Markdown documents (Ctrl+O open dialog).
     Documents,
 }
 
@@ -1726,7 +1726,7 @@ async fn pick_file_dialog_portal(title: &str, filter: Option<PickFilter>) -> Opt
         }
         Some(PickFilter::Documents) => {
             request = request.filter(
-                FileFilter::new("Templnote documents")
+                FileFilter::new("templnote documents")
                     .glob("*.templ")
                     .glob("*.md")
                     .glob("*.markdown")
@@ -2659,6 +2659,10 @@ impl App {
             || self.fade_anim.is_some()
             || self.left_panel_anim.is_some()
             || self.right_panel_anim.is_some()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.unsaved_dialog_animating())
         {
             return true;
         }
@@ -2813,7 +2817,8 @@ impl App {
 impl ApplicationHandler<AppUserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let attrs = Window::default_attributes()
-            .with_title("Mini GPU Editor")
+            .with_title("templnote")
+            .with_decorations(false)
             .with_inner_size(winit::dpi::LogicalSize::new(
                 self.startup_size.0 as f64,
                 self.startup_size.1 as f64,
@@ -2822,6 +2827,15 @@ impl ApplicationHandler<AppUserEvent> for App {
                 MIN_WINDOW_WIDTH as f64,
                 MIN_WINDOW_HEIGHT as f64,
             ));
+        #[cfg(target_os = "linux")]
+        let attrs = {
+            let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                attrs,
+                "templnote",
+                "templnote",
+            );
+            winit::platform::x11::WindowAttributesExtX11::with_name(attrs, "templnote", "templnote")
+        };
 
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         window.set_ime_allowed(true);
@@ -2864,7 +2878,7 @@ impl ApplicationHandler<AppUserEvent> for App {
         // Open the workspace and load its default page (in-memory only if
         // storage is unavailable). A positional file argument may be a
         // .templ document (opened directly) or a .md/.txt file (parsed
-        // and imported into a new .templ in the Templnote folder).
+        // and imported into a new .templ in the templnote folder).
         let (workspace_path, library_dir) = match startup_target_from_args() {
             StartupTarget::Db(path) => {
                 let dir = path
@@ -2919,7 +2933,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                             self.last_seen_doc_revision = self.doc.revision();
                             self.reset_saved_blocks();
                             self.page_title = title.clone();
-                            window.set_title(&format!("Mini GPU Editor — {title}"));
+                            window.set_title(&format!("templnote — {title}"));
                         }
                         Ok(None) => eprintln!("Default page vanished during load"),
                         Err(e) => eprintln!("Failed to load default page: {e}"),
@@ -2983,7 +2997,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                 if self.has_unsaved_page_changes() {
                     self.close_warning = true;
                     if let Some(window) = &self.window {
-                        window.set_title("Templnote — unsaved changes; use :write before quitting");
+                        window.set_title("templnote — unsaved changes; use :write before quitting");
                     }
                     self.request_redraw();
                 } else {
@@ -3405,6 +3419,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                     })
                     .collect();
                 inactive_views.sort_by_key(|pane| pane.id);
+                let modal_mouse_pos = self.logical_mouse_pos();
                 if let Some(renderer) = &mut self.renderer {
                     let left = if sidebar.open { sidebar.width } else { 0.0 };
                     let right = if right_panel.open {
@@ -3451,6 +3466,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                         column_hover,
                         self.close_warning,
                         self.close_warning && !self.panes.inactive.is_empty(),
+                        modal_mouse_pos,
                     );
                 }
                 self.sample_caret_after_render();
@@ -3510,7 +3526,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                 self.quit_requested = false;
                 self.close_warning = true;
                 if let Some(window) = &self.window {
-                    window.set_title("Templnote — unsaved changes; use :write before quitting");
+                    window.set_title("templnote — unsaved changes; use :write before quitting");
                 }
                 self.request_redraw();
             } else {

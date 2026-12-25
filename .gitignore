@@ -6,7 +6,7 @@ target/
 incremental/
 
 # SQLite runtime sidecars / app-generated state if a library is ever
-# opened inside the repo (real libraries live in ~/Documents/Templnote)
+# opened inside the repo (real libraries live in ~/Documents/templnote)
 *.templ-wal
 *.templ-shm
 *.templ-journal

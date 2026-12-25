@@ -1663,7 +1663,7 @@ impl App {
                     self.close_warning = true;
                     if let Some(window) = &self.window {
                         window.set_title(
-                            "Templnote — unsaved changes; use :writeall before quitting",
+                            "templnote — unsaved changes; use :writeall before quitting",
                         );
                     }
                 } else {
@@ -1714,7 +1714,7 @@ impl App {
             if self.has_unsaved_page_changes() {
                 self.close_warning = true;
                 if let Some(window) = &self.window {
-                    window.set_title("Templnote — unsaved changes; use :write before quitting");
+                    window.set_title("templnote — unsaved changes; use :write before quitting");
                 }
             } else {
                 self.quit_requested = true;

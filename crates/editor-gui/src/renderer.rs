@@ -29,7 +29,7 @@ pub use views::{
     EmojiView, FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView,
     PaneDocView, PanelHeaderButton, PanelSide, RightPanelView, RowCaret, RowCaretKind,
     SettingsView, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView,
-    SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
+    SwitcherView, TableFocusView, ToolbarAction, ToolbarView, WindowControl,
 };
 
 /// Bundled font faces as static slices (zero-copy fontdb sources).
@@ -91,8 +91,8 @@ fn toolbar_buttons(width: f32) -> Vec<(ToolbarAction, f32, f32, &'static str)> {
         (ToolbarAction::Back, 44.0, 32.0, "\u{2039}"),
         (ToolbarAction::Forward, 80.0, 32.0, "\u{203a}"),
         (ToolbarAction::Reload, 116.0, 32.0, "\u{21bb}"),
-        (ToolbarAction::Search, width - 80.0, 32.0, "\u{25e8}"),
-        (ToolbarAction::ToggleRight, width - 40.0, 32.0, "\u{25e8}"),
+        (ToolbarAction::ToggleRight, width - 204.0, 32.0, "\u{25e8}"),
+        (ToolbarAction::Search, width - 164.0, 32.0, "\u{25e8}"),
     ]
 }
 const TABLE_ROW_H: f32 = DB_ROW_H;
@@ -1190,6 +1190,8 @@ struct SceneKey {
     ime_hash: u64,
     status_version: u64,
     unsaved_dialog_tick: u8,
+    unsaved_alpha_tick: u16,
+    unsaved_hover: u8,
 }
 
 /// Rust mirror of the `MediaQuad` struct in `media.wgsl`.
@@ -2274,6 +2276,9 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         "move" => include_str!("../assets/icons/move.svg"),
         "plus" => include_str!("../assets/icons/plus.svg"),
         "grip-vertical" => include_str!("../assets/icons/grip-vertical.svg"),
+        "minus" => include_str!("../assets/icons/minus.svg"),
+        "maximize" => include_str!("../assets/icons/maximize.svg"),
+        "x" => include_str!("../assets/icons/x.svg"),
         "check" => include_str!("../assets/icons/check.svg"),
         _ => return None,
     })
@@ -2442,10 +2447,14 @@ pub struct Renderer {
     last_right_hits: Vec<(f32, f32, f32, f32, String)>,
     last_right_trash_hits: Vec<(f32, f32, f32, f32, String)>,
     last_toolbar_hits: Vec<(f32, f32, f32, f32, ToolbarAction)>,
+    last_window_control_hits: Vec<(f32, f32, f32, f32, WindowControl)>,
     /// Panel header switcher hits from the last frame:
     /// (side, item, x, y, w, h) in screen coords.
     last_panel_header_hits: Vec<(PanelSide, crate::HeaderButtonId, f32, f32, f32, f32)>,
     last_unsaved_hits: Vec<(f32, f32, f32, f32, u8)>,
+    unsaved_dialog_alpha: crate::Spring,
+    unsaved_dialog_step_at: Instant,
+    unsaved_save_all_visible: bool,
     last_link_hits: Vec<(f32, f32, f32, f32, String)>,
     /// (x, thumb_y, w, thumb_h, track_top, track_h)
     last_scrollbar: Option<(f32, f32, f32, f32, f32, f32)>,
@@ -2665,6 +2674,10 @@ fn monitor_frame_interval(window: &Window) -> Option<std::time::Duration> {
 }
 
 impl Renderer {
+    pub fn unsaved_dialog_animating(&self) -> bool {
+        !self.unsaved_dialog_alpha.settled(0.01)
+    }
+
     pub fn new(
         window: Arc<Window>,
         make_display_handle: &dyn Fn() -> OwnedDisplayHandle,
@@ -2915,8 +2928,12 @@ impl Renderer {
             last_right_hits: Vec::new(),
             last_right_trash_hits: Vec::new(),
             last_toolbar_hits: Vec::new(),
+            last_window_control_hits: Vec::new(),
             last_panel_header_hits: Vec::new(),
             last_unsaved_hits: Vec::new(),
+            unsaved_dialog_alpha: crate::Spring::new(0.0, 0.0, 350.0, 37.0),
+            unsaved_dialog_step_at: Instant::now(),
+            unsaved_save_all_visible: false,
             last_link_hits: Vec::new(),
             last_scrollbar: None,
             scrollbar_alpha: Spring::hover(),
@@ -4063,6 +4080,8 @@ impl Renderer {
         table_focus: Option<&TableFocusView>,
         unsaved_warning: bool,
         save_all_visible: bool,
+        unsaved_alpha: f32,
+        unsaved_hover: u8,
     ) -> SceneKey {
         SceneKey {
             revision: doc.revision(),
@@ -4303,6 +4322,8 @@ impl Renderer {
             },
             status_version: status.version,
             unsaved_dialog_tick: (unsaved_warning as u8) | ((save_all_visible as u8) << 1),
+            unsaved_alpha_tick: (unsaved_alpha * 1024.0).round() as u16,
+            unsaved_hover,
         }
     }
 
@@ -4347,6 +4368,13 @@ impl Renderer {
             .iter()
             .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
             .map(|(_, _, _, _, action)| *action)
+    }
+
+    pub fn window_control_at_point(&self, x: f32, y: f32) -> Option<WindowControl> {
+        self.last_window_control_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, control)| *control)
     }
 
     /// Page-header hit test (screen coordinates): buttons and
@@ -7517,6 +7545,7 @@ impl Renderer {
             color: self.theme.border4(1.0),
         };
         self.last_toolbar_hits.clear();
+        self.last_window_control_hits.clear();
         self.last_panel_header_hits.clear();
         for (action, bx, bw, _) in toolbar_buttons(self.logical_width()) {
             self.last_toolbar_hits
@@ -7559,6 +7588,32 @@ impl Renderer {
                 bx + (bw - 18.0) / 2.0,
                 (TOOLBAR_H - 18.0) / 2.0,
                 18.0,
+                1.0,
+                overlay_media_instances,
+                overlay_media_draws,
+            );
+        }
+        for (control, bx, icon) in [
+            (
+                WindowControl::Minimize,
+                self.logical_width() - 120.0,
+                "minus",
+            ),
+            (
+                WindowControl::Maximize,
+                self.logical_width() - 80.0,
+                "maximize",
+            ),
+            (WindowControl::Close, self.logical_width() - 40.0, "x"),
+        ] {
+            self.last_window_control_hits
+                .push((bx, 0.0, 40.0, TOOLBAR_H, control));
+            self.push_icon(
+                icon,
+                &self.theme.icon.clone(),
+                bx + 12.0,
+                12.0,
+                16.0,
                 1.0,
                 overlay_media_instances,
                 overlay_media_draws,
@@ -9077,10 +9132,31 @@ impl Renderer {
         column_hover: Option<(usize, usize)>,
         unsaved_warning: bool,
         save_all_visible: bool,
+        mouse_pos: (f32, f32),
     ) {
         if self.backdrop.poll(&self.device, &self.queue) {
             self.scene_epoch += 1;
         }
+        if unsaved_warning {
+            self.unsaved_save_all_visible = save_all_visible;
+        }
+        self.unsaved_dialog_alpha
+            .retarget(if unsaved_warning { 1.0 } else { 0.0 });
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.unsaved_dialog_step_at)
+            .as_secs_f32();
+        self.unsaved_dialog_step_at = now;
+        self.unsaved_dialog_alpha.step(dt.min(0.05));
+        let unsaved_alpha = self.unsaved_dialog_alpha.value.clamp(0.0, 1.0);
+        let dialog_visible = unsaved_warning || unsaved_alpha > 0.01;
+        let save_all_visible = save_all_visible || self.unsaved_save_all_visible;
+        let unsaved_hover = if unsaved_warning {
+            self.unsaved_dialog_at_point(mouse_pos.0, mouse_pos.1)
+                .unwrap_or(u8::MAX)
+        } else {
+            u8::MAX
+        };
         self.poll_decoded_media();
         self.last_table_focus = table_focus.cloned();
         if self.backdrop.transitioning() {
@@ -9204,6 +9280,8 @@ impl Renderer {
             table_focus,
             unsaved_warning,
             save_all_visible,
+            unsaved_alpha,
+            unsaved_hover,
         );
         if self.scene_texture.is_some()
             && self.scene_key == Some(key.clone())
@@ -10483,18 +10561,53 @@ impl Renderer {
         // Extra ephemeral buffers (table cells, sidebar rows, switcher
         // rows): collect them (behind Rc) first, then build TextAreas.
         let mut overlay_specs: Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)> = Vec::new();
+        let title_left = (140.0 * self.scale).round() / self.scale;
+        let title_right = ((self.logical_width() - 140.0) * self.scale).round() / self.scale;
+        let title_width = (title_right - title_left).max(80.0);
+        let mut title_buffer = Buffer::new(&mut self.font_system, Metrics::new(14.0, 19.0));
+        title_buffer.set_size(Some(title_width), Some(TOOLBAR_H));
+        title_buffer.set_text(
+            &toolbar.title,
+            &Attrs::new()
+                .family(Family::Name(&self.ui_font))
+                .color(self.theme.text_color()),
+            Shaping::Advanced,
+            Some(glyphon::cosmic_text::Align::Center),
+        );
+        title_buffer.shape_until_scroll(&mut self.font_system, false);
+        let title_top = (10.0 * self.scale).round() / self.scale;
+        overlay_specs.push((
+            Rc::new(title_buffer),
+            title_left,
+            title_top,
+            TextBounds {
+                left: title_left as i32,
+                top: 0,
+                right: (title_left + title_width) as i32,
+                bottom: TOOLBAR_H as i32,
+            },
+            self.theme.text_color(),
+        ));
         self.last_unsaved_hits.clear();
-        if unsaved_warning {
+        if dialog_visible {
             overlay_quads.push(QuadInstance {
                 pos: [0.0, 0.0],
                 size: [self.logical_width(), self.logical_height()],
-                color: [0.0, 0.0, 0.0, 0.48],
+                color: [0.0, 0.0, 0.0, 0.48 * unsaved_alpha],
             });
             let w = if save_all_visible { 410.0 } else { 360.0 };
             let h = 148.0;
             let x = (self.logical_width() - w) * 0.5;
             let y = (self.logical_height() - h) * 0.5;
-            self.push_popup_panel(&mut shadow_quads, &mut overlay_quads, x, y, w, h, 1.0);
+            self.push_popup_panel(
+                &mut shadow_quads,
+                &mut overlay_quads,
+                x,
+                y,
+                w,
+                h,
+                unsaved_alpha,
+            );
             let bounds = TextBounds {
                 left: x as i32,
                 top: y as i32,
@@ -10509,7 +10622,7 @@ impl Renderer {
                 bounds,
                 self.theme.text_bright,
                 self.theme.text_bright,
-                1.0,
+                unsaved_alpha,
                 19.0,
                 24.0,
                 w - 40.0,
@@ -10522,7 +10635,7 @@ impl Renderer {
                 bounds,
                 self.theme.text,
                 self.theme.text,
-                1.0,
+                unsaved_alpha,
                 15.0,
                 20.0,
                 w - 40.0,
@@ -10541,7 +10654,11 @@ impl Renderer {
                 overlay_quads.push(QuadInstance {
                     pos: [bx, by],
                     size: [bw, 28.0],
-                    color: self.theme.raised4(1.0),
+                    color: if *action == unsaved_hover {
+                        self.theme.sel_soft4(unsaved_alpha)
+                    } else {
+                        self.theme.raised4(unsaved_alpha)
+                    },
                 });
                 self.last_unsaved_hits.push((bx, by, bw, 28.0, *action));
                 self.push_overlay_text(
@@ -10552,7 +10669,7 @@ impl Renderer {
                     bounds,
                     self.theme.text_bright,
                     self.theme.text_bright,
-                    1.0,
+                    unsaved_alpha,
                     14.0,
                     18.0,
                     bw - 20.0,
@@ -12336,6 +12453,8 @@ impl Renderer {
             table_focus,
             unsaved_warning,
             save_all_visible,
+            unsaved_alpha,
+            unsaved_hover,
         ));
         self.note_frame(true);
         self.atlas.trim();
