@@ -10,6 +10,7 @@ impl App {
             .panes
             .inactive
             .values()
+            .filter(|pane| pane.doc.revision() != pane.saved_doc_revision)
             .map(|pane| (pane.file.clone(), pane.page_id.clone(), pane.doc.clone()))
             .collect();
         let mut all_saved = true;
@@ -243,9 +244,17 @@ impl App {
         }));
     }
 
-    /// Pushes attachment labels/image bytes for the current document
-    /// into the renderer.
+    /// Opens a workspace, choosing its default (or newly created)
+    /// page. Callers that must not create a page use
+    /// `open_storage_at_page` with an explicit `page_id`.
     pub(crate) fn open_storage_at(&mut self, db_path: PathBuf) -> bool {
+        self.open_storage_at_page(db_path, None)
+    }
+
+    /// Opens a specific page in a workspace. `None` selects the
+    /// default page, creating an "Untitled" one when the file is
+    /// empty (only for explicit user-initiated document creation).
+    pub(crate) fn open_storage_at_page(&mut self, db_path: PathBuf, page_id: Option<&str>) -> bool {
         // Flush a pending cover-title edit against the OLD
         // file/storage before the swap below — afterwards the
         // commit would target the wrong database (the switch
@@ -253,34 +262,65 @@ impl App {
         if self.title_edit.is_some() {
             self.commit_title_edit();
         }
+        if self.page_id.is_some() {
+            // `page_id` is cleared before loading the destination
+            // below, so the normal switch_to_page flush cannot save
+            // the outgoing buffer. Flush it while its storage and
+            // page are still paired.
+            if !self.save_all_open_panes() {
+                eprintln!("Cannot switch documents while the current document has unsaved changes");
+                return false;
+            }
+        }
         self.pending_history_prev = self.current_entry();
         // Save the outgoing page's view under the *old* file before the
         // storage swap (the inner switch_to_page must not re-save it
         // under the new file, hence clearing page_id).
         self.remember_page_view();
-        self.page_id = None;
         match Workspace::open(&db_path) {
-            Ok(ws) => {
+            Ok(mut ws) => {
                 let opened_path = ws.db_path().to_path_buf();
-                crate::media_cache::migrate_legacy_cache_for_workspace(&opened_path);
-                self.storage = Some(ws);
-                match self.storage.as_mut().unwrap().ensure_default_page() {
-                    Ok(page) => {
-                        let page_id = page.id.clone();
-                        let switched = self.switch_to_page(&page_id);
-                        if switched
-                            && self.watched_db_path.as_deref() != Some(opened_path.as_path())
-                        {
-                            self.watched_db_path = Some(opened_path.clone());
-                            self.start_storage_watcher(&opened_path);
+                let chosen = if let Some(id) = page_id {
+                    let exists = ws
+                        .list_pages()
+                        .ok()
+                        .is_some_and(|pages| pages.iter().any(|page| page.id == id));
+                    if exists {
+                        Some(id.to_owned())
+                    } else {
+                        crate::app_home::preferred_existing_page(&ws)
+                    }
+                } else {
+                    match ws.ensure_default_page() {
+                        Ok(page) => Some(page.id),
+                        Err(e) => {
+                            eprintln!("Failed to open default page: {e}");
+                            return false;
                         }
-                        switched
                     }
-                    Err(e) => {
-                        eprintln!("Failed to open default page: {e}");
-                        false
-                    }
+                };
+                let Some(chosen) = chosen else {
+                    eprintln!("No page is available in {}", db_path.display());
+                    return false;
+                };
+                crate::media_cache::migrate_legacy_cache_for_workspace(&opened_path);
+                // Keep the current document active if opening the
+                // destination fails; only clear its page after the
+                // new workspace has been opened successfully.
+                self.page_id = None;
+                let old_storage = self.storage.replace(ws);
+                let old_page_id = self.page_id.take();
+                let switched = self.switch_to_page(&chosen);
+                if !switched {
+                    self.storage = old_storage;
+                    self.page_id = old_page_id;
+                    return false;
                 }
+                if self.watched_db_path.as_deref() != Some(opened_path.as_path()) {
+                    self.watched_db_path = Some(opened_path.clone());
+                    self.start_storage_watcher(&opened_path);
+                }
+                true
             }
             Err(e) => {
                 eprintln!("Failed to open workspace at {}: {e}", db_path.display());
@@ -378,7 +418,9 @@ impl App {
 
     /// Rebaselines the incremental-save state from the current doc.
     pub(crate) fn reset_saved_blocks(&mut self) {
-        self.last_saved_blocks = Self::flat_save_entries(&self.doc)
+        let entries = Self::flat_save_entries(&self.doc);
+        self.last_saved_order = entries.iter().map(|(b, _, _, _)| b.id.clone()).collect();
+        self.last_saved_blocks = entries
             .into_iter()
             .map(|(block, parent, column, pos)| {
                 let mut dto = block_to_dto(block);
@@ -389,10 +431,6 @@ impl App {
                     (Self::flat_fingerprint(block, pos, &parent, column), dto),
                 )
             })
-            .collect();
-        self.last_saved_order = Self::flat_save_entries(&self.doc)
-            .iter()
-            .map(|(b, _, _, _)| b.id.clone())
             .collect();
     }
 
@@ -434,6 +472,15 @@ impl App {
         (upserts, deleted, new_map, order)
     }
 
+    /// Begins a GPU crossfade blend from the currently rendered scene
+    /// to the next frame (used for all page and standalone view switches).
+    pub(crate) fn begin_view_transition(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.begin_scene_transition();
+            self.fade_anim = Some(Spring::new(0.0, 1.0, 200.0, 26.0));
+        }
+    }
+
     pub(crate) fn switch_to_page(&mut self, page_id: &str) -> bool {
         // Flush any pending debounced autosave first: switching
         // inside the 300ms debounce window must not lose edits.
@@ -455,15 +502,27 @@ impl App {
         };
         match loaded {
             Ok(Some((title, doc, revision))) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.begin_scene_transition();
-                }
-                self.fade_anim = Some(Spring::new(0.0, 1.0, 200.0, 26.0));
+                self.begin_view_transition();
                 self.doc = doc;
                 self.doc_vim.reset_transient();
                 self.doc_vim.set_mode(vim::VimMode::Normal);
                 self.vim_visual = None;
                 self.page_id = Some(page_id.to_owned());
+                self.home_open = false;
+                self.settings_open = false;
+                self.settings_pane = None;
+                self.settings_alpha_spring = None;
+                self.settings_y_spring = None;
+                self.font_dropdown = None;
+                if let Some((left, right)) = self.saved_panels.take() {
+                    self.left_panel.open = left;
+                    self.right_panel.open = right;
+                }
+                self.track_active_buffer();
+                // Opening from the file explorer or switching tabs
+                // must return typing to the document, not leave Vim
+                // keys captured by the previously focused sidebar.
+                self.panel_focus = PanelFocus::Editor;
                 self.page_title = title.clone();
                 self.page_revision = revision;
                 self.saved_doc_revision = self.doc.revision();
@@ -881,14 +940,9 @@ impl App {
     /// the last edit) and write only changed blocks; with `force` (on
     /// quit) the debounce is bypassed so nothing pending is lost.
     pub(crate) fn sync_storage(&mut self, force: bool) {
-        let Some(page_id) = self.page_id.clone() else {
-            return;
-        };
-        if self.storage.is_none() {
-            return;
-        }
         // System-mode live follow: adopt portal color-scheme
-        // changes published by the watcher thread (twin swap).
+        // changes published by the watcher thread (twin swap),
+        // including while the home screen is showing.
         let sys_light = self
             .system_scheme_shared
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -898,14 +952,22 @@ impl App {
                 self.apply_mode_twin();
             }
         }
-        if force && self.cover_persist_deadline.is_some() {
+        let Some(page_id) = self.page_id.clone() else {
+            return;
+        };
+        if self.storage.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .cover_persist_deadline
+            .is_some_and(|deadline| force || now >= deadline)
+        {
             self.flush_cover_persist();
         }
         // Page titles are saved only by an explicit write.
         if force {
             self.flush_title_autosave(true);
-        }
-        if force {
             // A forced sync (quit / manual save) also settles
             // the deferred .templ filename sync for titles.
             self.finish_title_file_sync();
@@ -913,7 +975,6 @@ impl App {
         // External-edit detection is throttled: a SQLite revision query
         // on every redraw (every keystroke/video frame) is wasteful;
         // 500ms latency on external reloads is imperceptible here.
-        let now = Instant::now();
         let check_due = force
             || self
                 .last_ext_check

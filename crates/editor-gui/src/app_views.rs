@@ -1020,7 +1020,7 @@ impl App {
         // Word/char counts are recomputed at most every 200ms (and
         // without allocating per-block strings): revision changes on
         // every keystroke, so an unthrottled recount is O(doc) per key.
-        let (words, chars) = match self.status_counts {
+        let (words, _chars) = match self.status_counts {
             Some((rev, w, c, at))
                 if rev == revision || at.elapsed() < Duration::from_millis(200) =>
             {
@@ -1061,14 +1061,27 @@ impl App {
                 .unwrap_or_default()
         };
         let selected_count = self.doc.selected_block_count();
+        let (buffers, active_buffer, buffer_start) = self.buffer_status_view();
+        let buffer_version = buffers.iter().enumerate().fold(
+            (buffer_start as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            |mut hash, (index, buffer)| {
+                hash ^= (index as u64).rotate_left(17);
+                for byte in buffer.title.bytes() {
+                    hash = hash.wrapping_mul(0x100000001b3) ^ u64::from(byte);
+                }
+                hash
+            },
+        );
         StatusView {
             left: if selected_count > 0 {
                 format!(
-                    "{words} words · {chars} characters · {selected_count} block{} selected",
+                    "{selected_count} block{} · {words}w",
                     if selected_count == 1 { "" } else { "s" }
                 )
+            } else if kind_label.is_empty() {
+                format!("{words}w")
             } else {
-                format!("{words} words · {chars} characters · {kind_label}")
+                format!("{kind_label} · {words}w")
             },
             right: format!("{}%", (self.zoom * 100.0).round() as i32),
             mode: self
@@ -1081,12 +1094,15 @@ impl App {
                     )
                 })
                 .unwrap_or_else(|| self.doc_vim.mode().label().to_string()),
+            buffers,
+            active_buffer,
+            buffer_start,
             version: revision.wrapping_mul(1_000_003)
                 ^ ((cursor.block_index as u64) << 32)
                 ^ ((self.zoom * 1000.0) as u64)
                 ^ ((self.settings_open as u64) << 40)
                 ^ ((selected_count as u64) << 52)
-                ^ (((self.gear_hover_spring.value.clamp(0.0, 1.0) * 255.0) as u64).rotate_left(56))
+                ^ buffer_version.rotate_left(11)
                 ^ {
                     let mut h = 0xcbf29ce484222325u64;
                     let mode = self
@@ -1105,7 +1121,6 @@ impl App {
                     }
                     h.rotate_left(23)
                 },
-            gear_hover: self.gear_hover_spring.value.clamp(0.0, 1.0),
         }
     }
 
@@ -1214,6 +1229,10 @@ impl App {
                 ("Clear wallpaper".to_string(), "Restore preset".to_string()),
             );
         }
+        rows.push((
+            "GPU".to_string(),
+            crate::renderer::active_gpu_label().to_string(),
+        ));
         rows
     }
 
@@ -1228,6 +1247,15 @@ impl App {
     }
 
     pub(crate) fn settings_view(&mut self) -> Option<SettingsView> {
+        // When returning to Home, drop Settings immediately so
+        // the two views never render on top of each other.
+        if self.home_open && !self.settings_open {
+            self.settings_pane = None;
+            self.settings_alpha_spring = None;
+            self.settings_y_spring = None;
+            self.font_dropdown = None;
+            return None;
+        }
         // Two-way: while the close animation runs (alpha spring
         // heading to 0), the page stays visible fading out.
         let closing_settled = self
@@ -1419,7 +1447,9 @@ impl App {
             crate::renderer::ToolbarAction::ToggleLeft,
             crate::renderer::ToolbarAction::Back,
             crate::renderer::ToolbarAction::Forward,
-            crate::renderer::ToolbarAction::Reload,
+            crate::renderer::ToolbarAction::Home,
+            crate::renderer::ToolbarAction::Editor,
+            crate::renderer::ToolbarAction::Settings,
             crate::renderer::ToolbarAction::Search,
             crate::renderer::ToolbarAction::ToggleRight,
         ]
@@ -1430,7 +1460,9 @@ impl App {
                 .toolbar_hover_anims
                 .get(action)
                 .map_or(0.0, |s| s.value.clamp(0.0, 1.0));
-            version ^= ((v * 255.0) as u64) << (i * 8);
+            version = version
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ (((v * 255.0) as u64) << ((i % 8) * 8));
         }
         let page_title = self
             .title_edit
@@ -1574,7 +1606,7 @@ impl App {
     /// Page header view (cover + centered title + tags row) for
     /// the renderer; hidden while a database/settings page is up.
     pub(crate) fn header_view(&self) -> Option<renderer::HeaderView> {
-        if self.database.is_some() || self.settings_open {
+        if self.database.is_some() || self.settings_open || self.home_open {
             return None;
         }
         let (lx, ly) = self.logical_mouse_pos();

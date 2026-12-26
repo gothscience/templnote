@@ -1043,6 +1043,10 @@ impl App {
                 self.doc.insert_tab();
                 self.caret_after = true;
             }
+            VimCommand::InsertOutdent => {
+                self.doc.outdent();
+                self.caret_after = true;
+            }
             VimCommand::InsertBackspace => {
                 if self.doc.has_block_selection() {
                     self.doc.delete_selected_blocks();
@@ -1659,7 +1663,6 @@ impl App {
             SearchDirection::Backward
         };
         self.doc_vim.set_last_search(word.clone(), dir);
-        let _ = count;
         vim_search(&mut self.doc, &word, dir, count);
         self.desired_column = None;
     }
@@ -1694,16 +1697,28 @@ impl App {
             }
             "wq" | "x" | "xit" => {
                 self.sync_storage(true);
-                self.vim_close_pane_or_quit();
+                self.vim_close_pane_or_quit(false);
             }
-            "q" | "quit" | "q!" | "quit!" => {
-                self.vim_close_pane_or_quit();
+            "q" | "quit" => {
+                self.vim_close_pane_or_quit(false);
+            }
+            "q!" | "quit!" => {
+                self.vim_close_pane_or_quit(true);
             }
             "e" | "edit" if !rest.is_empty() => {
                 self.vim_open_path(rest);
             }
-            "bn" | "bnext" | "next" => self.cycle_page(true),
-            "bp" | "bprev" | "prev" | "bprevious" => self.cycle_page(false),
+            "bn" | "bnext" => self.cycle_buffer(true),
+            "bp" | "bprev" | "bprevious" => self.cycle_buffer(false),
+            // Keep Vim's page navigation aliases; buffer navigation
+            // is deliberately explicit so `:next` keeps its old meaning.
+            "next" => self.cycle_page(true),
+            "prev" => self.cycle_page(false),
+            "bd" | "bdelete" => {
+                if let Some(index) = self.current_buffer_index() {
+                    self.close_buffer(index);
+                }
+            }
             "sp" | "split" => {
                 self.vim_split_pane(false, if rest.is_empty() { None } else { Some(rest) })
             }
@@ -1711,7 +1726,8 @@ impl App {
                 self.vim_split_pane(true, if rest.is_empty() { None } else { Some(rest) })
             }
             "only" => self.vim_only_pane(),
-            "close" => self.vim_close_pane_or_quit(),
+            "home" => self.enter_home(),
+            "close" => self.vim_close_pane_or_quit(false),
             _ => {}
         }
     }
@@ -1731,9 +1747,9 @@ impl App {
         self.pane_only_active();
     }
 
-    pub(crate) fn vim_close_pane_or_quit(&mut self) {
+    pub(crate) fn vim_close_pane_or_quit(&mut self, force: bool) {
         if !self.pane_close_active() {
-            if self.has_unsaved_page_changes() {
+            if !force && self.has_unsaved_page_changes() {
                 self.close_warning = true;
                 if let Some(window) = &self.window {
                     window.set_title("templnote — unsaved changes; use :write before quitting");
@@ -1802,11 +1818,8 @@ impl App {
         let gt = GlobalDoc::new(&self.doc);
         match target {
             VimTarget::Line => {
-                let blocks = if linewise_hint {
-                    count_line_range(&self.doc, from, count, true)
-                } else {
-                    count_line_range(&self.doc, from, count, true)
-                };
+                let _ = linewise_hint;
+                let blocks = count_line_range(&self.doc, from, count, true);
                 (blocks, None, true)
             }
             VimTarget::ToBlockEnd => {
@@ -1893,13 +1906,13 @@ impl App {
                             .unwrap_or(fg);
                         (fg, end, false)
                     }
-                    VimMotion::FindChar { forward, till, .. } => {
+                    VimMotion::FindChar { forward, .. } => {
+                        if dg == fg {
+                            // Character not found: abort operator cleanly.
+                            return (Vec::new(), None, false);
+                        }
                         if forward {
-                            if till {
-                                (fg, global_after_char(&gt, dg.max(fg)), false)
-                            } else {
-                                (fg, global_after_char(&gt, dg.max(fg)), false)
-                            }
+                            (fg, global_after_char(&gt, dg.max(fg)), false)
                         } else {
                             (g_char_pos(&gt, dg.min(fg)), fg, false)
                         }
@@ -2022,7 +2035,7 @@ impl App {
                         break;
                     }
                     let ch = gt.text[p..].chars().next().unwrap();
-                    if ch == pair.1 {
+                    if ch == pair.1 && p != g {
                         depth += 1;
                     } else if ch == pair.0 {
                         if depth == 0 {
@@ -2041,7 +2054,7 @@ impl App {
                 let mut p2 = g;
                 while p2 < gt.text.len() {
                     let ch = gt.text[p2..].chars().next().unwrap();
-                    if ch == pair.0 {
+                    if ch == pair.0 && p2 != g {
                         depth += 1;
                     } else if ch == pair.1 {
                         if depth == 0 {
@@ -2242,11 +2255,12 @@ impl App {
                         // is destructive to ids; apply in place by
                         // rewriting content on live selected paths.
                         let selected = self.doc.selected_block_paths();
-                        for (path, newb) in selected.iter().zip(new_blocks.into_iter()) {
-                            if let Some(block) = self.doc.block_at_cursor_path_mut(path) {
-                                block.content = newb.content;
-                            }
-                        }
+                        let updates: Vec<(Cursor, Vec<editor_core::InlineSpan>)> = selected
+                            .into_iter()
+                            .zip(new_blocks)
+                            .map(|(path, newb)| (path, newb.content))
+                            .collect();
+                        self.doc.replace_blocks_content(updates);
                     }
                     _ => {}
                 }

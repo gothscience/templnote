@@ -9,11 +9,29 @@ impl App {
             self.finish_tree_rebuild(Vec::new(), &before_nodes);
             return;
         };
-        let indexed_pages = self
-            .index
-            .as_ref()
-            .and_then(|index| index.list_pages().ok())
-            .unwrap_or_default();
+        let indexed_pages = if let Some(storage) = &self.storage {
+            let db_path = storage.db_path().to_string_lossy().into_owned();
+            storage
+                .list_pages()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| !p.archived)
+                .map(|p| templnote_storage::IndexedPage {
+                    file_path: db_path.clone(),
+                    page_id: p.id,
+                    parent_id: p.parent_id,
+                    title: p.title,
+                    updated_at: p.updated_at,
+                    revision: p.revision,
+                    favorite: p.favorite,
+                })
+                .collect()
+        } else {
+            self.index
+                .as_ref()
+                .and_then(|index| index.list_pages().ok())
+                .unwrap_or_default()
+        };
         let db_page_ids = self
             .index
             .as_ref()
@@ -240,6 +258,19 @@ impl App {
                             nodes,
                             visited_dirs,
                             Some(child_entries),
+                        );
+                    }
+                } else if path.file_name().is_some_and(|n| n == "workspace.db") {
+                    let key = path.to_string_lossy().into_owned();
+                    if let Some(pages) = pages_by_file.get(&key) {
+                        let mut visited = HashSet::new();
+                        add_page_forest(
+                            pages,
+                            depth,
+                            expanded,
+                            db_page_ids,
+                            nodes,
+                            &mut visited,
                         );
                     }
                 } else if path.extension().is_some_and(|ext| ext == "templ") {
@@ -1169,6 +1200,9 @@ impl App {
             TreeKind::Folder(p) | TreeKind::File(p) => Some(p.clone()),
             _ => None,
         };
+        let buffer_prune_path = prune_path
+            .as_ref()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
         // File whose index rows need a forced refresh after an
         // in-file page delete.
         let refresh_file = match &node.kind {
@@ -1229,6 +1263,20 @@ impl App {
                 }
                 if main_moved {
                     purged = true;
+                    let active_file = self
+                        .active_buffer_index()
+                        .and_then(|idx| self.open_buffers.get(idx))
+                        .map(|buffer| buffer.file.clone());
+                    self.open_buffers.retain(|buffer| {
+                        !buffer_prune_path
+                            .as_ref()
+                            .is_some_and(|deleted| buffer.file.starts_with(deleted))
+                    });
+                    self.active_buffer = active_file.and_then(|file| {
+                        self.open_buffers
+                            .iter()
+                            .position(|buffer| buffer.file == file)
+                    });
                     // Synchronous index purge: search/recent must
                     // stop showing the item NOW, not whenever a
                     // watcher event happens to land.
@@ -1243,8 +1291,18 @@ impl App {
                         }
                     }
                     if closes_doc {
-                        let fallback = initial_from_library(&library);
-                        self.open_storage_at(fallback);
+                        if let Some(fallback) = initial_from_library(&library) {
+                            let page_id = Workspace::open(&fallback)
+                                .ok()
+                                .and_then(|storage| app_home::preferred_existing_page(&storage));
+                            if let Some(page_id) = page_id {
+                                self.open_storage_at_page(fallback, Some(&page_id));
+                            } else {
+                                self.enter_home();
+                            }
+                        } else {
+                            self.enter_home();
+                        }
                     }
                 } else if closes_doc {
                     // The move failed: reopen the untouched file
@@ -1270,11 +1328,36 @@ impl App {
                             Err(e) => eprintln!("delete_page failed: {e}"),
                         }
                     }
-                    if is_current_page
-                        && let Some(storage) = &mut self.storage
-                        && let Ok(page) = storage.ensure_default_page()
-                    {
-                        self.switch_to_page(&page.id.clone());
+                    if is_current_page {
+                        let fallback = self
+                            .storage
+                            .as_ref()
+                            .and_then(app_home::preferred_existing_page);
+                        if let Some(page_id) = fallback {
+                            self.switch_to_page(&page_id);
+                        } else {
+                            if let Some(index) = self.active_buffer_index() {
+                                self.open_buffers.remove(index);
+                                self.active_buffer = None;
+                                if self.buffer_start > index {
+                                    self.buffer_start -= 1;
+                                }
+                                if let Some(stop) = self.watcher_stop.take() {
+                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                self.watcher_thread = None;
+                                self.watched_db_path = None;
+                                self.storage = None;
+                                self.page_id = None;
+                                if self.open_buffers.is_empty() {
+                                    self.enter_home();
+                                } else {
+                                    self.switch_buffer(index.min(self.open_buffers.len() - 1));
+                                }
+                            } else {
+                                self.enter_home();
+                            }
+                        }
                     }
                 } else if let Ok(mut ws) = Workspace::open(&file) {
                     match ws.delete_page(&page_id) {
@@ -1434,12 +1517,66 @@ impl App {
         query: &str,
         filter: Option<GlobalHitKind>,
     ) -> Vec<GlobalHit> {
+        let live_pages = self
+            .storage
+            .as_ref()
+            .and_then(|s| s.list_pages().ok())
+            .map(|pages| {
+                pages
+                    .into_iter()
+                    .filter(|p| !p.archived)
+                    .collect::<Vec<_>>()
+            });
+        let live_db_path = self
+            .storage
+            .as_ref()
+            .map(|s| s.db_path().to_string_lossy().into_owned());
+
+        // Instant open for empty queries directly from live workspace.db.
+        if query.is_empty()
+            && let (Some(pages), Some(db_path)) = (&live_pages, &live_db_path)
+            && filter.is_none_or(|f| f == GlobalHitKind::Page)
+        {
+            return pages
+                .iter()
+                .take(50)
+                .map(|p| GlobalHit {
+                    kind: GlobalHitKind::Page,
+                    title: if p.title.trim().is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        p.title.clone()
+                    },
+                    context: String::new(),
+                    snippet: String::new(),
+                    file_path: db_path.clone(),
+                    page_id: p.id.clone(),
+                    block_id: String::new(),
+                    favorite: p.favorite,
+                    match_start: 0,
+                    match_end: 0,
+                })
+                .collect();
+        }
+
         if let Some(index) = &self.index
             && let Ok(hits) = index.search_global(query, 30)
         {
+            let live_ids: Option<HashSet<&str>> = live_pages
+                .as_ref()
+                .map(|pages| pages.iter().map(|p| p.id.as_str()).collect());
             return hits
                 .into_iter()
                 .filter(|h| filter.is_none_or(|f| f == h.kind))
+                .filter(|h| {
+                    if let (Some(db_path), Some(ids)) = (&live_db_path, &live_ids)
+                        && h.file_path == *db_path
+                        && matches!(h.kind, GlobalHitKind::Page | GlobalHitKind::Block)
+                    {
+                        return ids.contains(h.page_id.as_str());
+                    }
+                    true
+                })
                 .collect();
         }
         // Fallback without an index: title search over the open file.

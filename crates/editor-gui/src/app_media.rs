@@ -631,9 +631,11 @@ impl App {
         else {
             return;
         };
-        self.last_external_temp = Some(path.clone());
         if let Err(e) = Command::new("xdg-open").arg(&path).spawn() {
+            let _ = std::fs::remove_file(&path);
             eprintln!("Failed to open attachment externally: {e}");
+        } else {
+            self.last_external_temp = Some(path);
         }
     }
 

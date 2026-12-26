@@ -230,7 +230,7 @@ struct FrostGlobals {
 
 const TRANSITION_DUR: std::time::Duration = std::time::Duration::from_millis(450);
 
-const SLOTS: u64 = 16;
+const SLOTS: u64 = 32;
 const SLOT_STRIDE: u64 = 256;
 
 type DecodedWallpaper = Option<(Vec<u8>, u32, u32)>;
@@ -260,7 +260,6 @@ pub struct Backdrop {
     transition_start: Option<std::time::Instant>,
     src_q: Option<wgpu::Texture>,
     blur_levels: Vec<wgpu::Texture>,
-    blur_dims: (u32, u32),
     dims: (u32, u32),
     dirty: bool,
     bg_pipeline: wgpu::RenderPipeline,
@@ -626,7 +625,6 @@ impl Backdrop {
             transition_start: None,
             src_q: None,
             blur_levels: Vec::new(),
-            blur_dims: (0, 0),
             dims: (0, 0),
             dirty: true,
             bg_pipeline,
@@ -803,6 +801,7 @@ impl Backdrop {
         // collapses to a sharp copy at blur level 0), then
         // L0 -> L1 -> ... with growing offsets.
         let first_spread = if level <= 0.01 { 0.0 } else { 0.5 };
+        let mut slot = 16u64;
         self.kawase_pass(
             device,
             queue,
@@ -812,8 +811,9 @@ impl Backdrop {
             (qw, qh),
             first_spread,
             0.0,
-            8,
+            slot,
         );
+        slot = (slot + 1).min(SLOTS - 1);
         for i in 1..n {
             let dest = Self::level_dim((qw, qh), i);
             self.kawase_pass(
@@ -825,8 +825,9 @@ impl Backdrop {
                 dest,
                 base * i as f32,
                 0.0,
-                8,
+                slot,
             );
+            slot = (slot + 1).min(SLOTS - 1);
         }
         // Up: deepest level back to L0 with shrinking offsets.
         for i in (1..n).rev() {
@@ -840,8 +841,9 @@ impl Backdrop {
                 dest,
                 base * i as f32 * 0.6,
                 1.0,
-                8,
+                slot,
             );
+            slot = (slot + 1).min(SLOTS - 1);
         }
         Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Scene Frost Bind Group"),
@@ -1005,7 +1007,6 @@ impl Backdrop {
                 texture(device, "Backdrop Kawase Level", lw, lh, self.format, usage)
             })
             .collect();
-        self.blur_dims = (qw, qh);
         self.dims = (w, h);
         self.dirty = true;
         self.frost_bind_group = None;
@@ -1244,6 +1245,7 @@ impl Backdrop {
             let n = kawase_level_count(level);
             let base = 0.5 + level * 1.5;
             let (qw, qh) = ((phys_w / 2).max(1), (phys_h / 2).max(1));
+            let mut slot = 1u64;
             for i in 1..n {
                 let dest = Self::level_dim((qw, qh), i);
                 let source = if i == 1 { &src_q } else { &blur_levels[i - 2] };
@@ -1256,8 +1258,9 @@ impl Backdrop {
                     dest,
                     base * i as f32,
                     0.0,
-                    1,
+                    slot,
                 );
+                slot = (slot + 1).min(15);
             }
             for i in (1..n).rev() {
                 let dest = Self::level_dim((qw, qh), i - 1);
@@ -1271,8 +1274,9 @@ impl Backdrop {
                     dest,
                     base * i as f32 * 0.6,
                     1.0,
-                    1,
+                    slot,
                 );
+                slot = (slot + 1).min(15);
             }
         }
 

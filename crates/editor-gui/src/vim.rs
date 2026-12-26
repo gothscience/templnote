@@ -206,6 +206,7 @@ pub enum VimCommand {
     InsertText(String),
     InsertNewline,
     InsertTab,
+    InsertOutdent,
     InsertBackspace,
     InsertDelete,
     InsertDeleteWord,
@@ -541,7 +542,7 @@ impl VimEngine {
             VimKey::Space => out.commands.push(VimCommand::InsertText(" ".to_string())),
             VimKey::Enter => out.commands.push(VimCommand::InsertNewline),
             VimKey::Tab => out.commands.push(VimCommand::InsertTab),
-            VimKey::BackTab => out.commands.push(VimCommand::InsertTab),
+            VimKey::BackTab => out.commands.push(VimCommand::InsertOutdent),
             VimKey::Backspace => {
                 if input.ctrl {
                     out.commands.push(VimCommand::InsertDeleteWord);

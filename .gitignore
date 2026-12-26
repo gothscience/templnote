@@ -47,9 +47,11 @@ Desktop.ini
 # Likewise *.templ documents are not ignored (they may be test fixtures);
 # only their SQLite sidecar files are.
 
-# Regenerable wallpaper downscale cache (lives in the config dir;
-# ignore a repo-local copy if a library is ever opened in-tree)
+# Regenerable wallpaper downscale & media decode caches (lives in
+# the config dir; ignore repo-local copies if a library is ever opened in-tree)
 **/wallpaper-cache/
+*.tnmc
+*.tmp
 
 # Screenshots / ad-hoc smoke-test artifacts
 snow-shot*.png

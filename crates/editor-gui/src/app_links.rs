@@ -707,61 +707,30 @@ impl App {
                 .unwrap_or((false, false));
         }
         self.load_cover_state();
-        if let Some(index) = &self.index {
-            self.page_backlinks = index.backlinks_to(&page_id).unwrap_or_default();
-            self.broken_links_all = index.broken_links().unwrap_or_default();
+        // The full-library broken-links query is costly and was being
+        // run on every autosave/close. Only load backlinks and the
+        // global broken-link list while that inspector is visible.
+        let backlinks_visible =
+            self.right_panel.open && self.right_panel.item == Some(PanelItem::Backlinks);
+        if backlinks_visible {
+            if let Some(index) = &self.index {
+                self.page_backlinks = index.backlinks_to(&page_id).unwrap_or_default();
+            } else {
+                self.page_backlinks.clear();
+            }
         } else {
             self.page_backlinks.clear();
-            self.broken_links_all.clear();
         }
-        // Broken hrefs among this page's outgoing links: index
-        // verdicts plus immediate local checks (wiki titles and
-        // page ids against the current file + index titles).
-        let mut broken: HashSet<String> = HashSet::new();
-        for link in &self.broken_links_all {
-            if link.source_page_id == page_id {
-                broken.insert(link.href.clone());
-            }
-        }
-        // One index scan + one storage scan, shared below — the
-        // per-span checks are pure set lookups (previously each
-        // missing-id span re-ran `list_pages()`).
-        let index_pages = self
+        // A page-scoped query keeps normal document refreshes bounded
+        // even when the library contains many links.
+        self.broken_link_hrefs = self
             .index
             .as_ref()
-            .and_then(|i| i.list_pages().ok())
-            .unwrap_or_default();
-        let mut known_titles: HashSet<String> =
-            index_pages.iter().map(|p| p.title.clone()).collect();
-        let mut known_pages: HashSet<String> =
-            index_pages.iter().map(|p| p.page_id.clone()).collect();
-        if let Some(storage) = &self.storage
-            && let Ok(pages) = storage.list_pages()
-        {
-            known_titles.extend(pages.iter().map(|p| p.title.clone()));
-            known_pages.extend(pages.iter().map(|p| p.id.clone()));
-        }
-        for block in self.doc.blocks() {
-            for span in &block.content {
-                let Some(target) = span.link_target() else {
-                    continue;
-                };
-                let is_broken = match &target {
-                    LinkTarget::Wiki(title) => !known_titles.contains(title),
-                    LinkTarget::Page(id) => !known_pages.contains(id),
-                    LinkTarget::PageBlock { page, block } => {
-                        !known_pages.contains(page)
-                            || (self.page_id.as_deref() == Some(page.as_str())
-                                && !self.doc.blocks().iter().any(|b| &b.id == block))
-                    }
-                    _ => false,
-                };
-                if is_broken {
-                    broken.insert(target.href());
-                }
-            }
-        }
-        self.broken_link_hrefs = broken;
+            .and_then(|index| index.broken_links_from(&page_id).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|link| link.href)
+            .collect();
         self.bump_meta_versions();
     }
 
@@ -1304,6 +1273,8 @@ impl App {
         fn sidecar(p: &Path, suffix: &str) -> PathBuf {
             PathBuf::from(format!("{}{suffix}", p.to_string_lossy()))
         }
+        let old_buffer_path =
+            std::fs::canonicalize(old_path).unwrap_or_else(|_| old_path.to_path_buf());
         self.storage = None;
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut failed = false;
@@ -1322,6 +1293,18 @@ impl App {
         }
         if !failed && let Ok(ws) = Workspace::open(new_path) {
             self.storage = Some(ws);
+            if let Some(buffer) = self
+                .open_buffers
+                .iter_mut()
+                .find(|buffer| buffer.file == old_buffer_path)
+            {
+                buffer.file =
+                    std::fs::canonicalize(new_path).unwrap_or_else(|_| new_path.to_path_buf());
+                buffer.title = new_path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".to_owned());
+            }
             // Remap saved views from the old path to the new one.
             let stale: Vec<(PathBuf, String)> = self
                 .page_views

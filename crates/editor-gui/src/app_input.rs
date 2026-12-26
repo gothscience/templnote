@@ -140,7 +140,14 @@ impl App {
     }
 
     pub(crate) fn close_settings(&mut self) {
+        self.begin_view_transition();
         self.settings_open = false;
+        if !self.home_open
+            && let Some((left, right)) = self.saved_panels.take()
+        {
+            self.left_panel.open = left;
+            self.right_panel.open = right;
+        }
         if let Some(spring) = &mut self.settings_alpha_spring {
             spring.retarget(0.0);
         }
@@ -1237,8 +1244,14 @@ impl App {
         if !self.begin_modal_field() {
             return;
         }
+        if !self.home_open && self.saved_panels.is_none() {
+            self.saved_panels = Some((self.left_panel.open, self.right_panel.open));
+        }
+        self.left_panel.open = false;
+        self.right_panel.open = false;
+        self.begin_view_transition();
         self.settings_open = true;
-        self.settings_pane = Some(self.panes.active);
+        self.settings_pane = None;
         self.close_link_popup();
         self.close_block_menu();
         // Mutual exclusion: opening Settings closes the other
@@ -1435,8 +1448,13 @@ impl App {
         let Some(lib) = &self.library_dir else {
             return true;
         };
-        let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-        canon(path).starts_with(canon(lib))
+        let Ok(canon_lib) = lib.canonicalize() else {
+            return false;
+        };
+        let Ok(canon_path) = path.canonicalize() else {
+            return false;
+        };
+        canon_path.starts_with(canon_lib)
     }
 
     pub(crate) fn activate_switcher_selection(&mut self) {
@@ -2211,7 +2229,21 @@ impl App {
             }
             return;
         }
-        if (self.modifiers.control_key() || self.modifiers.super_key())
+        // Only enter the Ctrl+W pane prefix when no modal field,
+        // popup, or IME preedit owns the keyboard.
+        let modal_active = self.ime_preedit.is_some()
+            || self.title_edit.is_some()
+            || self.meta_edit.is_some()
+            || self.switcher.is_some()
+            || self.sidebar_edit.is_some()
+            || self.table_edit.is_some()
+            || self.emoji_picker.is_some()
+            || self.settings_open
+            || self.block_menu.is_some()
+            || self.link_popup.is_some()
+            || self.slash_menu.is_some();
+        if !modal_active
+            && (self.modifiers.control_key() || self.modifiers.super_key())
             && matches!(&logical_key, Key::Character(s) if s.eq_ignore_ascii_case("w"))
         {
             self.pane_prefix = true;
@@ -2279,6 +2311,13 @@ impl App {
         }
         if self.settings_open {
             self.handle_settings_key(logical_key);
+            return;
+        }
+        if alt && !command && self.buffer_alt_key(&logical_key) {
+            return;
+        }
+        if self.home_open {
+            self.handle_home_key(logical_key, command, extend);
             return;
         }
         if self.sidebar_edit.is_some() {
@@ -2689,6 +2728,44 @@ impl App {
         }
     }
 
+    pub(crate) fn resize_direction_at(&self, lx: f32, ly: f32) -> Option<winit::window::ResizeDirection> {
+        use winit::window::ResizeDirection;
+        if self.window.as_ref().is_some_and(|w| w.is_maximized()) {
+            return None;
+        }
+        let w = self.logical_window_width();
+        let h = self.logical_window_height();
+        let edge = 4.0;
+        let corner = 12.0;
+        let on_left = lx <= corner;
+        let on_right = lx >= w - corner;
+        let on_top = ly <= corner;
+        let on_bottom = ly >= h - corner;
+        if on_top && on_left {
+            return Some(ResizeDirection::NorthWest);
+        }
+        if on_top && on_right {
+            return Some(ResizeDirection::NorthEast);
+        }
+        if on_bottom && on_left {
+            return Some(ResizeDirection::SouthWest);
+        }
+        if on_bottom && on_right {
+            return Some(ResizeDirection::SouthEast);
+        }
+        if lx <= edge {
+            Some(ResizeDirection::West)
+        } else if lx >= w - edge {
+            Some(ResizeDirection::East)
+        } else if ly <= edge {
+            Some(ResizeDirection::North)
+        } else if ly >= h - edge {
+            Some(ResizeDirection::South)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn handle_mouse_press(&mut self) {
         let pos = self.cursor_pos;
         let now = Instant::now();
@@ -2703,6 +2780,12 @@ impl App {
         };
         self.last_click = Some((now, pos, count));
         let (lx, ly) = self.logical_mouse_pos();
+        if let Some(dir) = self.resize_direction_at(lx, ly)
+            && let Some(window) = &self.window
+        {
+            let _ = window.drag_resize_window(dir);
+            return;
+        }
         if self.close_warning {
             let action = self
                 .renderer
@@ -2758,34 +2841,88 @@ impl App {
                 }
                 return;
             }
-            let toolbar_button = self
+            if let Some(action) = self
                 .renderer
                 .as_ref()
                 .and_then(|r| r.toolbar_at_point(lx, ly))
-                .is_some();
-            if !toolbar_button {
-                if count > 1 {
-                    if let Some(window) = &self.window {
-                        window.set_maximized(!window.is_maximized());
+            {
+                match action {
+                    ToolbarAction::ToggleLeft => {
+                        if !self.home_open && !self.settings_open {
+                            self.toggle_panel(PanelSide::Left);
+                        }
                     }
-                    self.last_click = None;
-                } else if let Some(window) = &self.window {
-                    let _ = window.drag_window();
+                    ToolbarAction::ToggleRight => {
+                        if !self.home_open && !self.settings_open {
+                            self.toggle_panel(PanelSide::Right);
+                        }
+                    }
+                    ToolbarAction::Back => self.go_back(),
+                    ToolbarAction::Forward => self.go_forward(),
+                    ToolbarAction::Home => self.enter_home(),
+                    ToolbarAction::Editor => self.enter_editor(),
+                    ToolbarAction::Settings => {
+                        if !self.settings_open {
+                            self.toggle_settings();
+                        }
+                    }
+                    ToolbarAction::Search => self.open_switcher(),
                 }
+                self.request_redraw();
                 return;
             }
+            if count > 1 {
+                if let Some(window) = &self.window {
+                    window.set_maximized(!window.is_maximized());
+                }
+                self.last_click = None;
+            } else if let Some(window) = &self.window {
+                let _ = window.drag_window();
+            }
+            return;
+        }
+        // Home screen clicks (buttons and recent/favorite rows).
+        // Modal popups and the top toolbar keep their own routing.
+        if self.home_open
+            && ly >= renderer::TOOLBAR_H
+            && !(self.left_panel.open && lx < self.effective_panel_width(PanelSide::Left))
+            && self.switcher.is_none()
+            && !self.settings_open
+            && self.emoji_picker.is_none()
+        {
+            if let Some(hit) = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.home_at_point(lx, ly))
+            {
+                self.activate_home_hit(hit);
+            }
+            self.request_redraw();
+            return;
         }
         // Status-bar settings gear button (topmost status-bar hit).
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(|renderer| renderer.settings_button_at_point(lx, ly))
+        if !self.home_open
+            && !self.settings_open
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.settings_button_at_point(lx, ly))
         {
             self.toggle_settings();
             self.request_redraw();
             return;
         }
-        if ly >= self.logical_window_height() - renderer::STATUS_H {
+        if !self.home_open
+            && !self.settings_open
+            && ly >= self.logical_window_height() - renderer::STATUS_H
+        {
+            if let Some(hit) = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.buffer_at_point(lx, ly))
+            {
+                self.handle_buffer_hit(hit);
+            }
             return;
         }
         if self.pane_divider_hit(lx, ly) {
@@ -2842,27 +2979,6 @@ impl App {
                 } else {
                     renderer.scroll_by(view);
                 }
-            }
-            self.request_redraw();
-            return;
-        }
-
-        // Toolbar clicks.
-        if let Some(action) = self
-            .renderer
-            .as_ref()
-            .and_then(|renderer| renderer.toolbar_at_point(lx, ly))
-        {
-            match action {
-                ToolbarAction::ToggleLeft => self.toggle_panel(PanelSide::Left),
-                ToolbarAction::ToggleRight => self.toggle_panel(PanelSide::Right),
-                ToolbarAction::Back => self.go_back(),
-                ToolbarAction::Forward => self.go_forward(),
-                ToolbarAction::Reload => {
-                    self.sync_storage(true);
-                    self.reload_from_storage();
-                }
-                ToolbarAction::Search => self.open_switcher(),
             }
             self.request_redraw();
             return;
@@ -3108,6 +3224,7 @@ impl App {
                 }
                 self.close_settings();
                 self.request_redraw();
+                return;
             } else {
                 if let Some(frac) = self
                     .renderer
@@ -3137,6 +3254,7 @@ impl App {
                 }
                 self.close_settings();
                 self.request_redraw();
+                return;
             }
         }
 

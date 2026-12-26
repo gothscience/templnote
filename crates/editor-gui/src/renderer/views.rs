@@ -21,7 +21,9 @@ pub enum ToolbarAction {
     ToggleRight,
     Back,
     Forward,
-    Reload,
+    Home,
+    Editor,
+    Settings,
     Search,
 }
 
@@ -30,6 +32,34 @@ pub enum WindowControl {
     Minimize,
     Maximize,
     Close,
+}
+
+/// One recent/favorite document row on the home screen.
+pub struct HomeDocView {
+    pub title: String,
+    /// Folder relative to the library root (shown muted on the right).
+    pub context: String,
+    pub favorite: bool,
+}
+
+/// Clickable target on the home screen. `Doc` indexes the flattened
+/// `favorites ++ recents` list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HomeHit {
+    New,
+    Doc(usize),
+}
+
+/// Home screen shown when no document is open (fresh library, last
+/// document closed/deleted, or explicit `:home`).
+pub struct HomeView {
+    pub favorites: Vec<HomeDocView>,
+    pub recents: Vec<HomeDocView>,
+    /// Selected index into `favorites ++ recents`.
+    pub selected: usize,
+    /// Hover fade progress per hit target (buttons first, then rows).
+    pub hover_p: Vec<f32>,
+    pub version: u64,
 }
 
 /// Page header above the document blocks: full-surface-width cover
@@ -90,10 +120,25 @@ pub struct StatusView {
     pub right: String,
     /// Short active Vim mode label (`NORMAL`, `INSERT`, ...).
     pub mode: String,
+    /// Open `.templ` file buffers shown in the bottom bufferline.
+    pub buffers: Vec<BufferTabView>,
+    /// Active entry in `buffers`, if a document is open.
+    pub active_buffer: Option<usize>,
+    /// First tab in the currently visible bufferline window.
+    pub buffer_start: usize,
     pub version: u64,
-    /// Gear hover fade (0..1), animated both directions; no
-    /// persistent active-selected background on the gear.
-    pub gear_hover: f32,
+}
+
+pub struct BufferTabView {
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferHit {
+    Select(usize),
+    Close(usize),
+    ScrollBack,
+    ScrollForward,
 }
 
 /// Settings popup rows: (label, current value) pairs.

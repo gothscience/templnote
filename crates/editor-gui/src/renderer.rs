@@ -25,11 +25,12 @@ mod views;
 use highlight::highlight_code_spans;
 pub use views::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
-    CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS,
-    EmojiView, FontDropdownView, HeaderHit, HeaderView, LinkPopupView, LinkPreviewView,
-    PaneDocView, PanelHeaderButton, PanelSide, RightPanelView, RowCaret, RowCaretKind,
-    SettingsView, SidebarRowView, SidebarView, SlashView, StatusView, SwitcherRowView,
-    SwitcherView, TableFocusView, ToolbarAction, ToolbarView, WindowControl,
+    BufferHit, BufferTabView, CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView,
+    EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, HeaderHit, HeaderView,
+    HomeDocView, HomeHit, HomeView, LinkPopupView, LinkPreviewView, PaneDocView, PanelHeaderButton,
+    PanelSide, RightPanelView, RowCaret, RowCaretKind, SettingsView, SidebarRowView, SidebarView,
+    SlashView, StatusView, SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction,
+    ToolbarView, WindowControl,
 };
 
 /// Bundled font faces as static slices (zero-copy fontdb sources).
@@ -87,13 +88,39 @@ fn header_button_icon(id: crate::HeaderButtonId) -> &'static str {
 fn toolbar_buttons(width: f32) -> Vec<(ToolbarAction, f32, f32, &'static str)> {
     // (action, x, width, label)
     vec![
-        (ToolbarAction::ToggleLeft, 8.0, 32.0, "\u{25e7}"),
-        (ToolbarAction::Back, 44.0, 32.0, "\u{2039}"),
-        (ToolbarAction::Forward, 80.0, 32.0, "\u{203a}"),
-        (ToolbarAction::Reload, 116.0, 32.0, "\u{21bb}"),
+        (ToolbarAction::Home, 8.0, 32.0, "\u{2302}"),
+        (ToolbarAction::Settings, 44.0, 32.0, "\u{2699}"),
+        (ToolbarAction::Editor, 80.0, 32.0, "\u{25a4}"),
+        (ToolbarAction::ToggleLeft, 116.0, 32.0, "\u{25e7}"),
+        (ToolbarAction::Back, 152.0, 32.0, "\u{2039}"),
+        (ToolbarAction::Forward, 188.0, 32.0, "\u{203a}"),
         (ToolbarAction::ToggleRight, width - 204.0, 32.0, "\u{25e8}"),
         (ToolbarAction::Search, width - 164.0, 32.0, "\u{25e8}"),
     ]
+}
+
+fn bufferline_geometry(status: &StatusView, width: f32) -> (f32, f32, usize, usize, bool) {
+    let info_w = if width >= 720.0 {
+        260.0
+    } else if width >= 520.0 {
+        190.0
+    } else {
+        70.0
+    };
+    let visible = ((width - info_w - 130.0).max(120.0) / 120.0)
+        .floor()
+        .max(1.0) as usize;
+    let overflow = status.buffers.len() > visible;
+    let first_x = if overflow { info_w + 32.0 } else { info_w };
+    let usable = (width - first_x - 100.0).max(48.0);
+    let tab_width = (usable / visible as f32).min(136.0).max(48.0);
+    let max_start = status.buffers.len().saturating_sub(visible);
+    let start = if overflow {
+        status.buffer_start.min(max_start)
+    } else {
+        0
+    };
+    (first_x, tab_width, visible, start, overflow)
 }
 const TABLE_ROW_H: f32 = DB_ROW_H;
 const TABLE_HEADER_H: f32 = 36.0;
@@ -1164,6 +1191,7 @@ struct SceneKey {
     source_tick: u64,
     broken_tick: u64,
     settings_version: u64,
+    home_version: u64,
     emoji_version: u64,
     /// Quantized popup spring state (alpha/y-offset of all popups).
     /// Without this the cached-scene fast path would freeze the
@@ -1528,7 +1556,9 @@ fn fold_row_carets(mut version: u64, rows: &[SidebarRowView]) -> u64 {
                 ^ (c.byte as u64)
                 ^ ((matches!(c.style, CaretStyle::Block) as u64) << 24);
             if let Some((s, e)) = &c.sel {
-                version ^= ((*s as u64) << 32) ^ ((*e as u64) << 48);
+                version = version.wrapping_mul(1_000_003)
+                    ^ ((*s as u64) << 32)
+                    ^ ((*e as u64) << 48);
             }
         }
     }
@@ -2040,8 +2070,9 @@ fn create_media_pipeline_with_shader(
 }
 
 /// (slash, settings, emoji-picker, font-dropdown, switcher,
-/// link-popup, link-preview rects) from `draw_frame_quads`.
+/// link-popup, link-preview, home rects) from `draw_frame_quads`.
 type PopupRects = (
+    Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
     Option<(f32, f32, f32, f32)>,
@@ -2295,6 +2326,7 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         "chevron-right" => include_str!("../assets/icons/chevron-right.svg"),
         "chevron-down" => include_str!("../assets/icons/chevron-down.svg"),
         "rotate-cw" => include_str!("../assets/icons/rotate-cw.svg"),
+        "home" => include_str!("../assets/icons/home.svg"),
         "settings" => include_str!("../assets/icons/settings.svg"),
         "lightbulb" => include_str!("../assets/icons/lightbulb.svg"),
         "info" => include_str!("../assets/icons/info.svg"),
@@ -2345,6 +2377,9 @@ pub struct Renderer {
     overlay_text_renderer: TextRenderer,
     viewport: Viewport,
     quad_pipeline: wgpu::RenderPipeline,
+    corner_pipeline: wgpu::RenderPipeline,
+    corner_params_buf: wgpu::Buffer,
+    corner_bind_group: wgpu::BindGroup,
     fade_pipeline: wgpu::RenderPipeline,
     page_divider_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
@@ -2489,6 +2524,12 @@ pub struct Renderer {
     table_flashes: TableFlashes,
     /// (x, y, w, h) of the settings page in the center panel.
     last_settings_rect: Option<(f32, f32, f32, f32)>,
+    /// (x, y, w, h) of the home screen in the center panel.
+    last_home_rect: Option<(f32, f32, f32, f32)>,
+    /// (x, y, w, h, hit) clickable home buttons and document rows.
+    last_home_hits: Vec<(f32, f32, f32, f32, HomeHit)>,
+    /// Click targets for the bottom bufferline.
+    last_buffer_hits: Vec<(f32, f32, f32, f32, BufferHit)>,
     last_right_hits: Vec<(f32, f32, f32, f32, String)>,
     last_right_trash_hits: Vec<(f32, f32, f32, f32, String)>,
     last_toolbar_hits: Vec<(f32, f32, f32, f32, ToolbarAction)>,
@@ -2593,73 +2634,451 @@ pub struct Renderer {
     last_snow_scroll: f32,
 }
 
-/// Exclude discrete-NVIDIA Vulkan ICD manifests from the loader's
-/// search path (via `VK_DRIVER_FILES`) when other ICDs exist.
-///
-/// The loader dlopens *every* ICD manifest's library during adapter
-/// enumeration, even when a low-power (integrated) adapter is then
-/// selected — on this machine that alone touched ~27 MiB PSS of
-/// proprietary driver pages. Respect any user-provided ICD env vars,
-/// and leave the environment untouched when NVIDIA is the only ICD.
-fn exclude_discrete_nvidia_icds() {
-    if std::env::var_os("VK_DRIVER_FILES").is_some()
-        || std::env::var_os("VK_ICD_FILENAMES").is_some()
-    {
-        return;
-    }
-    let mut dirs: Vec<std::path::PathBuf> = vec![
-        std::path::PathBuf::from("/etc/vulkan/icd.d"),
-        std::path::PathBuf::from("/usr/share/vulkan/icd.d"),
-    ];
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(std::path::PathBuf::from(xdg).join("vulkan/icd.d"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(std::path::PathBuf::from(home).join(".local/share/vulkan/icd.d"));
-    }
-    if let Some(dirs_var) = std::env::var_os("XDG_DATA_DIRS") {
-        for d in std::env::split_paths(&dirs_var) {
-            dirs.push(d.join("vulkan/icd.d"));
+/// Stable identity of a physical GPU across wgpu instances/connections.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct AdapterKey {
+    backend: String,
+    vendor: u32,
+    device: u32,
+    pci_bus_id: String,
+}
+
+impl From<&wgpu::AdapterInfo> for AdapterKey {
+    fn from(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            backend: info.backend.to_string(),
+            vendor: info.vendor,
+            device: info.device,
+            pci_bus_id: info.device_pci_bus_id.clone(),
         }
     }
-    let mut kept: Vec<std::path::PathBuf> = Vec::new();
-    let mut excluded_nvidia = false;
-    for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ProbeVerdict {
+    working: HashSet<AdapterKey>,
+    failed: HashSet<AdapterKey>,
+}
+
+static ACTIVE_GPU_LABEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn active_gpu_label() -> &'static str {
+    ACTIVE_GPU_LABEL
+        .get()
+        .map(String::as_str)
+        .unwrap_or("Unknown")
+}
+
+/// A verified wgpu display context: the surface has been configured and
+/// actually acquired + presented a frame on this adapter.
+struct GpuContext {
+    instance: wgpu::Instance,
+    window: Arc<Window>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+}
+
+/// Configures the surface and acquires, clears, and presents one frame.
+///
+/// Surface capabilities alone don't guarantee presentation works: on some
+/// Wayland compositors a driver reports a compatible surface but the
+/// compositor rejects its dmabufs, invalidating the surface on the first
+/// present. Probing with an error scope lets us reject that adapter and
+/// try another one instead of panicking.
+fn probe_surface(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    surface: &wgpu::Surface<'static>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<(), String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Two configure + present cycles: the first present hands a buffer
+        // to the compositor, and the second configure/acquire exposes
+        // failures such as a rejected dmabuf import or invalidated surface.
+        for _ in 0..2 {
+            surface.configure(device, config);
+            let frame = match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+                wgpu::CurrentSurfaceTexture::Outdated => continue,
+                other => return Err(format!("surface unavailable: {other:?}")),
+            };
+            let view = frame.texture.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Probe Clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            queue.submit(Some(encoder.finish()));
+            queue.present(frame);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        Ok(())
+    }));
+    let captured = pollster::block_on(scope.pop());
+    match result {
+        Ok(Ok(())) => match captured {
+            None => Ok(()),
+            Some(e) => Err(format!("wgpu error: {e}")),
+        },
+        Ok(Err(e)) => Err(format!("{e}; wgpu error: {captured:?}")),
+        Err(_) => Err(format!("wgpu panicked: {captured:?}")),
+    }
+}
+
+/// On Linux prefer Vulkan so we don't dlopen EGL for every GPU just to
+/// enumerate GL adapters; GL is the fallback when Vulkan is unavailable or
+/// can't present. `WGPU_BACKEND` still overrides via `with_env`.
+fn candidate_backends() -> Vec<wgpu::Backends> {
+    if cfg!(target_os = "linux") {
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+    } else {
+        vec![wgpu::Backends::all()]
+    }
+}
+
+/// All surface-compatible adapters on `instance`, integrated first, then
+/// discrete, virtual, and software adapters. Deduplicated by `AdapterInfo`.
+fn candidate_adapters(
+    instance: &wgpu::Instance,
+    surface: &wgpu::Surface<'_>,
+    backends: wgpu::Backends,
+) -> Vec<wgpu::Adapter> {
+    let mut out: Vec<wgpu::Adapter> = Vec::new();
+    let mut seen: HashSet<wgpu::AdapterInfo> = HashSet::new();
+    let mut push = |adapter: Result<wgpu::Adapter, wgpu::RequestAdapterError>| {
+        if let Ok(a) = adapter
+            && a.is_surface_supported(surface)
+            && seen.insert(a.get_info())
+        {
+            out.push(a);
+        }
+    };
+    for power in [
+        wgpu::PowerPreference::HighPerformance,
+        wgpu::PowerPreference::LowPower,
+    ] {
+        push(pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: power,
+                force_fallback_adapter: false,
+                compatible_surface: Some(surface),
+                apply_limit_buckets: false,
+            },
+        )));
+    }
+    for adapter in pollster::block_on(instance.enumerate_adapters(backends)) {
+        push(Ok(adapter));
+    }
+    push(pollster::block_on(instance.request_adapter(
+        &wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: true,
+            compatible_surface: Some(surface),
+            apply_limit_buckets: false,
+        },
+    )));
+    fn rank(adapter: &wgpu::Adapter) -> u8 {
+        match adapter.get_info().device_type {
+            wgpu::DeviceType::IntegratedGpu => 0,
+            wgpu::DeviceType::DiscreteGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Cpu => 3,
+            wgpu::DeviceType::Other => 4,
+        }
+    }
+    out.sort_by_key(rank);
+    out
+}
+
+/// Create a verified display context on `window` for `adapter`.
+fn try_gpu_context(
+    instance: &wgpu::Instance,
+    window: Arc<Window>,
+    adapter: &wgpu::Adapter,
+    width: u32,
+    height: u32,
+) -> Result<GpuContext, String> {
+    let surface = instance
+        .create_surface(window.clone())
+        .map_err(|e| format!("cannot create surface: {e}"))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("Editor Device"),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("request_device failed: {e}"))?;
+    let mut config = surface
+        .get_default_config(adapter, width, height)
+        .ok_or_else(|| "surface is not supported by the adapter".to_string())?;
+    let caps = surface.get_capabilities(adapter);
+    if caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+    {
+        config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+    } else if caps
+        .alpha_modes
+        .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+    {
+        config.alpha_mode = wgpu::CompositeAlphaMode::PostMultiplied;
+    }
+    probe_surface(&device, &queue, &surface, &config)?;
+    Ok(GpuContext {
+        instance: instance.clone(),
+        window,
+        device,
+        queue,
+        surface,
+        config,
+    })
+}
+
+/// Probe one adapter in a short-lived child process with its own Wayland
+/// connection. On Wayland, a driver whose dmabufs the compositor rejects
+/// triggers a protocol error that kills the *entire* connection, so a bad
+/// adapter cannot be tried on the application's connection at all. winit
+/// also forbids creating a second event loop in one process, hence the
+/// subprocess (one per candidate, since a protocol error kills that
+/// connection too).
+///
+/// Returns `None` if the probe could not run; in that case the caller
+/// tries the adapter directly with error-scoped configuration.
+#[cfg(target_os = "linux")]
+fn isolated_adapter_probe(key: &AdapterKey) -> Option<bool> {
+    let exe = std::env::current_exe().ok()?;
+    let arg = serde_json::to_string(key).ok()?;
+    let output = std::process::Command::new(exe)
+        .arg("--templnote-probe-gpu")
+        .arg(arg)
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let line = stdout.lines().last()?;
+    let verdict: ProbeVerdict = serde_json::from_str(line).ok()?;
+    Some(verdict.working.contains(key))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn isolated_adapter_probe(_key: &AdapterKey) -> Option<bool> {
+    None
+}
+
+/// Entry point for `--templnote-probe-gpu <AdapterKey JSON>`: try that
+/// single adapter on a fresh display connection and print a JSON verdict.
+#[cfg(target_os = "linux")]
+pub fn run_gpu_probe_child(key_json: &str) -> ! {
+    use winit::application::ApplicationHandler;
+    use winit::event_loop::{ActiveEventLoop, EventLoop};
+
+    let Ok(key) = serde_json::from_str::<AdapterKey>(key_json) else {
+        println!(
+            "{}",
+            serde_json::to_string(&ProbeVerdict::default()).unwrap()
+        );
+        std::process::exit(0);
+    };
+
+    struct ProbeApp {
+        key: AdapterKey,
+    }
+
+    impl ApplicationHandler<()> for ProbeApp {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            let mut verdict = ProbeVerdict::default();
+            let display_handle = event_loop.owned_display_handle();
+            let make_window = || {
+                let attrs = Window::default_attributes()
+                    .with_title("templnote-probe")
+                    .with_decorations(false)
+                    .with_transparent(true)
+                    .with_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
+                #[cfg(target_os = "linux")]
+                let attrs = {
+                    let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                        attrs,
+                        "templnote",
+                        "templnote",
+                    );
+                    winit::platform::x11::WindowAttributesExtX11::with_name(
+                        attrs,
+                        "templnote",
+                        "templnote",
+                    )
+                };
+                Arc::new(event_loop.create_window(attrs).unwrap())
+            };
+            let backends = candidate_backends();
+            for backend in backends {
+                let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                    display_handle.clone(),
+                ));
+                desc.backends = backend;
+                let desc = desc.with_env();
+                let effective = desc.backends;
+                if !effective.contains(wgpu::Backends::from_comma_list(&self.key.backend)) {
+                    continue;
+                }
+                let instance = wgpu::Instance::new(desc);
+                let Ok(enum_window) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make_window()))
+                else {
+                    break;
+                };
+                let size = enum_window.inner_size();
+                let width = size.width.max(1);
+                let height = size.height.max(1);
+                let Ok(Ok(enum_surface)) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        instance.create_surface(enum_window.clone())
+                    }))
+                else {
+                    break;
+                };
+                let adapters = candidate_adapters(&instance, &enum_surface, effective);
+                if std::env::var("TEMPLNOTE_GPU_DEBUG").is_ok() {
+                    eprintln!(
+                        "probe child: target={:?} candidates={:?}",
+                        self.key,
+                        adapters
+                            .iter()
+                            .map(|a| AdapterKey::from(&a.get_info()))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                drop(enum_surface);
+                drop(enum_window);
+                let Some(adapter) = adapters
+                    .iter()
+                    .find(|a| AdapterKey::from(&a.get_info()) == self.key)
+                    .cloned()
+                else {
+                    continue;
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    try_gpu_context(&instance, make_window(), &adapter, width, height)
+                }));
+                match outcome {
+                    Ok(Ok(ctx)) => {
+                        verdict.working.insert(self.key.clone());
+                        drop(ctx);
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        verdict.failed.insert(self.key.clone());
+                    }
+                }
+                break;
+            }
+            println!("{}", serde_json::to_string(&verdict).unwrap());
+            // A rejected dmabuf can kill this probe's Wayland connection;
+            // avoid tearing down winit state on a dead connection.
+            std::process::exit(0);
+        }
+
+        fn window_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _window_id: winit::window::WindowId,
+            _event: winit::event::WindowEvent,
+        ) {
+        }
+    }
+
+    let Ok(event_loop) = EventLoop::<()>::new() else {
+        println!(
+            "{}",
+            serde_json::to_string(&ProbeVerdict::default()).unwrap()
+        );
+        std::process::exit(0);
+    };
+    let mut app = ProbeApp { key };
+    let _ = event_loop.run_app(&mut app);
+    println!(
+        "{}",
+        serde_json::to_string(&ProbeVerdict::default()).unwrap()
+    );
+    std::process::exit(0);
+}
+
+/// Find an adapter + surface pair that can genuinely present on this
+/// display, without assuming any particular vendor or ICD.
+fn create_gpu_context(
+    make_window: &dyn Fn() -> Arc<Window>,
+    make_display_handle: &dyn Fn() -> OwnedDisplayHandle,
+) -> Result<GpuContext, String> {
+    let mut tried_backends: HashSet<wgpu::Backends> = HashSet::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for backend in candidate_backends() {
+        let mut desc =
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(make_display_handle()));
+        desc.backends = backend;
+        let desc = desc.with_env();
+        let backends = desc.backends;
+        if !tried_backends.insert(backends) {
+            continue;
+        }
+        let instance = wgpu::Instance::new(desc);
+        // Enumerate on a disposable window; adapters belong to the
+        // instance, not the window/surface.
+        let enum_window = make_window();
+        let size = enum_window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let Ok(enum_surface) = instance.create_surface(enum_window.clone()) else {
+            errors.push(format!("{backends:?}: cannot create surface"));
+            drop(enum_window);
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "json") {
+        let adapters = candidate_adapters(&instance, &enum_surface, backends);
+        drop(enum_surface);
+        drop(enum_window);
+        if adapters.is_empty() {
+            errors.push(format!("{backends:?}: no surface-compatible adapters"));
+            continue;
+        }
+
+        for adapter in adapters {
+            let info = adapter.get_info();
+            let label = format!(
+                "{:?} {} ({:?}, vendor {:#x}, device {:#x})",
+                info.backend, info.name, info.device_type, info.vendor, info.device
+            );
+            // Only touch the application's Wayland connection with an
+            // adapter already proven to present on a separate connection.
+            if isolated_adapter_probe(&AdapterKey::from(&info)) == Some(false) {
+                errors.push(format!("{label}: rejected by isolated present probe"));
                 continue;
             }
-            let is_nvidia = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .and_then(|v| {
-                    v.get("ICD")?
-                        .get("library_path")?
-                        .as_str()
-                        .map(str::to_string)
-                })
-                .is_some_and(|lib| lib.to_ascii_lowercase().contains("nvidia"));
-            if is_nvidia {
-                excluded_nvidia = true;
-            } else {
-                kept.push(path);
+            match try_gpu_context(&instance, make_window(), &adapter, width, height) {
+                Ok(ctx) => {
+                    let short_label = format!("{} ({:?}, {:?})", info.name, info.backend, info.device_type);
+                    let _ = ACTIVE_GPU_LABEL.set(short_label.clone());
+                    eprintln!("templnote: using GPU: {short_label}");
+                    if !errors.is_empty() {
+                        eprintln!("templnote: rejected GPU candidates: {}", errors.join("; "));
+                    }
+                    return Ok(ctx);
+                }
+                Err(e) => errors.push(format!("{label}: {e}")),
             }
         }
     }
-    if !excluded_nvidia || kept.is_empty() {
-        return;
-    }
-    let joined = std::env::join_paths(&kept).unwrap_or_default();
-    // SAFETY: called once from Renderer::new on the main thread before
-    // the wgpu instance (and thus the Vulkan loader) is created and
-    // before any app threads are spawned.
-    unsafe {
-        std::env::set_var("VK_DRIVER_FILES", &joined);
-        std::env::set_var("VK_ICD_FILENAMES", &joined);
-    }
+    Err(format!("no usable GPU adapter: {}", errors.join("; ")))
 }
 
 /// Lazy-shaping band around the viewport (unscrolled px): blocks
@@ -2725,53 +3144,19 @@ impl Renderer {
     }
 
     pub fn new(
-        window: Arc<Window>,
+        make_window: &dyn Fn() -> Arc<Window>,
         make_display_handle: &dyn Fn() -> OwnedDisplayHandle,
         media_waker: Option<winit::event_loop::EventLoopProxy<crate::AppUserEvent>>,
-    ) -> Self {
-        // Tie the wgpu instance to winit's display connection (Wayland when
-        // available, see main()). wgpu needs this to pick the right native
-        // presentation platform, notably for EGL on Wayland.
-        //
-        // Vulkan-only first: enumerating the GL backend dlopens the EGL
-        // drivers of *every* GPU (on this machine that alone cost
-        // ~45 MiB PSS in libnvidia/EGL pages for a 2D editor).
-        // `WGPU_BACKEND` still overrides via `with_env`. If no Vulkan
-        // adapter exists, fall back to all backends. LowPower prefers
-        // the integrated GPU over a discrete one (battery + memory;
-        // plenty for quads/text, and snow still runs on it).
-        exclude_discrete_nvidia_icds();
-        let make_instance = |backends: wgpu::Backends| {
-            let mut desc =
-                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(make_display_handle()));
-            desc.backends = backends;
-            let instance = wgpu::Instance::new(desc.with_env());
-            let surface = instance
-                .create_surface(window.clone())
-                .expect("Failed to create wgpu surface");
-            let adapter =
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    force_fallback_adapter: false,
-                    compatible_surface: Some(&surface),
-                    apply_limit_buckets: false,
-                }));
-            (instance, surface, adapter)
-        };
-        let (instance, surface, adapter) = match make_instance(wgpu::Backends::VULKAN) {
-            (instance, surface, Ok(adapter)) => (instance, surface, adapter),
-            _ => {
-                let (instance, surface, adapter) = make_instance(wgpu::Backends::all());
-                let adapter = adapter.expect("Failed to find a suitable GPU adapter");
-                (instance, surface, adapter)
-            }
-        };
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("Editor Device"),
-            ..Default::default()
-        }))
-        .expect("Failed to create wgpu device");
+    ) -> (Arc<Window>, Self) {
+        let GpuContext {
+            instance,
+            window,
+            device,
+            queue,
+            surface,
+            config,
+        } = create_gpu_context(make_window, make_display_handle)
+            .expect("Failed to initialize a usable GPU adapter");
 
         let (frame_interval, frame_interval_known) = monitor_frame_interval(&window)
             .map_or((std::time::Duration::from_millis(16), false), |d| (d, true));
@@ -2779,11 +3164,6 @@ impl Renderer {
         let width = size.width.max(1);
         let height = size.height.max(1);
         let os_scale = (window.scale_factor() as f32).max(0.01);
-
-        let config = surface
-            .get_default_config(&adapter, width, height)
-            .expect("Surface is not supported by the adapter");
-        surface.configure(&device, &config);
 
         let cache = Cache::new(&device);
         let mut atlas = TextAtlas::new(&device, &queue, &cache, config.format);
@@ -2858,11 +3238,136 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        Self {
+        let corner_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rounded_corners"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+struct CornerParams {
+    size: vec2<f32>,
+    radius: f32,
+    _pad: f32,
+};
+@group(0) @binding(0) var<uniform> params: CornerParams;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+fn corner_sdf(pos: vec2<f32>, half: vec2<f32>, radius: f32) -> f32 {
+    let p = abs(pos - half) - (half - vec2<f32>(radius));
+    return length(max(p, vec2<f32>(0.0))) + min(max(p.x, p.y), 0.0) - radius;
+}
+
+@fragment
+fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let half = params.size * 0.5;
+    let r = params.radius;
+    let d0 = corner_sdf(frag.xy, half, r);
+    // Compute fwidth in uniform control flow (required by WGSL).
+    let aa = max(fwidth(d0) * 0.65, 0.5);
+    // Fast path: interior pixels far from any corner stay untouched.
+    if d0 < -2.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    if d0 > 2.0 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    // 4x rotated-grid supersampling (RGSS) with smoothstep AA
+    // for silky-smooth anti-aliased corners at any DPI/scale.
+    let s0 = 1.0 - smoothstep(-aa, aa, corner_sdf(frag.xy + vec2<f32>(-0.375, -0.125), half, r));
+    let s1 = 1.0 - smoothstep(-aa, aa, corner_sdf(frag.xy + vec2<f32>( 0.125, -0.375), half, r));
+    let s2 = 1.0 - smoothstep(-aa, aa, corner_sdf(frag.xy + vec2<f32>( 0.375,  0.125), half, r));
+    let s3 = 1.0 - smoothstep(-aa, aa, corner_sdf(frag.xy + vec2<f32>(-0.125,  0.375), half, r));
+    let alpha = (s0 + s1 + s2 + s3) * 0.25;
+    // Subtle 1px hairline border along the inside of the rounded edge.
+    let border_band = smoothstep(-2.0, -0.5, d0) * (1.0 - smoothstep(-0.5, 0.5, d0));
+    let border_tint = border_band * 0.14;
+    return vec4<f32>(border_tint, border_tint, border_tint, alpha);
+}
+"#
+                .into(),
+            ),
+        });
+        let corner_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("corner_params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let corner_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("corner_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let corner_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("corner_bind_group"),
+            layout: &corner_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: corner_params_buf.as_entire_binding(),
+            }],
+        });
+        let corner_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("corner_pl"),
+            bind_group_layouts: &[Some(&corner_bgl)],
+            immediate_size: 0,
+        });
+        let corner_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("corner_pipeline"),
+            layout: Some(&corner_pl),
+            vertex: wgpu::VertexState {
+                module: &corner_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &corner_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::SrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::Zero,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let renderer = Self {
             device,
             queue,
             instance,
-            window,
+            window: window.clone(),
             surface,
             config,
             font_system,
@@ -2873,6 +3378,9 @@ impl Renderer {
             overlay_text_renderer,
             viewport,
             quad_pipeline,
+            corner_pipeline,
+            corner_params_buf,
+            corner_bind_group,
             fade_pipeline,
             page_divider_pipeline,
             shadow_pipeline,
@@ -2971,6 +3479,9 @@ impl Renderer {
             table_sels: HashMap::new(),
             table_flashes: HashMap::new(),
             last_settings_rect: None,
+            last_home_rect: None,
+            last_home_hits: Vec::new(),
+            last_buffer_hits: Vec::new(),
             last_right_hits: Vec::new(),
             last_right_trash_hits: Vec::new(),
             last_toolbar_hits: Vec::new(),
@@ -3034,7 +3545,9 @@ impl Renderer {
             depth_texture: None,
             last_snow_frame: None,
             last_snow_scroll: 0.0,
-        }
+        };
+
+        (window, renderer)
     }
 
     /// Effective scale (OS scale × user zoom).
@@ -3842,15 +4355,42 @@ impl Renderer {
         self.ime_preedit = preedit.filter(|s| !s.is_empty());
     }
 
+    /// Reconfigure the surface without aborting the app if the compositor
+    /// or driver rejects it (e.g. dmabuf import failure or device loss).
+    fn try_configure(&self) -> bool {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.surface.configure(&self.device, &self.config);
+        }));
+        let error = pollster::block_on(scope.pop());
+        match result {
+            Ok(()) if error.is_none() => true,
+            Ok(()) => {
+                eprintln!(
+                    "templnote: surface reconfigure failed: {}",
+                    error.expect("checked above")
+                );
+                false
+            }
+            Err(_) => {
+                eprintln!("templnote: surface reconfigure panicked: {error:?}");
+                false
+            }
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
+        let width = width.min(max_dim);
+        let height = height.min(max_dim);
         self.config.width = width;
         self.config.height = height;
         self.depth_texture = None;
         self.clamp_scroll();
-        self.surface.configure(&self.device, &self.config);
+        self.try_configure();
         self.queue.write_buffer(
             &self.globals_buffer,
             0,
@@ -4148,6 +4688,7 @@ impl Renderer {
         link_preview: Option<&LinkPreviewView>,
         database: Option<&DatabaseView>,
         settings: Option<&SettingsView>,
+        home: Option<&HomeView>,
         emoji: Option<&EmojiView>,
         block_menu: Option<&BlockMenuView>,
         status: &StatusView,
@@ -4199,6 +4740,7 @@ impl Renderer {
             source_tick: Self::set_tick(&self.source_blocks),
             broken_tick: Self::set_tick(&self.broken_hrefs),
             settings_version: settings.map_or(0, |s| s.version),
+            home_version: home.map_or(0, |h| h.version),
             emoji_version: emoji.map_or(0, |e| e.version),
             popup_anim_tick: {
                 let mix = |acc: u64, alpha: f32, y_offset: f32| {
@@ -4912,6 +5454,24 @@ impl Renderer {
             .is_some_and(|(hx, hy, hw, hh)| x >= hx && x < hx + hw && y >= hy && y < hy + hh)
     }
 
+    /// Home-screen button or document row at a point, if any.
+    pub fn home_at_point(&self, x: f32, y: f32) -> Option<HomeHit> {
+        self.last_home_hits
+            .iter()
+            .rev()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, hit)| *hit)
+    }
+
+    /// Bufferline tab, close button or overflow control at a point.
+    pub fn buffer_at_point(&self, x: f32, y: f32) -> Option<BufferHit> {
+        self.last_buffer_hits
+            .iter()
+            .rev()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, hit)| *hit)
+    }
+
     /// Whether a point is on the status-bar settings gear button.
     pub fn settings_button_at_point(&self, x: f32, y: f32) -> bool {
         self.last_settings_button
@@ -4991,18 +5551,18 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 drop(frame);
-                self.surface.configure(&self.device, &self.config);
+                self.try_configure();
                 None
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                self.try_configure();
                 None
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 match self.instance.create_surface(self.window.clone()) {
                     Ok(surface) => {
                         self.surface = surface;
-                        self.surface.configure(&self.device, &self.config);
+                        self.try_configure();
                     }
                     Err(e) => eprintln!("Failed to recreate surface: {e}"),
                 }
@@ -5759,6 +6319,7 @@ impl Renderer {
         }
         self.draw_snow(&mut encoder, &view);
         self.draw_drag_layer(&mut encoder, &view);
+        self.draw_rounded_corners(&mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.note_frame(false);
@@ -5777,6 +6338,35 @@ impl Renderer {
     /// rects + the captured block texture at the float position.
     /// (The full-render path draws the same quad via the overlay
     /// media pass in `draw_frame_quads`.)
+    fn draw_rounded_corners(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        if self.window.is_maximized() {
+            return;
+        }
+        let radius = 12.0 * self.scale;
+        let params: [f32; 4] = [self.config.width as f32, self.config.height as f32, radius, 0.0];
+        self.queue
+            .write_buffer(&self.corner_params_buf, 0, bytemuck::cast_slice(&params));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rounded_corners_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.corner_pipeline);
+        pass.set_bind_group(0, &self.corner_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
     fn draw_drag_layer(&mut self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         if self.drag_texture.is_none() || !self.drag_capture_active {
             return;
@@ -7643,6 +8233,334 @@ impl Renderer {
         }
     }
 
+    /// Shapes one home-screen text run and returns its buffer and width.
+    #[allow(clippy::too_many_arguments)]
+    fn shape_home_text(
+        font_system: &mut FontSystem,
+        text: &str,
+        size: f32,
+        line_h: f32,
+        family: &str,
+        weight: Weight,
+        color: Color,
+        max_width: Option<f32>,
+    ) -> (Rc<Buffer>, f32) {
+        let mut buf = Buffer::new(font_system, Metrics::new(size, line_h));
+        buf.set_size(max_width, None);
+        buf.set_text(
+            text,
+            &Attrs::new()
+                .family(Family::Name(family))
+                .weight(weight)
+                .color(color),
+            Shaping::Advanced,
+            None,
+        );
+        buf.shape_until_scroll(font_system, false);
+        let width = buf
+            .layout_runs()
+            .next()
+            .map(|run| run.line_w)
+            .unwrap_or(0.0);
+        (Rc::new(buf), width)
+    }
+
+    /// Renders the home screen (logo mark + wordmark, quick actions,
+    /// favorites and recent documents) into the center pane and
+    /// records its click targets. Returns the pane rect.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_home(
+        &mut self,
+        hv: &HomeView,
+        (px, py, pw, ph): (f32, f32, f32, f32),
+        quads: &mut Vec<QuadInstance>,
+        media_instances: &mut Vec<MediaQuad>,
+        media_draws: &mut Vec<(String, usize)>,
+        text_specs: &mut Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        self.last_home_hits.clear();
+        let col_w = 720.0f32.min((pw - 2.0 * MARGIN_LEFT).max(100.0));
+        let base_x = px + ((pw - col_w) / 2.0).max(MARGIN_LEFT);
+        let top = py + 56.0;
+        let page_bounds = TextBounds {
+            left: px as i32,
+            top: py as i32,
+            right: (px + pw) as i32,
+            bottom: (py + ph) as i32,
+        };
+        let bright = self.theme.text_bright;
+        let normal = self.theme.text;
+        let muted = self.theme.muted_color();
+        let faint = Color::rgb(
+            self.theme.text_faint.0,
+            self.theme.text_faint.1,
+            self.theme.text_faint.2,
+        );
+        let accent_text = Color::rgb(
+            self.theme.accent_rgb.0,
+            self.theme.accent_rgb.1,
+            self.theme.accent_rgb.2,
+        );
+        let ui_font = self.ui_font.clone();
+        let icon_color = self.theme.icon.clone();
+        let mut draw = |buf: Rc<Buffer>, x: f32, y: f32, color: Color| {
+            text_specs.push((buf, x, y, page_bounds, color));
+        };
+
+        // Logo: geometric "t" mark + serif wordmark, centered as a group.
+        let mark = 46.0f32;
+        let (word_buf, word_w) = Self::shape_home_text(
+            &mut self.font_system,
+            "templnote",
+            38.0,
+            48.0,
+            "Charter",
+            Weight::BOLD,
+            Color::rgb(bright.0, bright.1, bright.2),
+            None,
+        );
+        let logo_x = px + ((pw - (mark + 14.0 + word_w)) / 2.0).max(MARGIN_LEFT);
+        quads.push(QuadInstance {
+            pos: [logo_x, top],
+            size: [mark, mark],
+            color: self.theme.accent4(0.95),
+        });
+        let glyph = if self.theme.light {
+            [1.0, 1.0, 1.0, 0.95]
+        } else {
+            [0.06, 0.09, 0.14, 0.92]
+        };
+        for (gx, gy, gw, gh) in [
+            (10.0, 13.0, 26.0, 5.0),
+            (20.5, 13.0, 5.0, 24.0),
+            (16.0, 32.0, 14.0, 5.0),
+        ] {
+            quads.push(QuadInstance {
+                pos: [logo_x + gx, top + gy],
+                size: [gw, gh],
+                color: glyph,
+            });
+        }
+        draw(
+            word_buf,
+            logo_x + mark + 14.0,
+            top + 1.0,
+            Color::rgb(bright.0, bright.1, bright.2),
+        );
+
+        // Quick actions: New document.
+        let btn_y = top + mark + 34.0;
+        let btn_h = 36.0;
+        let mut bx = base_x;
+        for (idx, (hit, label, icon, width, primary)) in
+            [(HomeHit::New, "New document", "plus", 156.0, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let hp = hv.hover_p.get(idx).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            quads.push(QuadInstance {
+                pos: [bx, btn_y],
+                size: [width, btn_h],
+                color: if primary {
+                    self.theme.accent4(0.88 + 0.12 * hp)
+                } else {
+                    self.theme.raised4(0.75 + 0.25 * hp)
+                },
+            });
+            if !primary {
+                quads.push(QuadInstance {
+                    pos: [bx, btn_y],
+                    size: [width, 1.0],
+                    color: self.theme.border4(1.0),
+                });
+            }
+            self.push_icon(
+                icon,
+                if primary { "#FFFFFF" } else { &icon_color },
+                bx + 12.0,
+                btn_y + (btn_h - 16.0) / 2.0,
+                16.0,
+                1.0,
+                media_instances,
+                media_draws,
+            );
+            let text_color = if primary {
+                Color::rgb(255, 255, 255)
+            } else {
+                Color::rgb(bright.0, bright.1, bright.2)
+            };
+            let (label_buf, _) = Self::shape_home_text(
+                &mut self.font_system,
+                label,
+                14.0,
+                20.0,
+                &ui_font,
+                Weight::MEDIUM,
+                text_color,
+                Some(width - 44.0),
+            );
+            draw(label_buf, bx + 36.0, btn_y + 8.0, text_color);
+            self.last_home_hits.push((bx, btn_y, width, btn_h, hit));
+            bx += width + 10.0;
+        }
+
+        // Favorites and recent documents.
+        let mut y = btn_y + btn_h + 34.0;
+        let row_pitch = 40.0f32;
+        let row_h = 36.0f32;
+        let doc_limit = py + ph - 16.0;
+        let entries: Vec<(&HomeDocView, usize)> = hv
+            .favorites
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e, i))
+            .chain(
+                hv.recents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e, hv.favorites.len() + i)),
+            )
+            .collect();
+        let mut current_section = None;
+        for (i, (entry, flat_idx)) in entries.iter().enumerate() {
+            let section = if i < hv.favorites.len() { 0 } else { 1 };
+            if current_section != Some(section) {
+                current_section = Some(section);
+                let heading = if section == 0 {
+                    "Favorites"
+                } else {
+                    "Recent documents"
+                };
+                let (heading_buf, _) = Self::shape_home_text(
+                    &mut self.font_system,
+                    heading,
+                    12.0,
+                    18.0,
+                    &ui_font,
+                    Weight::BOLD,
+                    faint,
+                    None,
+                );
+                draw(heading_buf, base_x + 2.0, y, faint);
+                y += 24.0;
+            }
+            if y + row_h > doc_limit {
+                break;
+            }
+            let selected = *flat_idx == hv.selected;
+            let hp = hv
+                .hover_p
+                .get(1 + *flat_idx)
+                .copied()
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            if selected {
+                quads.push(QuadInstance {
+                    pos: [base_x, y],
+                    size: [col_w, row_h],
+                    color: self.theme.sel_color(0.95),
+                });
+            }
+            if hp > 0.001 {
+                quads.push(QuadInstance {
+                    pos: [base_x, y],
+                    size: [col_w, row_h],
+                    color: self.theme.hover_color(hp),
+                });
+            }
+            let row_rgb = if selected || hp > 0.5 { bright } else { normal };
+            let row_color = Color::rgb(row_rgb.0, row_rgb.1, row_rgb.2);
+            self.push_icon(
+                "file-text",
+                &icon_color,
+                base_x + 10.0,
+                y + (row_h - 16.0) / 2.0,
+                16.0,
+                if selected || hp > 0.5 { 1.0 } else { 0.75 },
+                media_instances,
+                media_draws,
+            );
+            let title = if entry.title.trim().is_empty() {
+                "Untitled"
+            } else {
+                &entry.title
+            };
+            let (title_buf, title_w) = Self::shape_home_text(
+                &mut self.font_system,
+                title,
+                15.0,
+                20.0,
+                &ui_font,
+                Weight::MEDIUM,
+                row_color,
+                Some(col_w - 190.0),
+            );
+            draw(title_buf, base_x + 36.0, y + 7.0, row_color);
+            if entry.favorite && title_w < col_w - 190.0 {
+                let (star_buf, _) = Self::shape_home_text(
+                    &mut self.font_system,
+                    "\u{2605}",
+                    13.0,
+                    20.0,
+                    &ui_font,
+                    Weight::NORMAL,
+                    accent_text,
+                    None,
+                );
+                draw(star_buf, base_x + 44.0 + title_w, y + 7.0, accent_text);
+            }
+            if !entry.context.is_empty() {
+                let (ctx_buf, ctx_w) = Self::shape_home_text(
+                    &mut self.font_system,
+                    &entry.context,
+                    13.0,
+                    18.0,
+                    &ui_font,
+                    Weight::NORMAL,
+                    muted,
+                    Some(col_w - 210.0),
+                );
+                draw(ctx_buf, base_x + col_w - 14.0 - ctx_w, y + 8.0, muted);
+            }
+            self.last_home_hits
+                .push((base_x, y, col_w, row_pitch, HomeHit::Doc(*flat_idx)));
+            y += row_pitch;
+            if section == 0 && i + 1 == hv.favorites.len() {
+                y += 12.0;
+            }
+        }
+        if entries.is_empty() && y + 60.0 <= doc_limit {
+            let (empty_buf, _) = Self::shape_home_text(
+                &mut self.font_system,
+                "No documents yet",
+                16.0,
+                24.0,
+                &ui_font,
+                Weight::MEDIUM,
+                Color::rgb(normal.0, normal.1, normal.2),
+                None,
+            );
+            draw(
+                empty_buf,
+                base_x + 2.0,
+                y + 4.0,
+                Color::rgb(normal.0, normal.1, normal.2),
+            );
+            let (hint_buf, _) = Self::shape_home_text(
+                &mut self.font_system,
+                "Create a new document to get started.",
+                13.0,
+                20.0,
+                &ui_font,
+                Weight::NORMAL,
+                faint,
+                None,
+            );
+            draw(hint_buf, base_x + 2.0, y + 30.0, faint);
+        }
+        Some((px, py, pw, ph))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_frame_quads(
         &mut self,
@@ -7658,6 +8576,7 @@ impl Renderer {
         link_preview: Option<&LinkPreviewView>,
         database: Option<&DatabaseView>,
         settings: Option<&SettingsView>,
+        home: Option<&HomeView>,
         emoji: Option<&EmojiView>,
         block_menu: Option<&BlockMenuView>,
         _prefix_icons: &[Option<&'static str>],
@@ -7691,7 +8610,7 @@ impl Renderer {
         self.last_toggle_hits.clear();
         let settings_pane_id = settings.map(|view| view.pane_id);
         let active_settings = settings_pane_id == self.active_pane_id;
-        let show_doc = database.is_none() && !active_settings;
+        let show_doc = database.is_none() && !active_settings && home.is_none();
         // Top toolbar (full width, above the panels). Its
         // background draws ON TOP of doc content (frost bars
         // in the overlay pass; the flat bar is deferred to
@@ -7716,6 +8635,14 @@ impl Renderer {
         self.last_window_control_hits.clear();
         self.last_panel_header_hits.clear();
         for (action, bx, bw, _) in toolbar_buttons(self.logical_width()) {
+            if (home.is_some() || settings.is_some())
+                && !matches!(
+                    action,
+                    ToolbarAction::Home | ToolbarAction::Editor | ToolbarAction::Settings
+                )
+            {
+                continue;
+            }
             self.last_toolbar_hits
                 .push((bx, 6.0, bw, TOOLBAR_H - 12.0, action));
             let (icon, enabled) = match action {
@@ -7723,7 +8650,9 @@ impl Renderer {
                 ToolbarAction::ToggleRight => ("panel-right", true),
                 ToolbarAction::Back => ("chevron-left", toolbar.can_back),
                 ToolbarAction::Forward => ("chevron-right", toolbar.can_forward),
-                ToolbarAction::Reload => ("rotate-cw", true),
+                ToolbarAction::Home => ("home", true),
+                ToolbarAction::Editor => ("file-text", true),
+                ToolbarAction::Settings => ("settings", true),
                 ToolbarAction::Search => ("search", true),
             };
             // No persistent active-selected background: buttons
@@ -8068,7 +8997,7 @@ impl Renderer {
                 }
             }
         }
-        {
+        if home.is_none() {
             // Editor surface lock: the whole center pane is ALWAYS
             // solid black (dark presets) or white (light presets) —
             // gradients/wallpapers only ever show behind the frosted
@@ -8082,6 +9011,19 @@ impl Renderer {
                     (self.logical_height() - TOOLBAR_H - STATUS_H).max(0.0),
                 ],
                 color: self.theme.editor_surface4(1.0),
+            });
+        }
+        if home.is_some() {
+            // Home lets the active theme backdrop show through a
+            // soft frost instead of locking the center to the
+            // opaque editor surface.
+            self.pending_frost.push(QuadInstance {
+                pos: [0.0, TOOLBAR_H],
+                size: [
+                    self.logical_width(),
+                    (self.logical_height() - TOOLBAR_H).max(0.0),
+                ],
+                color: self.theme.panel4(0.35),
             });
         }
         // Doc/database quad range: scissored to the center pane
@@ -9020,6 +9962,28 @@ impl Renderer {
             settings_rect = Some((page_x, page_y, page_w, page_h));
         }
         self.last_settings_rect = settings_rect;
+        // Home screen fills the active center pane (or the whole
+        // area between side panels when no pane rect is available).
+        let home_rect = home.and_then(|hv| {
+            let rect = self
+                .pane_rects
+                .iter()
+                .find(|pane| Some(pane.0) == self.active_pane_id)
+                .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
+                .unwrap_or_else(|| {
+                    let x = if sidebar.open { sidebar.width } else { 0.0 };
+                    let right_edge =
+                        self.logical_width() - if right.open { right.width } else { 0.0 };
+                    (
+                        x,
+                        TOOLBAR_H,
+                        (right_edge - x).max(0.0),
+                        self.logical_height() - TOOLBAR_H,
+                    )
+                });
+            self.draw_home(hv, rect, quads, media_instances, media_draws, text_specs)
+        });
+        self.last_home_rect = home_rect;
         // Emoji picker popup (centered, like the switcher).
         let mut emoji_rect: Option<(f32, f32, f32, f32)> = None;
         if let Some(ev) = emoji {
@@ -9287,6 +10251,7 @@ impl Renderer {
             switcher_rect,
             link_popup_rect,
             link_preview_rect,
+            home_rect,
             doc_quad_range,
             doc_media,
         )
@@ -9306,6 +10271,7 @@ impl Renderer {
         link_preview: Option<&LinkPreviewView>,
         database: Option<&DatabaseView>,
         settings: Option<&SettingsView>,
+        home: Option<&HomeView>,
         emoji: Option<&EmojiView>,
         block_menu: Option<&BlockMenuView>,
         status: &StatusView,
@@ -9350,7 +10316,8 @@ impl Renderer {
             self.scene_epoch += 1;
         }
         let settings_pane_id = settings.map(|view| view.pane_id);
-        let show_doc = database.is_none() && settings_pane_id != self.active_pane_id;
+        let show_doc =
+            database.is_none() && settings_pane_id != self.active_pane_id && home.is_none();
         // Field-caret raw positions are rebuilt by this frame's
         // draw; clear up front so fast-path frames (which skip
         // the draw sections) can't leave stale samples behind.
@@ -9457,6 +10424,7 @@ impl Renderer {
             link_preview,
             database,
             settings,
+            home,
             emoji,
             block_menu,
             status,
@@ -9680,6 +10648,7 @@ impl Renderer {
             switcher_rect,
             link_popup_rect,
             link_preview_rect,
+            _home_rect,
             doc_quad_range,
             doc_media,
         ) = self.draw_frame_quads(
@@ -9695,6 +10664,7 @@ impl Renderer {
             link_preview,
             database,
             settings,
+            home,
             emoji,
             block_menu,
             &prefix_icons,
@@ -10077,7 +11047,7 @@ impl Renderer {
             });
         }
         // Bottom status bar (background; text is added via extra_specs).
-        {
+        if settings.is_none() && home.is_none() {
             let bar_y = self.logical_height() - STATUS_H;
             self.pending_bar_frost.push(QuadInstance {
                 pos: [0.0, bar_y],
@@ -10089,29 +11059,107 @@ impl Renderer {
                 size: [self.logical_width(), 1.0],
                 color: self.theme.border4(1.0),
             });
-            // Settings gear button (far right, toolbar-style box):
-            // icon plus fading hover wash only — no persistent
-            // active/selected background, open or closed.
-            let btn_x = self.logical_width() - 42.0;
-            let gear_a = status.gear_hover.clamp(0.0, 1.0);
-            if gear_a > 0.001 {
-                overlay_quads.push(QuadInstance {
-                    pos: [btn_x, bar_y + 3.0],
-                    size: [32.0, STATUS_H - 6.0],
-                    color: self.theme.raised4(gear_a),
-                });
+            self.last_buffer_hits.clear();
+            if !status.buffers.is_empty() {
+                let (first_x, tab_width, visible, start, overflow) =
+                    bufferline_geometry(status, self.logical_width());
+                let tab_y = bar_y + 3.0;
+                let tab_h = STATUS_H - 6.0;
+                if overflow {
+                    self.last_buffer_hits
+                        .push((66.0, tab_y, 18.0, tab_h, BufferHit::ScrollBack));
+                    self.last_buffer_hits.push((
+                        84.0,
+                        tab_y,
+                        18.0,
+                        tab_h,
+                        BufferHit::ScrollForward,
+                    ));
+                    if start > 0 {
+                        self.push_icon(
+                            "chevron-left",
+                            &self.theme.icon.clone(),
+                            69.0,
+                            tab_y + 2.0,
+                            14.0,
+                            1.0,
+                            &mut overlay_media_instances,
+                            &mut overlay_media_draws,
+                        );
+                    }
+                    if start + visible < status.buffers.len() {
+                        self.push_icon(
+                            "chevron-right",
+                            &self.theme.icon.clone(),
+                            87.0,
+                            tab_y + 2.0,
+                            14.0,
+                            1.0,
+                            &mut overlay_media_instances,
+                            &mut overlay_media_draws,
+                        );
+                    }
+                }
+                for index in start..(start + visible).min(status.buffers.len()) {
+                    let x = first_x + (index - start) as f32 * tab_width;
+                    let active = status.active_buffer == Some(index);
+                    if active {
+                        overlay_quads.push(QuadInstance {
+                            pos: [x, tab_y],
+                            size: [tab_width, tab_h],
+                            color: self.theme.sel_color(0.7),
+                        });
+                        overlay_quads.push(QuadInstance {
+                            pos: [x, tab_y + tab_h - 2.0],
+                            size: [tab_width, 2.0],
+                            color: self.theme.accent4(1.0),
+                        });
+                    }
+                    self.last_buffer_hits.push((
+                        x,
+                        tab_y,
+                        tab_width,
+                        tab_h,
+                        BufferHit::Select(index),
+                    ));
+                    let close_x = x + tab_width - 19.0;
+                    self.last_buffer_hits.push((
+                        close_x,
+                        tab_y,
+                        19.0,
+                        tab_h,
+                        BufferHit::Close(index),
+                    ));
+                    let close_color = if active {
+                        self.theme.icon.clone()
+                    } else {
+                        self.theme.icon_disabled.clone()
+                    };
+                    self.push_icon(
+                        "x",
+                        &close_color,
+                        close_x + 4.0,
+                        tab_y + 4.0,
+                        11.0,
+                        0.85,
+                        &mut overlay_media_instances,
+                        &mut overlay_media_draws,
+                    );
+                    if index + 1 < (start + visible).min(status.buffers.len()) {
+                        overlay_quads.push(QuadInstance {
+                            pos: [x + tab_width - 1.0, tab_y + 4.0],
+                            size: [1.0, tab_h - 8.0],
+                            color: self.theme.border4(0.55),
+                        });
+                    }
+                }
+            } else {
+                self.last_buffer_hits.clear();
             }
-            self.last_settings_button = Some((btn_x, bar_y + 3.0, 32.0, STATUS_H - 6.0));
-            self.push_icon(
-                "settings",
-                &self.theme.icon.clone(),
-                btn_x + 8.0,
-                bar_y + 3.0 + (STATUS_H - 6.0 - 16.0) / 2.0,
-                16.0,
-                1.0,
-                &mut overlay_media_instances,
-                &mut overlay_media_draws,
-            );
+            self.last_settings_button = None;
+        } else {
+            self.last_settings_button = None;
+            self.last_buffer_hits.clear();
         }
         // The caret is not baked into the cached scene; it's drawn fresh
         // in the present pass below.
@@ -11874,7 +12922,7 @@ impl Renderer {
         }
 
         // Status bar text (left/right aligned within the bottom bar).
-        {
+        if settings.is_none() && home.is_none() {
             let bar_top = self.logical_height() - STATUS_H;
             let status_metrics = Metrics::new(14.0, 20.0);
             let status_bounds = TextBounds {
@@ -11884,12 +12932,21 @@ impl Renderer {
                 bottom: self.config.height as i32,
             };
             let mut left_buf = Buffer::new(&mut self.font_system, status_metrics);
-            left_buf.set_size(None, None);
             let left_text = if status.mode.is_empty() {
                 status.left.clone()
+            } else if status.left.is_empty() {
+                status.mode.clone()
             } else {
                 format!("{}   {}", status.mode, status.left)
             };
+            let left_max_w = if status.buffers.is_empty() {
+                None
+            } else {
+                let (first_x, _, _, _, overflow) =
+                    bufferline_geometry(status, self.logical_width());
+                Some((first_x - if overflow { 40.0 } else { 18.0 }).max(54.0))
+            };
+            left_buf.set_size(left_max_w, Some(STATUS_H - 2.0));
             left_buf.set_text(
                 &left_text,
                 &Attrs::new()
@@ -11908,6 +12965,42 @@ impl Renderer {
                 status_bounds,
                 self.theme.text_color(),
             ));
+            if !status.buffers.is_empty() {
+                let (first_x, tab_width, visible, start, _) =
+                    bufferline_geometry(status, self.logical_width());
+                for index in start..(start + visible).min(status.buffers.len()) {
+                    let title = &status.buffers[index].title;
+                    let active = status.active_buffer == Some(index);
+                    let color = if active {
+                        self.theme.text_bright
+                    } else {
+                        self.theme.text_muted
+                    };
+                    let mut buf = Buffer::new(&mut self.font_system, Metrics::new(12.0, 16.0));
+                    buf.set_size(Some((tab_width - 28.0).max(12.0)), Some(18.0));
+                    buf.set_text(
+                        title,
+                        &Attrs::new()
+                            .family(Family::Name(&self.ui_font))
+                            .weight(if active {
+                                Weight::MEDIUM
+                            } else {
+                                Weight::NORMAL
+                            })
+                            .color(Color::rgb(color.0, color.1, color.2)),
+                        Shaping::Advanced,
+                        None,
+                    );
+                    buf.shape_until_scroll(&mut self.font_system, false);
+                    overlay_specs.push((
+                        Rc::new(buf),
+                        first_x + (index - start) as f32 * tab_width + 7.0,
+                        bar_top + 5.0,
+                        status_bounds,
+                        Color::rgb(color.0, color.1, color.2),
+                    ));
+                }
+            }
             let mut right_buf = Buffer::new(&mut self.font_system, status_metrics);
             right_buf.set_size(None, None);
             right_buf.set_text(
@@ -12662,6 +13755,7 @@ impl Renderer {
 
         self.draw_snow(&mut encoder, &view);
         self.draw_drag_layer(&mut encoder, &view);
+        self.draw_rounded_corners(&mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(frame);
         self.scene_key = Some(self.scene_key(
@@ -12675,6 +13769,7 @@ impl Renderer {
             link_preview,
             database,
             settings,
+            home,
             emoji,
             block_menu,
             status,

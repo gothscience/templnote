@@ -182,7 +182,8 @@ fn move_path(src: &Path, dest: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
             copy_recursive(src, dest)?;
-            if src.is_dir() {
+            let meta = std::fs::symlink_metadata(src)?;
+            if meta.is_dir() && !meta.file_type().is_symlink() {
                 std::fs::remove_dir_all(src)?;
             } else {
                 std::fs::remove_file(src)?;
@@ -200,7 +201,10 @@ fn copy_recursive(src: &Path, dest: &Path) -> Result<()> {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, dest)?;
         #[cfg(not(unix))]
-        let _ = target;
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("cannot copy symlink across devices: {}", src.display()),
+        )));
         return Ok(());
     }
     if meta.is_dir() {
@@ -257,6 +261,53 @@ fn deletion_date_now() -> String {
 /// ending in `.db`/`.templ` are taken as the file itself,
 /// anything else is treated as a directory containing
 /// `Untitled.templ`.
+/// Default app-managed data directory: `$XDG_DATA_HOME/templnote` if set
+/// and absolute, otherwise `~/.local/share/templnote`.
+pub fn default_data_dir() -> PathBuf {
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| Path::new(&home).join(".local").join("share"))
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    data_home.join("templnote")
+}
+
+/// Default single workspace database path:
+/// `$TEMPLNOTE_WORKSPACE` if set, otherwise `~/.local/share/templnote/workspace.db`.
+pub fn default_workspace_db_path() -> PathBuf {
+    if let Ok(value) = std::env::var("TEMPLNOTE_WORKSPACE")
+        && !value.is_empty()
+    {
+        return resolve_workspace_db(Path::new(&value));
+    }
+    default_data_dir().join("workspace.db")
+}
+
+fn attachment_ext(filename: &str, mime: &str) -> String {
+    if let Some(ext) = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return ext;
+    }
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "application/pdf" => "pdf",
+        _ => "bin",
+    }
+    .to_owned()
+}
+
 pub fn resolve_workspace_db(path: &Path) -> PathBuf {
     if path
         .extension()
@@ -264,7 +315,7 @@ pub fn resolve_workspace_db(path: &Path) -> PathBuf {
     {
         path.to_path_buf()
     } else {
-        path.join("Untitled.templ")
+        path.join("workspace.db")
     }
 }
 
@@ -338,6 +389,56 @@ impl Workspace {
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
+
+    /// Directory where file-backed attachment originals are stored
+    /// (`<db_parent>/attachments`).
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("attachments")
+    }
+
+    /// Resolves the full on-disk path for a stored relative attachment path,
+    /// rejecting absolute paths, parent traversal (`..`), and symlinks outside
+    /// `attachments_dir()`.
+    pub fn attachment_file_path(&self, rel_path: &str) -> Result<PathBuf> {
+        let rel = Path::new(rel_path);
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("invalid attachment rel_path: {rel_path}"),
+            )));
+        }
+        let base = self.db_path.parent().unwrap_or_else(|| Path::new("."));
+        let full = base.join(rel);
+        let att_dir = self.attachments_dir();
+        if !full.starts_with(&att_dir) {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("attachment path escapes attachments dir: {rel_path}"),
+            )));
+        }
+        if full
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing symlinked attachment: {rel_path}"),
+            )));
+        }
+        Ok(full)
+    }
 }
 
 const SCHEMA_V3: &str = "
@@ -380,6 +481,7 @@ CREATE TABLE attachments (
     mime TEXT NOT NULL,
     size INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
+    rel_path TEXT,
     data BLOB NOT NULL,
     created_at INTEGER NOT NULL
 );
@@ -472,6 +574,7 @@ CREATE TABLE attachments (
     mime TEXT NOT NULL,
     size INTEGER NOT NULL,
     sha256 TEXT NOT NULL,
+    rel_path TEXT,
     data BLOB NOT NULL,
     created_at INTEGER NOT NULL
 );
@@ -502,10 +605,10 @@ impl Workspace {
         }
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA foreign_keys=ON;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;",
+             PRAGMA synchronous=NORMAL;",
         )?;
         let mut workspace = Self { conn, db_path };
         workspace.migrate()?;
@@ -538,7 +641,7 @@ impl Workspace {
         let version: i64 = self
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        match version {
+        let res = match version {
             0 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(SCHEMA_V3)?;
@@ -609,7 +712,21 @@ impl Workspace {
             }
             7 => Ok(()),
             other => Err(StorageError::UnsupportedSchema(other)),
+        };
+        res?;
+        // Ensure file-backed attachment rel_path column exists on legacy v7 DBs.
+        let has_rel_path: bool = self
+            .conn
+            .prepare("PRAGMA table_info(attachments)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .flatten()
+            .any(|name| name == "rel_path");
+        if !has_rel_path {
+            let _ = self
+                .conn
+                .execute("ALTER TABLE attachments ADD COLUMN rel_path TEXT", []);
         }
+        Ok(())
     }
 
     pub fn create_page(&mut self, title: &str) -> Result<PageData> {
@@ -840,10 +957,18 @@ impl Workspace {
                 let kids = children.remove(&top.id).unwrap_or_default();
                 let mut by_col: std::collections::BTreeMap<u32, Vec<BlockDto>> =
                     std::collections::BTreeMap::new();
+                let mut max_col = top.column_weights.len();
                 for kid in kids {
+                    max_col = max_col.max(kid.column as usize + 1);
                     by_col.entry(kid.column).or_default().push(kid);
                 }
-                top.columns = Some(by_col.into_values().collect());
+                let mut cols: Vec<Vec<BlockDto>> = vec![Vec::new(); max_col];
+                for (c, col_kids) in by_col {
+                    if let Some(slot) = cols.get_mut(c as usize) {
+                        *slot = col_kids;
+                    }
+                }
+                top.columns = Some(cols);
             }
         }
         // Anything left in the children map never found its
@@ -1050,6 +1175,11 @@ impl Workspace {
         // the sanitized DTOs are reused for insertion below.
         let mut sanitized: Vec<BlockDto> = Vec::with_capacity(upserts.len());
         for upsert in upserts {
+            if !upsert.pos.is_finite() {
+                return Err(StorageError::InvalidBlockType(
+                    "block position must be finite".to_owned(),
+                ));
+            }
             let mut dto = crate::block_to_dto(&upsert.block.to_block()?);
             dto.parent_id = upsert.block.parent_id.clone();
             dto.column = upsert.block.column;
@@ -1083,7 +1213,6 @@ impl Workspace {
                                      callout_kind, collapsed, align, font, column_idx, column_weights, content_json, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
                  ON CONFLICT(id) DO UPDATE SET
-                   page_id = excluded.page_id,
                    parent_block_id = excluded.parent_block_id,
                    pos = excluded.pos,
                    kind = excluded.kind,
@@ -1099,7 +1228,8 @@ impl Workspace {
                    column_idx = excluded.column_idx,
                    column_weights = excluded.column_weights,
                    content_json = excluded.content_json,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at
+                 WHERE blocks.page_id = excluded.page_id",
             )?;
             for (upsert, block) in upserts.iter().zip(&sanitized) {
                 let weights_json = if block.column_weights.is_empty() {
@@ -1360,6 +1490,20 @@ impl Workspace {
                 "unknown property: {property_id}"
             )));
         };
+        let parent_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT parent_id FROM pages WHERE id = ?1",
+                params![page_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if parent_id.as_deref() != Some(database.page_id.as_str()) {
+            return Err(StorageError::InvalidBlockType(format!(
+                "page {page_id} does not belong to database {database_id}"
+            )));
+        }
         if property.kind == "title" {
             let title = value.as_str().ok_or_else(|| {
                 StorageError::InvalidBlockType("title property must be a string".into())
@@ -1569,8 +1713,8 @@ impl Workspace {
         // Bump the revision so external-change detection (GUI
         // watcher, MCP optimistic concurrency) sees the rename.
         let changed = self.conn.execute(
-            "UPDATE pages SET title = ?1, updated_at = ?2, revision = revision + 1 WHERE id = ?3",
-            params![title, now_ms(), page_id],
+            "UPDATE pages SET title = ?1, updated_at = ?2, revision = MIN(revision + 1, ?4) WHERE id = ?3",
+            params![title, now_ms(), page_id, i64::MAX],
         )?;
         Ok(changed > 0)
     }
@@ -1582,8 +1726,8 @@ impl Workspace {
         Ok(changed > 0)
     }
 
-    /// Stores an attachment blob, deduplicated by SHA-256: storing the
-    /// same bytes twice returns the existing attachment.
+    /// Stores an attachment on disk under `<db_parent>/attachments/<sha256>.<ext>`
+    /// (deduplicated by SHA-256), keeping only metadata + `rel_path` in SQLite.
     pub fn add_attachment(
         &mut self,
         filename: &str,
@@ -1594,36 +1738,59 @@ impl Workspace {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let existing = self.conn.query_row(
-            "SELECT id, filename, mime, size, sha256 FROM attachments WHERE sha256 = ?1",
-            params![sha256],
-            |row| {
-                Ok(AttachmentSummary {
-                    id: row.get(0)?,
-                    filename: row.get(1)?,
-                    mime: row.get(2)?,
-                    size: row.get(3)?,
-                    sha256: row.get(4)?,
-                })
-            },
-        );
-        if let Ok(summary) = existing {
+        let existing = self
+            .conn
+            .query_row(
+                "SELECT id, filename, mime, size, sha256 FROM attachments WHERE sha256 = ?1",
+                params![sha256],
+                |row| {
+                    Ok(AttachmentSummary {
+                        id: row.get(0)?,
+                        filename: row.get(1)?,
+                        mime: row.get(2)?,
+                        size: row.get(3)?,
+                        sha256: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(summary) = existing {
             return Ok(summary);
         }
+        let ext = attachment_ext(filename, mime);
+        let rel_path = format!("attachments/{sha256}.{ext}");
+        let dest = self.attachment_file_path(&rel_path)?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let id = generate_id();
-        self.conn.execute(
-            "INSERT INTO attachments (id, filename, mime, size, sha256, data, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        let wrote_new_file = if !dest.exists() {
+            let tmp = dest.with_extension(format!("{ext}.{id}.tmp"));
+            std::fs::write(&tmp, data)?;
+            std::fs::rename(&tmp, &dest)?;
+            true
+        } else {
+            false
+        };
+        let insert_res = self.conn.execute(
+            "INSERT INTO attachments (id, filename, mime, size, sha256, rel_path, data, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, X'', ?7)",
             params![
                 id,
                 filename,
                 mime,
                 data.len() as i64,
                 sha256,
-                data,
+                rel_path,
                 now_ms()
             ],
-        )?;
+        );
+        if let Err(e) = insert_res {
+            if wrote_new_file {
+                let _ = std::fs::remove_file(&dest);
+            }
+            return Err(e.into());
+        }
         Ok(AttachmentSummary {
             id,
             filename: filename.to_owned(),
@@ -1633,7 +1800,7 @@ impl Workspace {
         })
     }
 
-    /// Filename/mime for an attachment without loading its blob
+    /// Filename/mime for an attachment without loading its bytes
     /// (used when only the display label is needed).
     pub fn get_attachment_info(&self, id: &str) -> Result<Option<(String, String)>> {
         let info = self
@@ -1648,23 +1815,79 @@ impl Workspace {
     }
 
     pub fn get_attachment(&self, id: &str) -> Result<Option<AttachmentData>> {
-        let attachment = self
+        let row: Option<(String, String, String, i64, Option<String>, Vec<u8>)> = self
             .conn
             .query_row(
-                "SELECT id, filename, mime, size, data FROM attachments WHERE id = ?1",
+                "SELECT id, filename, mime, size, rel_path, data FROM attachments WHERE id = ?1",
                 params![id],
                 |row| {
-                    Ok(AttachmentData {
-                        id: row.get(0)?,
-                        filename: row.get(1)?,
-                        mime: row.get(2)?,
-                        size: row.get(3)?,
-                        data: row.get(4)?,
-                    })
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
                 },
             )
             .optional()?;
-        Ok(attachment)
+        let Some((id, filename, mime, size, rel_path, blob)) = row else {
+            return Ok(None);
+        };
+        let data = if let Some(rel) = rel_path.filter(|s| !s.is_empty()) {
+            let path = self.attachment_file_path(&rel)?;
+            match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) if !blob.is_empty() => blob,
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+        } else {
+            blob
+        };
+        Ok(Some(AttachmentData {
+            id,
+            filename,
+            mime,
+            size,
+            data,
+        }))
+    }
+
+    /// Deletes an attachment row and unlinks its backing file on disk
+    /// if no other attachment row still references that `rel_path`.
+    pub fn delete_attachment(&mut self, id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let rel_path: Option<String> = tx
+            .query_row(
+                "SELECT rel_path FROM attachments WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let changed = tx.execute("DELETE FROM attachments WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        let unlink_rel = if let Some(rel) = rel_path.filter(|s| !s.is_empty()) {
+            let refs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM attachments WHERE rel_path = ?1",
+                params![rel],
+                |row| row.get(0),
+            )?;
+            if refs == 0 { Some(rel) } else { None }
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some(rel) = unlink_rel
+            && let Ok(path) = self.attachment_file_path(&rel)
+            && path.exists()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+        Ok(true)
     }
 
     pub fn list_attachments(&self) -> Result<Vec<AttachmentSummary>> {
@@ -1865,24 +2088,47 @@ fn migrate_legacy_workspace_inner(
             };
             id_map.insert(old_id.clone(), new_page.id.clone());
             let mut blocks = old_page.blocks.clone();
-            for block in &mut blocks {
-                if let Some(old_att) = &block.attachment_id {
-                    if let Some(new_att) = att_map.get(old_att) {
-                        block.attachment_id = Some(new_att.clone());
-                    } else if let Some(data) = src.get_attachment(old_att)? {
-                        attachment_bytes = attachment_bytes.saturating_add(data.data.len() as u64);
-                        if attachment_bytes > MAX_LEGACY_ATTACHMENT_BYTES {
-                            return Err(StorageError::Io(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                "legacy workspace attachments exceed migration byte cap",
-                            )));
+            fn remap_block_attachments(
+                blocks: &mut [BlockDto],
+                src: &Workspace,
+                dst: &mut Workspace,
+                att_map: &mut std::collections::HashMap<String, String>,
+                attachment_bytes: &mut u64,
+            ) -> Result<()> {
+                for block in blocks {
+                    if let Some(old_att) = &block.attachment_id {
+                        if let Some(new_att) = att_map.get(old_att) {
+                            block.attachment_id = Some(new_att.clone());
+                        } else if let Some(data) = src.get_attachment(old_att)? {
+                            *attachment_bytes =
+                                attachment_bytes.saturating_add(data.data.len() as u64);
+                            if *attachment_bytes > MAX_LEGACY_ATTACHMENT_BYTES {
+                                return Err(StorageError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "legacy workspace attachments exceed migration byte cap",
+                                )));
+                            }
+                            let summary =
+                                dst.add_attachment(&data.filename, &data.mime, &data.data)?;
+                            att_map.insert(old_att.clone(), summary.id.clone());
+                            block.attachment_id = Some(summary.id);
                         }
-                        let summary = dst.add_attachment(&data.filename, &data.mime, &data.data)?;
-                        att_map.insert(old_att.clone(), summary.id.clone());
-                        block.attachment_id = Some(summary.id);
+                    }
+                    if let Some(cols) = &mut block.columns {
+                        for col in cols {
+                            remap_block_attachments(col, src, dst, att_map, attachment_bytes)?;
+                        }
                     }
                 }
+                Ok(())
             }
+            remap_block_attachments(
+                &mut blocks,
+                &src,
+                &mut dst,
+                &mut att_map,
+                &mut attachment_bytes,
+            )?;
             dst.save_blocks(&new_page.id, &blocks, Some(1))?;
             if let Some(database) = src.get_database_for_page(old_id)? {
                 let new_db = dst.create_database(
@@ -1908,7 +2154,7 @@ fn migrate_legacy_workspace_inner(
             };
             let properties = src.get_properties(old_id, &old_db.id)?;
             for (property_id, value) in properties {
-                let _ = dst.set_property(new_row, new_db, &property_id, &value);
+                dst.set_property(new_row, new_db, &property_id, &value)?;
             }
         }
         created += 1;

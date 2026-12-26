@@ -1,7 +1,9 @@
 mod renderer;
 
+mod app_buffers;
 mod app_database;
 mod app_fields;
+mod app_home;
 mod app_input;
 mod app_links;
 mod app_media;
@@ -27,10 +29,11 @@ use editor_core::{
 };
 use renderer::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
-    CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS, EMOJI_VISIBLE_ROWS,
-    EmojiView, FontDropdownView, HeaderHit, PanelHeaderButton, PanelSide, Renderer, RightPanelView,
-    RowCaret, RowCaretKind, SIDEBAR_ROW_H, SettingsView, SidebarRowView, SidebarView, StatusView,
-    SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
+    BufferHit, CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS,
+    EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, HeaderHit, HomeDocView, HomeHit, HomeView,
+    PanelHeaderButton, PanelSide, Renderer, RightPanelView, RowCaret, RowCaretKind, SIDEBAR_ROW_H,
+    SettingsView, SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView,
+    TableFocusView, ToolbarAction, ToolbarView,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -44,7 +47,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use templnote_storage::{
     BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, LinkRef, PropertyDef, Workspace,
-    block_to_dto, default_library_dir, import_markdown_file, migrate_and_remove_legacy_workspace,
+    block_to_dto, default_library_dir, default_workspace_db_path, import_markdown_file,
+    migrate_and_remove_legacy_workspace,
     resolve_workspace_db, scan_templ_files,
 };
 use winit::{
@@ -970,31 +974,6 @@ fn take_range_selection(buffer: &mut String, sel: &mut Option<(usize, usize)>) -
     true
 }
 
-/// Byte range inserted into `new` relative to `prev` (common
-/// prefix/suffix diff), for insert-flash highlighting. None when
-/// `new` is not longer than `prev` or nothing was inserted.
-fn inserted_range(prev: &str, new: &str) -> Option<(usize, usize)> {
-    if new.len() <= prev.len() {
-        return None;
-    }
-    let mut start = 0usize;
-    for (a, b) in prev.chars().zip(new.chars()) {
-        if a != b {
-            break;
-        }
-        start += a.len_utf8();
-    }
-    let mut suffix = 0usize;
-    for (a, b) in prev.chars().rev().zip(new.chars().rev()) {
-        if a != b || start + suffix + a.len_utf8() > prev.len() {
-            break;
-        }
-        suffix += a.len_utf8();
-    }
-    let end = new.len() - suffix;
-    (start < end).then_some((start, end))
-}
-
 /// Single-line paste form (newlines become spaces): modal
 /// fields are one-line buffers.
 fn single_line(text: &str) -> String {
@@ -1235,6 +1214,20 @@ struct App {
     last_click: Option<(Instant, PhysicalPosition<f64>, u32)>,
     storage: Option<Workspace>,
     page_id: Option<String>,
+    /// Session-only open document buffers (one per .templ file).
+    open_buffers: Vec<app_buffers::OpenBuffer>,
+    /// Active entry in `open_buffers`; avoids filesystem checks per frame.
+    active_buffer: Option<usize>,
+    /// First visible tab in the bottom bufferline.
+    buffer_start: usize,
+    /// True while no document is open (home screen).
+    home_open: bool,
+    /// Recent/favorite documents shown on the home screen.
+    home_favorites: Vec<app_home::HomeEntry>,
+    home_recents: Vec<app_home::HomeEntry>,
+    home_selected: usize,
+    home_hover_anims: HashMap<HomeHit, Spring>,
+    home_version: u64,
     page_title: String,
     page_revision: u64,
     saved_doc_revision: u64,
@@ -1289,6 +1282,7 @@ struct App {
     expanded_nodes: HashSet<String>,
     selected_node: Option<String>,
     left_panel: PanelState,
+    saved_panels: Option<(bool, bool)>,
     right_panel: PanelState,
     panel_focus: PanelFocus,
     sidebar_scroll: f32,
@@ -1441,7 +1435,6 @@ struct App {
     /// have no persistent active-selected background).
     toolbar_hover_anims: HashMap<renderer::ToolbarAction, Spring>,
     /// Status-bar gear hover fade (two-way spring).
-    gear_hover_spring: Spring,
     /// Document caret glide (drives the renderer's caret offset).
     doc_glide: CaretGlide,
     /// Caret glides for the remaining text inputs, sampled and
@@ -1451,10 +1444,6 @@ struct App {
     switcher_glide: CaretGlide,
     emoji_glide: CaretGlide,
     db_glide: CaretGlide,
-    /// Active insert flashes: (field, start instant, byte range).
-    field_flashes: Vec<(FieldKind, Instant, usize, usize)>,
-    /// Previous live buffers per field for flash diffing.
-    field_prev_buffers: Vec<(FieldKind, String)>,
     /// Document selection-fade animation start + last seen range.
     sel_fade_start: Option<Instant>,
     prev_doc_sel: Option<(Cursor, Cursor)>,
@@ -1571,7 +1560,10 @@ fn block_fingerprint(block: &Block, pos: usize) -> u64 {
     hasher.finish()
 }
 
-fn initial_from_library(dir: &Path) -> PathBuf {
+/// Most recently modified `.templ` file in the library, or `None`
+/// when the library is empty (the home screen opens instead of
+/// auto-creating an Untitled document).
+fn initial_from_library(dir: &Path) -> Option<PathBuf> {
     let legacy = dir.join("workspace.db");
     if legacy.exists() {
         match migrate_and_remove_legacy_workspace(&legacy, dir) {
@@ -1581,12 +1573,11 @@ fn initial_from_library(dir: &Path) -> PathBuf {
             Err(e) => eprintln!("Legacy workspace migration failed (kept workspace.db): {e}"),
         }
     }
-    let recent = scan_templ_files(dir).into_iter().max_by_key(|path| {
+    scan_templ_files(dir).into_iter().max_by_key(|path| {
         std::fs::metadata(path)
             .and_then(|metadata| metadata.modified())
             .ok()
-    });
-    recent.unwrap_or_else(|| dir.join("Untitled.templ"))
+    })
 }
 
 enum StartupTarget {
@@ -1620,7 +1611,7 @@ fn startup_target_from_args() -> StartupTarget {
             return StartupTarget::File(PathBuf::from(arg));
         }
     }
-    StartupTarget::Library(default_library_dir())
+    StartupTarget::Db(default_workspace_db_path())
 }
 
 /// Watches the portal color-scheme (`org.freedesktop.appearance`)
@@ -2059,12 +2050,13 @@ impl App {
         self.switcher_glide.step(dt);
         self.emoji_glide.step(dt);
         self.db_glide.step(dt);
-        // Selection fade-in and per-field insert flashes.
+        // Selection fade-in and per-field insert flashes are currently
+        // disabled (stubs return 1.0 / None); avoid per-frame diffing
+        // and 300ms idle redraw storms.
         let sel_alpha = self.selection_fade_alpha(now);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_selection_alpha(sel_alpha);
         }
-        self.update_field_flashes(now);
         for anim in [&mut self.left_panel_anim, &mut self.right_panel_anim] {
             if let Some(spring) = anim {
                 spring.step(dt);
@@ -2340,14 +2332,23 @@ impl App {
                     .retarget(1.0);
             }
             app_views::step_hover_anims(&mut self.toolbar_hover_anims, dt);
-            let gear_hovered = self.pointer_inside
-                && self
-                    .renderer
-                    .as_ref()
-                    .is_some_and(|r| r.settings_button_at_point(lx, ly));
-            self.gear_hover_spring
-                .retarget(if gear_hovered { 1.0 } else { 0.0 });
-            self.gear_hover_spring.step(dt);
+            if self.home_open {
+                let home_hovered = if self.pointer_inside {
+                    self.renderer.as_ref().and_then(|r| r.home_at_point(lx, ly))
+                } else {
+                    None
+                };
+                for (hit, spring) in &mut self.home_hover_anims {
+                    spring.retarget(if Some(*hit) == home_hovered { 1.0 } else { 0.0 });
+                }
+                if let Some(hit) = home_hovered {
+                    self.home_hover_anims
+                        .entry(hit)
+                        .or_insert_with(Spring::hover)
+                        .retarget(1.0);
+                }
+                app_views::step_hover_anims(&mut self.home_hover_anims, dt);
+            }
         }
         if let Some(spring) = &mut self.settings_alpha_spring {
             spring.step(dt);
@@ -2521,69 +2522,6 @@ impl App {
         None
     }
 
-    /// Diffs each active field's live buffer against last frame's
-    /// and records an insert flash for inserted ranges (the same
-    /// diff the document editor's insert flash uses).
-    fn update_field_flashes(&mut self, now: Instant) {
-        // Take the prev/flash stores out so live buffers can be
-        // borrowed by reference (no per-frame clones of every
-        // active field's text).
-        let mut prev_buffers = std::mem::take(&mut self.field_prev_buffers);
-        let mut flashes = std::mem::take(&mut self.field_flashes);
-        let mut currents: Vec<(FieldKind, &str)> = Vec::new();
-        if let Some(edit) = &self.title_edit {
-            currents.push((FieldKind::Title, &edit.buffer));
-        }
-        if let Some(edit) = &self.meta_edit {
-            currents.push((FieldKind::Meta, &edit.buffer));
-        }
-        if let Some(edit) = &self.sidebar_edit {
-            currents.push((FieldKind::Rename, &edit.buffer));
-        }
-        if let Some(edit) = &self.table_edit {
-            currents.push((FieldKind::Table, &edit.text));
-        }
-        if let Some(sw) = &self.switcher {
-            currents.push((FieldKind::Switcher, &sw.query));
-        }
-        if let Some(picker) = &self.emoji_picker {
-            currents.push((FieldKind::Emoji, &picker.query));
-        }
-        if let Some(db) = &self.database
-            && let Some(editing) = &db.editing
-        {
-            currents.push((FieldKind::Db, editing));
-        }
-        for (kind, buf) in &currents {
-            let prev = prev_buffers
-                .iter()
-                .find(|(k, _)| k == kind)
-                .map(|(_, s)| s.as_str());
-            if let Some(prev) = prev
-                && prev != *buf
-                && let Some((start, end)) = inserted_range(prev, buf)
-            {
-                flashes.retain(|(k, _, _, _)| k != kind);
-                flashes.push((*kind, now, start, end));
-            }
-        }
-        prev_buffers.retain(|(k, _)| currents.iter().any(|(ck, _)| ck == k));
-        for (kind, buf) in currents {
-            if let Some(slot) = prev_buffers.iter_mut().find(|(k, _)| *k == kind) {
-                if slot.1 != buf {
-                    slot.1 = buf.to_owned();
-                }
-            } else {
-                prev_buffers.push((kind, buf.to_owned()));
-            }
-        }
-        flashes.retain(|(k, at, _, _)| {
-            at.elapsed().as_secs_f32() < 0.3 && prev_buffers.iter().any(|(pk, _)| pk == k)
-        });
-        self.field_prev_buffers = prev_buffers;
-        self.field_flashes = flashes;
-    }
-
     fn clear_unfocused_selections(&mut self) {
         if self.panel_focus != PanelFocus::Editor && self.title_edit.is_some() {
             self.commit_title_edit();
@@ -2631,10 +2569,6 @@ impl App {
             || self.emoji_glide.active()
             || self.db_glide.active()
             || self.sel_fade_start.is_some()
-            || self
-                .field_flashes
-                .iter()
-                .any(|(_, at, _, _)| at.elapsed().as_secs_f32() < 0.3)
             || !self.cover_anim.settled(0.001)
             || !self.cover_hover_alpha.settled(0.001)
             || self.scroll_spring.is_some()
@@ -2643,7 +2577,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|r| r.scrollbar_animating())
             || !self.toolbar_hover_anims.is_empty()
-            || !self.gear_hover_spring.settled(0.001)
+            || !self.home_hover_anims.is_empty()
             || !self.panel_header_hover.is_empty()
             || self.left_panel_transition.is_some()
             || self.right_panel_transition.is_some()
@@ -2818,34 +2752,42 @@ impl App {
 
 impl ApplicationHandler<AppUserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let attrs = Window::default_attributes()
-            .with_title("templnote")
-            .with_decorations(false)
-            .with_inner_size(winit::dpi::LogicalSize::new(
-                self.startup_size.0 as f64,
-                self.startup_size.1 as f64,
-            ))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(
-                MIN_WINDOW_WIDTH as f64,
-                MIN_WINDOW_HEIGHT as f64,
-            ));
-        #[cfg(target_os = "linux")]
-        let attrs = {
-            let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
-                attrs,
-                "templnote",
-                "templnote",
-            );
-            winit::platform::x11::WindowAttributesExtX11::with_name(attrs, "templnote", "templnote")
+        let startup_size = self.startup_size;
+        let make_window = || {
+            let attrs = Window::default_attributes()
+                .with_title("templnote")
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_inner_size(winit::dpi::LogicalSize::new(
+                    startup_size.0 as f64,
+                    startup_size.1 as f64,
+                ))
+                .with_min_inner_size(winit::dpi::LogicalSize::new(
+                    MIN_WINDOW_WIDTH as f64,
+                    MIN_WINDOW_HEIGHT as f64,
+                ));
+            #[cfg(target_os = "linux")]
+            let attrs = {
+                let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                    attrs,
+                    "templnote",
+                    "templnote",
+                );
+                winit::platform::x11::WindowAttributesExtX11::with_name(
+                    attrs,
+                    "templnote",
+                    "templnote",
+                )
+            };
+            Arc::new(event_loop.create_window(attrs).unwrap())
         };
 
-        let window = Arc::new(event_loop.create_window(attrs).unwrap());
-        window.set_ime_allowed(true);
-        let mut renderer = Renderer::new(
-            window.clone(),
+        let (window, mut renderer) = Renderer::new(
+            &make_window,
             &|| event_loop.owned_display_handle(),
             self.event_proxy.clone(),
         );
+        window.set_ime_allowed(true);
         renderer.set_zoom(self.zoom);
         renderer.set_fonts(&self.editor_font, &self.ui_font, &self.code_font);
         renderer.set_editor_font_size(self.editor_font_size);
@@ -2877,17 +2819,19 @@ impl ApplicationHandler<AppUserEvent> for App {
         }
         renderer.set_backdrop_blur(self.backdrop_blur);
 
-        // Open the workspace and load its default page (in-memory only if
-        // storage is unavailable). A positional file argument may be a
-        // .templ document (opened directly) or a .md/.txt file (parsed
-        // and imported into a new .templ in the templnote folder).
+        // Open the workspace and load an existing page without ever
+        // creating an Untitled one; when there is no document to
+        // resume, show the home screen. A positional file argument
+        // may be a .templ document (opened directly) or a .md/.txt
+        // file (parsed and imported into a new .templ in the
+        // templnote folder).
         let (workspace_path, library_dir) = match startup_target_from_args() {
             StartupTarget::Db(path) => {
                 let dir = path
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("."));
-                (path, dir)
+                (Some(path), dir)
             }
             StartupTarget::Library(dir) => (initial_from_library(&dir), dir),
             StartupTarget::File(path) => {
@@ -2898,73 +2842,95 @@ impl ApplicationHandler<AppUserEvent> for App {
                         .parent()
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| PathBuf::from("."));
-                    (resolved, dir)
+                    (Some(resolved), dir)
                 } else {
                     let dest_dir = default_library_dir();
                     match import_markdown_file(&path, &dest_dir) {
                         Ok(templ_path) => {
                             eprintln!("Imported {} into {}", path.display(), templ_path.display());
-                            (templ_path, dest_dir)
+                            (Some(templ_path), dest_dir)
                         }
                         Err(e) => {
                             eprintln!(
                                 "Failed to import {}: {e} (opening default library)",
                                 path.display()
                             );
-                            let initial = initial_from_library(&dest_dir);
-                            (initial, dest_dir)
+                            (initial_from_library(&dest_dir), dest_dir)
                         }
                     }
                 }
             }
         };
-        self.library_dir = Some(library_dir);
-        match Workspace::open(&workspace_path) {
-            Ok(mut storage) => match storage.ensure_default_page() {
-                Ok(page) => {
-                    let page_id = page.id.clone();
-                    let title = page.title.clone();
-                    match storage.load_document(&page_id) {
-                        Ok(Some((_title, doc, revision))) => {
-                            self.doc = doc;
-                            self.doc_vim.reset_transient();
-                            self.doc_vim.set_mode(vim::VimMode::Normal);
-                            self.vim_visual = None;
-                            self.page_revision = revision;
-                            self.saved_doc_revision = self.doc.revision();
-                            self.last_seen_doc_revision = self.doc.revision();
-                            self.reset_saved_blocks();
+        self.library_dir = Some(library_dir.clone());
+        self.index = LibraryIndex::open(&library_dir).ok();
+        self.start_indexer(library_dir.clone());
+
+        let mut loaded = false;
+        if let Some(path) = &workspace_path {
+            match Workspace::open(path) {
+                Ok(storage) => {
+                    if let Some(page_id) = app_home::preferred_existing_page(&storage) {
+                        let title = match storage.load_document(&page_id) {
+                            Ok(Some((_title, doc, revision))) => {
+                                self.doc = doc;
+                                self.doc_vim.reset_transient();
+                                self.doc_vim.set_mode(vim::VimMode::Normal);
+                                self.vim_visual = None;
+                                self.page_revision = revision;
+                                self.saved_doc_revision = self.doc.revision();
+                                self.last_seen_doc_revision = self.doc.revision();
+                                self.reset_saved_blocks();
+                                Some(_title)
+                            }
+                            Ok(None) => {
+                                eprintln!("Startup page vanished during load");
+                                None
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to load startup page: {e}");
+                                None
+                            }
+                        };
+                        if let Some(title) = title {
+                            self.page_id = Some(page_id);
+                            self.home_open = false;
+                            if let Some((left, right)) = self.saved_panels.take() {
+                                self.left_panel.open = left;
+                                self.right_panel.open = right;
+                            }
                             self.page_title = title.clone();
+                            self.storage = Some(storage);
+                            self.track_active_buffer();
+                            // Startup loads the page directly (no
+                            // switch_to_page): populate inspector
+                            // data (meta/tags/backlinks/broken links)
+                            // here too.
+                            self.refresh_inspector();
+                            self.start_storage_watcher(path);
                             window.set_title(&format!("templnote — {title}"));
+                            loaded = true;
                         }
-                        Ok(None) => eprintln!("Default page vanished during load"),
-                        Err(e) => eprintln!("Failed to load default page: {e}"),
                     }
-                    self.page_id = Some(page_id);
-                    self.storage = Some(storage);
-                    // Startup loads the page directly (no
-                    // switch_to_page): populate inspector data
-                    // (meta/tags/backlinks/broken links) here too.
-                    self.refresh_inspector();
-                    self.start_storage_watcher(&workspace_path);
                 }
-                Err(e) => eprintln!("Failed to open default page: {e}"),
-            },
-            Err(e) => {
-                eprintln!(
-                    "Failed to open workspace at {}: {e} (continuing in-memory)",
-                    workspace_path.display()
-                );
+                Err(e) => {
+                    eprintln!(
+                        "Failed to open workspace at {}: {e} (showing home)",
+                        path.display()
+                    );
+                }
             }
+        }
+        if !loaded {
+            self.enter_home();
+        } else {
+            self.open_buffers.clear();
+            self.active_buffer = None;
+            self.enter_home();
         }
 
         window.request_redraw();
 
-        if let Some(dir) = self.library_dir.clone() {
-            self.index = LibraryIndex::open(&dir).ok();
-            self.start_indexer(dir);
-            self.rebuild_library_tree();
-        }
+        self.rebuild_library_tree();
         self.refresh_database_state();
 
         self.window = Some(window);
@@ -3191,7 +3157,23 @@ impl ApplicationHandler<AppUserEvent> for App {
                             .renderer
                             .as_ref()
                             .is_some_and(|r| r.separator_at_point(lx, ly).is_some());
-                    if over_sep != self.cursor_ew_resize {
+                    if let Some(dir) = self.resize_direction_at(lx, ly) {
+                        if let Some(window) = &self.window {
+                            use winit::window::{CursorIcon, ResizeDirection};
+                            let icon = match dir {
+                                ResizeDirection::North => CursorIcon::NResize,
+                                ResizeDirection::South => CursorIcon::SResize,
+                                ResizeDirection::East => CursorIcon::EResize,
+                                ResizeDirection::West => CursorIcon::WResize,
+                                ResizeDirection::NorthEast => CursorIcon::NeResize,
+                                ResizeDirection::NorthWest => CursorIcon::NwResize,
+                                ResizeDirection::SouthEast => CursorIcon::SeResize,
+                                ResizeDirection::SouthWest => CursorIcon::SwResize,
+                            };
+                            window.set_cursor(icon);
+                        }
+                        self.cursor_ew_resize = true;
+                    } else if over_sep != self.cursor_ew_resize {
                         self.cursor_ew_resize = over_sep;
                         if let Some(window) = &self.window {
                             window.set_cursor(if over_sep {
@@ -3226,6 +3208,26 @@ impl ApplicationHandler<AppUserEvent> for App {
                     || self.settings_open
                 {
                     self.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Middle,
+                ..
+            } => {
+                let (lx, ly) = self.logical_mouse_pos();
+                if let Some(hit) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|r| r.buffer_at_point(lx, ly))
+                {
+                    let idx = match hit {
+                        crate::BufferHit::Select(i) | crate::BufferHit::Close(i) => Some(i),
+                        _ => None,
+                    };
+                    if let Some(i) = idx {
+                        self.close_buffer(i);
+                    }
                 }
             }
             WindowEvent::MouseInput {
@@ -3365,6 +3367,9 @@ impl ApplicationHandler<AppUserEvent> for App {
                     self.library_dirty = false;
                     self.last_tree_rebuild = Some(Instant::now());
                     self.rebuild_library_tree();
+                    if self.home_open {
+                        self.refresh_home_entries();
+                    }
                     // The indexer may have just finished: backlinks
                     // and broken-link state can change without a
                     // page switch or save.
@@ -3386,6 +3391,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                 let block_menu = self.block_menu_view();
                 let table_focus = self.table_focus_view();
                 let header = self.header_view();
+                let home = self.home_view();
                 let column_hover = if let Some(drag) = &self.column_resize {
                     Some((drag.top, drag.boundary))
                 } else {
@@ -3460,6 +3466,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                         link_preview.as_ref(),
                         database.as_ref(),
                         settings.as_ref(),
+                        home.as_ref(),
                         emoji.as_ref(),
                         block_menu.as_ref(),
                         &status,
@@ -3664,6 +3671,14 @@ impl ApplicationHandler<AppUserEvent> for App {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if let Some(pos) = args.iter().position(|arg| arg == "--templnote-probe-gpu") {
+            let key = args.get(pos + 1).map(String::as_str).unwrap_or("{}");
+            renderer::run_gpu_probe_child(key);
+        }
+    }
     // Wayland first: when a Wayland display is available (the common case,
     // even when XWayland also provides DISPLAY), force winit's Wayland
     // backend instead of letting it fall back to X11. On an X11-only
@@ -3733,6 +3748,9 @@ fn main() {
         last_click: None,
         storage: None,
         page_id: None,
+        open_buffers: Vec::new(),
+        active_buffer: None,
+        buffer_start: 0,
         page_title: String::new(),
         page_revision: 0,
         saved_doc_revision: 0,
@@ -3759,6 +3777,7 @@ fn main() {
         expanded_nodes: HashSet::new(),
         selected_node: None,
         left_panel: persisted.left,
+        saved_panels: None,
         right_panel: persisted.right,
         panel_focus: PanelFocus::Editor,
         sidebar_scroll: 0.0,
@@ -3853,15 +3872,18 @@ fn main() {
         settings_y_spring: None,
         settings_hover_anims: HashMap::new(),
         toolbar_hover_anims: HashMap::new(),
-        gear_hover_spring: Spring::hover(),
+        home_open: false,
+        home_favorites: Vec::new(),
+        home_recents: Vec::new(),
+        home_selected: 0,
+        home_hover_anims: HashMap::new(),
+        home_version: 0,
         doc_glide: CaretGlide::default(),
         meta_glide: CaretGlide::default(),
         rename_glide: CaretGlide::default(),
         switcher_glide: CaretGlide::default(),
         emoji_glide: CaretGlide::default(),
         db_glide: CaretGlide::default(),
-        field_flashes: Vec::new(),
-        field_prev_buffers: Vec::new(),
         sel_fade_start: None,
         prev_doc_sel: None,
         scroll_spring: None,

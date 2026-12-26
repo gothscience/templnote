@@ -415,7 +415,11 @@ pub(crate) fn save_settings(settings: &PersistedSettings) {
     };
     match serde_json::to_string_pretty(&serialized) {
         Ok(text) => {
-            if let Err(e) = std::fs::write(&path, text) {
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            if let Err(e) = std::fs::write(&tmp, text)
+                .and_then(|()| std::fs::rename(&tmp, &path))
+            {
+                let _ = std::fs::remove_file(&tmp);
                 eprintln!("Failed to save settings {}: {e}", path.display());
             }
         }

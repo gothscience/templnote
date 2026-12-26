@@ -161,7 +161,38 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
     let mut attrs_cache: std::collections::HashMap<(usize, usize), Option<SpanAttrs>> =
         std::collections::HashMap::new();
     let mut i = 0usize;
+    let mut plain_start: Option<usize> = None;
+    let flush_plain = |plain_start: &mut Option<usize>, end: usize, out: &mut Vec<InlineSpan>| {
+        if let Some(start) = plain_start.take()
+            && start < end
+        {
+            let mut span = base.clone();
+            span.text = text[start..end].to_owned();
+            push_span(out, span);
+        }
+    };
     while i < text.len() {
+        // Backtick code spans take precedence over all other inline
+        // constructs (so `$x$`, `[[y]]`, `[a](b)`, `<sub>` stay literal).
+        if !dead.contains("`") && text[i..].starts_with('`') {
+            let inner_start = i + 1;
+            match text[inner_start..].find('`') {
+                Some(close) if close > 0 => {
+                    flush_plain(&mut plain_start, i, out);
+                    let inner_end = inner_start + close;
+                    let mut span = base.clone();
+                    span.code = true;
+                    span.text = text[inner_start..inner_end].to_owned();
+                    push_span(out, span);
+                    i = inner_end + 1;
+                    continue;
+                }
+                None => {
+                    dead.insert("`");
+                }
+                _ => {}
+            }
+        }
         // <sub>..</sub> / <sup>..</sup> (GitHub HTML styling tags)
         if text[i..].starts_with('<') {
             let (tag, closing) = if text[i..].starts_with("<sub>") {
@@ -174,6 +205,7 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
             if !tag.is_empty() && !dead.contains(closing) {
                 match text[i + tag.len()..].find(closing) {
                     Some(rel_end) => {
+                        flush_plain(&mut plain_start, i, out);
                         let inner_start = i + tag.len();
                         let inner_end = inner_start + rel_end;
                         let mut inner_base = base.clone();
@@ -215,6 +247,7 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
                     None => idx.range_has_non_ws(inner_start, inner_end),
                 };
                 if valid {
+                    flush_plain(&mut plain_start, i, out);
                     let inner = &text[inner_start..inner_end];
                     let (target, label) = match inner.split_once('|') {
                         Some((t, l)) => (t.trim(), l),
@@ -247,6 +280,7 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
                     && !inner.starts_with(char::is_whitespace)
                     && !inner.ends_with(char::is_whitespace)
                 {
+                    flush_plain(&mut plain_start, i, out);
                     let mut span = base.clone();
                     span.text = inner.to_owned();
                     span.math = true;
@@ -267,6 +301,7 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
                     && !range_has_pos(&idx.whitespace, label_start, close_pos)
                     && !range_has_pos(&idx.open_brackets, label_start, close_pos)
                 {
+                    flush_plain(&mut plain_start, i, out);
                     let mut span = base.clone();
                     span.text = label.to_owned();
                     span.footnote = Some(label.to_owned());
@@ -279,7 +314,10 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
         // [label]{attrs}
         if text[i..].starts_with('[') {
             let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
-            if let Some(bpos) = next_ge(&idx.bracket_braces, i) {
+            let first_close = next_ge(&idx.close_brackets, i + 1);
+            if let Some(bpos) = next_ge(&idx.bracket_braces, i)
+                && first_close == Some(bpos)
+            {
                 let label_start = i + 1;
                 let label_end = bpos;
                 let attrs_start = label_end + 2;
@@ -288,6 +326,7 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
                         .entry((attrs_start, attrs_end))
                         .or_insert_with(|| parse_span_attrs(&text[attrs_start..attrs_end]));
                     if let Some(attrs) = cached.clone() {
+                        flush_plain(&mut plain_start, i, out);
                         let mut inner_base = base.clone();
                         if attrs.bold {
                             inner_base.bold = true;
@@ -328,13 +367,17 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
         // [label](url)
         if text[i..].starts_with('[') {
             let idx = frame_index.get_or_insert_with(|| FrameIndex::build(text));
-            if let Some(bpos) = next_ge(&idx.bracket_parens, i) {
+            let first_close = next_ge(&idx.close_brackets, i + 1);
+            if let Some(bpos) = next_ge(&idx.bracket_parens, i)
+                && first_close == Some(bpos)
+            {
                 let label_start = i + 1;
                 let label_end = bpos;
                 let url_start = label_end + 2;
                 if let Some(close_pos) = next_ge(&idx.paren_closes, url_start) {
                     let url = &text[url_start..close_pos];
                     if !url.is_empty() && !range_has_pos(&idx.whitespace, url_start, close_pos) {
+                        flush_plain(&mut plain_start, i, out);
                         let mut inner_base = base.clone();
                         inner_base.link = Some(url.to_owned());
                         parse_into_depth(
@@ -374,6 +417,7 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
             if inner_end == inner_start {
                 continue;
             }
+            flush_plain(&mut plain_start, i, out);
             let mut inner_base = base.clone();
             match mark {
                 MarkKind::Bold => inner_base.bold = true,
@@ -400,12 +444,13 @@ fn parse_into_depth(text: &str, base: &InlineSpan, out: &mut Vec<InlineSpan>, de
         if matched {
             continue;
         }
+        if plain_start.is_none() {
+            plain_start = Some(i);
+        }
         let ch = text[i..].chars().next().unwrap();
-        let mut span = base.clone();
-        span.text = ch.to_string();
-        push_span(out, span);
         i += ch.len_utf8();
     }
+    flush_plain(&mut plain_start, text.len(), out);
 }
 
 /// Serializes one block to extended Markdown (the inverse of the
@@ -627,7 +672,16 @@ fn span_to_markdown(span: &InlineSpan, escape_pipes: bool) -> String {
     }
     if let Some(url) = &span.link {
         if let LinkTarget::Wiki(title) = LinkTarget::parse(url) {
-            return if core.trim() == title {
+            let plain = !span.bold
+                && !span.italic
+                && !span.underline
+                && !span.strikethrough
+                && !span.subscript
+                && !span.superscript
+                && !span.code
+                && !span.math
+                && span.footnote.is_none();
+            return if plain && span.text.trim() == title {
                 format!("[[{title}]]")
             } else {
                 format!("[[{title}|{core}]]")

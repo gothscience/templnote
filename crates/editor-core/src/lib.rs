@@ -1597,6 +1597,20 @@ impl Document {
         }
     }
 
+    /// Replaces the inline content of multiple blocks as a single undoable edit.
+    pub fn replace_blocks_content(&mut self, updates: Vec<(Cursor, Vec<InlineSpan>)>) {
+        if updates.is_empty() {
+            return;
+        }
+        self.begin_edit(EditKind::Other);
+        for (path, content) in updates {
+            if let Some(block) = self.block_at_cursor_path_mut(&path) {
+                block.content = content;
+            }
+        }
+        self.cursor = self.clamp_cursor(self.cursor);
+    }
+
     pub fn outdent(&mut self) {
         let range: Vec<Cursor> = self
             .touched_block_paths()
@@ -4537,15 +4551,18 @@ impl Document {
             let cursor = self.cursor.byte_offset;
             if self.cursor_list()[idx].byte_len() == cursor && cursor <= 32 {
                 let before = self.cursor_list()[idx].text_range(0, cursor);
-                let valid = before
+                if let Some(inner) = before
                     .strip_prefix("[!")
                     .and_then(|s| s.strip_suffix("] "))
-                    .is_some_and(|inner| {
+                    .filter(|inner| {
                         !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphabetic())
-                    });
-                if valid {
+                    })
+                {
+                    let callout_kind = CalloutKind::from_name(inner).unwrap_or_default();
                     delete_content_range(&mut self.cursor_list_mut()[idx].content, 0..cursor);
-                    self.cursor_list_mut()[idx].kind = BlockKind::Callout;
+                    let block = &mut self.cursor_list_mut()[idx];
+                    block.kind = BlockKind::Callout;
+                    block.callout_kind = callout_kind;
                     self.cursor.byte_offset = 0;
                     self.selection_anchor = None;
                     return true;
@@ -4655,6 +4672,12 @@ impl Document {
     /// strip the syntax and apply the marks to the inner text.
     fn try_inline_markdown_transform(&mut self) -> bool {
         let idx = self.cursor.block_index;
+        if matches!(
+            self.cursor_list()[idx].kind,
+            BlockKind::Code | BlockKind::Math | BlockKind::Diagram | BlockKind::Divider
+        ) {
+            return false;
+        }
         // Only a window before the cursor is examined (indices below are
         // window-relative; `base` converts them to block offsets), so
         // trigger keystrokes in huge blocks stay cheap. Constructs longer
@@ -4687,11 +4710,8 @@ impl Document {
             // not prematurely trigger the single-`*` italic transform).
             let delim_byte = delim.as_bytes()[0];
             let open = prefix[..close_start]
-                .match_indices(delim)
+                .rmatch_indices(delim)
                 .map(|(i, _)| i)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
                 .find(|&open| {
                     let before_ok = open == 0 || prefix.as_bytes()[open - 1] != delim_byte;
                     let after_ok = open + delim.len() >= close_start

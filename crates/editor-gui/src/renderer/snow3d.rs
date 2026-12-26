@@ -1931,6 +1931,7 @@ impl BloomChain {
         };
         let (w, h) = self.dims;
         let (qw, qh) = ((w / 4).max(1) as f32, (h / 4).max(1) as f32);
+        let (ew, eh) = ((w / 8).max(1) as f32, (h / 8).max(1) as f32);
         let view_of = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
         let (qa_v, qb_v, ea_v, eb_v) = (view_of(qa), view_of(qb), view_of(ea), view_of(eb));
         let clear = wgpu::LoadOp::Clear(wgpu::Color {
@@ -2002,7 +2003,7 @@ impl BloomChain {
             1.0,
             0.0,
             1.0,
-            [1.0 / qw, 0.0],
+            [1.0 / ew, 0.0],
             next_slot(),
             clear,
         );
@@ -2016,7 +2017,7 @@ impl BloomChain {
             1.0,
             0.0,
             1.0,
-            [0.0, 1.0 / qh],
+            [0.0, 1.0 / eh],
             next_slot(),
             clear,
         );
@@ -2030,7 +2031,7 @@ impl BloomChain {
             1.0,
             0.0,
             1.0,
-            [1.0 / qw, 0.0],
+            [1.0 / ew, 0.0],
             next_slot(),
             clear,
         );
@@ -2044,7 +2045,7 @@ impl BloomChain {
             1.0,
             0.0,
             1.0,
-            [0.0, 1.0 / qh],
+            [0.0, 1.0 / eh],
             next_slot(),
             clear,
         );

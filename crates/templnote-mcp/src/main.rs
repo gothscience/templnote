@@ -5,7 +5,7 @@
 //! All diagnostics go to stderr; stdout is protocol-only.
 //!
 //! Usage: templnote-mcp [--workspace <path>]
-//! The workspace defaults to ~/Documents/templnote (see templnote-storage).
+//! The workspace defaults to ~/.local/share/templnote/workspace.db.
 
 use base64::Engine;
 use editor_core::{
@@ -14,10 +14,10 @@ use editor_core::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, Read as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use templnote_storage::{
-    BlockDto, PropertyDef, SegmentDto, TableDataDto, Workspace, default_library_dir,
-    open_library_default, resolve_workspace_db,
+    BlockDto, PropertyDef, SegmentDto, TableDataDto, Workspace, default_workspace_db_path,
+    resolve_workspace_db,
 };
 
 fn workspace_path_from_args() -> PathBuf {
@@ -32,26 +32,12 @@ fn workspace_path_from_args() -> PathBuf {
             return PathBuf::from(value);
         }
     }
-    default_library_dir()
+    default_workspace_db_path()
 }
 
 fn main() {
     let db_path = workspace_path_from_args();
-    // Library directories open their most recent .templ document.
-    let library_dir = if db_path.is_dir() {
-        Some(db_path.clone())
-    } else {
-        db_path.parent().map(Path::to_path_buf)
-    };
-    let open_result =
-        if db_path.is_dir() || db_path.file_name().is_some_and(|n| n == "workspace.db") {
-            match &library_dir {
-                Some(dir) => open_library_default(dir),
-                None => Workspace::open(&db_path),
-            }
-        } else {
-            Workspace::open(&resolve_workspace_db(&db_path))
-        };
+    let open_result = Workspace::open(&resolve_workspace_db(&db_path));
     let mut workspace = match open_result {
         Ok(ws) => ws,
         Err(e) => {
@@ -827,7 +813,12 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         block.collapsed = collapsed.as_bool().ok_or("collapsed must be a boolean")?;
     }
     if let Some(cols) = args.get("columns") {
-        block.columns = Some(parse_columns_input(cols)?);
+        let parsed = parse_columns_input(cols)?;
+        let count: usize = parsed.iter().map(|c| c.len()).sum();
+        if count > 1000 {
+            return Err("columns cannot contain more than 1000 blocks total".to_string());
+        }
+        block.columns = Some(parsed);
         block.kind = "columns".to_string();
     }
     if let Some(weights) = args.get("column_weights") {
@@ -870,18 +861,13 @@ fn update_block(workspace: &mut Workspace, args: &Value) -> ToolResult<Value> {
         block.columns = None;
         block.column_weights.clear();
     }
-    let fallback = block.clone();
+    let updated = block.to_block().map_err(|e| e.to_string())?;
+    let updated_dto = templnote_storage::block_to_dto(&updated);
     let revision = save_blocks(workspace, &page_id, &blocks, args)?;
-    // Report the sanitized form actually persisted (storage
-    // re-validates/gates fields on save), not the pre-save DTO.
-    let mut after = load_blocks(workspace, &page_id)?;
-    let updated = find_dto_mut(&mut after, &block_id)
-        .cloned()
-        .unwrap_or(fallback);
     Ok(json!({
         "page_id": page_id,
         "revision": revision,
-        "block": j(updated),
+        "block": j(updated_dto),
     }))
 }
 
@@ -949,8 +935,8 @@ fn block_dto_from_input(input: &Value) -> Result<BlockDto, String> {
     block_dto_from_input_depth(input, 0)
 }
 
-fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, String> {
-    let input = input.as_object().ok_or("each block must be an object")?;
+fn block_dto_from_input_depth(input_val: &Value, depth: usize) -> Result<BlockDto, String> {
+    let input = input_val.as_object().ok_or("each block must be an object")?;
     // Imply the kind from payloads when `type` is omitted
     // (mirrors update_block): a columns/table payload without
     // a matching type must not silently become a paragraph.
@@ -1047,7 +1033,7 @@ fn block_dto_from_input_depth(input: &Value, depth: usize) -> Result<BlockDto, S
         .and_then(Value::as_str)
         .map(str::to_owned);
     let table = if kind == BlockKind::Table {
-        Some(parse_table_input(&Value::Object(input.clone()))?)
+        Some(parse_table_input(input_val)?)
     } else {
         None
     };

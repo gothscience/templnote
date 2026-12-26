@@ -170,7 +170,9 @@ pub fn scan_templ_files(dir: &Path) -> Vec<PathBuf> {
                     continue;
                 }
                 walk(&path, out, visited);
-            } else if path.extension().is_some_and(|ext| ext == "templ") {
+            } else if path.extension().is_some_and(|ext| ext == "templ")
+                || path.file_name().is_some_and(|name| name == "workspace.db")
+            {
                 out.push(path);
             }
         }
@@ -299,8 +301,8 @@ impl LibraryIndex {
         crate::unlink_symlinked_sidecars(&path);
         let conn = Connection::open(&path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA busy_timeout=5000;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              CREATE TABLE IF NOT EXISTS indexed_files (
                  path TEXT PRIMARY KEY, mtime_ms INTEGER NOT NULL,
                  size INTEGER NOT NULL, indexed_at INTEGER NOT NULL);
@@ -313,7 +315,7 @@ impl LibraryIndex {
                  file_path TEXT NOT NULL, page_id TEXT NOT NULL,
                  title TEXT NOT NULL, PRIMARY KEY (file_path, page_id));
              CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts
-                 USING fts5(page_id UNINDEXED, title, body);
+                 USING fts5(page_id UNINDEXED, title, body, file_path UNINDEXED);
              CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts
                  USING fts5(page_id UNINDEXED, block_id UNINDEXED,
                             file_path UNINDEXED, title, body);
@@ -330,17 +332,20 @@ impl LibraryIndex {
                  ON indexed_pages(updated_at);
              CREATE INDEX IF NOT EXISTS idx_indexed_links_target
                  ON indexed_links(target_page_id);
+             CREATE INDEX IF NOT EXISTS idx_indexed_links_target_ref
+                 ON indexed_links(target_kind, target_ref);
              CREATE INDEX IF NOT EXISTS idx_indexed_links_source
                  ON indexed_links(file_path, source_page_id);
+             CREATE INDEX IF NOT EXISTS idx_indexed_links_source_page
+                 ON indexed_links(source_page_id);
              CREATE TABLE IF NOT EXISTS library_files (
                  path TEXT PRIMARY KEY, name TEXT NOT NULL, dir TEXT NOT NULL,
                  size INTEGER NOT NULL, mtime_ms INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS index_meta (
                  key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
-        // Schema v3 adds indexed_links (and v2's
-        // blocks_fts/library_files/favorite); force a full reindex
-        // once (the index is regenerable by design).
+        // Schema v4 adds file_path to pages_fts so duplicate page_ids
+        // across copied files don't collide; force a full rebuild once.
         let version: Option<String> = conn
             .query_row(
                 "SELECT value FROM index_meta WHERE key = 'schema_version'",
@@ -348,14 +353,23 @@ impl LibraryIndex {
                 |row| row.get(0),
             )
             .optional()?;
-        if version.as_deref() != Some("3") {
+        if version.as_deref() != Some("4") {
             let _ = conn.execute(
                 "ALTER TABLE indexed_pages ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
                 [],
             );
-            conn.execute("DELETE FROM indexed_files", [])?;
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS pages_fts;
+                 CREATE VIRTUAL TABLE pages_fts
+                     USING fts5(page_id UNINDEXED, title, body, file_path UNINDEXED);
+                 DELETE FROM indexed_files;
+                 DELETE FROM indexed_pages;
+                 DELETE FROM indexed_databases;
+                 DELETE FROM indexed_links;
+                 DELETE FROM blocks_fts;",
+            )?;
             conn.execute(
-                "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', '3')",
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', '4')",
                 [],
             )?;
         }
@@ -366,14 +380,10 @@ impl LibraryIndex {
     }
 
     fn delete_file_rows(tx: &rusqlite::Transaction, path_str: &str) -> Result<()> {
-        let mut stmt = tx.prepare("SELECT page_id FROM indexed_pages WHERE file_path = ?1")?;
-        let old_ids: Vec<String> = stmt
-            .query_map(params![path_str], |row| row.get(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(stmt);
-        for page_id in &old_ids {
-            tx.execute("DELETE FROM pages_fts WHERE page_id = ?1", params![page_id])?;
-        }
+        tx.execute(
+            "DELETE FROM pages_fts WHERE file_path = ?1",
+            params![path_str],
+        )?;
         tx.execute(
             "DELETE FROM indexed_pages WHERE file_path = ?1",
             params![path_str],
@@ -523,8 +533,20 @@ impl LibraryIndex {
         // (page_id, parent_id, title, updated_at, revision, favorite, body, block_rows)
         let mut pages: Vec<IndexedPageRow> = Vec::new();
         let mut databases: Vec<(String, String)> = Vec::new();
-        if let Ok(conn) =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let conn = match Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            Ok(conn) => {
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                conn
+            }
+            Err(_) => {
+                // Transient open/lock failure: keep existing index rows
+                // rather than wiping the file from search.
+                return Ok(());
+            }
+        };
         {
             // Property values per row page (appended to indexed text
             // so database-item search finds property matches).
@@ -720,8 +742,8 @@ impl LibraryIndex {
                 ],
             )?;
             tx.execute(
-                "INSERT INTO pages_fts (page_id, title, body) VALUES (?1, ?2, ?3)",
-                params![page_id, title, body],
+                "INSERT INTO pages_fts (page_id, title, body, file_path) VALUES (?1, ?2, ?3, ?4)",
+                params![page_id, title, body, path_str],
             )?;
             for (block_id, text) in block_rows {
                 tx.execute(
@@ -813,7 +835,16 @@ impl LibraryIndex {
                 [],
             )?;
             tx.execute(
-                "DELETE FROM indexed_databases WHERE page_id NOT IN (SELECT page_id FROM indexed_pages)",
+                "DELETE FROM pages_fts WHERE file_path NOT IN (SELECT path FROM indexed_files)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM indexed_databases
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM indexed_pages p
+                     WHERE p.file_path = indexed_databases.file_path
+                       AND p.page_id = indexed_databases.page_id
+                 )",
                 [],
             )?;
             tx.commit()?;
@@ -1008,6 +1039,36 @@ impl LibraryIndex {
         )
     }
 
+    /// Broken internal links originating from one page. Kept separate
+    /// from `broken_links` so editor refreshes don't scan the entire
+    /// library just to update the active document's link styling.
+    pub fn broken_links_from(&self, page_id: &str) -> Result<Vec<LinkRef>> {
+        self.query_links(
+            "SELECT l.file_path, l.source_page_id, l.source_block_id,
+                    COALESCE(p.title, ''), l.link_text, l.target_kind,
+                    l.target_ref, l.target_page_id, l.target_block_id
+             FROM indexed_links l
+             LEFT JOIN indexed_pages p
+               ON p.file_path = l.file_path AND p.page_id = l.source_page_id
+             WHERE l.source_page_id = ?1
+               AND (
+                    (l.target_kind = 'wiki'
+                     AND NOT EXISTS (SELECT 1 FROM indexed_pages t
+                                     WHERE t.title = l.target_ref))
+                 OR (l.target_kind IN ('page', 'page_block')
+                     AND NOT EXISTS (SELECT 1 FROM indexed_pages t
+                                     WHERE t.page_id = l.target_page_id))
+                 OR (l.target_kind = 'page_block'
+                     AND EXISTS (SELECT 1 FROM indexed_pages t
+                                 WHERE t.page_id = l.target_page_id)
+                     AND NOT EXISTS (SELECT 1 FROM blocks_fts b
+                                     WHERE b.block_id = l.target_block_id))
+               )
+             ORDER BY p.title, l.source_page_id, l.source_block_id",
+            Some(page_id),
+        )
+    }
+
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         let limit = limit.min(1000);
         let terms: Vec<String> = query
@@ -1038,7 +1099,7 @@ impl LibraryIndex {
             "SELECT p.file_path, p.page_id, p.title,
                     snippet(pages_fts, 2, '[', ']', '...', 10)
              FROM indexed_pages p
-             JOIN pages_fts f ON f.page_id = p.page_id
+             JOIN pages_fts f ON f.file_path = p.file_path AND f.page_id = p.page_id
              WHERE pages_fts MATCH ?1
              ORDER BY rank
              LIMIT ?2",
@@ -1074,7 +1135,9 @@ impl LibraryIndex {
             // Favorites first, then most recent (non-row pages).
             let mut stmt = self.conn.prepare_cached(
                 "SELECT file_path, page_id, title, favorite FROM indexed_pages
-                 WHERE NOT EXISTS (SELECT 1 FROM indexed_databases d WHERE d.page_id = indexed_pages.parent_id)
+                 WHERE NOT EXISTS (SELECT 1 FROM indexed_databases d
+                                   WHERE d.file_path = indexed_pages.file_path
+                                     AND d.page_id = indexed_pages.parent_id)
                  ORDER BY favorite DESC, updated_at DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit as i64], |row| {
@@ -1115,10 +1178,11 @@ impl LibraryIndex {
                 "SELECT p.file_path, p.page_id, p.title,
                         snippet(pages_fts, 2, '[', ']', '...', 10), p.favorite
                  FROM indexed_pages p
-                 JOIN pages_fts f ON f.page_id = p.page_id
+                 JOIN pages_fts f ON f.file_path = p.file_path AND f.page_id = p.page_id
                  WHERE pages_fts MATCH ?1
-                   AND NOT EXISTS (SELECT 1 FROM indexed_databases d WHERE d.page_id = p.parent_id)
-                 ORDER BY bm25(pages_fts, 0.0, 10.0, 1.0)
+                   AND NOT EXISTS (SELECT 1 FROM indexed_databases d
+                                   WHERE d.file_path = p.file_path AND d.page_id = p.parent_id)
+                 ORDER BY bm25(pages_fts, 0.0, 10.0, 1.0, 0.0)
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(
@@ -1167,10 +1231,10 @@ impl LibraryIndex {
                 "SELECT p.file_path, p.page_id, p.title,
                         snippet(pages_fts, 2, '[', ']', '...', 10), d.title, p.favorite
                  FROM indexed_pages p
-                 JOIN pages_fts f ON f.page_id = p.page_id
-                 JOIN indexed_databases d ON d.page_id = p.parent_id
+                 JOIN pages_fts f ON f.file_path = p.file_path AND f.page_id = p.page_id
+                 JOIN indexed_databases d ON d.file_path = p.file_path AND d.page_id = p.parent_id
                  WHERE pages_fts MATCH ?1
-                 ORDER BY bm25(pages_fts, 0.0, 10.0, 1.0)
+                 ORDER BY bm25(pages_fts, 0.0, 10.0, 1.0, 0.0)
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(
@@ -1380,16 +1444,30 @@ impl LibraryIndex {
         // Folders: distinct directories of indexed files (plus
         // directories of .templ pages) whose full path matches.
         {
-            let needle = terms.join(" ");
-            let like = format!("%{}%", escape_like(&needle));
             let mut dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let patterns: Vec<String> = terms
+                .iter()
+                .map(|t| format!("%{}%", escape_like(t)))
+                .collect();
+            let param_values: Vec<rusqlite::types::Value> = patterns
+                .iter()
+                .map(|p| rusqlite::types::Value::Text(p.clone()))
+                .collect();
+            let param_refs: Vec<&dyn rusqlite::ToSql> = param_values
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
             {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT DISTINCT dir FROM library_files WHERE dir LIKE ?1 ESCAPE '\\'",
-                )?;
-                let rows = stmt.query_map(params![like], |row| row.get::<_, String>(0))?;
+                let mut sql = String::from("SELECT DISTINCT dir FROM library_files WHERE 1=1");
+                for _ in &terms {
+                    sql.push_str(" AND dir LIKE ? ESCAPE '\\'");
+                }
+                let mut stmt = self.conn.prepare_cached(&sql)?;
+                let rows =
+                    stmt.query_map(rusqlite::params_from_iter(param_refs.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })?;
                 for row in rows.flatten() {
-                    // Every term should appear somewhere in the path.
                     if terms
                         .iter()
                         .all(|t| row.to_lowercase().contains(&t.to_lowercase()))
@@ -1399,10 +1477,16 @@ impl LibraryIndex {
                 }
             }
             {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT DISTINCT file_path FROM indexed_pages WHERE file_path LIKE ?1 ESCAPE '\\'",
-                )?;
-                let rows = stmt.query_map(params![like], |row| row.get::<_, String>(0))?;
+                let mut sql =
+                    String::from("SELECT DISTINCT file_path FROM indexed_pages WHERE 1=1");
+                for _ in &terms {
+                    sql.push_str(" AND file_path LIKE ? ESCAPE '\\'");
+                }
+                let mut stmt = self.conn.prepare_cached(&sql)?;
+                let rows =
+                    stmt.query_map(rusqlite::params_from_iter(param_refs.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })?;
                 for row in rows.flatten() {
                     if let Some(parent) = Path::new(&row).parent() {
                         let dir = parent.to_string_lossy().into_owned();

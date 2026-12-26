@@ -700,6 +700,14 @@ fn library_index_tracks_links_backlinks_and_broken() {
     assert_eq!(broken.len(), 2, "{broken:?}");
     assert!(broken.iter().any(|l| l.target_ref == "No Such Page"));
     assert!(broken.iter().any(|l| l.target_ref.contains("MISSING")));
+    let page_broken = index.broken_links_from(&source.id).unwrap();
+    assert_eq!(page_broken.len(), broken.len());
+    assert!(
+        page_broken
+            .iter()
+            .all(|link| link.source_page_id == source.id)
+    );
+    assert!(index.broken_links_from(&target.id).unwrap().is_empty());
     std::fs::remove_dir_all(dir).ok();
 }
 

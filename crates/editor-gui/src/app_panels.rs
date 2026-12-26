@@ -357,6 +357,15 @@ impl App {
         {
             self.selected_node = Some(first);
         }
+        if side == PanelSide::Right && item == PanelItem::Backlinks {
+            self.refresh_inspector();
+            self.broken_links_all = self
+                .index
+                .as_ref()
+                .and_then(|index| index.broken_links().ok())
+                .unwrap_or_default();
+            self.right_version = self.right_version.wrapping_add(1);
+        }
         self.sidebar_version += 1;
         self.right_version += 1;
         self.mark_settings_dirty();

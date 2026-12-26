@@ -225,16 +225,27 @@ impl App {
         let property_id = property.id.clone();
         let value = match property.kind.as_str() {
             "number" => match editing.trim().parse::<f64>() {
-                Ok(n) => serde_json::json!(n),
-                Err(_) => {
+                Ok(n) if n.is_finite() => serde_json::json!(n),
+                _ => {
                     eprintln!("Invalid number: {editing}");
                     return false;
                 }
             },
             "date" => {
                 let trimmed = editing.trim();
-                let valid =
-                    trimmed.len() == 10 && trimmed.chars().all(|c| c.is_ascii_digit() || c == '-');
+                let b = trimmed.as_bytes();
+                let valid = b.len() == 10
+                    && b[4] == b'-'
+                    && b[7] == b'-'
+                    && b.iter()
+                        .enumerate()
+                        .all(|(i, &ch)| i == 4 || i == 7 || ch.is_ascii_digit())
+                    && trimmed[5..7]
+                        .parse::<u32>()
+                        .is_ok_and(|m| (1..=12).contains(&m))
+                    && trimmed[8..10]
+                        .parse::<u32>()
+                        .is_ok_and(|d| (1..=31).contains(&d));
                 if !valid {
                     eprintln!("Invalid date (expected YYYY-MM-DD): {editing}");
                     return false;

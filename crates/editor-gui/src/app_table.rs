@@ -164,8 +164,10 @@ impl App {
         let (nr, nc) = if next >= total as i32 {
             if edit {
                 self.doc.push_table_row(&Cursor::new(b, 0));
+                (rows, 0)
+            } else {
+                (rows - 1, cols - 1)
             }
-            (rows, 0)
         } else if next < 0 {
             (0, 0)
         } else {

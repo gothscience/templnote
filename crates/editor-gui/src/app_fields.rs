@@ -983,9 +983,8 @@ fn field_text_object_range(
             let mut open = None;
             let mut close = None;
             let mut pos = 0usize;
-            let bytes = text.as_bytes();
             while pos < len {
-                if bytes[pos] == q as u8 {
+                if text[pos..].starts_with(q) {
                     if open.is_some() {
                         if pos >= g {
                             close = Some(pos);
@@ -1022,7 +1021,11 @@ fn field_text_object_range(
             };
             let mut depth = 0i32;
             let mut left = None;
-            let mut p = g.min(len.saturating_sub(1));
+            let mut p = if g >= len && len > 0 {
+                prev_char_boundary(text, len)
+            } else {
+                g
+            };
             loop {
                 if let Some(ch) = text.get(p..).and_then(|s| s.chars().next()) {
                     if ch == close_ch {
@@ -1349,6 +1352,7 @@ fn field_execute_command<F: FieldBuffer>(field: &mut F, cmd: VimCommand) {
         VimCommand::InsertText(s) => insert_field_text(field, &s),
         VimCommand::InsertNewline => insert_field_text(field, " "),
         VimCommand::InsertTab => insert_field_text(field, "\t"),
+        VimCommand::InsertOutdent => {}
         VimCommand::InsertBackspace => {
             if let Some((s, e)) = field.f_sel() {
                 delete_field_range(field, s, e);

@@ -120,32 +120,27 @@ pub(crate) fn migrate_legacy_cache_for_workspace(db_path: &Path) {
     migrate_legacy_cache(db_path, &destination);
 }
 
-fn cache_file(db_path: &Path, id: &str) -> PathBuf {
-    let safe: String = id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    cache_dir(db_path).join(format!("{safe}.tnmc"))
-}
-
 pub(crate) fn load(db_path: &Path, id: &str) -> Option<DecodedCache> {
-    let dir = cache_dir(db_path);
-    migrate_legacy_cache(db_path, &dir);
-    let bytes = std::fs::read(cache_dir(db_path).join(cache_file_name(id))).ok()?;
+    let path = cache_dir(db_path).join(cache_file_name(id));
+    let bytes = std::fs::read(path).ok()?;
     if bytes.len() < HEADER_LEN || &bytes[0..4] != MAGIC || bytes[4] != VERSION {
         return None;
     }
     let w = u32::from_le_bytes(bytes[5..9].try_into().ok()?);
     let h = u32::from_le_bytes(bytes[9..13].try_into().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if bytes.len() - HEADER_LEN != expected {
+        return None;
+    }
     let mut trim = [0.0f32; 4];
     for (i, slot) in trim.iter_mut().enumerate() {
         let start = 13 + i * 4;
         *slot = f32::from_le_bytes(bytes[start..start + 4].try_into().ok()?);
     }
     let rgba = bytes[HEADER_LEN..].to_vec();
-    if w == 0 || h == 0 || rgba.len() != (w as usize) * (h as usize) * 4 {
-        return None;
-    }
     Some(DecodedCache { w, h, trim, rgba })
 }
 
@@ -158,9 +153,8 @@ pub(crate) fn store(
     rgba: &[u8],
 ) -> std::io::Result<()> {
     let dir = cache_dir(db_path);
-    migrate_legacy_cache(db_path, &dir);
     std::fs::create_dir_all(&dir)?;
-    let path = cache_file(db_path, id);
+    let path = dir.join(cache_file_name(id));
     let tmp = path.with_extension("tmp");
     let mut out = Vec::with_capacity(HEADER_LEN + rgba.len());
     out.extend_from_slice(MAGIC);
@@ -232,10 +226,10 @@ mod tests {
         assert_eq!(loaded.trim, trim);
         assert_eq!(loaded.rgba, rgba);
         // Truncated / corrupt cache falls back to decode.
-        std::fs::write(cache_file(&db, "att-2"), b"garbage").unwrap();
+        std::fs::write(cache_dir(&db).join(cache_file_name("att-2")), b"garbage").unwrap();
         assert!(load(&db, "att-2").is_none());
         assert_eq!(
-            cache_file(&db, "../att-1").parent(),
+            cache_dir(&db).join(cache_file_name("../att-1")).parent(),
             Some(cache_dir(&db).as_path())
         );
         let _ = std::fs::remove_dir_all(cache_dir(&db));

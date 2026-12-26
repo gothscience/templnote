@@ -398,7 +398,7 @@ impl super::App {
                 let vx = r.x + r.width * 0.5 - cx;
                 let vy = r.y + r.height * 0.5 - cy;
                 let primary = vx * dx + vy * dy;
-                (primary > 0.0 && vx * dy - vy * dx <= primary).then_some((
+                (primary > 0.0 && (vx * dy - vy * dx).abs() <= primary).then_some((
                     primary,
                     vx * vx + vy * vy,
                     r.id,

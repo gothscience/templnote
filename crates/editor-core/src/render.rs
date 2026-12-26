@@ -474,7 +474,10 @@ pub fn strip_math_label(src: &str) -> &str {
     if trimmed.ends_with('}')
         && let Some(pos) = trimmed.rfind("\\label{")
     {
-        return trimmed[..pos].trim_end();
+        let inner = &trimmed[pos + "\\label{".len()..trimmed.len() - 1];
+        if !inner.contains('}') {
+            return trimmed[..pos].trim_end();
+        }
     }
     trimmed
 }
@@ -681,20 +684,21 @@ fn replace_labelled_edges(text: &str, arrow: &str, shaft: &str, head: &str) -> S
 
 /// `-- label -->` -> ` ──label▶ ` (spaced-label edge spelling).
 fn spaced_edge_labels(text: &str) -> String {
-    let mut out = text.to_owned();
-    while let Some(start) = out.find("--\u{0004}") {
-        let after = &out[start + 3..];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("--\u{0004}") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 3..];
         let Some(rel_end) = after.find(" -->") else {
-            out = out.replacen("--\u{0004}", "-- ", 1);
-            break;
+            out.push_str("-- ");
+            rest = after;
+            continue;
         };
         let label = after[..rel_end].trim();
-        let mut rebuilt = String::with_capacity(out.len());
-        rebuilt.push_str(&out[..start]);
-        rebuilt.push_str(&format!(" \u{2500}\u{2500}{label}\u{25b6} "));
-        rebuilt.push_str(&after[rel_end + " -->".len()..]);
-        out = rebuilt;
+        out.push_str(&format!(" \u{2500}\u{2500}{label}\u{25b6} "));
+        rest = &after[rel_end + " -->".len()..];
     }
+    out.push_str(rest);
     out.replace('\u{0004}', "")
 }
 
