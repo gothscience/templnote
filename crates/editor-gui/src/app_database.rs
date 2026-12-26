@@ -849,6 +849,57 @@ impl App {
         }
         self.refresh_database_state();
     }
+
+    /// Intercepts Backspace/Delete when the cursor is on a `DatabaseView`
+    /// block and opens the in-app delete confirmation modal.
+    pub(crate) fn try_confirm_delete_database_block(&mut self) -> bool {
+        let cur = self.doc.cursor();
+        let Some(block) = self.doc.block_at_cursor_path(&cur) else {
+            return false;
+        };
+        if block.kind != BlockKind::DatabaseView {
+            return false;
+        }
+        let db_id = block.database_ref.as_ref().map(|r| r.database_id.clone());
+        let db_info = db_id.as_deref().and_then(|id| {
+            self.storage
+                .as_ref()
+                .and_then(|s| s.get_database(id).ok().flatten())
+        });
+        let label = db_info
+            .as_ref()
+            .map(|d| d.title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| block.plain_text());
+        self.delete_dialog = Some(PendingDelete::DatabaseBlock {
+            db_page_id: db_info.map(|d| d.page_id),
+            title: format!("Delete database \"{label}\"?"),
+            message: format!(
+                "Permanently delete \"{label}\" and all of its rows, properties, views, and contents?"
+            ),
+        });
+        self.request_redraw();
+        true
+    }
+
+    pub(crate) fn execute_delete_database_block(&mut self, db_page_id: Option<String>) {
+        if let Some(page_id) = db_page_id {
+            let db_file = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
+            if let Some(storage) = &mut self.storage
+                && let Err(e) = storage.delete_page(&page_id)
+            {
+                eprintln!("delete_page (database) failed: {e}");
+            }
+            if let (Some(index), Some(file)) = (&mut self.index, db_file) {
+                let _ = index.refresh_file(&file);
+            }
+        }
+        self.doc.remove_block_at_cursor();
+        self.save_pending_blocks(true, Instant::now());
+        self.purge_deleted_traces();
+        self.rebuild_library_tree();
+        self.refresh_inspector();
+    }
 }
 
 pub(crate) fn format_db_timestamp(ms: i64) -> String {

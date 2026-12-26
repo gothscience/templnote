@@ -2170,6 +2170,54 @@ impl Workspace {
     }
 
     pub fn delete_page(&mut self, page_id: &str) -> Result<bool> {
+        // Collect this page and all descendants (plus any databases
+        // they host) so inline `database_view` blocks referencing them
+        // are removed cleanly too.
+        let mut to_visit = vec![page_id.to_owned()];
+        let mut all_ids = Vec::new();
+        while let Some(pid) = to_visit.pop() {
+            if all_ids.contains(&pid) {
+                continue;
+            }
+            all_ids.push(pid.clone());
+            if let Ok(mut stmt) = self
+                .conn
+                .prepare("SELECT id FROM pages WHERE parent_id = ?1")
+            {
+                let children: Vec<String> = stmt
+                    .query_map(params![pid], |row| row.get::<_, String>(0))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect();
+                to_visit.extend(children);
+            }
+        }
+        let mut db_ids = Vec::new();
+        for pid in &all_ids {
+            if let Ok(Some(db_id)) = self
+                .conn
+                .query_row(
+                    "SELECT id FROM databases WHERE page_id = ?1",
+                    params![pid],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+            {
+                db_ids.push(db_id);
+            }
+        }
+        // Delete any inline `database_view` blocks referencing deleted databases.
+        for db_id in &db_ids {
+            let pattern = format!("%\"{db_id}\"%");
+            let _ = self.conn.execute(
+                "DELETE FROM blocks WHERE kind = 'database_view' AND database_ref LIKE ?1",
+                params![pattern],
+            );
+        }
+        // ON DELETE CASCADE removes child pages, blocks, databases,
+        // database_views, page_properties, page_meta, and page_tags.
         let changed = self
             .conn
             .execute("DELETE FROM pages WHERE id = ?1", params![page_id])?;

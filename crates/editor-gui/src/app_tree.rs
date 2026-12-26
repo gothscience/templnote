@@ -1063,6 +1063,56 @@ impl App {
         else {
             return;
         };
+        match node.kind {
+            TreeKind::DatabasePage { .. } => {
+                self.delete_dialog = Some(PendingDelete::Node {
+                    node_id: node_id.to_owned(),
+                    title: format!("Delete database \"{}\"?", node.label),
+                    message: format!(
+                        "Permanently delete \"{}\" and all of its rows, properties, views, and contents?",
+                        node.label
+                    ),
+                });
+                self.request_redraw();
+            }
+            TreeKind::Page { .. } | TreeKind::RowPage { .. } => {
+                self.delete_dialog = Some(PendingDelete::Node {
+                    node_id: node_id.to_owned(),
+                    title: format!("Delete page \"{}\"?", node.label),
+                    message: format!(
+                        "Permanently delete \"{}\" and all of its contents (including nested pages)?",
+                        node.label
+                    ),
+                });
+                self.request_redraw();
+            }
+            TreeKind::Folder(_) | TreeKind::File(_) => {
+                self.execute_delete_node(node_id);
+            }
+        }
+    }
+
+    pub(crate) fn confirm_pending_delete(&mut self) {
+        let Some(pending) = self.delete_dialog.take() else {
+            return;
+        };
+        match pending {
+            PendingDelete::Node { node_id, .. } => self.execute_delete_node(&node_id),
+            PendingDelete::DatabaseBlock { db_page_id, .. } => {
+                self.execute_delete_database_block(db_page_id);
+            }
+        }
+    }
+
+    pub(crate) fn execute_delete_node(&mut self, node_id: &str) {
+        let Some(node) = self
+            .tree_nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .cloned()
+        else {
+            return;
+        };
         let prune_path: Option<PathBuf> = match &node.kind {
             TreeKind::Folder(p) | TreeKind::File(p) => Some(p.clone()),
             _ => None,
@@ -1188,12 +1238,32 @@ impl App {
                     .is_some_and(|s| s.db_path() == file.as_path());
                 if is_current_file {
                     let is_current_page = self.page_id.as_deref() == Some(page_id.as_str());
+                    let deleted_db_id = self
+                        .storage
+                        .as_ref()
+                        .and_then(|s| s.get_database_for_page(&page_id).ok().flatten())
+                        .map(|d| d.id);
                     if let Some(storage) = &mut self.storage {
                         match storage.delete_page(&page_id) {
                             Ok(true) => purged = true,
                             Ok(false) => {}
                             Err(e) => eprintln!("delete_page failed: {e}"),
                         }
+                    }
+                    // If the open document contained an inline DatabaseView
+                    // pointing to the deleted database, remove it from memory too.
+                    if purged
+                        && let Some(db_id) = deleted_db_id
+                        && let Some(cur_id) = self.page_id.clone()
+                        && !is_current_page
+                        && let Some(storage) = &self.storage
+                        && let Ok(Some((_, refreshed_doc, rev))) = storage.load_document(&cur_id)
+                    {
+                        self.doc = refreshed_doc;
+                        self.page_revision = rev;
+                        self.saved_doc_revision = self.doc.revision();
+                        self.reset_saved_blocks();
+                        let _ = db_id;
                     }
                     if is_current_page {
                         let fallback = self

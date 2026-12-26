@@ -1922,7 +1922,7 @@ impl App {
                             view_id: None,
                         }),
                     );
-                    self.doc.insert_text(&title);
+                    self.doc.set_database_view_label(&path, &title);
                 }
             }
             SlashAction::Template => {
@@ -2442,6 +2442,19 @@ impl App {
             }
             return;
         }
+        if self.delete_dialog.is_some() {
+            match logical_key {
+                Key::Named(NamedKey::Enter) => {
+                    self.confirm_pending_delete();
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.delete_dialog = None;
+                }
+                _ => {}
+            }
+            self.request_redraw();
+            return;
+        }
         if self.database_focused
             && command
             && self
@@ -2722,6 +2735,8 @@ impl App {
                 if self.doc.has_block_selection() {
                     self.doc.delete_selected_blocks();
                     self.refresh_media_cache();
+                } else if self.try_confirm_delete_database_block() {
+                    // Handled (deleted with confirmation or cancelled).
                 } else {
                     self.doc.backspace();
                 }
@@ -2731,6 +2746,8 @@ impl App {
                 if self.doc.has_block_selection() {
                     self.doc.delete_selected_blocks();
                     self.refresh_media_cache();
+                } else if self.try_confirm_delete_database_block() {
+                    // Handled (deleted with confirmation or cancelled).
                 } else {
                     self.doc.delete_forward();
                 }
@@ -2861,6 +2878,19 @@ impl App {
             && let Some(window) = &self.window
         {
             let _ = window.drag_resize_window(dir);
+            return;
+        }
+        if self.delete_dialog.is_some() {
+            let action = self
+                .renderer
+                .as_ref()
+                .and_then(|renderer| renderer.delete_dialog_at_point(lx, ly));
+            match action {
+                Some(0) => self.confirm_pending_delete(),
+                Some(1) => self.delete_dialog = None,
+                _ => {}
+            }
+            self.request_redraw();
             return;
         }
         if self.close_warning {

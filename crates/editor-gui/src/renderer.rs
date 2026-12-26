@@ -2541,6 +2541,11 @@ pub struct Renderer {
     last_unsaved_hits: Vec<(f32, f32, f32, f32, u8)>,
     unsaved_dialog_alpha: crate::Spring,
     unsaved_dialog_step_at: Instant,
+    delete_dialog: Option<(String, String)>,
+    last_delete_dialog_text: Option<(String, String)>,
+    last_delete_dialog_hits: Vec<(f32, f32, f32, f32, u8)>,
+    delete_dialog_alpha: crate::Spring,
+    delete_dialog_step_at: Instant,
     unsaved_save_all_visible: bool,
     last_link_hits: Vec<(f32, f32, f32, f32, String)>,
     /// (x, thumb_y, w, thumb_h, track_top, track_h)
@@ -3144,6 +3149,38 @@ impl Renderer {
         !self.unsaved_dialog_alpha.settled(0.01)
     }
 
+    pub fn delete_dialog_animating(&self) -> bool {
+        !self.delete_dialog_alpha.settled(0.01)
+    }
+
+    pub fn set_delete_dialog(&mut self, dialog: Option<(String, String)>) {
+        let changed = self.delete_dialog != dialog;
+        if let Some(ref d) = dialog {
+            self.last_delete_dialog_text = Some(d.clone());
+        }
+        if changed {
+            let was_open = self.delete_dialog.is_some();
+            self.delete_dialog = dialog;
+            if self.delete_dialog.is_some() && !was_open {
+                self.delete_dialog_step_at = Instant::now();
+                self.delete_dialog_alpha.retarget(1.0);
+                // Seed immediate visual response on the very first frame.
+                self.delete_dialog_alpha.step(0.016);
+            } else if self.delete_dialog.is_none() && was_open {
+                self.delete_dialog_step_at = Instant::now();
+                self.delete_dialog_alpha.retarget(0.0);
+            }
+            self.scene_epoch = self.scene_epoch.wrapping_add(1);
+        }
+    }
+
+    pub fn delete_dialog_at_point(&self, x: f32, y: f32) -> Option<u8> {
+        self.last_delete_dialog_hits
+            .iter()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, action)| *action)
+    }
+
     pub fn new(
         make_window: &dyn Fn() -> Arc<Window>,
         make_display_handle: &dyn Fn() -> OwnedDisplayHandle,
@@ -3491,6 +3528,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             last_unsaved_hits: Vec::new(),
             unsaved_dialog_alpha: crate::Spring::new(0.0, 0.0, 350.0, 37.0),
             unsaved_dialog_step_at: Instant::now(),
+            delete_dialog: None,
+            last_delete_dialog_text: None,
+            last_delete_dialog_hits: Vec::new(),
+            delete_dialog_alpha: crate::Spring::new(0.0, 0.0, 420.0, 32.0),
+            delete_dialog_step_at: Instant::now(),
             unsaved_save_all_visible: false,
             last_link_hits: Vec::new(),
             last_scrollbar: None,
@@ -10389,9 +10431,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         };
         self.poll_decoded_media();
         self.last_table_focus = table_focus.cloned();
-        if self.backdrop.transitioning() {
-            // Crossfade in progress: force full renders so the
-            // frost blend animates instead of freezing.
+        if self.backdrop.transitioning() || self.delete_dialog_animating() {
+            // Crossfade / delete modal animation in progress: force
+            // full renders so the blend animates smoothly instead of
+            // freezing on the cached scene.
             self.scene_epoch += 1;
         }
         let settings_pane_id = settings.map(|view| view.pane_id);
@@ -12001,6 +12044,111 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     self.theme.text_bright,
                     self.theme.text_bright,
                     unsaved_alpha,
+                    14.0,
+                    18.0,
+                    bw - 20.0,
+                );
+                bx += bw + gap;
+            }
+        }
+        self.last_delete_dialog_hits.clear();
+        self.delete_dialog_alpha
+            .retarget(if self.delete_dialog.is_some() {
+                1.0
+            } else {
+                0.0
+            });
+        let del_now = Instant::now();
+        let del_dt = del_now
+            .duration_since(self.delete_dialog_step_at)
+            .as_secs_f32();
+        self.delete_dialog_step_at = del_now;
+        self.delete_dialog_alpha.step(del_dt.min(0.05));
+        let del_alpha = self.delete_dialog_alpha.value.clamp(0.0, 1.0);
+        if (self.delete_dialog.is_some() || del_alpha > 0.01)
+            && let Some((title, message)) = self
+                .delete_dialog
+                .as_ref()
+                .or(self.last_delete_dialog_text.as_ref())
+                .cloned()
+        {
+            overlay_quads.push(QuadInstance {
+                pos: [0.0, 0.0],
+                size: [self.logical_width(), self.logical_height()],
+                color: [0.0, 0.0, 0.0, 0.48 * del_alpha],
+            });
+            let w = 420.0_f32;
+            let h = 168.0_f32;
+            let x = (self.logical_width() - w) * 0.5;
+            let y = (self.logical_height() - h) * 0.5 + (1.0 - del_alpha) * 14.0;
+            self.push_popup_panel(
+                &mut shadow_quads,
+                &mut overlay_quads,
+                x,
+                y,
+                w,
+                h,
+                del_alpha,
+            );
+            let bounds = TextBounds {
+                left: x as i32,
+                top: y as i32,
+                right: (x + w) as i32,
+                bottom: (y + h) as i32,
+            };
+            self.push_overlay_text(
+                &mut overlay_specs,
+                &title,
+                x + 20.0,
+                y + 20.0,
+                bounds,
+                self.theme.text_bright,
+                self.theme.text_bright,
+                del_alpha,
+                19.0,
+                24.0,
+                w - 40.0,
+            );
+            self.push_overlay_text(
+                &mut overlay_specs,
+                &message,
+                x + 20.0,
+                y + 52.0,
+                bounds,
+                self.theme.text,
+                self.theme.text,
+                del_alpha,
+                14.0,
+                19.0,
+                w - 40.0,
+            );
+            let bw = 96.0_f32;
+            let gap = 8.0_f32;
+            let labels: &[(u8, &str)] = &[(0, "Delete"), (1, "Cancel")];
+            let total = labels.len() as f32 * bw + (labels.len() as f32 - 1.0) * gap;
+            let mut bx = x + w - 18.0 - total;
+            let by = y + h - 44.0;
+            for (action, label) in labels {
+                let bg = if *action == 0 {
+                    [0.72, 0.20, 0.20, 0.90 * del_alpha]
+                } else {
+                    self.theme.raised4(del_alpha)
+                };
+                overlay_quads.push(QuadInstance {
+                    pos: [bx, by],
+                    size: [bw, 28.0],
+                    color: bg,
+                });
+                self.last_delete_dialog_hits.push((bx, by, bw, 28.0, *action));
+                self.push_overlay_text(
+                    &mut overlay_specs,
+                    label,
+                    bx + 14.0,
+                    by + 6.0,
+                    bounds,
+                    self.theme.text_bright,
+                    self.theme.text_bright,
+                    del_alpha,
                     14.0,
                     18.0,
                     bw - 20.0,

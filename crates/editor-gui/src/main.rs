@@ -1210,6 +1210,20 @@ struct SlashState {
     closing: bool,
 }
 
+#[derive(Debug, Clone)]
+enum PendingDelete {
+    Node {
+        node_id: String,
+        title: String,
+        message: String,
+    },
+    DatabaseBlock {
+        db_page_id: Option<String>,
+        title: String,
+        message: String,
+    },
+}
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
@@ -1220,6 +1234,7 @@ struct App {
     pane_divider_drag: Option<(f32, f32)>,
     quit_requested: bool,
     close_warning: bool,
+    delete_dialog: Option<PendingDelete>,
     /// Reusable Vim engine state for the main document editor.
     doc_vim: vim::VimEngine,
     /// Active Visual-mode anchor/active endpoints (mirrored into
@@ -2619,7 +2634,7 @@ impl App {
             || self
                 .renderer
                 .as_ref()
-                .is_some_and(|r| r.unsaved_dialog_animating())
+                .is_some_and(|r| r.unsaved_dialog_animating() || r.delete_dialog_animating())
         {
             return true;
         }
@@ -3475,6 +3490,13 @@ impl ApplicationHandler<AppUserEvent> for App {
                     });
                     renderer.set_source_blocks(&self.source_blocks);
                     renderer.set_broken_hrefs(&self.broken_link_hrefs);
+                    let delete_dialog_view = self.delete_dialog.as_ref().map(|d| match d {
+                        PendingDelete::Node { title, message, .. }
+                        | PendingDelete::DatabaseBlock { title, message, .. } => {
+                            (title.clone(), message.clone())
+                        }
+                    });
+                    renderer.set_delete_dialog(delete_dialog_view);
                     renderer.render(
                         &self.doc,
                         &inactive_views,
@@ -3754,6 +3776,7 @@ fn main() {
         pane_divider_drag: None,
         quit_requested: false,
         close_warning: false,
+        delete_dialog: None,
         doc_vim: vim::VimEngine::new(),
         vim_visual: None,
         vim_last_find: None,

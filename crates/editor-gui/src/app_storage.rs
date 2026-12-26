@@ -1030,7 +1030,7 @@ impl App {
     /// page switches can flush pending edits (with `force`)
     /// without the external-reload branch recursing through
     /// `reload_from_storage`.
-    fn save_pending_blocks(&mut self, _force: bool, _now: Instant) {
+    pub(crate) fn save_pending_blocks(&mut self, _force: bool, _now: Instant) {
         let Some(page_id) = self.page_id.clone() else {
             return;
         };

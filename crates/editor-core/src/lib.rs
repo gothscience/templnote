@@ -1532,6 +1532,12 @@ impl Document {
     // ----- editing ---------------------------------------------------------
 
     pub fn insert_char(&mut self, ch: char) {
+        if self.block_at_cursor().kind == BlockKind::DatabaseView {
+            if ch == '\n' {
+                self.press_enter();
+            }
+            return;
+        }
         match ch {
             '\n' => self.press_enter(),
             '\r' => {}
@@ -1670,6 +1676,9 @@ impl Document {
     /// is parsed into formatted segments.
     pub fn insert_text(&mut self, text: &str) {
         self.cursor = self.clamp_cursor(self.cursor);
+        if self.block_at_cursor().kind == BlockKind::DatabaseView {
+            return;
+        }
         let normalized: String = text.replace("\r\n", "\n").replace('\r', "\n");
         if normalized.is_empty() {
             return;
@@ -1964,6 +1973,9 @@ impl Document {
             return;
         }
         if self.cursor.byte_offset == 0 {
+            if self.block_at_cursor().kind == BlockKind::DatabaseView {
+                return;
+            }
             match self.block_at_cursor().kind {
                 // Indented list/quote: outdent one level first.
                 BlockKind::BulletList
@@ -2241,6 +2253,9 @@ impl Document {
             return;
         }
         match self.block_at_cursor().kind {
+            BlockKind::DatabaseView => {
+                return;
+            }
             BlockKind::Divider => {
                 self.begin_edit(EditKind::Other);
                 self.block_at_cursor_mut().kind = BlockKind::Paragraph;
@@ -4172,6 +4187,44 @@ impl Document {
         self.begin_edit(EditKind::Other);
         let block = self.block_at_cursor_path_mut(path).unwrap();
         block.database_ref = database_ref;
+        true
+    }
+
+    /// Sets the display label of a `DatabaseView` block directly (bypassing
+    /// interactive text-edit guards).
+    pub fn set_database_view_label(&mut self, path: &Cursor, label: &str) -> bool {
+        let Some(block) = self.block_at_cursor_path_mut(path) else {
+            return false;
+        };
+        if block.kind != BlockKind::DatabaseView {
+            return false;
+        }
+        block.content = if label.is_empty() {
+            Vec::new()
+        } else {
+            vec![InlineSpan::new(label)]
+        };
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Removes the block at the current cursor (leaving at least one empty
+    /// paragraph in the document).
+    pub fn remove_block_at_cursor(&mut self) -> bool {
+        self.cursor = self.clamp_cursor(self.cursor);
+        let idx = self.cursor.block_index;
+        self.begin_edit(EditKind::Other);
+        let list = self.cursor_list_mut();
+        if idx >= list.len() {
+            return false;
+        }
+        list.remove(idx);
+        if list.is_empty() {
+            list.push(Block::new(BlockKind::Paragraph, ""));
+        }
+        let next_idx = idx.min(list.len() - 1);
+        self.cursor = self.same_list_cursor(&self.cursor, next_idx, 0);
+        self.selection_anchor = None;
         true
     }
 
