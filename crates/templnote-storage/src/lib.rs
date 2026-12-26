@@ -9,13 +9,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
+mod db_query;
 mod dto;
 mod import;
 mod index;
 
+pub use db_query::{QueryResult, RowGroup, effective_value, query_rows};
 pub use dto::{
-    AttachmentData, AttachmentSummary, BlockDto, BlockUpsert, DatabaseDto, PageData, PageSummary,
-    PropertyDef, RowDto, SegmentDto, TableDataDto, block_to_dto,
+    AttachmentData, AttachmentSummary, BlockDto, BlockUpsert, DatabaseDto, DatabaseRefDto,
+    DatabaseViewConfig, DatabaseViewDto, DatabaseViewKind, FilterOp, PageData, PageSummary,
+    PropertyDef, PropertyFilter, PropertySort, RowDto, SegmentDto, TableDataDto,
+    VALID_PROPERTY_KINDS, block_to_dto,
 };
 pub use import::{import_markdown_file, parse_markdown_document};
 pub use index::{
@@ -470,6 +474,7 @@ CREATE TABLE blocks (
     font TEXT,
     column_idx INTEGER NOT NULL DEFAULT 0,
     column_weights TEXT,
+    database_ref TEXT,
     content_json TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -494,6 +499,17 @@ CREATE TABLE databases (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE database_views (
+    id TEXT PRIMARY KEY,
+    database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    pos REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_database_views_db ON database_views(database_id, pos);
 CREATE TABLE page_properties (
     page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
     database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
@@ -526,6 +542,17 @@ CREATE TABLE databases (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE database_views (
+    id TEXT PRIMARY KEY,
+    database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    pos REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_database_views_db ON database_views(database_id, pos);
 CREATE TABLE page_properties (
     page_id TEXT NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
     database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
@@ -549,6 +576,21 @@ ALTER TABLE blocks ADD COLUMN font TEXT;
 const MIGRATION_V6_TO_V7: &str = "
 ALTER TABLE blocks ADD COLUMN column_idx INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE blocks ADD COLUMN column_weights TEXT;
+";
+
+const MIGRATION_V7_TO_V8: &str = "
+ALTER TABLE blocks ADD COLUMN database_ref TEXT;
+CREATE TABLE IF NOT EXISTS database_views (
+    id TEXT PRIMARY KEY,
+    database_id TEXT NOT NULL REFERENCES databases(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    pos REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_database_views_db ON database_views(database_id, pos);
 ";
 
 const MIGRATION_V4_TO_V5: &str = "
@@ -645,7 +687,7 @@ impl Workspace {
             0 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(SCHEMA_V3)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ('created_at', ?1)",
                     params![now_ms().to_string()],
@@ -661,7 +703,8 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
                 tx.execute_batch(MIGRATION_V5_TO_V6)?;
                 tx.execute_batch(MIGRATION_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -672,7 +715,8 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
                 tx.execute_batch(MIGRATION_V5_TO_V6)?;
                 tx.execute_batch(MIGRATION_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -682,7 +726,8 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
                 tx.execute_batch(MIGRATION_V5_TO_V6)?;
                 tx.execute_batch(MIGRATION_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -691,7 +736,8 @@ impl Workspace {
                 tx.execute_batch(MIGRATION_V4_TO_V5)?;
                 tx.execute_batch(MIGRATION_V5_TO_V6)?;
                 tx.execute_batch(MIGRATION_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.commit()?;
                 Ok(())
             }
@@ -699,18 +745,27 @@ impl Workspace {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V5_TO_V6)?;
                 tx.execute_batch(MIGRATION_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.commit()?;
                 Ok(())
             }
             6 => {
                 let tx = self.conn.transaction()?;
                 tx.execute_batch(MIGRATION_V6_TO_V7)?;
-                tx.pragma_update(None, "user_version", 7)?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
                 tx.commit()?;
                 Ok(())
             }
-            7 => Ok(()),
+            7 => {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(MIGRATION_V7_TO_V8)?;
+                tx.pragma_update(None, "user_version", 8)?;
+                tx.commit()?;
+                Ok(())
+            }
+            8 => Ok(()),
             other => Err(StorageError::UnsupportedSchema(other)),
         };
         res?;
@@ -848,7 +903,7 @@ impl Workspace {
         let mut stmt = self.conn.prepare(
             "SELECT id, kind, level, checked, language, content_json, attachment_id,
                     table_data, callout_kind, collapsed, align, font,
-                    parent_block_id, column_idx, column_weights
+                    parent_block_id, column_idx, column_weights, database_ref
              FROM blocks WHERE page_id = ?1 ORDER BY pos ASC",
         )?;
         let rows = stmt.query_map(params![page_id], |row| {
@@ -871,6 +926,7 @@ impl Workspace {
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, i64>(13)?,
                 row.get::<_, Option<String>>(14)?,
+                row.get::<_, Option<String>>(15)?,
             ))
         })?;
         let mut blocks = Vec::new();
@@ -893,6 +949,7 @@ impl Workspace {
                 parent_id,
                 column_idx,
                 column_weights_json,
+                database_ref_json,
             ) = match row {
                 Ok(r) => r,
                 Err(e) => {
@@ -921,6 +978,9 @@ impl Workspace {
                 .as_deref()
                 .and_then(|j| serde_json::from_str(j).ok())
                 .unwrap_or_default();
+            let database_ref: Option<DatabaseRefDto> = database_ref_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok());
             blocks.push(BlockDto {
                 id,
                 kind,
@@ -937,6 +997,7 @@ impl Workspace {
                 column: column_idx.max(0) as u32,
                 columns: None,
                 column_weights,
+                database_ref,
                 content,
             });
         }
@@ -1096,8 +1157,8 @@ impl Workspace {
             let mut stmt = tx.prepare(
                 "INSERT INTO blocks (id, page_id, parent_block_id, pos, kind, level,
                                      checked, language, attachment_id, table_data,
-                                     callout_kind, collapsed, align, font, column_idx, column_weights, content_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+                                     callout_kind, collapsed, align, font, column_idx, column_weights, database_ref, content_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
             )?;
             for (block, parent_id, column, pos) in &flat {
                 let weights_json = if block.column_weights.is_empty() {
@@ -1105,6 +1166,11 @@ impl Workspace {
                 } else {
                     Some(serde_json::to_string(&block.column_weights)?)
                 };
+                let db_ref_json = block
+                    .database_ref
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
                 stmt.execute(params![
                     block.id,
                     page_id,
@@ -1126,6 +1192,7 @@ impl Workspace {
                     block.font,
                     *column as i64,
                     weights_json,
+                    db_ref_json,
                     serde_json::to_string(&block.content)?,
                     now,
                 ])?;
@@ -1210,8 +1277,8 @@ impl Workspace {
             let mut stmt = tx.prepare(
                 "INSERT INTO blocks (id, page_id, parent_block_id, pos, kind, level,
                                      checked, language, attachment_id, table_data,
-                                     callout_kind, collapsed, align, font, column_idx, column_weights, content_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
+                                     callout_kind, collapsed, align, font, column_idx, column_weights, database_ref, content_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)
                  ON CONFLICT(id) DO UPDATE SET
                    parent_block_id = excluded.parent_block_id,
                    pos = excluded.pos,
@@ -1227,6 +1294,7 @@ impl Workspace {
                    font = excluded.font,
                    column_idx = excluded.column_idx,
                    column_weights = excluded.column_weights,
+                   database_ref = excluded.database_ref,
                    content_json = excluded.content_json,
                    updated_at = excluded.updated_at
                  WHERE blocks.page_id = excluded.page_id",
@@ -1237,6 +1305,11 @@ impl Workspace {
                 } else {
                     Some(serde_json::to_string(&block.column_weights)?)
                 };
+                let db_ref_json = block
+                    .database_ref
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
                 stmt.execute(params![
                     block.id,
                     page_id,
@@ -1258,6 +1331,7 @@ impl Workspace {
                     block.font,
                     block.column as i64,
                     weights_json,
+                    db_ref_json,
                     serde_json::to_string(&block.content)?,
                     now,
                 ])?;
@@ -1375,9 +1449,9 @@ impl Workspace {
             return Ok(Vec::new());
         };
         let sql = if limit.is_some() {
-            "SELECT id, title FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
+            "SELECT id, title, created_at, updated_at FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC LIMIT ?2"
         } else {
-            "SELECT id, title FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC"
+            "SELECT id, title, created_at, updated_at FROM pages WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC"
         };
         let mut stmt = self.conn.prepare(sql)?;
         let mut qparams: Vec<rusqlite::types::Value> =
@@ -1386,9 +1460,14 @@ impl Workspace {
             qparams.push(rusqlite::types::Value::Integer(n as i64));
         }
         let rows = stmt.query_map(rusqlite::params_from_iter(qparams.iter()), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
         })?;
-        let mut pages: Vec<(String, String)> = Vec::new();
+        let mut pages: Vec<(String, String, i64, i64)> = Vec::new();
         for row in rows {
             pages.push(row?);
         }
@@ -1428,7 +1507,7 @@ impl Workspace {
             .find(|p| p.kind == "title")
             .map(|p| p.id.clone());
         let mut out = Vec::with_capacity(pages.len());
-        for (page_id, title) in pages {
+        for (page_id, title, created_at, updated_at) in pages {
             let mut properties = props_by_page.remove(&page_id).unwrap_or_default();
             if let Some(title_id) = &title_property_id {
                 properties.insert(title_id.clone(), serde_json::Value::String(title.clone()));
@@ -1438,6 +1517,8 @@ impl Workspace {
                 parent_id: Some(database_page_id.to_owned()),
                 title,
                 properties,
+                created_at,
+                updated_at,
             });
         }
         Ok(out)
@@ -1445,11 +1526,14 @@ impl Workspace {
 
     pub fn create_row(&mut self, database_page_id: &str, title: &str) -> Result<RowDto> {
         let page = self.create_child_page(title, database_page_id)?;
+        let now = now_ms();
         Ok(RowDto {
             page_id: page.id.clone(),
             parent_id: Some(database_page_id.to_owned()),
             title: page.title,
             properties: Default::default(),
+            created_at: now,
+            updated_at: now,
         })
     }
 
@@ -1511,6 +1595,35 @@ impl Workspace {
             self.rename_page(page_id, title)?;
             return Ok(());
         }
+        match property.kind.as_str() {
+            "created_time" | "updated_time" => {
+                return Err(StorageError::InvalidBlockType(format!(
+                    "property '{}' is read-only",
+                    property.kind
+                )));
+            }
+            "multi_select" | "relation" => {
+                if !value.is_array()
+                    || value
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|v| !v.is_string()))
+                {
+                    return Err(StorageError::InvalidBlockType(format!(
+                        "{} property must be an array of strings",
+                        property.kind
+                    )));
+                }
+            }
+            "url" => {
+                if !value.is_string() && !value.is_null() {
+                    return Err(StorageError::InvalidBlockType(
+                        "url property must be a string".into(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        let now = now_ms();
         self.conn.execute(
             "INSERT INTO page_properties (page_id, database_id, property_id, value_json)
              VALUES (?1, ?2, ?3, ?4)
@@ -1523,7 +1636,189 @@ impl Workspace {
                 serde_json::to_string(value)?
             ],
         )?;
+        self.conn.execute(
+            "UPDATE pages SET updated_at = ?1 WHERE id = ?2",
+            params![now, page_id],
+        )?;
         Ok(())
+    }
+
+    /// Lists all databases in this workspace file.
+    pub fn list_databases(&self) -> Result<Vec<DatabaseDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, page_id, title, schema_json, created_at, updated_at
+             FROM databases ORDER BY updated_at DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DatabaseDto {
+                id: row.get(0)?,
+                page_id: row.get(1)?,
+                title: row.get(2)?,
+                schema: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
+                created_at: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Replaces the schema of an existing database.
+    pub fn update_database_schema(
+        &mut self,
+        database_id: &str,
+        schema: Vec<PropertyDef>,
+    ) -> Result<DatabaseDto> {
+        for prop in &schema {
+            if !VALID_PROPERTY_KINDS.contains(&prop.kind.as_str()) {
+                return Err(StorageError::InvalidBlockType(format!(
+                    "invalid property kind: {}",
+                    prop.kind
+                )));
+            }
+        }
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE databases SET schema_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![serde_json::to_string(&schema)?, now, database_id],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::DatabaseNotFound(database_id.to_owned()));
+        }
+        self.get_database(database_id)?
+            .ok_or_else(|| StorageError::DatabaseNotFound(database_id.to_owned()))
+    }
+
+    /// Resolves page IDs to their titles in one query (for `relation` cells).
+    pub fn resolve_page_titles(
+        &self,
+        page_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let mut out = std::collections::HashMap::new();
+        if page_ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", page_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id, title FROM pages WHERE id IN ({placeholders})");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<&dyn rusqlite::ToSql> =
+            page_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, title) = row?;
+            out.insert(id, title);
+        }
+        Ok(out)
+    }
+
+    // ----- Saved database views (schema v8) -----
+
+    pub fn list_database_views(&self, database_id: &str) -> Result<Vec<DatabaseViewDto>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, database_id, name, kind, config_json, pos, created_at, updated_at
+             FROM database_views WHERE database_id = ?1 ORDER BY pos ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![database_id], |row| {
+            let kind_str: String = row.get(3)?;
+            let cfg_json: String = row.get(4)?;
+            Ok(DatabaseViewDto {
+                id: row.get(0)?,
+                database_id: row.get(1)?,
+                name: row.get(2)?,
+                kind: DatabaseViewKind::from_name(&kind_str).unwrap_or_default(),
+                config: serde_json::from_str(&cfg_json).unwrap_or_default(),
+                pos: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_database_view(
+        &mut self,
+        database_id: &str,
+        name: &str,
+        kind: DatabaseViewKind,
+        config: DatabaseViewConfig,
+    ) -> Result<DatabaseViewDto> {
+        if self.get_database(database_id)?.is_none() {
+            return Err(StorageError::DatabaseNotFound(database_id.to_owned()));
+        }
+        let max_pos: f64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(pos), 0.0) FROM database_views WHERE database_id = ?1",
+                params![database_id],
+                |row| row.get(0),
+            )
+            .unwrap_or(0.0);
+        let pos = max_pos + 1.0;
+        let id = generate_id();
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO database_views (id, database_id, name, kind, config_json, pos, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                id,
+                database_id,
+                name,
+                kind.name(),
+                serde_json::to_string(&config)?,
+                pos,
+                now
+            ],
+        )?;
+        Ok(DatabaseViewDto {
+            id,
+            database_id: database_id.to_owned(),
+            name: name.to_owned(),
+            kind,
+            config,
+            pos,
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_database_view(
+        &mut self,
+        view_id: &str,
+        name: &str,
+        kind: DatabaseViewKind,
+        config: &DatabaseViewConfig,
+    ) -> Result<bool> {
+        let now = now_ms();
+        let changed = self.conn.execute(
+            "UPDATE database_views SET name = ?1, kind = ?2, config_json = ?3, updated_at = ?4
+             WHERE id = ?5",
+            params![
+                name,
+                kind.name(),
+                serde_json::to_string(config)?,
+                now,
+                view_id
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_database_view(&mut self, view_id: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM database_views WHERE id = ?1", params![view_id])?;
+        Ok(changed > 0)
     }
 
     // ----- Standalone page properties & tags (schema v5) -----
@@ -1532,6 +1827,116 @@ impl Workspace {
     // database), `page_meta` attaches free-form properties to ANY
     // page: status, aliases, source URL, word-goal, … Tags live in
     // their own table so the library index can facet by them.
+
+    // ----- Reusable page & database row templates -----
+    //
+    // Stored in `page_meta` under key `"is_template"` = `true` so
+    // any page (or database row) can act as a template without
+    // changing the database schema.
+
+    pub fn set_page_template(&mut self, page_id: &str, is_template: bool) -> Result<()> {
+        if is_template {
+            self.set_page_meta(page_id, "is_template", &serde_json::Value::Bool(true))
+        } else {
+            self.delete_page_meta(page_id, "is_template")
+        }
+    }
+
+    pub fn is_page_template(&self, page_id: &str) -> Result<bool> {
+        let meta = self.get_page_meta(page_id)?;
+        Ok(meta
+            .get("is_template")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    pub fn list_templates(&self) -> Result<Vec<PageSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.parent_id, p.title, p.archived, p.favorite, p.revision, p.updated_at,
+                    (SELECT COUNT(*) FROM blocks b WHERE b.page_id = p.id)
+             FROM pages p
+             INNER JOIN page_meta m ON m.page_id = p.id AND m.property_id = 'is_template'
+             WHERE m.value_json = 'true'
+             ORDER BY p.updated_at DESC, p.created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(PageSummary {
+                id: row.get(0)?,
+                parent_id: row.get(1)?,
+                title: row.get(2)?,
+                archived: row.get::<_, i64>(3)? != 0,
+                favorite: row.get::<_, i64>(4)? != 0,
+                revision: row.get::<_, i64>(5)?.max(0) as u64,
+                updated_at: row.get(6)?,
+                block_count: row.get::<_, i64>(7)?.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Instantiates a new page (optionally a child/row under `parent_id`)
+    /// from an existing template page, generating fresh block IDs and
+    /// substituting `{{date}}`, `{{datetime}}`, and `{{title}}`.
+    pub fn create_page_from_template(
+        &mut self,
+        template_id: &str,
+        title: &str,
+        parent_id: Option<&str>,
+    ) -> Result<PageData> {
+        let template = self
+            .get_page(template_id)?
+            .ok_or_else(|| StorageError::PageNotFound(template_id.to_owned()))?;
+        let now_secs = now_ms().div_euclid(1000);
+        let (y, mo, d, h, mi, _) = civil_from_unix(now_secs);
+        let date_str = format!("{y:04}-{mo:02}-{d:02}");
+        let datetime_str = format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}");
+        let resolved_title = title
+            .replace("{{date}}", &date_str)
+            .replace("{{datetime}}", &datetime_str);
+
+        fn clone_blocks(
+            blocks: &[BlockDto],
+            date_str: &str,
+            datetime_str: &str,
+            title_str: &str,
+        ) -> Vec<BlockDto> {
+            blocks
+                .iter()
+                .map(|b| {
+                    let mut cloned = b.clone();
+                    cloned.id = generate_id();
+                    for seg in &mut cloned.content {
+                        seg.text = seg
+                            .text
+                            .replace("{{date}}", date_str)
+                            .replace("{{datetime}}", datetime_str)
+                            .replace("{{title}}", title_str);
+                    }
+                    if let Some(cols) = &mut cloned.columns {
+                        for col in cols {
+                            *col = clone_blocks(col, date_str, datetime_str, title_str);
+                        }
+                    }
+                    cloned
+                })
+                .collect()
+        }
+
+        let new_blocks = clone_blocks(&template.blocks, &date_str, &datetime_str, &resolved_title);
+        let created = self.create_page_with_parent(&resolved_title, parent_id)?;
+        let rev = self.save_blocks(&created.id, &new_blocks, None)?;
+        Ok(PageData {
+            id: created.id,
+            parent_id: created.parent_id,
+            title: created.title,
+            revision: rev,
+            blocks: new_blocks,
+        })
+    }
 
     pub fn get_page_meta(
         &self,
@@ -1712,11 +2117,56 @@ impl Workspace {
     pub fn rename_page(&mut self, page_id: &str, title: &str) -> Result<bool> {
         // Bump the revision so external-change detection (GUI
         // watcher, MCP optimistic concurrency) sees the rename.
+        let now = now_ms();
         let changed = self.conn.execute(
             "UPDATE pages SET title = ?1, updated_at = ?2, revision = MIN(revision + 1, ?4) WHERE id = ?3",
-            params![title, now_ms(), page_id, i64::MAX],
+            params![title, now, page_id, i64::MAX],
         )?;
+        if changed > 0 {
+            let _ = self.conn.execute(
+                "UPDATE databases SET title = ?1, updated_at = ?2 WHERE page_id = ?3",
+                params![title, now, page_id],
+            );
+            let _ = self.sync_page_link_labels(page_id, title);
+        }
         Ok(changed > 0)
+    }
+
+    /// Updates the display text of internal `page:<page_id>` links across
+    /// all pages in this workspace when the target page is renamed.
+    pub fn sync_page_link_labels(&mut self, target_page_id: &str, new_title: &str) -> Result<()> {
+        let href = format!("page:{target_page_id}");
+        let like_pattern = format!("%{href}%");
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, content_json FROM blocks WHERE content_json LIKE ?1")?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![like_pattern], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .flatten()
+            .collect();
+        drop(stmt);
+        for (block_id, content_json) in rows {
+            let Ok(mut segments) = serde_json::from_str::<Vec<SegmentDto>>(&content_json) else {
+                continue;
+            };
+            let mut modified = false;
+            for seg in &mut segments {
+                if seg.link.as_deref() == Some(href.as_str()) && seg.text != new_title {
+                    seg.text = new_title.to_owned();
+                    modified = true;
+                }
+            }
+            if modified {
+                let updated = serde_json::to_string(&segments)?;
+                self.conn.execute(
+                    "UPDATE blocks SET content_json = ?1 WHERE id = ?2",
+                    params![updated, block_id],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub fn delete_page(&mut self, page_id: &str) -> Result<bool> {

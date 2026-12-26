@@ -1848,13 +1848,90 @@ impl App {
             }
             SlashAction::Database => {
                 if self.doc.cursor().column.is_some() {
-                    // Deferred: page-level database creation from
-                    // inside a column becomes a plain table block.
                     self.doc.execute_slash_command(BlockKind::Table);
-                } else if self.database.is_some() {
-                    eprintln!("Slash: page is already a database");
                 } else if self.doc.execute_slash_command(BlockKind::Paragraph) {
-                    self.create_database_current();
+                    if let Some((db_page_id, _db_id, title)) =
+                        self.create_database_child_page("Untitled Database")
+                    {
+                        // Clear any remaining slash query text (e.g. "data" from "/data").
+                        let cur = self.doc.cursor();
+                        let block_len = self
+                            .doc
+                            .block_at_cursor_path(&cur)
+                            .map(|b| b.plain_text().len())
+                            .unwrap_or(0);
+                        if block_len > 0 {
+                            let start = editor_core::Cursor {
+                                block_index: cur.block_index,
+                                byte_offset: 0,
+                                column: cur.column,
+                            };
+                            let end = editor_core::Cursor {
+                                block_index: cur.block_index,
+                                byte_offset: block_len,
+                                column: cur.column,
+                            };
+                            self.doc.place_cursor(start, false);
+                            self.doc.place_cursor(end, true);
+                            self.doc.backspace();
+                        }
+                        let start = self.doc.cursor();
+                        self.doc.insert_text(&title);
+                        let end = self.doc.cursor();
+                        self.doc.place_cursor(start, false);
+                        self.doc.place_cursor(end, true);
+                        self.doc
+                            .set_link_target_on_selection(editor_core::LinkTarget::Page(db_page_id));
+                        self.doc.place_cursor(end, false);
+                    }
+                }
+            }
+            SlashAction::DatabaseInline => {
+                if self.doc.cursor().column.is_some() {
+                    self.doc.execute_slash_command(BlockKind::Table);
+                } else if let Some((_db_page_id, db_id, title)) =
+                    self.create_database_child_page("Untitled Database")
+                    && self.doc.execute_slash_command(BlockKind::DatabaseView)
+                {
+                    let cur = self.doc.cursor();
+                    let block_len = self
+                        .doc
+                        .block_at_cursor_path(&cur)
+                        .map(|b| b.plain_text().len())
+                        .unwrap_or(0);
+                    if block_len > 0 {
+                        let start = editor_core::Cursor {
+                            block_index: cur.block_index,
+                            byte_offset: 0,
+                            column: cur.column,
+                        };
+                        let end = editor_core::Cursor {
+                            block_index: cur.block_index,
+                            byte_offset: block_len,
+                            column: cur.column,
+                        };
+                        self.doc.place_cursor(start, false);
+                        self.doc.place_cursor(end, true);
+                        self.doc.backspace();
+                    }
+                    let path = self.doc.cursor();
+                    self.doc.set_block_database_ref(
+                        &path,
+                        Some(editor_core::DatabaseRef {
+                            database_id: db_id,
+                            view_id: None,
+                        }),
+                    );
+                    self.doc.insert_text(&title);
+                }
+            }
+            SlashAction::Template => {
+                if let (Some(storage), Some(page_id)) = (&mut self.storage, self.page_id.clone()) {
+                    let next = !storage.is_page_template(&page_id).unwrap_or(false);
+                    if let Err(e) = storage.set_page_template(&page_id, next) {
+                        eprintln!("set_page_template failed: {e}");
+                    }
+                    self.doc.execute_slash_command(BlockKind::Paragraph);
                 }
             }
             SlashAction::Columns(n) => {
@@ -3418,6 +3495,7 @@ impl App {
                 .as_ref()
                 .and_then(|renderer| renderer.table_cell_at_point(lx, ly))
         {
+            self.commit_title_edit();
             self.database_focused = true;
             if self
                 .database

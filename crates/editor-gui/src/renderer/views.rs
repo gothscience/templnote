@@ -491,7 +491,27 @@ pub struct DatabaseView {
     pub editor_alpha: f32,
     /// Just-added row animation: (row index, alpha, y_offset).
     pub new_row: Option<(usize, f32, f32)>,
+    /// Active database view kind (`table`, `board`, `calendar`).
+    pub view_kind: templnote_storage::DatabaseViewKind,
+    /// Saved view tab labels and kinds (`Table`, `Board`, `Calendar`).
+    pub view_tabs: Vec<(String, templnote_storage::DatabaseViewKind)>,
+    /// Index of the active tab inside `view_tabs`.
+    pub active_view_idx: usize,
+    /// Sort arrow indicator `(column_index, descending)`.
+    pub sort_indicator: Option<(usize, bool)>,
+    /// Number of active filters on the current view.
+    pub filter_count: usize,
+    /// Grouped columns for Board view: `(header_label, vec![(row_title, subtitle)])`.
+    pub groups: Vec<(String, Vec<(String, String)>)>,
+    /// Active month for Calendar view.
+    pub calendar_year: i64,
+    pub calendar_month: u32,
+    /// Calendar day buckets: `YYYY-MM-DD` → row titles.
+    pub calendar_cells: std::collections::BTreeMap<String, Vec<String>>,
 }
+
+/// Height of the database view-switcher tab bar above the grid/board/calendar.
+pub const DB_TAB_H: f32 = 34.0;
 
 /// Database grid geometry shared by the app layer (scroll math)
 /// and the renderer (column widths/row height) — previously

@@ -53,6 +53,7 @@ pub fn parse_markdown_document(text: &str) -> Vec<BlockDto> {
             column: 0,
             columns: Some(cols),
             column_weights: vec![1.0; count],
+            database_ref: None,
             content: Vec::new(),
         });
         rest = &body_and_rest[end + "<!-- /columns -->".len()..];
@@ -85,6 +86,7 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
             column: 0,
             columns: None,
             column_weights: Vec::new(),
+            database_ref: None,
             content: match content {
                 Some(text) => editor_core::parse_inline_markdown(text)
                     .iter()
@@ -114,6 +116,7 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
             column: 0,
             columns: None,
             column_weights: Vec::new(),
+            database_ref: None,
             content: if text.is_empty() {
                 Vec::new()
             } else {
@@ -165,6 +168,7 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
                     column: 0,
                     columns: None,
                     column_weights: Vec::new(),
+            database_ref: None,
                     content: if body.is_empty() {
                         Vec::new()
                     } else {
@@ -325,6 +329,7 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
                 column: 0,
                 columns: None,
                 column_weights: Vec::new(),
+            database_ref: None,
                 content: Vec::new(),
             });
         } else {
@@ -356,6 +361,7 @@ fn parse_markdown_inner(text: &str) -> Vec<BlockDto> {
             column: 0,
             columns: None,
             column_weights: Vec::new(),
+            database_ref: None,
             content: if lines.is_empty() {
                 Vec::new()
             } else {

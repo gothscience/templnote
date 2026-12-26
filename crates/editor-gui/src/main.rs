@@ -48,8 +48,7 @@ use std::time::{Duration, Instant};
 use templnote_storage::{
     BlockDto, BlockUpsert, GlobalHit, GlobalHitKind, LibraryIndex, LinkRef, PropertyDef, Workspace,
     block_to_dto, default_library_dir, default_workspace_db_path, import_markdown_file,
-    migrate_and_remove_legacy_workspace,
-    resolve_workspace_db, scan_templ_files,
+    resolve_workspace_db,
 };
 use winit::{
     application::ApplicationHandler,
@@ -142,7 +141,9 @@ struct PanelState {
 
 #[derive(Debug, Clone)]
 enum TreeKind {
+    #[allow(dead_code)]
     Folder(PathBuf),
+    #[allow(dead_code)]
     File(PathBuf),
     Page { file: PathBuf, page_id: String },
     DatabasePage { file: PathBuf, page_id: String },
@@ -463,6 +464,8 @@ struct DbRow {
     page_id: String,
     title: String,
     values: std::collections::BTreeMap<String, serde_json::Value>,
+    created_at: i64,
+    updated_at: i64,
 }
 
 /// In-progress table-cell edit (plain text; committed as one span).
@@ -483,6 +486,22 @@ struct DatabaseState {
     page_id: String,
     schema: Vec<PropertyDef>,
     rows: Vec<DbRow>,
+    /// Row indices after applying active view filters and sorts.
+    visible_row_indices: Vec<usize>,
+    /// Saved views for this database (`table`, `board`, `calendar`).
+    views: Vec<templnote_storage::DatabaseViewDto>,
+    /// Index of the active view inside `views` (when non-empty).
+    active_view_idx: usize,
+    /// Active view kind (mirrors active saved view or defaults to Table).
+    view_kind: templnote_storage::DatabaseViewKind,
+    /// Active view configuration (filters, sorts, group_by, date_property_id, hidden cols).
+    view_config: templnote_storage::DatabaseViewConfig,
+    /// Grouped buckets (populated when `group_by` is active, e.g. Board view).
+    groups: Vec<templnote_storage::RowGroup>,
+    /// Calendar buckets (`YYYY-MM-DD` → original row indices).
+    calendar: std::collections::BTreeMap<String, Vec<usize>>,
+    /// Resolved titles for `relation` property target page IDs.
+    relation_titles: std::collections::HashMap<String, String>,
     /// Formatted cell strings for the grid view, rebuilt only on
     /// refresh (the view builder clones this Rc per frame instead
     /// of reformatting every cell every frame).
@@ -522,7 +541,12 @@ enum SlashAction {
     Block(BlockKind),
     Callout(CalloutKind),
     Media(BlockKind),
+    /// Creates a new database child page and inserts a reference link block.
     Database,
+    /// Inserts an inline `DatabaseView` block pointing to a database page.
+    DatabaseInline,
+    /// Marks the current page as a reusable template.
+    Template,
     Columns(u8),
 }
 
@@ -665,8 +689,18 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "Database",
-        aliases: &["table", "database view"],
+        aliases: &["db", "database page", "new database"],
         action: SlashAction::Database,
+    },
+    SlashCommand {
+        name: "Database · Inline",
+        aliases: &["inline database", "database view", "linked database", "board", "calendar"],
+        action: SlashAction::DatabaseInline,
+    },
+    SlashCommand {
+        name: "Save as template",
+        aliases: &["template", "page template"],
+        action: SlashAction::Template,
     },
     SlashCommand {
         name: "Columns · 2",
@@ -1560,24 +1594,11 @@ fn block_fingerprint(block: &Block, pos: usize) -> u64 {
     hasher.finish()
 }
 
-/// Most recently modified `.templ` file in the library, or `None`
-/// when the library is empty (the home screen opens instead of
-/// auto-creating an Untitled document).
+/// Always uses a single `workspace.db` inside the library directory
+/// (all pages, databases, rows, and attachments live in one database;
+/// no per-page `.templ` files are created or migrated).
 fn initial_from_library(dir: &Path) -> Option<PathBuf> {
-    let legacy = dir.join("workspace.db");
-    if legacy.exists() {
-        match migrate_and_remove_legacy_workspace(&legacy, dir) {
-            Ok(count) => {
-                eprintln!("Migrated {count} page(s) from workspace.db into .templ files")
-            }
-            Err(e) => eprintln!("Legacy workspace migration failed (kept workspace.db): {e}"),
-        }
-    }
-    scan_templ_files(dir).into_iter().max_by_key(|path| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    })
+    Some(dir.join("workspace.db"))
 }
 
 enum StartupTarget {

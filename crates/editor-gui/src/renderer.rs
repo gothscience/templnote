@@ -636,7 +636,8 @@ fn block_margins(kind: BlockKind) -> (f32, f32) {
         | BlockKind::Audio
         | BlockKind::Video
         | BlockKind::File
-        | BlockKind::Columns => (16.0, 16.0),
+        | BlockKind::Columns
+        | BlockKind::DatabaseView => (16.0, 16.0),
         BlockKind::Divider => (26.0, 26.0),
         BlockKind::Footnote => (4.0, 4.0),
         BlockKind::Paragraph => (6.0, 6.0),
@@ -6827,7 +6828,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // Page header (cover + title + tags) sits above the blocks;
         // blocks start below it. Its height animates with the
         // cover spring, pushing content down / gliding it up.
-        let header_layout: Option<HeaderLayout> = if ctx.show_doc {
+        let header_layout: Option<HeaderLayout> = if ctx.show_doc || ctx.header.is_some() {
             ctx.header.and_then(|hv| {
                 self.layout_header(
                     hv,
@@ -7443,7 +7444,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         }
                         None => (None, max_width, 80.0),
                     },
-                    BlockKind::Audio | BlockKind::File => (None, max_width, 56.0),
+                    BlockKind::Audio | BlockKind::File | BlockKind::DatabaseView => {
+                        (None, max_width, 56.0)
+                    }
                     _ => (None, 0.0, 0.0),
                 };
                 let offset = if block.kind == BlockKind::Image
@@ -7452,7 +7455,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     height + 8.0
                 } else if matches!(
                     block.kind,
-                    BlockKind::Audio | BlockKind::Video | BlockKind::File
+                    BlockKind::Audio | BlockKind::Video | BlockKind::File | BlockKind::DatabaseView
                 ) {
                     // Centre the placeholder label in its row.
                     ((height - metrics.line_height) / 2.0).max(0.0)
@@ -7478,7 +7481,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 media_offset + est_buffer_h
             } else if matches!(
                 block.kind,
-                BlockKind::Audio | BlockKind::Video | BlockKind::File
+                BlockKind::Audio | BlockKind::Video | BlockKind::File | BlockKind::DatabaseView
             ) {
                 media_height.max(est_buffer_h)
             } else {
@@ -7858,7 +7861,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 media_offset + buffer_height
             } else if matches!(
                 block.kind,
-                BlockKind::Audio | BlockKind::Video | BlockKind::File
+                BlockKind::Audio | BlockKind::Video | BlockKind::File | BlockKind::DatabaseView
             ) {
                 media_height.max(buffer_height)
             } else {
@@ -8584,6 +8587,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         base_x: f32,
         column_width: f32,
         content_top: f32,
+        db_top_y: f32,
         scroll: f32,
         view_top: f32,
         view_bottom: f32,
@@ -9552,92 +9556,167 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 });
             }
         } else if let Some(db) = database {
-            // Database grid: header, separators, selected-cell border.
-            let col_widths: Vec<f32> = db
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
-                .collect();
-            let total_w: f32 = col_widths.iter().sum();
-            let origin_x = base_x - db.scroll_x;
-            let header_y = content_top;
-            quads.push(QuadInstance {
-                pos: [origin_x, header_y],
-                size: [total_w, TABLE_HEADER_H],
-                color: self.editor_palette.table_header,
-            });
-            quads.push(QuadInstance {
-                pos: [origin_x, header_y + TABLE_HEADER_H - 1.0],
-                size: [total_w, 1.0],
-                color: self.theme.border4(1.0),
-            });
-            let grid_bottom = header_y + TABLE_HEADER_H + db.rows.len() as f32 * TABLE_ROW_H;
-            // Vertical column separators.
-            let mut sep_x = origin_x;
-            for w in &col_widths[..col_widths.len().saturating_sub(1)] {
-                sep_x += w;
-                quads.push(QuadInstance {
-                    pos: [sep_x, header_y],
-                    size: [1.0, grid_bottom - header_y],
-                    color: self.editor_palette.table_sep,
-                });
-            }
-            // Horizontal row separators.
-            for i in 0..db.rows.len() {
-                let y = header_y + TABLE_HEADER_H + (i as f32 + 1.0) * TABLE_ROW_H;
-                quads.push(QuadInstance {
-                    pos: [origin_x, y],
-                    size: [total_w, 1.0],
-                    color: self.editor_palette.table_sep,
-                });
-            }
-            // Selected-cell border, pinned exactly to the selected
-            // cell. Interpolating the fractional spring positions
-            // would stretch/straddle the border between cells
-            // mid-flight (the popup selection-lag flaw); the
-            // springs still run underneath for settle timing.
-            if !db.rows.is_empty() && !col_widths.is_empty() {
-                let row_i = db.selected.0.min(db.rows.len() - 1);
-                let col_i = db.selected.1.min(col_widths.len() - 1);
-                let cell_w = col_widths[col_i];
-                let cell_x = origin_x + col_widths[..col_i].iter().sum::<f32>();
-                // Track the just-added row's birth offset so the
-                // border stays on the cell text during its entry.
-                let row_dy = match db.new_row {
-                    Some((idx, _, dy)) if idx == row_i => dy,
-                    _ => 0.0,
-                };
-                let cell_y = header_y + TABLE_HEADER_H + row_i as f32 * TABLE_ROW_H + row_dy;
-                // Cell-editor fade-in/out wash behind the border.
-                if db.editor_alpha > 0.01 {
+            use templnote_storage::DatabaseViewKind;
+            let tab_y = db_top_y;
+            let tab_h = views::DB_TAB_H;
+            let mut tx = base_x;
+            for (ti, (label, _kind)) in db.view_tabs.iter().enumerate() {
+                let tw = (label.len() as f32 * 8.5 + 28.0).max(74.0);
+                if ti == db.active_view_idx {
                     quads.push(QuadInstance {
-                        pos: [cell_x, cell_y],
-                        size: [cell_w, TABLE_ROW_H],
-                        color: self.editor_palette.focus4(0.22 * db.editor_alpha),
+                        pos: [tx, tab_y + 4.0],
+                        size: [tw, tab_h - 8.0],
+                        color: self.editor_palette.table_header,
+                    });
+                    quads.push(QuadInstance {
+                        pos: [tx + 6.0, tab_y + tab_h - 3.0],
+                        size: [tw - 12.0, 2.0],
+                        color: self.editor_palette.table_focus,
                     });
                 }
-                let border = self.editor_palette.table_focus;
-                quads.push(QuadInstance {
-                    pos: [cell_x, cell_y],
-                    size: [cell_w, 3.0],
-                    color: border,
-                });
-                quads.push(QuadInstance {
-                    pos: [cell_x, cell_y + TABLE_ROW_H - 3.0],
-                    size: [cell_w, 3.0],
-                    color: border,
-                });
-                quads.push(QuadInstance {
-                    pos: [cell_x, cell_y],
-                    size: [3.0, TABLE_ROW_H],
-                    color: border,
-                });
-                quads.push(QuadInstance {
-                    pos: [cell_x + cell_w - 3.0, cell_y],
-                    size: [3.0, TABLE_ROW_H],
-                    color: border,
-                });
+                tx += tw + 6.0;
+            }
+            quads.push(QuadInstance {
+                pos: [base_x, tab_y + tab_h - 1.0],
+                size: [(self.logical_width() - base_x - 24.0).max(100.0), 1.0],
+                color: self.theme.border4(1.0),
+            });
+            let body_top = tab_y + tab_h + 8.0;
+            match db.view_kind {
+                DatabaseViewKind::Table => {
+                    // Database grid: header, separators, selected-cell border.
+                    let col_widths: Vec<f32> = db
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
+                        .collect();
+                    let total_w: f32 = col_widths.iter().sum();
+                    let origin_x = base_x - db.scroll_x;
+                    let header_y = body_top;
+                    quads.push(QuadInstance {
+                        pos: [origin_x, header_y],
+                        size: [total_w, TABLE_HEADER_H],
+                        color: self.editor_palette.table_header,
+                    });
+                    quads.push(QuadInstance {
+                        pos: [origin_x, header_y + TABLE_HEADER_H - 1.0],
+                        size: [total_w, 1.0],
+                        color: self.theme.border4(1.0),
+                    });
+                    let grid_bottom =
+                        header_y + TABLE_HEADER_H + db.rows.len() as f32 * TABLE_ROW_H;
+                    let mut sep_x = origin_x;
+                    for w in &col_widths[..col_widths.len().saturating_sub(1)] {
+                        sep_x += w;
+                        quads.push(QuadInstance {
+                            pos: [sep_x, header_y],
+                            size: [1.0, grid_bottom - header_y],
+                            color: self.editor_palette.table_sep,
+                        });
+                    }
+                    for i in 0..db.rows.len() {
+                        let y = header_y + TABLE_HEADER_H + (i as f32 + 1.0) * TABLE_ROW_H;
+                        quads.push(QuadInstance {
+                            pos: [origin_x, y],
+                            size: [total_w, 1.0],
+                            color: self.editor_palette.table_sep,
+                        });
+                    }
+                    if !db.rows.is_empty() && !col_widths.is_empty() {
+                        let row_i = db.selected.0.min(db.rows.len() - 1);
+                        let col_i = db.selected.1.min(col_widths.len() - 1);
+                        let cell_w = col_widths[col_i];
+                        let cell_x = origin_x + col_widths[..col_i].iter().sum::<f32>();
+                        let row_dy = match db.new_row {
+                            Some((idx, _, dy)) if idx == row_i => dy,
+                            _ => 0.0,
+                        };
+                        let cell_y =
+                            header_y + TABLE_HEADER_H + row_i as f32 * TABLE_ROW_H + row_dy;
+                        if db.editor_alpha > 0.01 {
+                            quads.push(QuadInstance {
+                                pos: [cell_x, cell_y],
+                                size: [cell_w, TABLE_ROW_H],
+                                color: self.editor_palette.focus4(0.22 * db.editor_alpha),
+                            });
+                        }
+                        let border = self.editor_palette.table_focus;
+                        quads.push(QuadInstance {
+                            pos: [cell_x, cell_y],
+                            size: [cell_w, 3.0],
+                            color: border,
+                        });
+                        quads.push(QuadInstance {
+                            pos: [cell_x, cell_y + TABLE_ROW_H - 3.0],
+                            size: [cell_w, 3.0],
+                            color: border,
+                        });
+                        quads.push(QuadInstance {
+                            pos: [cell_x, cell_y],
+                            size: [3.0, TABLE_ROW_H],
+                            color: border,
+                        });
+                        quads.push(QuadInstance {
+                            pos: [cell_x + cell_w - 3.0, cell_y],
+                            size: [3.0, TABLE_ROW_H],
+                            color: border,
+                        });
+                    }
+                }
+                DatabaseViewKind::Board => {
+                    let col_w = 240.0_f32;
+                    let col_gap = 14.0_f32;
+                    let card_h = 62.0_f32;
+                    let card_gap = 10.0_f32;
+                    let mut bx = base_x - db.scroll_x;
+                    for (_label, cards) in &db.groups {
+                        let lane_h = (52.0 + cards.len() as f32 * (card_h + card_gap) + 20.0)
+                            .max(160.0);
+                        quads.push(QuadInstance {
+                            pos: [bx, body_top],
+                            size: [col_w, lane_h],
+                            color: self.editor_palette.table_header,
+                        });
+                        let mut cy = body_top + 42.0;
+                        for _ in cards {
+                            quads.push(QuadInstance {
+                                pos: [bx + 8.0, cy],
+                                size: [col_w - 16.0, card_h],
+                                color: self.theme.panel_dark4(0.95),
+                            });
+                            quads.push(QuadInstance {
+                                pos: [bx + 8.0, cy],
+                                size: [col_w - 16.0, 1.0],
+                                color: self.theme.border4(0.8),
+                            });
+                            cy += card_h + card_gap;
+                        }
+                        bx += col_w + col_gap;
+                    }
+                }
+                DatabaseViewKind::Calendar => {
+                    let cal_w = (self.logical_width() - base_x - 36.0).max(560.0);
+                    let cell_w = cal_w / 7.0;
+                    let cell_h = 84.0_f32;
+                    let grid_y = body_top + 34.0;
+                    for r in 0..6 {
+                        for c in 0..7 {
+                            let cx = base_x + c as f32 * cell_w;
+                            let cy = grid_y + r as f32 * cell_h;
+                            quads.push(QuadInstance {
+                                pos: [cx, cy],
+                                size: [cell_w - 2.0, cell_h - 2.0],
+                                color: self.editor_palette.table_header,
+                            });
+                            quads.push(QuadInstance {
+                                pos: [cx, cy],
+                                size: [cell_w - 2.0, 1.0],
+                                color: self.theme.border4(0.6),
+                            });
+                        }
+                    }
+                }
             }
         }
         if show_doc {
@@ -10672,6 +10751,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             base_x,
             column_width,
             content_top,
+            content_top + header_layout.as_ref().map_or(0.0, |hl| hl.height + 8.0),
             scroll,
             view_top,
             view_bottom,
@@ -11932,17 +12012,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         if let Some(db) = database
             && settings.is_none()
         {
+            use templnote_storage::DatabaseViewKind;
             self.last_table_hits.clear();
-            let col_widths: Vec<f32> = db
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
-                .collect();
-            let origin_x = base_x - db.scroll_x;
-            // Database glyphs clip to the center pane (physical
-            // px), same as doc text: scrolled cells can't paint
-            // over the toolbar/status bar or side panels.
             let clamp_db = |l: f32, t: f32, r: f32, b: f32| TextBounds {
                 left: ((l * self.scale) as i32).clamp(bounds.left, bounds.right),
                 top: ((t * self.scale) as i32).clamp(bounds.top, bounds.bottom),
@@ -11968,34 +12039,228 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 buf.shape_until_scroll(font_system, false);
                 buf
             };
-            let mut x = origin_x;
-            for (c, label) in db.columns.iter().enumerate() {
-                let w = col_widths[c];
-                if x + w >= base_x && x <= self.logical_width() {
+            // View tabs row (`Table`, `Board`, `Calendar`).
+            let header_h = header_layout.as_ref().map_or(0.0, |hl| hl.height + 8.0);
+            let tab_y = content_top + header_h;
+            let tab_h = views::DB_TAB_H;
+            let mut tx = base_x;
+            for (ti, (label, _kind)) in db.view_tabs.iter().enumerate() {
+                let tw = (label.len() as f32 * 8.5 + 28.0).max(74.0);
+                let active = ti == db.active_view_idx;
+                let color = if active {
+                    self.theme.text_color()
+                } else {
+                    self.theme.muted_color()
+                };
+                extra_specs.push((
+                    Rc::new(make_cell(
+                        &mut self.font_system,
+                        label,
+                        active,
+                        color,
+                        tw - 8.0,
+                    )),
+                    tx + 10.0,
+                    tab_y + 6.0,
+                    clamp_db(tx, tab_y, tx + tw, tab_y + tab_h),
+                    color,
+                ));
+                tx += tw + 6.0;
+            }
+            if db.filter_count > 0 {
+                let badge = format!("{} filter(s)", db.filter_count);
+                extra_specs.push((
+                    Rc::new(make_cell(
+                        &mut self.font_system,
+                        &badge,
+                        false,
+                        self.theme.muted_color(),
+                        120.0,
+                    )),
+                    tx + 12.0,
+                    tab_y + 6.0,
+                    clamp_db(tx, tab_y, self.logical_width(), tab_y + tab_h),
+                    self.theme.muted_color(),
+                ));
+            }
+            let body_top = tab_y + tab_h + 8.0;
+            let col_widths: Vec<f32> = db
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
+                .collect();
+            let origin_x = base_x - db.scroll_x;
+            if db.view_kind == DatabaseViewKind::Table {
+                let mut x = origin_x;
+                for (c, label) in db.columns.iter().enumerate() {
+                    let w = col_widths[c];
+                    let display_label = match db.sort_indicator {
+                        Some((sc, true)) if sc == c => format!("{label} ↓"),
+                        Some((sc, false)) if sc == c => format!("{label} ↑"),
+                        _ => label.clone(),
+                    };
+                    if x + w >= base_x && x <= self.logical_width() {
+                        extra_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                &display_label,
+                                true,
+                                self.theme.text_color(),
+                                w - 16.0,
+                            )),
+                            x + 8.0,
+                            body_top + 7.0,
+                            clamp_db(x, body_top, x + w, body_top + TABLE_HEADER_H),
+                            self.theme.text_color(),
+                        ));
+                    }
+                    x += w;
+                }
+            } else if db.view_kind == DatabaseViewKind::Board {
+                let col_w = 240.0_f32;
+                let col_gap = 14.0_f32;
+                let card_h = 62.0_f32;
+                let card_gap = 10.0_f32;
+                let mut bx = base_x - db.scroll_x;
+                for (label, cards) in &db.groups {
+                    let header = format!("{label}  ({})", cards.len());
                     extra_specs.push((
                         Rc::new(make_cell(
                             &mut self.font_system,
-                            label,
+                            &header,
                             true,
                             self.theme.text_color(),
-                            w - 16.0,
+                            col_w - 16.0,
                         )),
-                        x + 8.0,
-                        content_top + 7.0,
-                        clamp_db(x, content_top, x + w, content_top + TABLE_HEADER_H),
+                        bx + 10.0,
+                        body_top + 10.0,
+                        clamp_db(bx, body_top, bx + col_w, body_top + 38.0),
                         self.theme.text_color(),
                     ));
+                    let mut cy = body_top + 42.0;
+                    for (title, subtitle) in cards {
+                        extra_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                title,
+                                true,
+                                self.theme.text_color(),
+                                col_w - 32.0,
+                            )),
+                            bx + 16.0,
+                            cy + 8.0,
+                            clamp_db(bx + 8.0, cy, bx + col_w - 8.0, cy + card_h),
+                            self.theme.text_color(),
+                        ));
+                        if !subtitle.is_empty() {
+                            extra_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    subtitle,
+                                    false,
+                                    self.theme.muted_color(),
+                                    col_w - 32.0,
+                                )),
+                                bx + 16.0,
+                                cy + 32.0,
+                                clamp_db(bx + 8.0, cy, bx + col_w - 8.0, cy + card_h),
+                                self.theme.muted_color(),
+                            ));
+                        }
+                        cy += card_h + card_gap;
+                    }
+                    bx += col_w + col_gap;
                 }
-                x += w;
+            } else if db.view_kind == DatabaseViewKind::Calendar {
+                let cal_w = (self.logical_width() - base_x - 36.0).max(560.0);
+                let cell_w = cal_w / 7.0;
+                let cell_h = 84.0_f32;
+                let grid_y = body_top + 34.0;
+                let title = format!("{:04}-{:02}", db.calendar_year, db.calendar_month);
+                extra_specs.push((
+                    Rc::new(make_cell(
+                        &mut self.font_system,
+                        &title,
+                        true,
+                        self.theme.text_color(),
+                        200.0,
+                    )),
+                    base_x + 4.0,
+                    body_top + 4.0,
+                    clamp_db(base_x, body_top, base_x + 220.0, body_top + 30.0),
+                    self.theme.text_color(),
+                ));
+                let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+                for (c, d) in days.iter().enumerate() {
+                    let cx = base_x + c as f32 * cell_w;
+                    extra_specs.push((
+                        Rc::new(make_cell(
+                            &mut self.font_system,
+                            d,
+                            true,
+                            self.theme.muted_color(),
+                            cell_w - 8.0,
+                        )),
+                        cx + 6.0,
+                        body_top + 16.0,
+                        clamp_db(cx, body_top, cx + cell_w, grid_y),
+                        self.theme.muted_color(),
+                    ));
+                }
+                for day_num in 1..=31u32 {
+                    let slot = (day_num - 1) as usize;
+                    let r = slot / 7;
+                    let c = slot % 7;
+                    let cx = base_x + c as f32 * cell_w;
+                    let cy = grid_y + r as f32 * cell_h;
+                    let key = format!(
+                        "{:04}-{:02}-{:02}",
+                        db.calendar_year, db.calendar_month, day_num
+                    );
+                    extra_specs.push((
+                        Rc::new(make_cell(
+                            &mut self.font_system,
+                            &day_num.to_string(),
+                            true,
+                            self.theme.muted_color(),
+                            cell_w - 10.0,
+                        )),
+                        cx + 6.0,
+                        cy + 4.0,
+                        clamp_db(cx, cy, cx + cell_w, cy + cell_h),
+                        self.theme.muted_color(),
+                    ));
+                    if let Some(items) = db.calendar_cells.get(&key) {
+                        for (ii, item) in items.iter().take(2).enumerate() {
+                            extra_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    item,
+                                    false,
+                                    self.theme.text_color(),
+                                    cell_w - 12.0,
+                                )),
+                                cx + 6.0,
+                                cy + 26.0 + ii as f32 * 22.0,
+                                clamp_db(cx, cy, cx + cell_w, cy + cell_h),
+                                self.theme.text_color(),
+                            ));
+                        }
+                    }
+                }
             }
             for (r, row) in db.rows.iter().enumerate() {
+                if db.view_kind != DatabaseViewKind::Table {
+                    break;
+                }
                 let (row_alpha, row_dy) = match db.new_row {
                     Some((idx, a, dy)) if idx == r => (a.clamp(0.0, 1.0), dy),
                     _ => (1.0, 0.0),
                 };
                 let y =
-                    content_top + TABLE_HEADER_H + r as f32 * TABLE_ROW_H - db.scroll_y + row_dy;
-                if y + TABLE_ROW_H < content_top + TABLE_HEADER_H || y > self.logical_height() {
+                    body_top + TABLE_HEADER_H + r as f32 * TABLE_ROW_H - db.scroll_y + row_dy;
+                if y + TABLE_ROW_H < body_top + TABLE_HEADER_H || y > self.logical_height() {
                     continue;
                 }
                 let mut x = origin_x;

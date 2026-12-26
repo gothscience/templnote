@@ -1140,6 +1140,20 @@ impl App {
             window.set_title(&format!("templnote — {name}"));
         }
         self.title_file_dirty = true;
+        // Keep the renamed page's parent expanded so nested database
+        // pages stay visible in the explorer immediately after rename.
+        if let Some(storage) = &self.storage {
+            let db_path = storage.db_path().to_string_lossy().into_owned();
+            if let Ok(pages) = storage.list_pages()
+                && let Some(p) = pages.iter().find(|p| p.id == page_id)
+                && let Some(parent_id) = &p.parent_id
+            {
+                self.expanded_nodes
+                    .insert(format!("page:{db_path}:{parent_id}"));
+            }
+        }
+        // Reflect renames in the explorer immediately (not only on edit commit).
+        self.rebuild_library_tree();
         true
     }
 
@@ -1194,14 +1208,19 @@ impl App {
         {
             eprintln!("refresh_file failed: {e}");
         }
-        let page_title = self.page_title.clone();
-        if let Some(stem) = title_file_stem(&page_title)
-            && old_path.file_stem().and_then(|s| s.to_str()) != Some(stem.as_str())
-            && let Some(dir) = old_path.parent()
-        {
-            let new_path = unique_templ_path(dir, &stem, &old_path);
-            if new_path != old_path {
-                self.rename_open_file(&old_path, &new_path);
+        let is_workspace_db = old_path
+            .file_name()
+            .is_some_and(|n| n == "workspace.db");
+        if !is_workspace_db {
+            let page_title = self.page_title.clone();
+            if let Some(stem) = title_file_stem(&page_title)
+                && old_path.file_stem().and_then(|s| s.to_str()) != Some(stem.as_str())
+                && let Some(dir) = old_path.parent()
+            {
+                let new_path = unique_templ_path(dir, &stem, &old_path);
+                if new_path != old_path {
+                    self.rename_open_file(&old_path, &new_path);
+                }
             }
         }
         self.rebuild_library_tree();

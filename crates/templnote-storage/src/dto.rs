@@ -3,7 +3,8 @@
 
 use super::{Result, StorageError};
 use editor_core::{
-    Block, BlockAlign, BlockKind, CalloutKind, CellAlign, InlineSpan, NamedColor, TableData,
+    Block, BlockAlign, BlockKind, CalloutKind, CellAlign, DatabaseRef, InlineSpan, NamedColor,
+    TableData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -149,6 +150,32 @@ impl TableDataDto {
     }
 }
 
+/// Target reference stored on `database_view` blocks (JSON column).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatabaseRefDto {
+    pub database_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_id: Option<String>,
+}
+
+impl From<&DatabaseRef> for DatabaseRefDto {
+    fn from(r: &DatabaseRef) -> Self {
+        Self {
+            database_id: r.database_id.clone(),
+            view_id: r.view_id.clone(),
+        }
+    }
+}
+
+impl DatabaseRefDto {
+    pub fn to_ref(&self) -> DatabaseRef {
+        DatabaseRef {
+            database_id: self.database_id.clone(),
+            view_id: self.view_id.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockDto {
     pub id: String,
@@ -190,6 +217,9 @@ pub struct BlockDto {
     /// Relative column widths for Columns blocks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub column_weights: Vec<f32>,
+    /// Target database reference for `database_view` blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_ref: Option<DatabaseRefDto>,
     pub content: Vec<SegmentDto>,
 }
 
@@ -302,6 +332,11 @@ impl BlockDto {
                 .filter(|f| !f.is_empty() && f.chars().count() <= 128),
             columns,
             column_weights,
+            database_ref: if kind == BlockKind::DatabaseView {
+                self.database_ref.as_ref().map(DatabaseRefDto::to_ref)
+            } else {
+                None
+            },
             content,
         })
     }
@@ -391,6 +426,11 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
         } else {
             Vec::new()
         },
+        database_ref: if block.kind == BlockKind::DatabaseView {
+            block.database_ref.as_ref().map(DatabaseRefDto::from)
+        } else {
+            None
+        },
         content: if block.kind == BlockKind::Columns {
             Vec::new()
         } else {
@@ -399,14 +439,121 @@ pub fn block_to_dto(block: &Block) -> BlockDto {
     }
 }
 
+/// Supported database property kinds.
+pub const VALID_PROPERTY_KINDS: &[&str] = &[
+    "title",
+    "text",
+    "number",
+    "select",
+    "multi_select",
+    "checkbox",
+    "date",
+    "url",
+    "relation",
+    "created_time",
+    "updated_time",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PropertyDef {
     pub id: String,
     pub name: String,
-    /// title | text | number | select | checkbox | date
+    /// title | text | number | select | multi_select | checkbox | date | url | relation | created_time | updated_time
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    /// Optional target database id for `relation` properties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_database_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DatabaseViewKind {
+    #[default]
+    Table,
+    Board,
+    Calendar,
+}
+
+impl DatabaseViewKind {
+    pub fn name(&self) -> &'static str {
+        match self {
+            DatabaseViewKind::Table => "table",
+            DatabaseViewKind::Board => "board",
+            DatabaseViewKind::Calendar => "calendar",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "table" => Some(DatabaseViewKind::Table),
+            "board" | "kanban" => Some(DatabaseViewKind::Board),
+            "calendar" => Some(DatabaseViewKind::Calendar),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    Neq,
+    Contains,
+    NotContains,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    IsEmpty,
+    IsNotEmpty,
+    IsTrue,
+    IsFalse,
+    Includes,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PropertyFilter {
+    pub property_id: String,
+    pub op: FilterOp,
+    #[serde(default)]
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PropertySort {
+    pub property_id: String,
+    #[serde(default)]
+    pub desc: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DatabaseViewConfig {
+    #[serde(default)]
+    pub filters: Vec<PropertyFilter>,
+    #[serde(default)]
+    pub sorts: Vec<PropertySort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date_property_id: Option<String>,
+    #[serde(default)]
+    pub hidden_properties: Vec<String>,
+    #[serde(default)]
+    pub property_order: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseViewDto {
+    pub id: String,
+    pub database_id: String,
+    pub name: String,
+    pub kind: DatabaseViewKind,
+    pub config: DatabaseViewConfig,
+    pub pos: f64,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -425,6 +572,10 @@ pub struct RowDto {
     pub parent_id: Option<String>,
     pub title: String,
     pub properties: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]

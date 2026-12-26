@@ -37,6 +37,7 @@ fn create_save_load_roundtrip() {
             column: 0,
             columns: None,
             column_weights: Vec::new(),
+        database_ref: None,
             content: vec![SegmentDto {
                 text: "Trip plan".into(),
                 ..Default::default()
@@ -58,6 +59,7 @@ fn create_save_load_roundtrip() {
             column: 0,
             columns: None,
             column_weights: Vec::new(),
+        database_ref: None,
             content: vec![
                 SegmentDto {
                     text: "Book ".into(),
@@ -111,6 +113,7 @@ fn apply_block_changes_upserts_and_deletes() {
         column: 0,
         columns: None,
         column_weights: Vec::new(),
+        database_ref: None,
         content: vec![SegmentDto {
             text: text.into(),
             ..Default::default()
@@ -206,12 +209,14 @@ fn database_rows_and_properties() {
             name: "Name".into(),
             kind: "title".into(),
             options: vec![],
+            target_database_id: None,
         },
         PropertyDef {
             id: "status".into(),
             name: "Status".into(),
             kind: "select".into(),
             options: vec!["Todo".into(), "Done".into()],
+            target_database_id: None,
         },
     ];
     let db = ws.create_database(&page.id, "Tasks", schema).unwrap();
@@ -267,12 +272,14 @@ fn deleting_database_page_cascades_rows_database_and_properties() {
             name: "Name".into(),
             kind: "title".into(),
             options: vec![],
+            target_database_id: None,
         },
         PropertyDef {
             id: "status".into(),
             name: "Status".into(),
             kind: "select".into(),
             options: vec!["Todo".into()],
+            target_database_id: None,
         },
     ];
     let db = ws.create_database(&page.id, "Tasks", schema).unwrap();
@@ -320,12 +327,14 @@ fn global_search_groups_pages_blocks_files_folders_and_db_items() {
                 name: "Name".into(),
                 kind: "title".into(),
                 options: vec![],
+            target_database_id: None,
             },
             PropertyDef {
                 id: "status".into(),
                 name: "Status".into(),
                 kind: "select".into(),
                 options: vec!["Todo".into(), "Done".into()],
+            target_database_id: None,
             },
         ];
         let db = ws.create_database(&page.id, "Tasks", schema).unwrap();
@@ -525,6 +534,7 @@ fn block_align_and_font_roundtrip() {
         column: 0,
         columns: None,
         column_weights: Vec::new(),
+        database_ref: None,
         content: vec![SegmentDto {
             text: "centered".into(),
             color: Some("red".to_string()),
@@ -614,6 +624,7 @@ fn math_label_and_inline_math_roundtrip_through_storage() {
         column: 0,
         columns: None,
         column_weights: Vec::new(),
+        database_ref: None,
         content: vec![SegmentDto {
             text: "i\\hbar x".into(),
             math: true,
@@ -674,6 +685,7 @@ fn library_index_tracks_links_backlinks_and_broken() {
         column: 0,
         columns: None,
         column_weights: Vec::new(),
+        database_ref: None,
         content: vec![
             seg("target page", &format!("page:{}", target.id)),
             seg("wiki works", "wiki:Quantum Computing"),
@@ -759,7 +771,7 @@ fn schema_v4_file_migrates_to_v5_page_meta() {
         .conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
     ws.set_page_tags("P1", &["legacy".to_string()]).unwrap();
     assert_eq!(ws.list_page_tags("P1").unwrap(), vec!["legacy".to_string()]);
     ws.set_page_meta("P1", "status", &serde_json::json!("draft"))
@@ -941,6 +953,7 @@ fn columns_roundtrip_and_markdown_markers() {
         column: 0,
         columns: None,
         column_weights: Vec::new(),
+        database_ref: None,
         content: vec![seg(text)],
     };
     let container = BlockDto {
@@ -962,6 +975,7 @@ fn columns_roundtrip_and_markdown_markers() {
             vec![para("right1"), para("right2")],
         ]),
         column_weights: vec![2.0, 1.0],
+        database_ref: None,
         content: Vec::new(),
     };
     ws.save_blocks(

@@ -5,13 +5,13 @@ use super::*;
 impl App {
     pub(crate) fn rebuild_library_tree(&mut self) {
         let before_nodes = self.tree_nodes.clone();
-        let Some(dir) = self.library_dir.clone() else {
-            self.finish_tree_rebuild(Vec::new(), &before_nodes);
-            return;
-        };
-        let indexed_pages = if let Some(storage) = &self.storage {
+        let (indexed_pages, db_page_ids, active_db_path): (
+            Vec<templnote_storage::IndexedPage>,
+            HashSet<String>,
+            Option<String>,
+        ) = if let Some(storage) = &self.storage {
             let db_path = storage.db_path().to_string_lossy().into_owned();
-            storage
+            let pages = storage
                 .list_pages()
                 .unwrap_or_default()
                 .into_iter()
@@ -25,25 +25,30 @@ impl App {
                     revision: p.revision,
                     favorite: p.favorite,
                 })
-                .collect()
+                .collect();
+            let dbs: HashSet<String> = storage
+                .list_databases()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| d.page_id)
+                .collect();
+            (pages, dbs, Some(db_path))
         } else {
-            self.index
+            let pages = self
+                .index
                 .as_ref()
                 .and_then(|index| index.list_pages().ok())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let dbs = self
+                .index
+                .as_ref()
+                .and_then(|index| index.database_page_ids().ok())
+                .unwrap_or_default();
+            (pages, dbs, None)
         };
-        let db_page_ids = self
-            .index
-            .as_ref()
-            .and_then(|index| index.database_page_ids().ok())
-            .unwrap_or_default();
-        let mut pages_by_file: HashMap<String, Vec<templnote_storage::IndexedPage>> =
-            HashMap::new();
-        for page in indexed_pages {
-            pages_by_file
-                .entry(page.file_path.clone())
-                .or_default()
-                .push(page);
+        if active_db_path.is_none() && self.library_dir.is_none() {
+            self.finish_tree_rebuild(Vec::new(), &before_nodes);
+            return;
         }
 
         fn add_page_forest(
@@ -56,8 +61,6 @@ impl App {
         ) {
             let by_id: HashMap<&str, &templnote_storage::IndexedPage> =
                 pages.iter().map(|p| (p.page_id.as_str(), p)).collect();
-            // Children indexed once (sorted once): per-node scans
-            // of the full page list made tree rebuilds O(P^2).
             let mut children_map: HashMap<&str, Vec<&templnote_storage::IndexedPage>> =
                 HashMap::new();
             for p in pages {
@@ -66,7 +69,7 @@ impl App {
                 }
             }
             for children in children_map.values_mut() {
-                children.sort_by_cached_key(|p| p.title.to_lowercase());
+                children.sort_by_cached_key(|p| (p.title.to_lowercase(), p.page_id.clone()));
             }
             fn push_page(
                 page: &templnote_storage::IndexedPage,
@@ -148,7 +151,7 @@ impl App {
                         .is_none_or(|parent| !by_id.contains_key(parent.as_str()))
                 })
                 .collect();
-            roots.sort_by_cached_key(|p| p.title.to_lowercase());
+            roots.sort_by_cached_key(|p| (p.title.to_lowercase(), p.page_id.clone()));
             for root in roots {
                 push_page(
                     root,
@@ -162,169 +165,23 @@ impl App {
             }
         }
 
-        fn sorted_entries(current: &Path) -> Vec<PathBuf> {
-            let Ok(read_dir) = std::fs::read_dir(current) else {
-                return Vec::new();
-            };
-            let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-            entries.sort_by_key(|p| {
-                (
-                    !p.is_dir(),
-                    p.file_name()
-                        .map(|n| n.to_string_lossy().to_lowercase())
-                        .unwrap_or_default(),
-                )
-            });
-            entries
-        }
-
-        fn walk_fs(
-            current: &Path,
-            depth: usize,
-            expanded: &HashSet<String>,
-            pages_by_file: &HashMap<String, Vec<templnote_storage::IndexedPage>>,
-            db_page_ids: &HashSet<String>,
-            nodes: &mut Vec<TreeNode>,
-            visited_dirs: &mut HashSet<PathBuf>,
-            prefetched: Option<Vec<PathBuf>>,
-        ) {
-            // Cycle + depth guard: a symlinked directory loop
-            // under an expanded folder would otherwise recurse
-            // until the path exceeds PATH_MAX (hundreds of frames).
-            if depth > 32 {
-                return;
-            }
-            let canonical = current
-                .canonicalize()
-                .unwrap_or_else(|_| current.to_path_buf());
-            if !visited_dirs.insert(canonical) {
-                return;
-            }
-            let entries = prefetched.unwrap_or_else(|| sorted_entries(current));
-            for path in entries {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if name.starts_with('.') {
-                    continue;
-                }
-                // Never follow symlinks (dirs or files): a planted
-                // link would pull content from outside the library
-                // into the tree (canonical visited tracking only
-                // prevents cycles, not escapes), matching the
-                // storage scanner which skips all symlinks.
-                let is_symlink = path
-                    .symlink_metadata()
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
-                if is_symlink {
-                    continue;
-                }
-                if path.is_dir() {
-                    if name == "attachments" {
-                        continue;
-                    }
-                    let node_id = format!("dir:{}", path.display());
-                    let is_open = expanded.contains(&node_id);
-                    // Read each child directory once and pass the same
-                    // listing into recursion if it is expanded.
-                    let child_entries = sorted_entries(&path);
-                    let has_visible = child_entries.iter().any(|entry_path| {
-                        let entry_name = entry_path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        !entry_name.starts_with('.')
-                            && (entry_path.is_dir() && entry_name != "attachments"
-                                || entry_path.extension().is_some_and(|ext| ext == "templ"))
-                    });
-                    nodes.push(TreeNode {
-                        label: name.clone(),
-                        depth,
-                        kind: TreeKind::Folder(path.clone()),
-                        icon: Some("folder"),
-                        chevron_down: has_visible.then_some(is_open),
-                        node_id: node_id.clone(),
-                        expandable: has_visible,
-                    });
-                    if is_open && has_visible {
-                        walk_fs(
-                            &path,
-                            depth + 1,
-                            expanded,
-                            pages_by_file,
-                            db_page_ids,
-                            nodes,
-                            visited_dirs,
-                            Some(child_entries),
-                        );
-                    }
-                } else if path.file_name().is_some_and(|n| n == "workspace.db") {
-                    let key = path.to_string_lossy().into_owned();
-                    if let Some(pages) = pages_by_file.get(&key) {
-                        let mut visited = HashSet::new();
-                        add_page_forest(
-                            pages,
-                            depth,
-                            expanded,
-                            db_page_ids,
-                            nodes,
-                            &mut visited,
-                        );
-                    }
-                } else if path.extension().is_some_and(|ext| ext == "templ") {
-                    let node_id = format!("file:{}", path.display());
-                    let is_open = expanded.contains(&node_id);
-                    let key = path.to_string_lossy().into_owned();
-                    let file_pages = pages_by_file.get(&key);
-                    let has_children = file_pages.is_some_and(|pages| pages.len() > 1);
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| name.clone());
-                    nodes.push(TreeNode {
-                        label: stem,
-                        depth,
-                        kind: TreeKind::File(path.clone()),
-                        icon: Some("file"),
-                        chevron_down: has_children.then_some(is_open),
-                        node_id: node_id.clone(),
-                        expandable: has_children,
-                    });
-                    if is_open
-                        && has_children
-                        && let Some(pages) = file_pages
-                    {
-                        let mut visited = HashSet::new();
-                        add_page_forest(
-                            pages,
-                            depth + 1,
-                            expanded,
-                            db_page_ids,
-                            nodes,
-                            &mut visited,
-                        );
-                    }
-                }
-            }
-        }
-
+        // Single workspace.db mode: always build the tree directly from
+        // the live pages + databases in the open database (never mix
+        // stale FTS index rows or leftover per-page `.templ` files).
         let expanded = self.expanded_nodes.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.tree_build_rx = Some(rx);
         let proxy = self.event_proxy.clone();
         std::thread::spawn(move || {
             let mut nodes = Vec::new();
-            walk_fs(
-                &dir,
+            let mut visited = HashSet::new();
+            add_page_forest(
+                &indexed_pages,
                 0,
                 &expanded,
-                &pages_by_file,
                 &db_page_ids,
                 &mut nodes,
-                &mut HashSet::new(),
-                None,
+                &mut visited,
             );
             let _ = tx.send((nodes, before_nodes));
             if let Some(proxy) = proxy {
@@ -785,6 +642,9 @@ impl App {
             TreeKind::Page { file, page_id }
             | TreeKind::DatabasePage { file, page_id }
             | TreeKind::RowPage { file, page_id } => {
+                if node.expandable && !self.expanded_nodes.contains(node_id) {
+                    self.toggle_expand(node_id);
+                }
                 let current_path = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
                 if current_path.as_deref() != Some(file.as_path()) {
                     self.open_storage_at(file);
@@ -797,12 +657,50 @@ impl App {
     /// Explorer create-file icon: new .templ document in the
     /// currently selected folder (or its parent folder for
     /// file/page selections; library root when nothing is
-    /// selected), opened with inline rename started.
+    /// Creates a new page row inside the single `workspace.db`
+    /// and starts inline rename in the explorer.
     pub(crate) fn create_file_from_explorer(&mut self) {
-        let Some(dir) = self.sidebar_context_dir() else {
+        if self.storage.is_none() {
+            let db_path = self
+                .library_dir
+                .as_ref()
+                .map(|dir| dir.join("workspace.db"))
+                .unwrap_or_else(templnote_storage::default_workspace_db_path);
+            if !self.open_storage_at(db_path) {
+                return;
+            }
+        }
+        let created = match &mut self.storage {
+            Some(storage) => storage.create_page("Untitled"),
+            None => return,
+        };
+        let Ok(page) = created else {
             return;
         };
-        self.create_document_in(dir);
+        let db_path = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
+        if let (Some(index), Some(file)) = (&mut self.index, &db_path) {
+            let _ = index.refresh_file(file);
+        }
+        self.switch_to_page(&page.id);
+        self.rebuild_library_tree();
+        if let Some(file) = db_path {
+            let node_id = format!("page:{}:{}", file.display(), page.id);
+            self.selected_node = Some(node_id.clone());
+            self.sidebar_version += 1;
+            if self.begin_modal_field() {
+                self.rename_glide.clear();
+                let buf = "Untitled".to_owned();
+                let caret = buf.len();
+                self.sidebar_edit = Some(SidebarEditState {
+                    node_id,
+                    buffer: buf,
+                    caret,
+                    sel: None,
+                    history: FieldHistory::default(),
+                    vim: app_fields::FieldVim::new(false),
+                });
+            }
+        }
     }
 
     /// Explorer create-folder icon / Ctrl+Shift+N: folders are
@@ -815,39 +713,8 @@ impl App {
         self.create_folder_in(root);
     }
 
-    pub(crate) fn create_document_in(&mut self, dir: PathBuf) {
-        let mut candidate = dir.join("Untitled.templ");
-        let mut counter = 2u32;
-        while candidate.exists() {
-            candidate = dir.join(format!("Untitled-{counter}.templ"));
-            counter += 1;
-        }
-        if self.open_storage_at(candidate.clone()) {
-            self.rebuild_library_tree();
-            let node_id = format!("file:{}", candidate.display());
-            self.selected_node = Some(node_id.clone());
-            self.sidebar_version += 1;
-            // Inline rename right away (like folder creation):
-            // the buffer is the file stem; committing renames
-            // the .templ file (and the page title follows via
-            // the normal rename propagation for the open file).
-            if self.begin_modal_field() {
-                self.rename_glide.clear();
-                let stem = candidate
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Untitled".to_owned());
-                let caret = stem.len();
-                self.sidebar_edit = Some(SidebarEditState {
-                    node_id,
-                    buffer: stem,
-                    caret,
-                    sel: None,
-                    history: FieldHistory::default(),
-                    vim: app_fields::FieldVim::new(false),
-                });
-            }
-        }
+    pub(crate) fn create_document_in(&mut self, _dir: PathBuf) {
+        self.create_file_from_explorer();
     }
 
     /// Tree file drag motion: past a threshold the row lifts

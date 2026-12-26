@@ -483,6 +483,14 @@ pub fn block_to_markdown(block: &Block) -> String {
             out.push_str("<!-- /columns -->");
             out
         }
+        BlockKind::DatabaseView => {
+            let db_id = block
+                .database_ref
+                .as_ref()
+                .map(|r| r.database_id.as_str())
+                .unwrap_or("");
+            format!("<!-- database:{db_id} -->")
+        }
         BlockKind::Divider => "---".to_string(),
         BlockKind::Heading1
         | BlockKind::Heading2

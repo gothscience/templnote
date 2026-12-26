@@ -332,10 +332,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                     .and_then(Value::as_str)
                     .ok_or("schema property missing kind")?
                     .to_owned();
-                if !matches!(
-                    kind.as_str(),
-                    "title" | "text" | "number" | "select" | "checkbox" | "date"
-                ) {
+                if !templnote_storage::VALID_PROPERTY_KINDS.contains(&kind.as_str()) {
                     return Err(format!("invalid property kind: {kind}"));
                 }
                 let id = item
@@ -365,11 +362,16 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                             .collect()
                     })
                     .unwrap_or_default();
+                let target_database_id = item
+                    .get("target_database_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
                 schema.push(PropertyDef {
                     id,
                     name,
                     kind,
                     options,
+                    target_database_id,
                 });
             }
             if !schema.iter().any(|p| p.kind == "title") {
@@ -380,6 +382,7 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                         name: "Name".into(),
                         kind: "title".into(),
                         options: vec![],
+                        target_database_id: None,
                     },
                 );
             }
@@ -387,6 +390,81 @@ fn dispatch(workspace: &mut Workspace, name: &str, args: &Value) -> ToolResult<V
                 .create_database(&page_id, &title, schema)
                 .map_err(|e| e.to_string())?;
             Ok(j(database))
+        }
+        "query_database" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let database = workspace
+                .get_database_for_page(&page_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("page is not a database: {page_id}"))?;
+            let rows = workspace.list_rows(&page_id).map_err(|e| e.to_string())?;
+            let config: templnote_storage::DatabaseViewConfig = args
+                .get("config")
+                .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+                .transpose()?
+                .unwrap_or_default();
+            let result = templnote_storage::query_rows(&database, &rows, &config);
+            let matched_rows: Vec<_> = result
+                .row_indices
+                .iter()
+                .filter_map(|&i| rows.get(i))
+                .collect();
+            Ok(json!({
+                "database": j(database),
+                "rows": j(&matched_rows),
+                "total": matched_rows.len(),
+            }))
+        }
+        "list_database_views" => {
+            let database_id = require_string(args, "database_id")?.to_owned();
+            let views = workspace
+                .list_database_views(&database_id)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"views": j(views)}))
+        }
+        "create_database_view" => {
+            let database_id = require_string(args, "database_id")?.to_owned();
+            let name = require_string(args, "name")?.to_owned();
+            let kind_str = require_string(args, "kind")?;
+            let kind = templnote_storage::DatabaseViewKind::from_name(kind_str)
+                .ok_or_else(|| format!("invalid view kind: {kind_str}"))?;
+            let config: templnote_storage::DatabaseViewConfig = args
+                .get("config")
+                .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
+                .transpose()?
+                .unwrap_or_default();
+            let view = workspace
+                .create_database_view(&database_id, &name, kind, config)
+                .map_err(|e| e.to_string())?;
+            Ok(j(view))
+        }
+        "list_templates" => {
+            let templates = workspace.list_templates().map_err(|e| e.to_string())?;
+            Ok(json!({"templates": j(templates)}))
+        }
+        "set_page_template" => {
+            let page_id = resolve_page_id(workspace, args)?;
+            let is_template = args
+                .get("is_template")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            workspace
+                .set_page_template(&page_id, is_template)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok": true, "page_id": page_id, "is_template": is_template}))
+        }
+        "create_from_template" => {
+            let template_id = require_string(args, "template_id")?.to_owned();
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled")
+                .to_owned();
+            let parent_id = args.get("parent_id").and_then(Value::as_str);
+            let page = workspace
+                .create_page_from_template(&template_id, &title, parent_id)
+                .map_err(|e| e.to_string())?;
+            Ok(j(page))
         }
         "add_row" => {
             let page_id = resolve_page_id(workspace, args)?;
@@ -1071,6 +1149,13 @@ fn block_dto_from_input_depth(input_val: &Value, depth: usize) -> Result<BlockDt
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().ok_or("font must be a string")?.to_owned()),
     };
+    let database_ref = if kind == BlockKind::DatabaseView {
+        input.get("database_ref").and_then(|v| {
+            serde_json::from_value::<templnote_storage::DatabaseRefDto>(v.clone()).ok()
+        })
+    } else {
+        None
+    };
     Ok(BlockDto {
         id: generate_id(),
         kind: kind.name().to_owned(),
@@ -1089,6 +1174,7 @@ fn block_dto_from_input_depth(input_val: &Value, depth: usize) -> Result<BlockDt
         collapsed,
         align,
         font,
+        database_ref,
         attachment_id: if matches!(
             kind,
             BlockKind::Image | BlockKind::Audio | BlockKind::Video | BlockKind::File
@@ -1453,6 +1539,80 @@ fn tool_definitions() -> Vec<Value> {
                     },
                 },
                 "required": ["schema"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "query_database",
+            "description": "Query a database with optional filters, sorts, group_by, and date_property_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "config": {"type": "object"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "list_database_views",
+            "description": "List saved views (table, board, calendar) for a database.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "database_id": {"type": "string"},
+                },
+                "required": ["database_id"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "create_database_view",
+            "description": "Create a saved view (table, board, calendar) for a database.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "database_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["table", "board", "calendar"]},
+                    "config": {"type": "object"},
+                },
+                "required": ["database_id", "name", "kind"],
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "list_templates",
+            "description": "List reusable page and database row templates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "set_page_template",
+            "description": "Mark or unmark a page as a reusable template.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page_id": page_id_property(),
+                    "is_template": {"type": "boolean"},
+                },
+                "additionalProperties": false,
+            },
+        }),
+        json!({
+            "name": "create_from_template",
+            "description": "Create a new page (or database row) from a template, expanding {{date}}, {{datetime}}, and {{title}}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "template_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "parent_id": {"type": "string"},
+                },
+                "required": ["template_id"],
                 "additionalProperties": false,
             },
         }),

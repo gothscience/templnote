@@ -44,6 +44,7 @@ impl App {
             edit_history,
             prev_springs,
             prev_row_count,
+            prev_active_view,
         ) = match &self.database {
             Some(old) if old.page_id == page_id => (
                 old.selected,
@@ -59,6 +60,7 @@ impl App {
                     old.row_birth,
                 ),
                 old.last_row_count,
+                old.active_view_idx,
             ),
             _ => (
                 (0, 0),
@@ -74,7 +76,58 @@ impl App {
                     None,
                 ),
                 0,
+                0,
             ),
+        };
+        let views = match &self.storage {
+            Some(storage) => storage.list_database_views(&db.id).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let active_view_idx = if views.is_empty() {
+            0
+        } else {
+            prev_active_view.min(views.len() - 1)
+        };
+        let (view_kind, view_config) = match views.get(active_view_idx) {
+            Some(v) => (v.kind, v.config.clone()),
+            None => {
+                let mut cfg = templnote_storage::DatabaseViewConfig::default();
+                cfg.group_by = db
+                    .schema
+                    .iter()
+                    .find(|p| p.kind == "select" || p.kind == "multi_select")
+                    .map(|p| p.id.clone());
+                cfg.date_property_id = db
+                    .schema
+                    .iter()
+                    .find(|p| p.kind == "date")
+                    .map(|p| p.id.clone());
+                (templnote_storage::DatabaseViewKind::Table, cfg)
+            }
+        };
+        let query_res = templnote_storage::query_rows(&db, &rows_data, &view_config);
+        let mut rel_ids: Vec<String> = Vec::new();
+        for row in &rows_data {
+            for prop in &db.schema {
+                if prop.kind == "relation"
+                    && let Some(arr) = row
+                        .properties
+                        .get(&prop.id)
+                        .and_then(serde_json::Value::as_array)
+                {
+                    for v in arr {
+                        if let Some(id) = v.as_str() {
+                            rel_ids.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        rel_ids.sort();
+        rel_ids.dedup();
+        let relation_titles = match &self.storage {
+            Some(storage) => storage.resolve_page_titles(&rel_ids).unwrap_or_default(),
+            None => HashMap::new(),
         };
         let rows: Vec<DbRow> = rows_data
             .into_iter()
@@ -82,10 +135,13 @@ impl App {
                 page_id: row.page_id,
                 title: row.title,
                 values: row.properties,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
             })
             .collect();
-        if !rows.is_empty() {
-            selected.0 = selected.0.min(rows.len() - 1);
+        let visible_row_indices = query_res.row_indices;
+        if !visible_row_indices.is_empty() {
+            selected.0 = selected.0.min(visible_row_indices.len() - 1);
         } else {
             selected.0 = 0;
         }
@@ -94,34 +150,18 @@ impl App {
         }
         self.db_version_counter += 1;
         let row_count = rows.len();
-        // Formatted grid strings, rebuilt only here (refresh):
-        // the per-frame view builder clones this Rc instead of
-        // reformatting every cell.
+        // Formatted grid strings in *visible* (filtered+sorted) order,
+        // rebuilt only here (refresh): the per-frame view builder clones
+        // this Rc instead of reformatting every cell.
         let view_rows: std::rc::Rc<Vec<Vec<String>>> = std::rc::Rc::new(
-            rows.iter()
+            visible_row_indices
+                .iter()
+                .filter_map(|&ri| rows.get(ri))
                 .map(|row| {
                     db.schema
                         .iter()
-                        .map(|property| match property.kind.as_str() {
-                            "title" => row.title.clone(),
-                            "checkbox" => {
-                                if row
-                                    .values
-                                    .get(&property.id)
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false)
-                                {
-                                    "\u{2611}".to_owned()
-                                } else {
-                                    "\u{2610}".to_owned()
-                                }
-                            }
-                            _ => match row.values.get(&property.id) {
-                                Some(serde_json::Value::String(s)) => s.clone(),
-                                Some(serde_json::Value::Number(n)) => n.to_string(),
-                                Some(serde_json::Value::Bool(b)) => b.to_string(),
-                                _ => String::new(),
-                            },
+                        .map(|property| {
+                            format_db_cell(row, property, &relation_titles)
                         })
                         .collect()
                 })
@@ -133,6 +173,14 @@ impl App {
             page_id: db.page_id.clone(),
             schema: db.schema,
             rows,
+            visible_row_indices,
+            views,
+            active_view_idx,
+            view_kind,
+            view_config,
+            groups: query_res.groups,
+            calendar: query_res.calendar,
+            relation_titles,
             view_rows,
             selected,
             editing,
@@ -167,12 +215,14 @@ impl App {
                 name: "Name".into(),
                 kind: "title".into(),
                 options: vec![],
+                target_database_id: None,
             },
             PropertyDef {
                 id: "status".into(),
                 name: "Status".into(),
                 kind: "select".into(),
                 options: vec!["Todo".into(), "Doing".into(), "Done".into()],
+                target_database_id: None,
             },
         ];
         let result = match &mut self.storage {
@@ -188,22 +238,88 @@ impl App {
         }
     }
 
+    /// Creates a new child database page (with default Table/Board/Calendar
+    /// views) and returns `(db_page_id, database_id, title)`.
+    pub(crate) fn create_database_child_page(
+        &mut self,
+        title: &str,
+    ) -> Option<(String, String, String)> {
+        let parent_id = self.page_id.clone()?;
+        let schema = vec![
+            PropertyDef {
+                id: "title".into(),
+                name: "Name".into(),
+                kind: "title".into(),
+                options: vec![],
+                target_database_id: None,
+            },
+            PropertyDef {
+                id: "status".into(),
+                name: "Status".into(),
+                kind: "select".into(),
+                options: vec!["Todo".into(), "Doing".into(), "Done".into()],
+                target_database_id: None,
+            },
+            PropertyDef {
+                id: "date".into(),
+                name: "Date".into(),
+                kind: "date".into(),
+                options: vec![],
+                target_database_id: None,
+            },
+        ];
+        let created = {
+            let storage = self.storage.as_mut()?;
+            let page = storage.create_child_page(title, &parent_id).ok()?;
+            let db = storage
+                .create_database(&page.id, title, schema)
+                .ok()?;
+            let mut board_cfg = templnote_storage::DatabaseViewConfig::default();
+            board_cfg.group_by = Some("status".into());
+            let _ = storage.create_database_view(
+                &db.id,
+                "Table",
+                templnote_storage::DatabaseViewKind::Table,
+                templnote_storage::DatabaseViewConfig::default(),
+            );
+            let _ = storage.create_database_view(
+                &db.id,
+                "Board",
+                templnote_storage::DatabaseViewKind::Board,
+                board_cfg,
+            );
+            let mut cal_cfg = templnote_storage::DatabaseViewConfig::default();
+            cal_cfg.date_property_id = Some("date".into());
+            let _ = storage.create_database_view(
+                &db.id,
+                "Calendar",
+                templnote_storage::DatabaseViewKind::Calendar,
+                cal_cfg,
+            );
+            (page.id, db.id, title.to_owned())
+        };
+        if let Some(file) = self.storage.as_ref().map(|s| s.db_path().to_path_buf()) {
+            self.expanded_nodes
+                .insert(format!("file:{}", file.display()));
+            self.expanded_nodes
+                .insert(format!("page:{}:{}", file.display(), parent_id));
+            if let Some(index) = &mut self.index {
+                let _ = index.refresh_file(&file);
+            }
+        }
+        self.rebuild_library_tree();
+        Some(created)
+    }
+
     pub(crate) fn db_cell_string(&self, row: usize, col: usize) -> String {
         let Some(db) = &self.database else {
             return String::new();
         };
-        let (Some(row_data), Some(property)) = (db.rows.get(row), db.schema.get(col)) else {
+        let real_row = db.visible_row_indices.get(row).copied().unwrap_or(row);
+        let (Some(row_data), Some(property)) = (db.rows.get(real_row), db.schema.get(col)) else {
             return String::new();
         };
-        if property.kind == "title" {
-            return row_data.title.clone();
-        }
-        match row_data.values.get(&property.id) {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Number(n)) => n.to_string(),
-            Some(serde_json::Value::Bool(b)) => b.to_string(),
-            _ => String::new(),
-        }
+        format_db_cell(row_data, property, &db.relation_titles)
     }
 
     /// Commits the pending cell edit. Returns false when the
@@ -217,13 +333,23 @@ impl App {
             return true;
         };
         let (row_idx, col_idx) = db.selected;
-        let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
+        let real_row = db.visible_row_indices.get(row_idx).copied().unwrap_or(row_idx);
+        let (Some(row), Some(property)) = (db.rows.get(real_row), db.schema.get(col_idx)) else {
             return false;
         };
         let row_page = row.page_id.clone();
         let database_id = db.database_id.clone();
         let property_id = property.id.clone();
         let value = match property.kind.as_str() {
+            "created_time" | "updated_time" => return false,
+            "multi_select" | "relation" => {
+                let items: Vec<String> = editing
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                serde_json::json!(items)
+            }
             "number" => match editing.trim().parse::<f64>() {
                 Ok(n) if n.is_finite() => serde_json::json!(n),
                 _ => {
@@ -275,7 +401,8 @@ impl App {
             return;
         };
         let (row_idx, col_idx) = db.selected;
-        let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
+        let real_row = db.visible_row_indices.get(row_idx).copied().unwrap_or(row_idx);
+        let (Some(row), Some(property)) = (db.rows.get(real_row), db.schema.get(col_idx)) else {
             return;
         };
         if property.kind != "select" {
@@ -313,7 +440,8 @@ impl App {
             return;
         };
         let (row_idx, col_idx) = db.selected;
-        let (Some(row), Some(property)) = (db.rows.get(row_idx), db.schema.get(col_idx)) else {
+        let real_row = db.visible_row_indices.get(row_idx).copied().unwrap_or(row_idx);
+        let (Some(row), Some(property)) = (db.rows.get(real_row), db.schema.get(col_idx)) else {
             return;
         };
         if property.kind != "checkbox" {
@@ -382,7 +510,12 @@ impl App {
         let Some(db) = &self.database else {
             return;
         };
-        let Some(row) = db.rows.get(db.selected.0) else {
+        let real_row = db
+            .visible_row_indices
+            .get(db.selected.0)
+            .copied()
+            .unwrap_or(db.selected.0);
+        let Some(row) = db.rows.get(real_row) else {
             return;
         };
         let row_page = row.page_id.clone();
@@ -536,6 +669,10 @@ impl App {
             Key::Named(NamedKey::Home) => col = 0,
             Key::Named(NamedKey::End) => col = col_count - 1,
             Key::Named(NamedKey::Tab) => {
+                if self.modifiers.control_key() || self.modifiers.super_key() {
+                    self.cycle_database_view(!self.modifiers.shift_key());
+                    return;
+                }
                 if self.modifiers.shift_key() {
                     if col == 0 {
                         row = row.saturating_sub(1);
@@ -560,7 +697,7 @@ impl App {
                 match kind.as_str() {
                     "checkbox" => self.toggle_checkbox_cell(),
                     "select" => self.cycle_select_cell(),
-                    "title" | "text" | "number" | "date" => {
+                    "title" | "text" | "number" | "date" | "multi_select" | "url" | "relation" => {
                         if !self.begin_modal_field() {
                             return;
                         }
@@ -582,8 +719,13 @@ impl App {
                 return;
             }
             Key::Character(s) => {
+                if self.modifiers.alt_key() && s.eq_ignore_ascii_case("s") {
+                    self.toggle_database_sort(col);
+                    return;
+                }
                 let first = s.chars().next().unwrap_or_default();
                 let kind = db.schema[col].kind.clone();
+                let real_row = db.visible_row_indices.get(row).copied().unwrap_or(row);
                 if kind == "select" {
                     let options = db.schema[col].options.clone();
                     if let Some(option) = options.iter().find(|o| {
@@ -591,7 +733,7 @@ impl App {
                             .starts_with(&first.to_lowercase().collect::<String>())
                     }) {
                         let value = option.clone();
-                        let row_page = db.rows[row].page_id.clone();
+                        let row_page = db.rows[real_row].page_id.clone();
                         let database_id = db.database_id.clone();
                         let property_id = db.schema[col].id.clone();
                         if let Some(storage) = &mut self.storage {
@@ -607,7 +749,10 @@ impl App {
                         }
                         self.refresh_database_state();
                     }
-                } else if matches!(kind.as_str(), "title" | "text" | "number" | "date") {
+                } else if matches!(
+                    kind.as_str(),
+                    "title" | "text" | "number" | "date" | "multi_select" | "url" | "relation"
+                ) {
                     if !self.begin_modal_field() {
                         return;
                     }
@@ -635,5 +780,134 @@ impl App {
         }
         self.ensure_cell_visible();
         self.db_touch();
+    }
+
+    /// Switches to the next/previous saved view (`Table` / `Board` / `Calendar`).
+    pub(crate) fn cycle_database_view(&mut self, forward: bool) {
+        let Some(db) = &mut self.database else {
+            return;
+        };
+        if !db.views.is_empty() {
+            let len = db.views.len();
+            db.active_view_idx = if forward {
+                (db.active_view_idx + 1) % len
+            } else {
+                (db.active_view_idx + len - 1) % len
+            };
+        } else {
+            db.view_kind = match (db.view_kind, forward) {
+                (templnote_storage::DatabaseViewKind::Table, true) => {
+                    templnote_storage::DatabaseViewKind::Board
+                }
+                (templnote_storage::DatabaseViewKind::Board, true) => {
+                    templnote_storage::DatabaseViewKind::Calendar
+                }
+                (templnote_storage::DatabaseViewKind::Calendar, true) => {
+                    templnote_storage::DatabaseViewKind::Table
+                }
+                (templnote_storage::DatabaseViewKind::Table, false) => {
+                    templnote_storage::DatabaseViewKind::Calendar
+                }
+                (templnote_storage::DatabaseViewKind::Board, false) => {
+                    templnote_storage::DatabaseViewKind::Table
+                }
+                (templnote_storage::DatabaseViewKind::Calendar, false) => {
+                    templnote_storage::DatabaseViewKind::Board
+                }
+            };
+        }
+        self.refresh_database_state();
+    }
+
+    /// Toggles ascending / descending / cleared sort on the selected column
+    /// and persists it to the active saved view if present.
+    pub(crate) fn toggle_database_sort(&mut self, col_idx: usize) {
+        let Some(db) = &mut self.database else {
+            return;
+        };
+        let Some(prop) = db.schema.get(col_idx) else {
+            return;
+        };
+        let prop_id = prop.id.clone();
+        match db.view_config.sorts.iter().position(|s| s.property_id == prop_id) {
+            Some(i) if !db.view_config.sorts[i].desc => db.view_config.sorts[i].desc = true,
+            Some(i) => {
+                db.view_config.sorts.remove(i);
+            }
+            None => {
+                db.view_config.sorts = vec![templnote_storage::PropertySort {
+                    property_id: prop_id,
+                    desc: false,
+                }];
+            }
+        }
+        let view_update = db.views.get(db.active_view_idx).map(|v| {
+            (v.id.clone(), v.name.clone(), v.kind, db.view_config.clone())
+        });
+        if let (Some(storage), Some((id, name, kind, cfg))) = (&mut self.storage, view_update) {
+            let _ = storage.update_database_view(&id, &name, kind, &cfg);
+        }
+        self.refresh_database_state();
+    }
+}
+
+pub(crate) fn format_db_timestamp(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let (y, mo, d, h, mi, _) = templnote_storage::civil_from_unix(ms.div_euclid(1000));
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+pub(crate) fn format_db_cell(
+    row: &DbRow,
+    property: &PropertyDef,
+    relation_titles: &HashMap<String, String>,
+) -> String {
+    match property.kind.as_str() {
+        "title" => row.title.clone(),
+        "created_time" => format_db_timestamp(row.created_at),
+        "updated_time" => format_db_timestamp(row.updated_at),
+        "checkbox" => {
+            if row
+                .values
+                .get(&property.id)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                "\u{2611}".to_owned()
+            } else {
+                "\u{2610}".to_owned()
+            }
+        }
+        "multi_select" => row
+            .values
+            .get(&property.id)
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        "relation" => row
+            .values
+            .get(&property.id)
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|id| relation_titles.get(id).map(String::as_str).unwrap_or(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default(),
+        _ => match row.values.get(&property.id) {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            Some(serde_json::Value::Bool(b)) => b.to_string(),
+            _ => String::new(),
+        },
     }
 }

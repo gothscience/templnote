@@ -504,6 +504,16 @@ impl App {
             Ok(Some((title, doc, revision))) => {
                 self.begin_view_transition();
                 self.doc = doc;
+                // Keep internal `page:<id>` link labels synchronized with
+                // the target pages' current titles in workspace.db.
+                if let Some(storage) = &self.storage {
+                    let ids = self.doc.linked_page_ids();
+                    if !ids.is_empty()
+                        && let Ok(titles) = storage.resolve_page_titles(&ids)
+                    {
+                        self.doc.sync_page_link_labels(&titles);
+                    }
+                }
                 self.doc_vim.reset_transient();
                 self.doc_vim.set_mode(vim::VimMode::Normal);
                 self.vim_visual = None;

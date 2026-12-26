@@ -203,6 +203,10 @@ pub enum BlockKind {
     /// `Document` (stored in `Block::columns`), so every block
     /// kind and editing command works inside a column.
     Columns,
+    /// Inline linked view of a database page stored in the same
+    /// workspace (`Block::database_ref` holds the target database id
+    /// and optional view id).
+    DatabaseView,
 }
 
 impl BlockKind {
@@ -232,6 +236,7 @@ impl BlockKind {
             BlockKind::Footnote => "footnote",
             BlockKind::Toggle => "toggle",
             BlockKind::Columns => "columns",
+            BlockKind::DatabaseView => "database_view",
         }
     }
 
@@ -264,6 +269,7 @@ impl BlockKind {
             BlockKind::Footnote => "Footnote",
             BlockKind::Toggle => "Toggle",
             BlockKind::Columns => "Columns",
+            BlockKind::DatabaseView => "Database view",
         }
     }
 
@@ -308,6 +314,7 @@ impl BlockKind {
             "footnote" => BlockKind::Footnote,
             "toggle" => BlockKind::Toggle,
             "columns" | "column_list" => BlockKind::Columns,
+            "database_view" | "linked_database" => BlockKind::DatabaseView,
             _ => return None,
         })
     }
@@ -457,6 +464,14 @@ impl TableData {
     }
 }
 
+/// Reference carried by a `BlockKind::DatabaseView` block pointing
+/// to a database hosted on another page in the same workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DatabaseRef {
+    pub database_id: String,
+    pub view_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Block {
     pub id: String,
@@ -484,6 +499,8 @@ pub struct Block {
     /// Relative column widths for Columns blocks (fractions,
     /// same length as `columns`); empty elsewhere.
     pub column_weights: Vec<f32>,
+    /// Target database reference for `DatabaseView` blocks.
+    pub database_ref: Option<DatabaseRef>,
     pub content: Vec<InlineSpan>,
 }
 
@@ -503,6 +520,7 @@ impl Block {
             font: None,
             columns: None,
             column_weights: Vec::new(),
+            database_ref: None,
             content: if text.is_empty() {
                 Vec::new()
             } else {
@@ -530,6 +548,7 @@ impl Block {
             font: None,
             columns: None,
             column_weights: Vec::new(),
+            database_ref: None,
             content,
         }
     }
@@ -1885,6 +1904,7 @@ impl Document {
             | BlockKind::Diagram
             | BlockKind::Footnote
             | BlockKind::Columns
+            | BlockKind::DatabaseView
             | BlockKind::Paragraph => {
                 self.split_block_inner(BlockKind::Paragraph, level, false, None);
             }
@@ -1976,7 +1996,8 @@ impl Document {
                 | BlockKind::Diagram
                 | BlockKind::Footnote
                 | BlockKind::Toggle
-                | BlockKind::Columns => {
+                | BlockKind::Columns
+                | BlockKind::DatabaseView => {
                     self.begin_edit(EditKind::Other);
                     let block = self.block_at_cursor_mut();
                     block.kind = BlockKind::Paragraph;
@@ -1987,6 +2008,7 @@ impl Document {
                     block.table = None;
                     block.columns = None;
                     block.column_weights.clear();
+                    block.database_ref = None;
                     block.collapsed = false;
                     // Converting back to a plain paragraph also
                     // drops block-level formatting.
@@ -4078,6 +4100,78 @@ impl Document {
         }
         self.begin_edit(EditKind::Other);
         self.block_at_cursor_path_mut(path).unwrap().attachment_id = Some(attachment_id);
+        true
+    }
+
+    /// Collects all `page:<id>` link target IDs referenced in this document.
+    pub fn linked_page_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for block in &self.blocks {
+            for span in &block.content {
+                if let Some(LinkTarget::Page(id)) = span.link_target() {
+                    ids.push(id);
+                }
+            }
+            if let Some(cols) = &block.columns {
+                for col in cols {
+                    ids.extend(col.linked_page_ids());
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Updates display text of any `page:<id>` link span whose target ID
+    /// is present in `titles`. Returns `true` if any span was updated.
+    pub fn sync_page_link_labels(
+        &mut self,
+        titles: &std::collections::HashMap<String, String>,
+    ) -> bool {
+        fn sync_blocks(
+            blocks: &mut [Block],
+            titles: &std::collections::HashMap<String, String>,
+        ) -> bool {
+            let mut changed = false;
+            for block in blocks {
+                for span in &mut block.content {
+                    if let Some(LinkTarget::Page(id)) = span.link_target()
+                        && let Some(title) = titles.get(&id)
+                        && !title.is_empty()
+                        && span.text != *title
+                    {
+                        span.text = title.clone();
+                        changed = true;
+                    }
+                }
+                if let Some(cols) = &mut block.columns {
+                    for col in cols {
+                        changed |= sync_blocks(&mut col.blocks, titles);
+                    }
+                }
+            }
+            changed
+        }
+        let changed = sync_blocks(&mut self.blocks, titles);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Sets the target database reference on a `DatabaseView` block.
+    pub fn set_block_database_ref(
+        &mut self,
+        path: &Cursor,
+        database_ref: Option<DatabaseRef>,
+    ) -> bool {
+        if self.block_at_cursor_path(path).is_none() {
+            return false;
+        }
+        self.begin_edit(EditKind::Other);
+        let block = self.block_at_cursor_path_mut(path).unwrap();
+        block.database_ref = database_ref;
         true
     }
 

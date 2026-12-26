@@ -972,6 +972,84 @@ impl App {
         let caret_style = db.vim.caret_style();
         let scroll_x = db.scroll_x;
         let scroll_y = db.scroll_y;
+        let view_kind = db.view_kind;
+        let view_tabs: Vec<(String, templnote_storage::DatabaseViewKind)> = if db.views.is_empty() {
+            vec![
+                ("Table".into(), templnote_storage::DatabaseViewKind::Table),
+                ("Board".into(), templnote_storage::DatabaseViewKind::Board),
+                ("Calendar".into(), templnote_storage::DatabaseViewKind::Calendar),
+            ]
+        } else {
+            db.views.iter().map(|v| (v.name.clone(), v.kind)).collect()
+        };
+        let active_view_idx = if db.views.is_empty() {
+            match db.view_kind {
+                templnote_storage::DatabaseViewKind::Table => 0,
+                templnote_storage::DatabaseViewKind::Board => 1,
+                templnote_storage::DatabaseViewKind::Calendar => 2,
+            }
+        } else {
+            db.active_view_idx
+        };
+        let sort_indicator = db.view_config.sorts.first().and_then(|s| {
+            db.schema
+                .iter()
+                .position(|p| p.id == s.property_id)
+                .map(|idx| (idx, s.desc))
+        });
+        let filter_count = db.view_config.filters.len();
+        let groups: Vec<(String, Vec<(String, String)>)> = db
+            .groups
+            .iter()
+            .map(|g| {
+                let cards = g
+                    .row_indices
+                    .iter()
+                    .filter_map(|&ri| db.rows.get(ri))
+                    .map(|row| {
+                        let subtitle = db
+                            .schema
+                            .iter()
+                            .find(|p| p.kind != "title" && Some(&p.id) != db.view_config.group_by.as_ref())
+                            .map(|p| app_database::format_db_cell(row, p, &db.relation_titles))
+                            .unwrap_or_default();
+                        (
+                            if row.title.is_empty() {
+                                "Untitled".to_owned()
+                            } else {
+                                row.title.clone()
+                            },
+                            subtitle,
+                        )
+                    })
+                    .collect();
+                (g.label.clone(), cards)
+            })
+            .collect();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (calendar_year, calendar_month, _, _, _, _) =
+            templnote_storage::civil_from_unix(now_secs);
+        let calendar_cells: std::collections::BTreeMap<String, Vec<String>> = db
+            .calendar
+            .iter()
+            .map(|(day, idxs)| {
+                let titles = idxs
+                    .iter()
+                    .filter_map(|&ri| db.rows.get(ri))
+                    .map(|r| {
+                        if r.title.is_empty() {
+                            "Untitled".to_owned()
+                        } else {
+                            r.title.clone()
+                        }
+                    })
+                    .collect();
+                (day.clone(), titles)
+            })
+            .collect();
         let (editor_alpha, new_row, version) = {
             let db = self.database.as_mut()?;
             db.sel_col_spring.retarget_sel(db.selected.1 as f32);
@@ -1012,6 +1090,15 @@ impl App {
             caret_offset: self.db_glide.offset,
             sel: edit_sel,
             flash: self.field_flash(FieldKind::Db),
+            view_kind,
+            view_tabs,
+            active_view_idx,
+            sort_indicator,
+            filter_count,
+            groups,
+            calendar_year,
+            calendar_month,
+            calendar_cells,
         })
     }
 
@@ -1604,9 +1691,9 @@ impl App {
     }
 
     /// Page header view (cover + centered title + tags row) for
-    /// the renderer; hidden while a database/settings page is up.
+    /// the renderer; shown on document and database pages.
     pub(crate) fn header_view(&self) -> Option<renderer::HeaderView> {
-        if self.database.is_some() || self.settings_open || self.home_open {
+        if self.settings_open || self.home_open {
             return None;
         }
         let (lx, ly) = self.logical_mouse_pos();
