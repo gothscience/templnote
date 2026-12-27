@@ -225,7 +225,7 @@ fn build_groups(
     // Seed known options first so Board columns always appear even when empty.
     if let Some(p) = prop {
         match p.kind.as_str() {
-            "select" | "multi_select" => {
+            "select" | "multi_select" | "status" => {
                 for opt in &p.options {
                     if !buckets.contains_key(opt) {
                         order.push(opt.clone());
@@ -291,7 +291,12 @@ fn build_groups(
     }
 
     let mut out: Vec<RowGroup> = Vec::new();
-    if !unassigned.is_empty() || matches!(prop.map(|p| p.kind.as_str()), Some("select" | "multi_select")) {
+    if !unassigned.is_empty()
+        || matches!(
+            prop.map(|p| p.kind.as_str()),
+            Some("select" | "multi_select" | "status")
+        )
+    {
         out.push(RowGroup {
             key: String::new(),
             label: "No value".to_owned(),

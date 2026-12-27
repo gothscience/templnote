@@ -67,8 +67,10 @@ pub struct HomeView {
 /// tags row. Cover height animates via `cover_anim` (0..=1 spring),
 /// so adding/removing a cover pushes content down / glides it up.
 pub struct HeaderView {
-    /// Stored page title ("" renders as muted "Untitled").
+    /// Stored page title ("" renders as muted placeholder).
     pub title: String,
+    /// Placeholder text shown when title is empty ("Untitled" or "New database").
+    pub title_placeholder: &'static str,
     /// Live inline-edit buffer + caret byte offset, when editing.
     pub title_edit: Option<(String, usize)>,
     /// Title-edit selection range (byte offsets), if any.
@@ -99,6 +101,9 @@ pub struct HeaderView {
     /// Pointer is over the title zone (enables add-cover/add-tag ghosts).
     pub hover_title: bool,
     pub dragging_cover: bool,
+    /// Inline database properties block shown below the title when the
+    /// open page is a row inside a database.
+    pub row_props: Option<RowPropsView>,
 }
 
 /// A hit on the page header (cover band, its buttons, title, tags).
@@ -447,6 +452,39 @@ pub struct TableFocusView {
     pub flash: Option<(usize, usize, f32)>,
 }
 
+/// Lightweight read-only snapshot of a database table rendered in an
+/// inactive vertical split pane (e.g. while a row page is open in side peek).
+#[derive(Debug, Clone)]
+pub struct InactiveDbView {
+    pub columns: Vec<(String, String)>,
+    pub rows: Vec<Vec<String>>,
+    pub peeked_row_idx: Option<usize>,
+}
+
+/// One property row displayed beneath the title on a database row page.
+#[derive(Debug, Clone)]
+pub struct RowPropItemView {
+    pub name: String,
+    pub kind: String,
+    pub display: String,
+}
+
+/// Properties block displayed below the page title when editing a database row page.
+#[derive(Debug, Clone)]
+pub struct RowPropsView {
+    pub items: Vec<RowPropItemView>,
+    pub hover_row: Option<usize>,
+    /// Currently inline-edited row index + live buffer + caret byte offset.
+    pub editing: Option<(usize, String, usize)>,
+}
+
+/// Hit targets inside the row-page properties block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowPropHit {
+    Value(usize),
+    AddProperty,
+}
+
 /// A non-focused document pane rendered with the same block layout and
 /// decoration pipeline as the active editor document.
 pub struct PaneDocView<'a> {
@@ -465,10 +503,104 @@ pub struct PaneDocView<'a> {
     pub caret_style: CaretStyle,
     pub caret_after: bool,
     pub source_blocks: &'a std::collections::HashSet<String>,
+    /// Populated when this inactive pane holds a database page.
+    pub database: Option<InactiveDbView>,
+    /// Populated when this inactive pane holds a database row page.
+    pub row_props: Option<RowPropsView>,
+}
+
+/// Interactive hit target on the database page view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DbHit {
+    ViewPill,
+    ViewSettings,
+    NewRow,
+    NewMenu,
+    AddProperty,
+    ColumnHeader(usize),
+    NewPageRow,
+    Cell(usize, usize),
+    /// Hover `OPEN` / `CLOSE` pill button on the Name cell to open/close
+    /// the row page in a vertical split pane.
+    OpenRow(usize),
+    /// Inside an open database popover (keeps clicks from closing it).
+    PopoverPanel,
+    PopoverKind(usize),
+    PopoverConfirm,
+    PopoverNameInput,
+    PopoverViewSwitch(templnote_storage::DatabaseViewKind),
+    PopoverNewAction(usize),
+    PopoverColAction(usize),
+    DatePrevMonth,
+    DateNextMonth,
+    DateToday,
+    DateDay(i64, u32, u32),
+    DateClear,
+}
+
+/// Metadata for one database column in the table view.
+#[derive(Debug, Clone)]
+pub struct DbColumnView {
+    pub name: String,
+    pub kind: String,
+    /// `Some(false)` = ascending, `Some(true)` = descending.
+    pub sort_desc: Option<bool>,
+}
+
+/// Which database toolbar/header popover is currently open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbPopoverKind {
+    AddProperty,
+    ViewSettings,
+    NewMenu,
+    ColumnMenu(usize),
+    DatePicker(usize, usize),
+}
+
+/// Plain-data view model for the open database popover.
+pub struct DbPopoverView {
+    pub kind: DbPopoverKind,
+    /// Anchor coordinates in logical window space.
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub alpha: f32,
+    pub y_offset: f32,
+    pub name: String,
+    pub options: String,
+    pub selected_kind_idx: usize,
+    pub focused_field: usize,
+    pub hover_idx: Option<usize>,
+    pub hover_hit: Option<DbHit>,
+    pub column_is_title: bool,
+    pub active_view_kind: templnote_storage::DatabaseViewKind,
+    pub filter_count: usize,
+    pub sort_count: usize,
+    /// Date-picker state (used when `kind == DatePicker`).
+    pub cal_year: i64,
+    pub cal_month: u32,
+    pub selected_date: Option<(i64, u32, u32)>,
+    pub today_date: (i64, u32, u32),
+}
+
+/// Per-element hover fades (0..=1) for database chrome.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DbHoverView {
+    pub view_pill: f32,
+    pub settings_btn: f32,
+    pub new_btn: f32,
+    pub new_menu_btn: f32,
+    pub add_property: f32,
+    pub new_page_row: f32,
+    pub hovered_row: Option<usize>,
+    pub hovered_col_header: Option<usize>,
+    /// Hover fade (0..=1) for the `OPEN` / `CLOSE` pill on the hovered row.
+    pub open_pill: f32,
 }
 
 pub struct DatabaseView {
     pub columns: Vec<String>,
+    /// Per-column schema metadata for icons, badges, and sorting.
+    pub column_defs: Vec<DbColumnView>,
     /// Formatted cell strings (shared with app state; see
     /// `DatabaseState::view_rows`).
     pub rows: std::rc::Rc<Vec<Vec<String>>>,
@@ -483,6 +615,10 @@ pub struct DatabaseView {
     /// Insert-flash range + alpha factor for the cell buffer.
     pub flash: Option<(usize, usize, f32)>,
     pub selected: (usize, usize),
+    /// Spring-interpolated `(row, col)` for smooth focus ring gliding.
+    pub sel_anim: (f32, f32),
+    /// Whether the database grid currently holds keyboard focus.
+    pub focused: bool,
     pub editing: Option<String>,
     pub scroll_x: f32,
     pub scroll_y: f32,
@@ -491,16 +627,14 @@ pub struct DatabaseView {
     pub editor_alpha: f32,
     /// Just-added row animation: (row index, alpha, y_offset).
     pub new_row: Option<(usize, f32, f32)>,
+    /// Just-added column animation: (col index, alpha).
+    pub new_col: Option<(usize, f32)>,
+    /// Hover fades for database controls/rows/headers.
+    pub hover: DbHoverView,
+    /// Open toolbar/header popover (Add property, View settings, New menu, Column menu).
+    pub popover: Option<DbPopoverView>,
     /// Active database view kind (`table`, `board`, `calendar`).
     pub view_kind: templnote_storage::DatabaseViewKind,
-    /// Saved view tab labels and kinds (`Table`, `Board`, `Calendar`).
-    pub view_tabs: Vec<(String, templnote_storage::DatabaseViewKind)>,
-    /// Index of the active tab inside `view_tabs`.
-    pub active_view_idx: usize,
-    /// Sort arrow indicator `(column_index, descending)`.
-    pub sort_indicator: Option<(usize, bool)>,
-    /// Number of active filters on the current view.
-    pub filter_count: usize,
     /// Grouped columns for Board view: `(header_label, vec![(row_title, subtitle)])`.
     pub groups: Vec<(String, Vec<(String, String)>)>,
     /// Active month for Calendar view.
@@ -508,17 +642,22 @@ pub struct DatabaseView {
     pub calendar_month: u32,
     /// Calendar day buckets: `YYYY-MM-DD` → row titles.
     pub calendar_cells: std::collections::BTreeMap<String, Vec<String>>,
+    /// Index of the visible row currently open in the side-peek split pane, if any.
+    pub peeked_row_idx: Option<usize>,
 }
 
 /// Height of the database view-switcher tab bar above the grid/board/calendar.
-pub const DB_TAB_H: f32 = 34.0;
+pub const DB_TAB_H: f32 = 38.0;
 
 /// Database grid geometry shared by the app layer (scroll math)
-/// and the renderer (column widths/row height) — previously
-/// duplicated literals (280/170/36) in four places.
-pub const DB_FIRST_COL_W: f32 = 280.0;
+/// and the renderer (column widths/row height).
+pub const DB_FIRST_COL_W: f32 = 260.0;
 pub const DB_COL_W: f32 = 170.0;
+pub const DB_ADD_PROP_W: f32 = 156.0;
 pub const DB_ROW_H: f32 = 36.0;
+/// Number of subtle empty ghost rows drawn beneath `+ New page`
+/// when a table is newly created or has few rows.
+pub const DB_MIN_GHOST_ROWS: usize = 4;
 
 /// Emoji picker grid geometry (shared by app + renderer).
 pub const EMOJI_COLS: usize = 13;

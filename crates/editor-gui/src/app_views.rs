@@ -963,9 +963,27 @@ impl App {
 
     pub(crate) fn database_view(&mut self) -> Option<DatabaseView> {
         let db = self.database.as_ref()?;
-        let columns = db.schema.iter().map(|p| p.name.clone()).collect();
+        let columns: Vec<String> = db.schema.iter().map(|p| p.name.clone()).collect();
+        let column_defs: Vec<DbColumnView> = db
+            .schema
+            .iter()
+            .map(|p| {
+                let sort_desc = db
+                    .view_config
+                    .sorts
+                    .iter()
+                    .find(|s| s.property_id == p.id)
+                    .map(|s| s.desc);
+                DbColumnView {
+                    name: p.name.clone(),
+                    kind: p.kind.clone(),
+                    sort_desc,
+                }
+            })
+            .collect();
         let rows = db.view_rows.clone();
         let selected = db.selected;
+        let focused = self.database_focused;
         let editing = db.editing.clone();
         let editing_caret = db.edit_caret.min(editing.as_ref().map_or(0, |s| s.len()));
         let edit_sel = db.edit_sel;
@@ -973,31 +991,6 @@ impl App {
         let scroll_x = db.scroll_x;
         let scroll_y = db.scroll_y;
         let view_kind = db.view_kind;
-        let view_tabs: Vec<(String, templnote_storage::DatabaseViewKind)> = if db.views.is_empty() {
-            vec![
-                ("Table".into(), templnote_storage::DatabaseViewKind::Table),
-                ("Board".into(), templnote_storage::DatabaseViewKind::Board),
-                ("Calendar".into(), templnote_storage::DatabaseViewKind::Calendar),
-            ]
-        } else {
-            db.views.iter().map(|v| (v.name.clone(), v.kind)).collect()
-        };
-        let active_view_idx = if db.views.is_empty() {
-            match db.view_kind {
-                templnote_storage::DatabaseViewKind::Table => 0,
-                templnote_storage::DatabaseViewKind::Board => 1,
-                templnote_storage::DatabaseViewKind::Calendar => 2,
-            }
-        } else {
-            db.active_view_idx
-        };
-        let sort_indicator = db.view_config.sorts.first().and_then(|s| {
-            db.schema
-                .iter()
-                .position(|p| p.id == s.property_id)
-                .map(|idx| (idx, s.desc))
-        });
-        let filter_count = db.view_config.filters.len();
         let groups: Vec<(String, Vec<(String, String)>)> = db
             .groups
             .iter()
@@ -1050,24 +1043,116 @@ impl App {
                 (day.clone(), titles)
             })
             .collect();
-        let (editor_alpha, new_row, version) = {
+        let peeked_row_idx = self
+            .db_peek_pane
+            .as_ref()
+            .filter(|(pid, _)| self.panes.tree.contains(*pid))
+            .and_then(|(_, row_page_id)| {
+                db.visible_row_indices.iter().position(|&ri| {
+                    db.rows
+                        .get(ri)
+                        .is_some_and(|r| &r.page_id == row_page_id)
+                })
+            });
+        let (editor_alpha, new_row, new_col, sel_anim, hover, popover, version) = {
             let db = self.database.as_mut()?;
             db.sel_col_spring.retarget_sel(db.selected.1 as f32);
             db.sel_row_spring.retarget_sel(db.selected.0 as f32);
             let editor_alpha = db.editor_spring.value.clamp(0.0, 1.0);
+            let sel_anim = (db.sel_row_spring.value, db.sel_col_spring.value);
             let new_row = db.row_birth.and_then(|(at, idx)| {
                 let e = at.elapsed().as_secs_f32();
-                if e < 0.2 && idx < db.rows.len() {
-                    let p = ease_out_cubic(e / 0.2);
+                if e < 0.24 && idx < db.rows.len() {
+                    let p = ease_out_cubic(e / 0.24);
                     Some((idx, p, (1.0 - p) * 6.0))
                 } else {
                     None
                 }
             });
+            let new_col = db.col_birth.and_then(|(at, idx)| {
+                let e = at.elapsed().as_secs_f32();
+                if e < 0.24 && idx < db.schema.len() {
+                    Some((idx, ease_out_cubic(e / 0.24)))
+                } else {
+                    None
+                }
+            });
+            let h = |hit: DbHit| -> f32 {
+                db.hover_anims
+                    .get(&hit)
+                    .map_or(0.0, |s| s.value.clamp(0.0, 1.0))
+            };
+            let hover = DbHoverView {
+                view_pill: h(DbHit::ViewPill),
+                settings_btn: h(DbHit::ViewSettings),
+                new_btn: h(DbHit::NewRow),
+                new_menu_btn: h(DbHit::NewMenu),
+                add_property: h(DbHit::AddProperty),
+                new_page_row: h(DbHit::NewPageRow),
+                hovered_row: db.hovered_row,
+                hovered_col_header: db.hovered_col_header,
+                open_pill: db
+                    .hovered_row
+                    .map_or(0.0, |r| h(DbHit::OpenRow(r))),
+            };
+            let hover_q = db.hover_anims.iter().fold(0u64, |acc, (_, s)| {
+                acc.wrapping_mul(1_000_003) ^ ((s.value.clamp(0.0, 1.0) * 1024.0).round() as u64)
+            });
+            let popover = db.popover.as_ref().map(|pop| {
+                let alpha = pop.spring.value.clamp(0.0, 1.0);
+                let column_is_title = match pop.kind {
+                    DbPopoverKind::ColumnMenu(ci) => db
+                        .schema
+                        .get(ci)
+                        .is_some_and(|p| p.kind == "title"),
+                    _ => false,
+                };
+                DbPopoverView {
+                    kind: pop.kind,
+                    anchor_x: pop.anchor_x,
+                    anchor_y: pop.anchor_y,
+                    alpha,
+                    y_offset: (1.0 - alpha) * -6.0,
+                    name: pop.name.clone(),
+                    options: pop.options.clone(),
+                    selected_kind_idx: pop.selected_kind_idx,
+                    focused_field: pop.focused_field,
+                    hover_idx: pop.hover_idx,
+                    hover_hit: pop.hover_hit,
+                    column_is_title,
+                    active_view_kind: db.view_kind,
+                    filter_count: db.view_config.filters.len(),
+                    sort_count: db.view_config.sorts.len(),
+                    cal_year: pop.cal_year,
+                    cal_month: pop.cal_month,
+                    selected_date: pop.selected_date,
+                    today_date: app_database::today_ymd(),
+                }
+            });
+            let pop_q = popover.as_ref().map_or(0u64, |p| {
+                ((p.alpha * 1024.0).round() as u64)
+                    ^ ((p.selected_kind_idx as u64) << 16)
+                    ^ ((p.hover_idx.unwrap_or(999) as u64) << 24)
+                    ^ ((p.name.len() as u64) << 36)
+                    ^ ((p.options.len() as u64) << 44)
+                    ^ ((p.focused_field as u64) << 52)
+                    ^ ((p.cal_year as u64).rotate_left(11))
+                    ^ ((p.cal_month as u64) << 4)
+                    ^ (if p.hover_hit.is_some() { 1 << 60 } else { 0 })
+            });
+            let new_col_q = new_col.map_or(0u64, |(i, a)| ((i as u64) << 8) ^ ((a * 512.0) as u64));
+            let new_row_q = new_row.map_or(0u64, |(i, a, _)| ((i as u64) << 8) ^ ((a * 512.0) as u64));
             let version = db.version
                 ^ (((db.sel_row_spring.value * 100.0).round() as i64 as u64) << 32)
-                ^ (((db.sel_col_spring.value * 100.0).round() as i64 as u64) << 48);
-            (editor_alpha, new_row, version)
+                ^ (((db.sel_col_spring.value * 100.0).round() as i64 as u64) << 48)
+                ^ hover_q
+                ^ pop_q.rotate_left(17)
+                ^ new_col_q.rotate_left(29)
+                ^ new_row_q.rotate_left(41)
+                ^ (db.hovered_row.unwrap_or(9999) as u64).rotate_left(7)
+                ^ (db.hovered_col_header.unwrap_or(9999) as u64).rotate_left(13)
+                ^ (focused as u64);
+            (editor_alpha, new_row, new_col, sel_anim, hover, popover, version)
         };
         let version = version
             ^ ((self.db_glide.offset.0 * 32.0).round() as i64 as u64)
@@ -1077,28 +1162,31 @@ impl App {
             });
         Some(DatabaseView {
             columns,
+            column_defs,
             rows,
             selected,
+            sel_anim,
+            focused,
             editing,
             scroll_x,
             scroll_y,
             version,
             editor_alpha,
             new_row,
+            new_col,
+            hover,
+            popover,
             caret_style,
             caret_byte: editing_caret,
             caret_offset: self.db_glide.offset,
             sel: edit_sel,
             flash: self.field_flash(FieldKind::Db),
             view_kind,
-            view_tabs,
-            active_view_idx,
-            sort_indicator,
-            filter_count,
             groups,
             calendar_year,
             calendar_month,
             calendar_cells,
+            peeked_row_idx,
         })
     }
 
@@ -1703,6 +1791,11 @@ impl App {
         let title_focused = self.panel_focus == PanelFocus::Editor;
         Some(renderer::HeaderView {
             title: self.page_title.clone(),
+            title_placeholder: if self.database.is_some() {
+                "New database"
+            } else {
+                "Untitled"
+            },
             title_edit: title_focused
                 .then(|| {
                     self.title_edit
@@ -1734,6 +1827,7 @@ impl App {
             hover_cover,
             hover_title,
             dragging_cover: self.cover_drag.is_some(),
+            row_props: self.row_props_view(),
         })
     }
 

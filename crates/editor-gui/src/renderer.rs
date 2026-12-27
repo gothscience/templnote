@@ -25,12 +25,14 @@ mod views;
 use highlight::highlight_code_spans;
 pub use views::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
-    BufferHit, BufferTabView, CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView,
-    EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, HeaderHit, HeaderView,
-    HomeDocView, HomeHit, HomeView, LinkPopupView, LinkPreviewView, PaneDocView, PanelHeaderButton,
-    PanelSide, RightPanelView, RowCaret, RowCaretKind, SettingsView, SidebarRowView, SidebarView,
-    SlashView, StatusView, SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction,
-    ToolbarView, WindowControl,
+    BufferHit, BufferTabView, CaretStyle, DB_ADD_PROP_W, DB_COL_W, DB_FIRST_COL_W,
+    DB_MIN_GHOST_ROWS, DB_ROW_H, DatabaseView, DbColumnView, DbHit, DbHoverView, DbPopoverKind,
+    DbPopoverView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, HeaderHit,
+    HeaderView, HomeDocView, HomeHit, HomeView, InactiveDbView, LinkPopupView, LinkPreviewView,
+    PaneDocView, PanelHeaderButton, PanelSide, RightPanelView, RowCaret, RowCaretKind, RowPropHit,
+    RowPropItemView, RowPropsView, SettingsView, SidebarRowView, SidebarView, SlashView,
+    StatusView, SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
+    WindowControl,
 };
 
 /// Bundled font faces as static slices (zero-copy fontdb sources).
@@ -125,11 +127,11 @@ fn bufferline_geometry(status: &StatusView, width: f32) -> (f32, f32, usize, usi
 const TABLE_ROW_H: f32 = DB_ROW_H;
 const TABLE_HEADER_H: f32 = 36.0;
 
-/// Color palette for the whole chrome/document. Two themes:
-/// `Dark` (the original look) and `Sepia` (warm paper light
-/// theme, the default since the theme setting landed). Every
-/// hard-coded color in the renderer goes through here so both
-/// themes stay complete.
+/// Color palette for the whole chrome/document. Data-driven
+/// presets live in `themes.json`; `default-dark` / `default-light`
+/// are the defaults, with Sepia and gradient families optional.
+/// Every hard-coded color in the renderer goes through here so
+/// every preset stays complete.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct Theme {
     pub sepia: bool,
@@ -391,14 +393,6 @@ impl EditorPalette {
     }
     pub fn flash4(&self, a: f32) -> [f32; 4] {
         [self.flash_rgb[0], self.flash_rgb[1], self.flash_rgb[2], a]
-    }
-    pub fn focus4(&self, a: f32) -> [f32; 4] {
-        [
-            self.table_focus[0],
-            self.table_focus[1],
-            self.table_focus[2],
-            a,
-        ]
     }
     pub fn callout_colors(&self, kind: CalloutKind) -> ([f32; 4], [f32; 4]) {
         let i = match kind {
@@ -2291,6 +2285,8 @@ struct HeaderLayout {
     tags_bottom: f32,
     copy_button: (f32, f32, f32, f32),
     divider_y: f32,
+    /// Unscrolled top of the inline database-properties block (row pages only).
+    row_props_top: Option<f32>,
 }
 
 struct CoverGeom {
@@ -2493,6 +2489,8 @@ pub struct Renderer {
     last_column_width: f32,
     last_sidebar_trash_hits: Vec<(f32, f32, f32, f32, String)>,
     last_table_hits: Vec<(f32, f32, f32, f32, usize, usize)>,
+    last_db_hits: Vec<(f32, f32, f32, f32, DbHit)>,
+    last_row_prop_hits: Vec<(f32, f32, f32, f32, RowPropHit)>,
     last_switcher_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_slash_hits: Vec<(f32, f32, f32, f32, usize)>,
     last_link_popup_hits: Vec<(f32, f32, f32, f32, usize)>,
@@ -2576,7 +2574,7 @@ pub struct Renderer {
     /// Last-access tick per media texture id (LRU eviction).
     media_last_used: HashMap<String, u64>,
     media_tick: u64,
-    /// Active color palette (Dark or Sepia paper).
+    /// Active color palette (from the selected theme preset).
     theme: Theme,
     /// Fixed binary palette for editor-internal surfaces
     /// (derived from `theme.light` only; see EditorPalette).
@@ -3499,6 +3497,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             last_column_width: 720.0,
             last_sidebar_trash_hits: Vec::new(),
             last_table_hits: Vec::new(),
+            last_db_hits: Vec::new(),
+            last_row_prop_hits: Vec::new(),
             last_switcher_hits: Vec::new(),
             last_slash_hits: Vec::new(),
             last_link_popup_hits: Vec::new(),
@@ -5565,11 +5565,21 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         hit_index(&self.last_switcher_hits, x, y)
     }
 
-    pub fn table_cell_at_point(&self, x: f32, y: f32) -> Option<(usize, usize)> {
-        self.last_table_hits
+    pub fn db_hit_at_point(&self, x: f32, y: f32) -> Option<(DbHit, f32, f32, f32, f32)> {
+        // Iterate in reverse so overlay popover hits win over underlying table hits.
+        self.last_db_hits
             .iter()
-            .find(|(hx, hy, hw, hh, _, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
-            .map(|(_, _, _, _, row, col)| (*row, *col))
+            .rev()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(hx, hy, hw, hh, hit)| (*hit, *hx, *hy, *hw, *hh))
+    }
+
+    pub fn row_prop_hit_at_point(&self, x: f32, y: f32) -> Option<RowPropHit> {
+        self.last_row_prop_hits
+            .iter()
+            .rev()
+            .find(|(hx, hy, hw, hh, _)| x >= *hx && x < *hx + *hw && y >= *hy && y < *hy + *hh)
+            .map(|(_, _, _, _, hit)| *hit)
     }
 
     fn note_frame(&mut self, full: bool) {
@@ -6382,10 +6392,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     /// (The full-render path draws the same quad via the overlay
     /// media pass in `draw_frame_quads`.)
     fn draw_rounded_corners(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-        if self.window.is_maximized() {
+        let radius = 0.0 * self.scale;
+        if self.window.is_maximized() || radius <= 0.0 {
             return;
         }
-        let radius = 12.0 * self.scale;
         let params: [f32; 4] = [self.config.width as f32, self.config.height as f32, radius, 0.0];
         self.queue
             .write_buffer(&self.corner_params_buf, 0, bytemuck::cast_slice(&params));
@@ -6713,9 +6723,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let (title_text, placeholder) = match &hv.title_edit {
             // Blank edit: show the placeholder so the caret anchors
             // at its centered start instead of the buffer's left edge.
-            Some((buf, _)) if buf.is_empty() => ("Untitled".to_owned(), true),
+            Some((buf, _)) if buf.is_empty() => (hv.title_placeholder.to_owned(), true),
             Some((buf, _)) => (buf.clone(), false),
-            None if hv.title.trim().is_empty() => ("Untitled".to_owned(), true),
+            None if hv.title.trim().is_empty() => (hv.title_placeholder.to_owned(), true),
             None => (hv.title.clone(), false),
         };
         let title_buffer = self.title_buffer(&title_text, column_width, placeholder);
@@ -6782,7 +6792,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let tags_bottom = y;
         let copy_button = (base_x + column_width - 24.0, y + 2.0, 22.0, 22.0);
         let divider_y = y + 30.0;
-        y += 44.0;
+        let row_props_top = if let Some(rp) = &hv.row_props {
+            let top = y + 40.0;
+            y = top + rp.items.len() as f32 * 30.0 + 38.0;
+            Some(top)
+        } else {
+            y += 44.0;
+            None
+        };
         Some(HeaderLayout {
             height: y - surface_top,
             cover,
@@ -6795,6 +6812,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             tags_bottom,
             copy_button,
             divider_y,
+            row_props_top,
         })
     }
 
@@ -8254,6 +8272,58 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
+    /// Draws a filled rounded rectangle using horizontal scanline bands
+    /// for smooth small-radius pills, buttons, and badges.
+    fn push_rounded_rect(
+        quads: &mut Vec<QuadInstance>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        color: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 || color[3] <= 0.001 {
+            return;
+        }
+        let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        if r < 0.5 {
+            quads.push(QuadInstance {
+                pos: [x, y],
+                size: [w, h],
+                color,
+            });
+            return;
+        }
+        let steps = r.ceil() as i32;
+        if h > 2.0 * r {
+            quads.push(QuadInstance {
+                pos: [x, y + r],
+                size: [w, h - 2.0 * r],
+                color,
+            });
+        }
+        for i in 0..steps {
+            let sy = i as f32;
+            let dy = r - (sy + 0.5);
+            let inset = (r - (r * r - dy * dy).max(0.0).sqrt()).max(0.0);
+            let band_h = 1.0_f32.min(r - sy);
+            if band_h <= 0.0 {
+                continue;
+            }
+            quads.push(QuadInstance {
+                pos: [x + inset, y + sy],
+                size: [(w - 2.0 * inset).max(0.0), band_h],
+                color,
+            });
+            quads.push(QuadInstance {
+                pos: [x + inset, y + h - sy - band_h],
+                size: [(w - 2.0 * inset).max(0.0), band_h],
+                color,
+            });
+        }
+    }
+
     fn push_panel_border(
         quads: &mut Vec<QuadInstance>,
         x: f32,
@@ -9601,109 +9671,312 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             use templnote_storage::DatabaseViewKind;
             let tab_y = db_top_y;
             let tab_h = views::DB_TAB_H;
-            let mut tx = base_x;
-            for (ti, (label, _kind)) in db.view_tabs.iter().enumerate() {
-                let tw = (label.len() as f32 * 8.5 + 28.0).max(74.0);
-                if ti == db.active_view_idx {
-                    quads.push(QuadInstance {
-                        pos: [tx, tab_y + 4.0],
-                        size: [tw, tab_h - 8.0],
-                        color: self.editor_palette.table_header,
-                    });
-                    quads.push(QuadInstance {
-                        pos: [tx + 6.0, tab_y + tab_h - 3.0],
-                        size: [tw - 12.0, 2.0],
-                        color: self.editor_palette.table_focus,
-                    });
-                }
-                tx += tw + 6.0;
+            let pane_right = self
+                .active_pane_id
+                .and_then(|id| self.pane_rects.iter().find(|p| p.0 == id))
+                .map_or(self.logical_width(), |p| p.1 + p.3);
+            let table_right = (pane_right - 24.0).max(base_x + 180.0);
+            let table_w = (table_right - base_x).max(180.0);
+
+            // Minimal active-view pill (left): shows only the active view.
+            let active_label = match db.view_kind {
+                DatabaseViewKind::Table => "Table",
+                DatabaseViewKind::Board => "Board",
+                DatabaseViewKind::Calendar => "Calendar",
+            };
+            let pill_w = (active_label.len() as f32 * 8.0 + 44.0).max(86.0);
+            let pill_h = 28.0_f32;
+            let pill_y = tab_y + (tab_h - pill_h) * 0.5;
+            let pill_bg = self
+                .theme
+                .raised4((if self.theme.light { 0.85 } else { 0.72 }) + 0.16 * db.hover.view_pill);
+            Self::push_rounded_rect(quads, base_x, pill_y, pill_w, pill_h, 14.0, pill_bg);
+            if !self.theme.light {
+                // Subtle hairline border for dark/AMOLED themes.
+                let b = self.theme.border4(0.45 + 0.25 * db.hover.view_pill);
+                quads.push(QuadInstance { pos: [base_x + 12.0, pill_y], size: [pill_w - 24.0, 1.0], color: b });
+                quads.push(QuadInstance { pos: [base_x + 12.0, pill_y + pill_h - 1.0], size: [pill_w - 24.0, 1.0], color: b });
             }
+
+            // Right-side toolbar controls: sliders button + split primary `New | v`.
+            let new_h = 28.0_f32;
+            let new_y = tab_y + (tab_h - new_h) * 0.5;
+            let menu_w = 24.0_f32;
+            let new_main_w = 48.0_f32;
+            let split_total_w = new_main_w + menu_w;
+            let split_x = table_right - split_total_w;
+            let accent = self.theme.accent4(1.0);
+            let lift = |c: [f32; 4], amt: f32| -> [f32; 4] {
+                [
+                    (c[0] + amt).min(1.0),
+                    (c[1] + amt).min(1.0),
+                    (c[2] + amt).min(1.0),
+                    c[3],
+                ]
+            };
+            Self::push_rounded_rect(
+                quads,
+                split_x,
+                new_y,
+                split_total_w,
+                new_h,
+                6.0,
+                lift(accent, 0.08 * db.hover.new_btn.max(db.hover.new_menu_btn)),
+            );
+            // Hover highlight on whichever half is hovered.
+            if db.hover.new_btn > 0.01 {
+                quads.push(QuadInstance {
+                    pos: [split_x, new_y],
+                    size: [new_main_w, new_h],
+                    color: [1.0, 1.0, 1.0, 0.10 * db.hover.new_btn],
+                });
+            }
+            if db.hover.new_menu_btn > 0.01 {
+                quads.push(QuadInstance {
+                    pos: [split_x + new_main_w, new_y],
+                    size: [menu_w, new_h],
+                    color: [1.0, 1.0, 1.0, 0.10 * db.hover.new_menu_btn],
+                });
+            }
+            // Hairline divider inside split `New | v` button.
             quads.push(QuadInstance {
-                pos: [base_x, tab_y + tab_h - 1.0],
-                size: [(self.logical_width() - base_x - 24.0).max(100.0), 1.0],
-                color: self.theme.border4(1.0),
+                pos: [split_x + new_main_w, new_y + 4.0],
+                size: [1.0, new_h - 8.0],
+                color: [1.0, 1.0, 1.0, 0.28],
             });
-            let body_top = tab_y + tab_h + 8.0;
+
+            // Sliders/settings icon button to the left of `New`.
+            let sliders_s = 28.0_f32;
+            let sliders_x = split_x - sliders_s - 8.0;
+            if db.hover.settings_btn > 0.01 {
+                Self::push_rounded_rect(
+                    quads,
+                    sliders_x,
+                    new_y,
+                    sliders_s,
+                    sliders_s,
+                    6.0,
+                    self.theme.raised4(0.85 * db.hover.settings_btn),
+                );
+            }
+
+            let body_top = tab_y + tab_h + 4.0;
+            let hairline = self.theme.border4(if self.theme.light { 0.55 } else { 0.45 });
+            let hairline_soft = self.theme.border4(if self.theme.light { 0.38 } else { 0.30 });
+
             match db.view_kind {
                 DatabaseViewKind::Table => {
-                    // Database grid: header, separators, selected-cell border.
                     let col_widths: Vec<f32> = db
                         .columns
                         .iter()
                         .enumerate()
                         .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
                         .collect();
-                    let total_w: f32 = col_widths.iter().sum();
+                    let cols_total_w: f32 = col_widths.iter().sum();
                     let origin_x = base_x - db.scroll_x;
                     let header_y = body_top;
+                    let content_right = (origin_x + cols_total_w + DB_ADD_PROP_W).max(table_right);
+                    let row_w = content_right - base_x;
+
+                    // Column-header hover washes.
+                    let mut hx = origin_x;
+                    for (ci, &cw) in col_widths.iter().enumerate() {
+                        if db.hover.hovered_col_header == Some(ci) && hx + cw >= base_x {
+                            quads.push(QuadInstance {
+                                pos: [hx.max(base_x), header_y],
+                                size: [(hx + cw - hx.max(base_x)).max(0.0), TABLE_HEADER_H],
+                                color: self.theme.raised4(0.45),
+                            });
+                        }
+                        hx += cw;
+                    }
+                    if db.hover.add_property > 0.01 {
+                        quads.push(QuadInstance {
+                            pos: [hx.max(base_x), header_y],
+                            size: [DB_ADD_PROP_W, TABLE_HEADER_H],
+                            color: self.theme.raised4(0.45 * db.hover.add_property),
+                        });
+                    }
+
+                    // Bottom border of header row (full table width).
                     quads.push(QuadInstance {
-                        pos: [origin_x, header_y],
-                        size: [total_w, TABLE_HEADER_H],
-                        color: self.editor_palette.table_header,
+                        pos: [base_x, header_y + TABLE_HEADER_H - 1.0],
+                        size: [row_w, 1.0],
+                        color: hairline,
                     });
-                    quads.push(QuadInstance {
-                        pos: [origin_x, header_y + TABLE_HEADER_H - 1.0],
-                        size: [total_w, 1.0],
-                        color: self.theme.border4(1.0),
-                    });
+
+                    // Total visual rows: real rows + `+ New page` row + ghost rows when short.
+                    let real_rows = db.rows.len();
+                    let ghost_rows = if real_rows < DB_MIN_GHOST_ROWS {
+                        DB_MIN_GHOST_ROWS - real_rows
+                    } else {
+                        0
+                    };
+                    let total_visual_rows = real_rows + 1 + ghost_rows;
                     let grid_bottom =
-                        header_y + TABLE_HEADER_H + db.rows.len() as f32 * TABLE_ROW_H;
+                        header_y + TABLE_HEADER_H + total_visual_rows as f32 * DB_ROW_H;
+
+                    // Hover wash on data rows and `+ New page` row.
+                    if let Some(hr) = db.hover.hovered_row
+                        && hr < real_rows
+                    {
+                        let ry = header_y + TABLE_HEADER_H + hr as f32 * DB_ROW_H - db.scroll_y;
+                        if ry + DB_ROW_H > header_y + TABLE_HEADER_H && ry < self.logical_height() {
+                            quads.push(QuadInstance {
+                                pos: [base_x, ry],
+                                size: [row_w, DB_ROW_H],
+                                color: self.theme.raised4(0.32),
+                            });
+                        }
+                    }
+                    if db.hover.new_page_row > 0.01 {
+                        let ry =
+                            header_y + TABLE_HEADER_H + real_rows as f32 * DB_ROW_H - db.scroll_y;
+                        if ry + DB_ROW_H > header_y + TABLE_HEADER_H && ry < self.logical_height() {
+                            quads.push(QuadInstance {
+                                pos: [base_x, ry],
+                                size: [row_w, DB_ROW_H],
+                                color: self.theme.raised4(0.42 * db.hover.new_page_row),
+                            });
+                        }
+                    }
+
+                    // Horizontal row separators (including `+ New page` and ghost rows).
+                    for i in 0..total_visual_rows {
+                        let y =
+                            header_y + TABLE_HEADER_H + (i as f32 + 1.0) * DB_ROW_H - db.scroll_y;
+                        if y < header_y + TABLE_HEADER_H || y > self.logical_height() {
+                            continue;
+                        }
+                        quads.push(QuadInstance {
+                            pos: [base_x, y - 1.0],
+                            size: [row_w, 1.0],
+                            color: if i < real_rows {
+                                hairline
+                            } else {
+                                hairline_soft
+                            },
+                        });
+                    }
+
+                    // Vertical column separators extending cleanly through ghost rows.
                     let mut sep_x = origin_x;
-                    for w in &col_widths[..col_widths.len().saturating_sub(1)] {
+                    for &w in &col_widths {
                         sep_x += w;
-                        quads.push(QuadInstance {
-                            pos: [sep_x, header_y],
-                            size: [1.0, grid_bottom - header_y],
-                            color: self.editor_palette.table_sep,
-                        });
+                        if sep_x >= base_x && sep_x <= self.logical_width() {
+                            quads.push(QuadInstance {
+                                pos: [sep_x, header_y + TABLE_HEADER_H],
+                                size: [
+                                    1.0,
+                                    (grid_bottom - (header_y + TABLE_HEADER_H))
+                                        .max(0.0)
+                                        .min(self.logical_height()),
+                                ],
+                                color: hairline_soft,
+                            });
+                        }
                     }
-                    for i in 0..db.rows.len() {
-                        let y = header_y + TABLE_HEADER_H + (i as f32 + 1.0) * TABLE_ROW_H;
-                        quads.push(QuadInstance {
-                            pos: [origin_x, y],
-                            size: [total_w, 1.0],
-                            color: self.editor_palette.table_sep,
-                        });
+
+                    // Hover `OPEN` / `CLOSE` side-peek pill on the Name cell (matches Notion).
+                    if let Some(hr) = db.hover.hovered_row
+                        && hr < real_rows
+                        && !col_widths.is_empty()
+                    {
+                        let ry = header_y + TABLE_HEADER_H + hr as f32 * DB_ROW_H - db.scroll_y;
+                        let name_w = col_widths[0];
+                        let is_peeked = db.peeked_row_idx == Some(hr);
+                        let pill_w = if is_peeked { 68.0_f32 } else { 62.0_f32 };
+                        let pill_h = 22.0_f32;
+                        let px = origin_x + name_w - pill_w - 8.0;
+                        let py = ry + (DB_ROW_H - pill_h) * 0.5;
+                        if px >= base_x
+                            && ry + DB_ROW_H > header_y + TABLE_HEADER_H
+                            && ry < self.logical_height()
+                        {
+                            let bg = self
+                                .theme
+                                .raised4(0.86 + 0.14 * db.hover.open_pill);
+                            Self::push_rounded_rect(quads, px, py, pill_w, pill_h, 5.0, bg);
+                            let border = self
+                                .theme
+                                .border4(0.65 + 0.25 * db.hover.open_pill);
+                            quads.push(QuadInstance { pos: [px + 4.0, py], size: [pill_w - 8.0, 1.0], color: border });
+                            quads.push(QuadInstance { pos: [px + 4.0, py + pill_h - 1.0], size: [pill_w - 8.0, 1.0], color: border });
+                            quads.push(QuadInstance { pos: [px, py + 4.0], size: [1.0, pill_h - 8.0], color: border });
+                            quads.push(QuadInstance { pos: [px + pill_w - 1.0, py + 4.0], size: [1.0, pill_h - 8.0], color: border });
+                        }
                     }
-                    if !db.rows.is_empty() && !col_widths.is_empty() {
-                        let row_i = db.selected.0.min(db.rows.len() - 1);
-                        let col_i = db.selected.1.min(col_widths.len() - 1);
-                        let cell_w = col_widths[col_i];
-                        let cell_x = origin_x + col_widths[..col_i].iter().sum::<f32>();
+
+                    // Status pill background in data rows.
+                    for (r, row) in db.rows.iter().enumerate() {
+                        let ry = header_y + TABLE_HEADER_H + r as f32 * DB_ROW_H - db.scroll_y;
+                        if ry + DB_ROW_H < header_y + TABLE_HEADER_H || ry > self.logical_height() {
+                            continue;
+                        }
+                        let mut rx = origin_x;
+                        for (c, &cw) in col_widths.iter().enumerate() {
+                            if let (Some(col_def), Some(val)) = (db.column_defs.get(c), row.get(c))
+                                && col_def.kind == "status"
+                                && !val.trim().is_empty()
+                                && rx + cw >= base_x
+                                && rx <= self.logical_width()
+                            {
+                                let pill_color = match val.to_ascii_lowercase().as_str() {
+                                    "done" | "complete" | "completed" => [0.22, 0.65, 0.38, 0.24],
+                                    "in progress" | "doing" | "active" => {
+                                        let a = self.theme.accent4(0.24);
+                                        a
+                                    }
+                                    _ => self.theme.raised4(0.85),
+                                };
+                                let pw = (val.len() as f32 * 7.5 + 24.0).min(cw - 16.0).max(48.0);
+                                Self::push_rounded_rect(
+                                    quads,
+                                    rx + 8.0,
+                                    ry + 7.0,
+                                    pw,
+                                    22.0,
+                                    11.0,
+                                    pill_color,
+                                );
+                            }
+                            rx += cw;
+                        }
+                    }
+
+                    // Smoothly animated focus ring around selected cell when focused or editing.
+                    if (db.focused || db.editing.is_some())
+                        && !db.rows.is_empty()
+                        && !col_widths.is_empty()
+                    {
+                        let row_f = db.sel_anim.0.clamp(0.0, (db.rows.len() - 1) as f32);
+                        let col_f = db.sel_anim.1.clamp(0.0, (col_widths.len() - 1) as f32);
+                        let c0 = col_f.floor() as usize;
+                        let c1 = (c0 + 1).min(col_widths.len() - 1);
+                        let ct = col_f - c0 as f32;
+                        let x0 = origin_x + col_widths[..c0].iter().sum::<f32>();
+                        let x1 = origin_x + col_widths[..c1].iter().sum::<f32>();
+                        let cell_x = x0 + (x1 - x0) * ct;
+                        let cell_w = col_widths[c0] + (col_widths[c1] - col_widths[c0]) * ct;
                         let row_dy = match db.new_row {
-                            Some((idx, _, dy)) if idx == row_i => dy,
+                            Some((idx, _, dy)) if idx == db.selected.0 => dy,
                             _ => 0.0,
                         };
                         let cell_y =
-                            header_y + TABLE_HEADER_H + row_i as f32 * TABLE_ROW_H + row_dy;
+                            header_y + TABLE_HEADER_H + row_f * DB_ROW_H - db.scroll_y + row_dy;
                         if db.editor_alpha > 0.01 {
                             quads.push(QuadInstance {
                                 pos: [cell_x, cell_y],
-                                size: [cell_w, TABLE_ROW_H],
-                                color: self.editor_palette.focus4(0.22 * db.editor_alpha),
+                                size: [cell_w, DB_ROW_H],
+                                color: self.theme.accent4(0.14 * db.editor_alpha),
                             });
                         }
-                        let border = self.editor_palette.table_focus;
-                        quads.push(QuadInstance {
-                            pos: [cell_x, cell_y],
-                            size: [cell_w, 3.0],
-                            color: border,
-                        });
-                        quads.push(QuadInstance {
-                            pos: [cell_x, cell_y + TABLE_ROW_H - 3.0],
-                            size: [cell_w, 3.0],
-                            color: border,
-                        });
-                        quads.push(QuadInstance {
-                            pos: [cell_x, cell_y],
-                            size: [3.0, TABLE_ROW_H],
-                            color: border,
-                        });
-                        quads.push(QuadInstance {
-                            pos: [cell_x + cell_w - 3.0, cell_y],
-                            size: [3.0, TABLE_ROW_H],
-                            color: border,
-                        });
+                        let border = self.theme.accent4(0.92);
+                        let bw = 2.0_f32;
+                        quads.push(QuadInstance { pos: [cell_x, cell_y], size: [cell_w, bw], color: border });
+                        quads.push(QuadInstance { pos: [cell_x, cell_y + DB_ROW_H - bw], size: [cell_w, bw], color: border });
+                        quads.push(QuadInstance { pos: [cell_x, cell_y], size: [bw, DB_ROW_H], color: border });
+                        quads.push(QuadInstance { pos: [cell_x + cell_w - bw, cell_y], size: [bw, DB_ROW_H], color: border });
                     }
                 }
                 DatabaseViewKind::Board => {
@@ -9715,22 +9988,30 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     for (_label, cards) in &db.groups {
                         let lane_h = (52.0 + cards.len() as f32 * (card_h + card_gap) + 20.0)
                             .max(160.0);
-                        quads.push(QuadInstance {
-                            pos: [bx, body_top],
-                            size: [col_w, lane_h],
-                            color: self.editor_palette.table_header,
-                        });
+                        Self::push_rounded_rect(
+                            quads,
+                            bx,
+                            body_top,
+                            col_w,
+                            lane_h,
+                            8.0,
+                            self.theme.raised4(0.55),
+                        );
                         let mut cy = body_top + 42.0;
                         for _ in cards {
-                            quads.push(QuadInstance {
-                                pos: [bx + 8.0, cy],
-                                size: [col_w - 16.0, card_h],
-                                color: self.theme.panel_dark4(0.95),
-                            });
+                            Self::push_rounded_rect(
+                                quads,
+                                bx + 8.0,
+                                cy,
+                                col_w - 16.0,
+                                card_h,
+                                6.0,
+                                self.theme.panel_dark4(0.92),
+                            );
                             quads.push(QuadInstance {
                                 pos: [bx + 8.0, cy],
                                 size: [col_w - 16.0, 1.0],
-                                color: self.theme.border4(0.8),
+                                color: hairline_soft,
                             });
                             cy += card_h + card_gap;
                         }
@@ -9738,7 +10019,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                 }
                 DatabaseViewKind::Calendar => {
-                    let cal_w = (self.logical_width() - base_x - 36.0).max(560.0);
+                    let cal_w = table_w.max(560.0);
                     let cell_w = cal_w / 7.0;
                     let cell_h = 84.0_f32;
                     let grid_y = body_top + 34.0;
@@ -9746,16 +10027,289 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         for c in 0..7 {
                             let cx = base_x + c as f32 * cell_w;
                             let cy = grid_y + r as f32 * cell_h;
-                            quads.push(QuadInstance {
-                                pos: [cx, cy],
-                                size: [cell_w - 2.0, cell_h - 2.0],
-                                color: self.editor_palette.table_header,
+                            Self::push_rounded_rect(
+                                quads,
+                                cx + 1.0,
+                                cy + 1.0,
+                                cell_w - 2.0,
+                                cell_h - 2.0,
+                                4.0,
+                                self.theme.raised4(0.32),
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Frosted-glass popover background (Add property, View settings, New menu, Column menu, DatePicker).
+            if let Some(pop) = &db.popover
+                && pop.alpha > 0.01
+            {
+                let (pw, ph) = match pop.kind {
+                    DbPopoverKind::AddProperty => (296.0_f32, 310.0_f32),
+                    DbPopoverKind::ViewSettings => (220.0_f32, 168.0_f32),
+                    DbPopoverKind::NewMenu => (188.0_f32, 84.0_f32),
+                    DbPopoverKind::ColumnMenu(_) => (188.0_f32, 124.0_f32),
+                    DbPopoverKind::DatePicker(_, _) => (268.0_f32, 316.0_f32),
+                };
+                let px = pop
+                    .anchor_x
+                    .clamp(8.0, (self.logical_width() - pw - 8.0).max(8.0));
+                let py = (pop.anchor_y + pop.y_offset)
+                    .clamp(TOOLBAR_H + 6.0, (self.logical_height() - STATUS_H - ph - 8.0).max(TOOLBAR_H + 6.0));
+                self.push_popup_panel(shadow_quads, overlay_quads, px, py, pw, ph, pop.alpha);
+                match pop.kind {
+                    DbPopoverKind::AddProperty => {
+                        // Name input box.
+                        let name_y = py + 32.0;
+                        Self::push_rounded_rect(
+                            overlay_quads,
+                            px + 12.0,
+                            name_y,
+                            pw - 24.0,
+                            28.0,
+                            5.0,
+                            self.theme.panel_dark4(0.85 * pop.alpha),
+                        );
+                        if pop.focused_field == 0 {
+                            overlay_quads.push(QuadInstance {
+                                pos: [px + 14.0, name_y + 27.0],
+                                size: [pw - 28.0, 1.5],
+                                color: self.theme.accent4(0.95 * pop.alpha),
                             });
-                            quads.push(QuadInstance {
-                                pos: [cx, cy],
-                                size: [cell_w - 2.0, 1.0],
-                                color: self.theme.border4(0.6),
-                            });
+                        }
+                        // 2-column kind grid.
+                        let list_top = py + 70.0;
+                        let row_h = 24.0_f32;
+                        let col_w = (pw - 20.0) * 0.5;
+                        for idx in 0..crate::app_database::ADD_PROPERTY_KINDS.len() {
+                            let r = idx / 2;
+                            let c = idx % 2;
+                            let rx = px + 8.0 + c as f32 * (col_w + 4.0);
+                            let ry = list_top + r as f32 * row_h;
+                            if idx == pop.selected_kind_idx {
+                                Self::push_rounded_rect(
+                                    overlay_quads,
+                                    rx,
+                                    ry,
+                                    col_w,
+                                    row_h - 2.0,
+                                    5.0,
+                                    self.theme.accent4(0.24 * pop.alpha),
+                                );
+                            } else if pop.hover_idx == Some(idx) {
+                                Self::push_rounded_rect(
+                                    overlay_quads,
+                                    rx,
+                                    ry,
+                                    col_w,
+                                    row_h - 2.0,
+                                    5.0,
+                                    self.theme.raised4(0.65 * pop.alpha),
+                                );
+                            }
+                        }
+                        // Confirm button.
+                        let btn_y = py + ph - 38.0;
+                        Self::push_rounded_rect(
+                            overlay_quads,
+                            px + 12.0,
+                            btn_y,
+                            pw - 24.0,
+                            26.0,
+                            5.0,
+                            self.theme.accent4(pop.alpha),
+                        );
+                    }
+                    DbPopoverKind::DatePicker(_, _) => {
+                        // Top date display pill.
+                        Self::push_rounded_rect(
+                            overlay_quads,
+                            px + 12.0,
+                            py + 12.0,
+                            pw - 24.0,
+                            30.0,
+                            6.0,
+                            self.theme.panel_dark4(0.75 * pop.alpha),
+                        );
+                        let b = self.theme.border4(0.55 * pop.alpha);
+                        overlay_quads.push(QuadInstance { pos: [px + 16.0, py + 41.0], size: [pw - 32.0, 1.0], color: b });
+
+                        // Month header controls hover (`Today`, `<`, `>`).
+                        let hdr_y = py + 50.0;
+                        if pop.hover_hit == Some(DbHit::DateToday) {
+                            Self::push_rounded_rect(
+                                overlay_quads,
+                                px + pw - 108.0,
+                                hdr_y,
+                                46.0,
+                                22.0,
+                                4.0,
+                                self.theme.raised4(0.75 * pop.alpha),
+                            );
+                        }
+                        if pop.hover_hit == Some(DbHit::DatePrevMonth) {
+                            Self::push_rounded_rect(
+                                overlay_quads,
+                                px + pw - 58.0,
+                                hdr_y,
+                                22.0,
+                                22.0,
+                                4.0,
+                                self.theme.raised4(0.75 * pop.alpha),
+                            );
+                        }
+                        if pop.hover_hit == Some(DbHit::DateNextMonth) {
+                            Self::push_rounded_rect(
+                                overlay_quads,
+                                px + pw - 34.0,
+                                hdr_y,
+                                22.0,
+                                22.0,
+                                4.0,
+                                self.theme.raised4(0.75 * pop.alpha),
+                            );
+                        }
+
+                        // 6x7 day grid highlights (selected / today / hover).
+                        let grid_x = px + 14.0;
+                        let grid_y = py + 98.0;
+                        let cell_w = (pw - 28.0) / 7.0;
+                        let cell_h = 28.0_f32;
+                        let first_wd =
+                            crate::app_database::weekday_of(pop.cal_year, pop.cal_month, 1) as i32;
+                        let dim =
+                            crate::app_database::days_in_month(pop.cal_year, pop.cal_month) as i32;
+                        let (prev_y, prev_m) = if pop.cal_month == 1 {
+                            (pop.cal_year - 1, 12)
+                        } else {
+                            (pop.cal_year, pop.cal_month - 1)
+                        };
+                        let prev_dim = crate::app_database::days_in_month(prev_y, prev_m) as i32;
+                        let (next_y, next_m) = if pop.cal_month == 12 {
+                            (pop.cal_year + 1, 1)
+                        } else {
+                            (pop.cal_year, pop.cal_month + 1)
+                        };
+                        for slot in 0..42i32 {
+                            let r = slot / 7;
+                            let c = slot % 7;
+                            let day_offset = slot - first_wd + 1;
+                            let (dy, dm, dd) = if day_offset < 1 {
+                                (prev_y, prev_m, (prev_dim + day_offset) as u32)
+                            } else if day_offset > dim {
+                                (next_y, next_m, (day_offset - dim) as u32)
+                            } else {
+                                (pop.cal_year, pop.cal_month, day_offset as u32)
+                            };
+                            let cx = grid_x + c as f32 * cell_w + 2.0;
+                            let cy = grid_y + r as f32 * cell_h + 1.0;
+                            let cw = cell_w - 4.0;
+                            let ch = cell_h - 2.0;
+                            let is_sel = pop.selected_date == Some((dy, dm, dd));
+                            let is_today = pop.today_date == (dy, dm, dd);
+                            let is_hover = pop.hover_hit == Some(DbHit::DateDay(dy, dm, dd));
+                            if is_sel {
+                                Self::push_rounded_rect(
+                                    overlay_quads,
+                                    cx,
+                                    cy,
+                                    cw,
+                                    ch,
+                                    6.0,
+                                    self.theme.accent4(pop.alpha),
+                                );
+                            } else if is_hover {
+                                Self::push_rounded_rect(
+                                    overlay_quads,
+                                    cx,
+                                    cy,
+                                    cw,
+                                    ch,
+                                    6.0,
+                                    self.theme.raised4(0.8 * pop.alpha),
+                                );
+                            } else if is_today {
+                                Self::push_rounded_rect(
+                                    overlay_quads,
+                                    cx,
+                                    cy,
+                                    cw,
+                                    ch,
+                                    6.0,
+                                    self.theme.accent4(0.18 * pop.alpha),
+                                );
+                            }
+                        }
+
+                        // Divider + Clear button hover.
+                        let div_y = py + ph - 44.0;
+                        overlay_quads.push(QuadInstance {
+                            pos: [px + 10.0, div_y],
+                            size: [pw - 20.0, 1.0],
+                            color: self.theme.border4(0.45 * pop.alpha),
+                        });
+                        if pop.hover_hit == Some(DbHit::DateClear) {
+                            Self::push_rounded_rect(
+                                overlay_quads,
+                                px + 6.0,
+                                div_y + 6.0,
+                                pw - 12.0,
+                                32.0,
+                                5.0,
+                                self.theme.raised4(0.75 * pop.alpha),
+                            );
+                        }
+                    }
+                    DbPopoverKind::ViewSettings => {
+                        let list_top = py + 32.0;
+                        let row_h = 30.0_f32;
+                        for idx in 0..3usize {
+                            let ry = list_top + idx as f32 * row_h;
+                            let active = match idx {
+                                0 => pop.active_view_kind == DatabaseViewKind::Table,
+                                1 => pop.active_view_kind == DatabaseViewKind::Board,
+                                _ => pop.active_view_kind == DatabaseViewKind::Calendar,
+                            };
+                            if active {
+                                overlay_quads.push(QuadInstance {
+                                    pos: [px + 6.0, ry],
+                                    size: [pw - 12.0, row_h - 2.0],
+                                    color: self.theme.accent4(0.22 * pop.alpha),
+                                });
+                            } else if pop.hover_idx == Some(idx) {
+                                overlay_quads.push(QuadInstance {
+                                    pos: [px + 6.0, ry],
+                                    size: [pw - 12.0, row_h - 2.0],
+                                    color: self.theme.raised4(0.65 * pop.alpha),
+                                });
+                            }
+                        }
+                    }
+                    DbPopoverKind::NewMenu => {
+                        let list_top = py + 10.0;
+                        let row_h = 30.0_f32;
+                        for idx in 0..2usize {
+                            if pop.hover_idx == Some(idx) {
+                                overlay_quads.push(QuadInstance {
+                                    pos: [px + 6.0, list_top + idx as f32 * row_h],
+                                    size: [pw - 12.0, row_h - 2.0],
+                                    color: self.theme.raised4(0.75 * pop.alpha),
+                                });
+                            }
+                        }
+                    }
+                    DbPopoverKind::ColumnMenu(_) => {
+                        let list_top = py + 12.0;
+                        let row_h = 32.0_f32;
+                        for idx in 0..3usize {
+                            if pop.hover_idx == Some(idx) {
+                                overlay_quads.push(QuadInstance {
+                                    pos: [px + 6.0, list_top + idx as f32 * row_h],
+                                    size: [pw - 12.0, row_h - 2.0],
+                                    color: self.theme.raised4(0.75 * pop.alpha),
+                                });
+                            }
                         }
                     }
                 }
@@ -10679,6 +11233,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let pane_base_x = px + ((pw - pane_column_width) / 2.0).max(MARGIN_LEFT);
             let pane_header = HeaderView {
                 title: pane.title.to_owned(),
+                title_placeholder: "Untitled",
                 title_edit: None,
                 sel: None,
                 flash: None,
@@ -10695,6 +11250,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 hover_cover: false,
                 hover_title: false,
                 dragging_cover: false,
+                row_props: pane.row_props.clone(),
             };
             let pane_layout = self.layout_document(
                 pane.doc,
@@ -10702,7 +11258,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     base_x: pane_base_x,
                     column_width: pane_column_width,
                     content_top: py + MARGIN_TOP,
-                    show_doc: !pane.settings_page,
+                    show_doc: !pane.settings_page && pane.database.is_none(),
                     header: Some(&pane_header),
                     surface_left: px,
                     surface_top: py,
@@ -10728,6 +11284,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 pane_base_x,
                 pane_column_width,
                 pane_layout,
+                pane.database.clone(),
+                pane.row_props.clone(),
             ));
         }
         self.frame_blocks = active_frame_blocks;
@@ -10839,6 +11397,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             _pane_base_x,
             _pane_column_width,
             pane_layout,
+            inactive_db,
+            inactive_row_props,
         ) in &inactive_layouts
         {
             if settings.is_some_and(|view| view.pane_id == *_id) {
@@ -10861,6 +11421,278 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     right: clip.0.saturating_add(clip.2) as i32,
                     bottom: clip.1.saturating_add(clip.3) as i32,
                 };
+                // Render row-page properties block on unfocused row pages so
+                // focused and unfocused pages always look identical.
+                if let (Some(rp_top), Some(rp)) = (header_layout.row_props_top, inactive_row_props)
+                {
+                    let row_h = 30.0_f32;
+                    let key_w = 148.0_f32.min(*_pane_column_width * 0.4);
+                    let val_x = *_pane_base_x + key_w + 8.0;
+                    let val_w = (*_pane_column_width - key_w - 12.0).max(80.0);
+                    let ui_f = self.ui_font.clone();
+                    for (idx, item) in rp.items.iter().enumerate() {
+                        let ry = rp_top + idx as f32 * row_h - *pane_scroll;
+                        if ry + row_h < *py || ry > *py + *ph {
+                            continue;
+                        }
+                        let glyph = crate::app_database::property_kind_glyph(&item.kind);
+                        let key_label = format!("{glyph}  {}", item.name);
+                        let kbuf =
+                            self.label_buffer(&key_label, 13.5, self.theme.muted_color(), &ui_f);
+                        extra_specs.push((
+                            kbuf,
+                            *_pane_base_x,
+                            ry + 5.0,
+                            text_bounds,
+                            self.theme.muted_color(),
+                        ));
+                        if item.kind == "status" && !item.display.is_empty() {
+                            let pill_c = match item.display.to_ascii_lowercase().as_str() {
+                                "done" | "complete" | "completed" => [0.22, 0.65, 0.38, 0.24],
+                                "in progress" | "doing" | "active" => self.theme.accent4(0.24),
+                                _ => self.theme.raised4(0.85),
+                            };
+                            let pw = (item.display.len() as f32 * 7.5 + 22.0)
+                                .min(val_w)
+                                .max(48.0);
+                            Self::push_rounded_rect(
+                                &mut quads,
+                                val_x,
+                                ry + 4.0,
+                                pw,
+                                22.0,
+                                11.0,
+                                pill_c,
+                            );
+                            let vbuf = self.label_buffer(
+                                &item.display,
+                                13.0,
+                                self.theme.text_color(),
+                                &ui_f,
+                            );
+                            extra_specs.push((
+                                vbuf,
+                                val_x + 10.0,
+                                ry + 6.0,
+                                text_bounds,
+                                self.theme.text_color(),
+                            ));
+                        } else {
+                            let (disp, col) = if item.display.is_empty() {
+                                ("Empty", self.theme.muted_color())
+                            } else {
+                                (item.display.as_str(), self.theme.text_color())
+                            };
+                            let vbuf = self.label_buffer(disp, 13.5, col, &ui_f);
+                            extra_specs.push((vbuf, val_x, ry + 5.0, text_bounds, col));
+                        }
+                    }
+                    let add_y = rp_top + rp.items.len() as f32 * row_h + 2.0 - *pane_scroll;
+                    let abuf = self.label_buffer(
+                        "+  Add a property",
+                        13.0,
+                        self.theme.muted_color(),
+                        &ui_f,
+                    );
+                    extra_specs.push((
+                        abuf,
+                        *_pane_base_x,
+                        add_y + 3.0,
+                        text_bounds,
+                        self.theme.muted_color(),
+                    ));
+                }
+                // If this inactive pane holds a database page, render its live
+                // table grid (minimal Table pill + header + rows + CLOSE indicator).
+                if let Some(idb) = inactive_db {
+                    let db_x = *_pane_base_x;
+                    let db_w = (*px + *pw - db_x - 24.0).max(200.0);
+                    let db_top = *py + MARGIN_TOP + header_layout.height + 8.0 - *pane_scroll;
+                    let pill_h = 26.0_f32;
+                    let pill_w = 84.0_f32;
+                    Self::push_rounded_rect(
+                        &mut quads,
+                        db_x,
+                        db_top,
+                        pill_w,
+                        pill_h,
+                        13.0,
+                        self.theme.raised4(if self.theme.light { 0.85 } else { 0.72 }),
+                    );
+                    self.push_icon(
+                        "table",
+                        &self.theme.icon.clone(),
+                        db_x + 11.0,
+                        db_top + 6.0,
+                        14.0,
+                        0.9,
+                        &mut media_instances,
+                        &mut media_draws,
+                    );
+                    let mut pbuf = Buffer::new(&mut self.font_system, Metrics::new(13.5, 19.0));
+                    pbuf.set_size(Some(50.0), Some(22.0));
+                    pbuf.set_text(
+                        "Table",
+                        &Attrs::new()
+                            .family(Family::Name(&self.ui_font))
+                            .weight(Weight::MEDIUM)
+                            .color(self.theme.text_color()),
+                        Shaping::Advanced,
+                        None,
+                    );
+                    pbuf.shape_until_scroll(&mut self.font_system, false);
+                    extra_specs.push((
+                        Rc::new(pbuf),
+                        db_x + 30.0,
+                        db_top + 3.0,
+                        text_bounds,
+                        self.theme.text_color(),
+                    ));
+                    let hdr_y = db_top + 36.0;
+                    let hairline = self.theme.border4(if self.theme.light { 0.55 } else { 0.45 });
+                    let hairline_soft =
+                        self.theme.border4(if self.theme.light { 0.38 } else { 0.30 });
+                    quads.push(QuadInstance {
+                        pos: [db_x, hdr_y + TABLE_HEADER_H - 1.0],
+                        size: [db_w, 1.0],
+                        color: hairline,
+                    });
+                    let col_ws: Vec<f32> = idb
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| if i == 0 { 220.0 } else { 150.0 })
+                        .collect();
+                    let mut cx = db_x;
+                    for (ci, (cname, ckind)) in idb.columns.iter().enumerate() {
+                        let cw = col_ws[ci];
+                        if cx < *px + *pw {
+                            let glyph = crate::app_database::property_kind_glyph(ckind);
+                            let htxt = format!("{glyph}  {cname}");
+                            let mut hbuf =
+                                Buffer::new(&mut self.font_system, Metrics::new(13.0, 19.0));
+                            hbuf.set_size(Some((cw - 12.0).max(20.0)), Some(TABLE_HEADER_H));
+                            hbuf.set_text(
+                                &htxt,
+                                &Attrs::new()
+                                    .family(Family::Name(&self.ui_font))
+                                    .color(self.theme.muted_color()),
+                                Shaping::Advanced,
+                                None,
+                            );
+                            hbuf.shape_until_scroll(&mut self.font_system, false);
+                            extra_specs.push((
+                                Rc::new(hbuf),
+                                cx + 8.0,
+                                hdr_y + 7.0,
+                                text_bounds,
+                                self.theme.muted_color(),
+                            ));
+                        }
+                        cx += cw;
+                    }
+                    let real_rows = idb.rows.len();
+                    let ghost_rows = if real_rows < DB_MIN_GHOST_ROWS {
+                        DB_MIN_GHOST_ROWS - real_rows
+                    } else {
+                        0
+                    };
+                    let total_vrows = real_rows + 1 + ghost_rows;
+                    for r in 0..total_vrows {
+                        let ry = hdr_y + TABLE_HEADER_H + r as f32 * DB_ROW_H;
+                        if idb.peeked_row_idx == Some(r) {
+                            quads.push(QuadInstance {
+                                pos: [db_x, ry],
+                                size: [db_w, DB_ROW_H],
+                                color: self.theme.accent4(0.12),
+                            });
+                            quads.push(QuadInstance {
+                                pos: [db_x, ry],
+                                size: [2.0, DB_ROW_H],
+                                color: self.theme.accent4(0.9),
+                            });
+                        }
+                        quads.push(QuadInstance {
+                            pos: [db_x, ry + DB_ROW_H - 1.0],
+                            size: [db_w, 1.0],
+                            color: if r < real_rows {
+                                hairline
+                            } else {
+                                hairline_soft
+                            },
+                        });
+                        if let Some(row) = idb.rows.get(r) {
+                            let mut rx = db_x;
+                            for (ci, val) in row.iter().enumerate() {
+                                let cw = col_ws.get(ci).copied().unwrap_or(150.0);
+                                if rx < *px + *pw {
+                                    let disp = if ci == 0 && val.is_empty() {
+                                        "Untitled"
+                                    } else {
+                                        val.as_str()
+                                    };
+                                    let col = if ci == 0 && val.is_empty() {
+                                        self.theme.muted_color()
+                                    } else {
+                                        self.theme.text_color()
+                                    };
+                                    let mut cbuf = Buffer::new(
+                                        &mut self.font_system,
+                                        Metrics::new(13.5, 19.0),
+                                    );
+                                    cbuf.set_size(Some((cw - 16.0).max(20.0)), Some(DB_ROW_H));
+                                    let mut attrs = Attrs::new()
+                                        .family(Family::Name(&self.ui_font))
+                                        .color(col);
+                                    if ci == 0 && !val.is_empty() {
+                                        attrs = attrs.weight(Weight::MEDIUM);
+                                    }
+                                    cbuf.set_text(disp, &attrs, Shaping::Advanced, None);
+                                    cbuf.shape_until_scroll(&mut self.font_system, false);
+                                    extra_specs.push((
+                                        Rc::new(cbuf),
+                                        rx + 8.0,
+                                        ry + 8.0,
+                                        text_bounds,
+                                        col,
+                                    ));
+                                }
+                                rx += cw;
+                            }
+                        } else if r == real_rows {
+                            let mut nbuf =
+                                Buffer::new(&mut self.font_system, Metrics::new(13.0, 19.0));
+                            nbuf.set_size(Some(140.0), Some(DB_ROW_H));
+                            nbuf.set_text(
+                                "+  New page",
+                                &Attrs::new()
+                                    .family(Family::Name(&self.ui_font))
+                                    .color(self.theme.muted_color()),
+                                Shaping::Advanced,
+                                None,
+                            );
+                            nbuf.shape_until_scroll(&mut self.font_system, false);
+                            extra_specs.push((
+                                Rc::new(nbuf),
+                                db_x + 8.0,
+                                ry + 8.0,
+                                text_bounds,
+                                self.theme.muted_color(),
+                            ));
+                        }
+                    }
+                    let mut sx = db_x;
+                    for &cw in &col_ws {
+                        sx += cw;
+                        if sx < *px + *pw {
+                            quads.push(QuadInstance {
+                                pos: [sx, hdr_y + TABLE_HEADER_H],
+                                size: [1.0, total_vrows as f32 * DB_ROW_H],
+                                color: hairline_soft,
+                            });
+                        }
+                    }
+                }
                 if let (Some(cover), Some(att_id)) = (header_layout.cover.as_ref(), cover_id)
                     && cover.height > 0.5
                     && self.media_textures.contains_key(*att_id)
@@ -11032,18 +11864,20 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     color: self.editor_palette.divider,
                 });
             }
-            self.push_notebook_guides(
-                &pane_layout.laid_out,
-                *_pane_base_x,
-                *_pane_column_width,
-                *pane_scroll,
-                *py,
-                *py + *ph,
-                ruled_lines,
-                line_numbers,
-                &mut quads,
-                &mut extra_specs,
-            );
+            if inactive_db.is_none() {
+                self.push_notebook_guides(
+                    &pane_layout.laid_out,
+                    *_pane_base_x,
+                    *_pane_column_width,
+                    *pane_scroll,
+                    *py,
+                    *py + *ph,
+                    ruled_lines,
+                    line_numbers,
+                    &mut quads,
+                    &mut extra_specs,
+                );
+            }
             let scroll_top = pane_layout
                 .header
                 .as_ref()
@@ -11302,9 +12136,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             _pane_base_x,
             _pane_column_width,
             pane_layout,
+            inactive_db,
+            _inactive_row_props,
         ) in &inactive_layouts
         {
-            if settings.is_some_and(|view| view.pane_id == *_id) {
+            if settings.is_some_and(|view| view.pane_id == *_id) || inactive_db.is_some() {
                 continue;
             }
             let clip = pane_scissor_rect(
@@ -11717,6 +12553,141 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     caret_color,
                     hv.caret_style,
                     caret_width,
+                ));
+            }
+            // Inline database properties block (when this page is a row inside a database).
+            self.last_row_prop_hits.clear();
+            if let (Some(rp_top), Some(rp)) = (hl.row_props_top, &hv.row_props) {
+                let row_h = 30.0_f32;
+                let key_w = 148.0_f32.min(column_width * 0.4);
+                let val_x = base_x + key_w + 8.0;
+                let val_w = (column_width - key_w - 12.0).max(80.0);
+                let prop_bounds = TextBounds {
+                    left: (base_x * self.scale) as i32,
+                    top: (view_top * self.scale) as i32,
+                    right: ((base_x + column_width) * self.scale) as i32,
+                    bottom: (view_bottom * self.scale) as i32,
+                };
+                let ui_f = self.ui_font.clone();
+                for (idx, item) in rp.items.iter().enumerate() {
+                    let ry = rp_top + idx as f32 * row_h - scroll;
+                    if ry + row_h < view_top || ry > view_bottom {
+                        continue;
+                    }
+                    let is_hover = rp.hover_row == Some(idx);
+                    if is_hover {
+                        Self::push_rounded_rect(
+                            &mut quads,
+                            base_x - 4.0,
+                            ry + 1.0,
+                            column_width + 8.0,
+                            row_h - 2.0,
+                            5.0,
+                            self.theme.raised4(0.45),
+                        );
+                    }
+                    let glyph = crate::app_database::property_kind_glyph(&item.kind);
+                    let key_label = format!("{glyph}  {}", item.name);
+                    let kbuf = self.label_buffer(
+                        &key_label,
+                        13.5,
+                        self.theme.muted_color(),
+                        &ui_f,
+                    );
+                    extra_specs.push((
+                        kbuf,
+                        base_x,
+                        ry + 5.0,
+                        prop_bounds,
+                        self.theme.muted_color(),
+                    ));
+                    self.last_row_prop_hits.push((
+                        val_x - 4.0,
+                        ry,
+                        val_w + 8.0,
+                        row_h,
+                        RowPropHit::Value(idx),
+                    ));
+                    let is_editing = rp.editing.as_ref().is_some_and(|(ei, _, _)| *ei == idx);
+                    if is_editing
+                        && let Some((_, edit_buf, _)) = &rp.editing
+                    {
+                        Self::push_rounded_rect(
+                            &mut quads,
+                            val_x - 4.0,
+                            ry + 2.0,
+                            val_w + 4.0,
+                            row_h - 4.0,
+                            4.0,
+                            self.theme.panel_dark4(0.85),
+                        );
+                        quads.push(QuadInstance {
+                            pos: [val_x - 4.0, ry + row_h - 3.0],
+                            size: [val_w + 4.0, 1.5],
+                            color: self.theme.accent4(0.95),
+                        });
+                        let vbuf = self.label_buffer(
+                            edit_buf,
+                            13.5,
+                            self.theme.text_color(),
+                            &ui_f,
+                        );
+                        extra_specs.push((
+                            vbuf,
+                            val_x + 2.0,
+                            ry + 5.0,
+                            prop_bounds,
+                            self.theme.text_color(),
+                        ));
+                    } else if item.kind == "status" && !item.display.is_empty() {
+                        let pill_c = match item.display.to_ascii_lowercase().as_str() {
+                            "done" | "complete" | "completed" => [0.22, 0.65, 0.38, 0.24],
+                            "in progress" | "doing" | "active" => self.theme.accent4(0.24),
+                            _ => self.theme.raised4(0.85),
+                        };
+                        let pw = (item.display.len() as f32 * 7.5 + 22.0)
+                            .min(val_w)
+                            .max(48.0);
+                        Self::push_rounded_rect(&mut quads, val_x, ry + 4.0, pw, 22.0, 11.0, pill_c);
+                        let vbuf = self.label_buffer(
+                            &item.display,
+                            13.0,
+                            self.theme.text_color(),
+                            &ui_f,
+                        );
+                        extra_specs.push((
+                            vbuf,
+                            val_x + 10.0,
+                            ry + 6.0,
+                            prop_bounds,
+                            self.theme.text_color(),
+                        ));
+                    } else {
+                        let (disp, col) = if item.display.is_empty() {
+                            ("Empty", self.theme.muted_color())
+                        } else {
+                            (item.display.as_str(), self.theme.text_color())
+                        };
+                        let vbuf = self.label_buffer(disp, 13.5, col, &ui_f);
+                        extra_specs.push((vbuf, val_x, ry + 5.0, prop_bounds, col));
+                    }
+                }
+                // `+ Add a property` row below properties list.
+                let add_y = rp_top + rp.items.len() as f32 * row_h + 2.0 - scroll;
+                self.last_row_prop_hits
+                    .push((base_x, add_y, 160.0, 26.0, RowPropHit::AddProperty));
+                let abuf = self.label_buffer(
+                    "+  Add a property",
+                    13.0,
+                    self.theme.muted_color(),
+                    &ui_f,
+                );
+                extra_specs.push((
+                    abuf,
+                    base_x,
+                    add_y + 3.0,
+                    prop_bounds,
+                    self.theme.muted_color(),
                 ));
             }
             // Ghost pills (add cover / add tag) on title-zone hover.
@@ -12162,76 +13133,139 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         {
             use templnote_storage::DatabaseViewKind;
             self.last_table_hits.clear();
+            self.last_db_hits.clear();
+            let db_scale = self.scale;
             let clamp_db = |l: f32, t: f32, r: f32, b: f32| TextBounds {
-                left: ((l * self.scale) as i32).clamp(bounds.left, bounds.right),
-                top: ((t * self.scale) as i32).clamp(bounds.top, bounds.bottom),
-                right: ((r * self.scale) as i32).clamp(bounds.left, bounds.right),
-                bottom: ((b * self.scale) as i32).clamp(bounds.top, bounds.bottom),
+                left: ((l * db_scale) as i32).clamp(bounds.left, bounds.right),
+                top: ((t * db_scale) as i32).clamp(bounds.top, bounds.bottom),
+                right: ((r * db_scale) as i32).clamp(bounds.left, bounds.right),
+                bottom: ((b * db_scale) as i32).clamp(bounds.top, bounds.bottom),
             };
             let ui_font_name = self.ui_font.clone();
             let make_cell = |font_system: &mut FontSystem,
                              text: &str,
-                             bold: bool,
+                             size: f32,
+                             medium: bool,
                              color: Color,
                              width: f32|
              -> Buffer {
-                let mut buf = Buffer::new(font_system, Metrics::new(16.0, 22.0));
-                buf.set_size(Some(width.max(10.0)), Some(TABLE_ROW_H));
+                let mut buf = Buffer::new(font_system, Metrics::new(size, size + 6.0));
+                buf.set_size(Some(width.max(10.0)), Some(DB_ROW_H));
                 let mut attrs = Attrs::new()
                     .family(Family::Name(&ui_font_name))
                     .color(color);
-                if bold {
-                    attrs = attrs.weight(Weight::BOLD);
+                if medium {
+                    attrs = attrs.weight(Weight::MEDIUM);
                 }
                 buf.set_text(text, &attrs, Shaping::Advanced, None);
                 buf.shape_until_scroll(font_system, false);
                 buf
             };
-            // View tabs row (`Table`, `Board`, `Calendar`).
             let header_h = header_layout.as_ref().map_or(0.0, |hl| hl.height + 8.0);
             let tab_y = content_top + header_h;
             let tab_h = views::DB_TAB_H;
-            let mut tx = base_x;
-            for (ti, (label, _kind)) in db.view_tabs.iter().enumerate() {
-                let tw = (label.len() as f32 * 8.5 + 28.0).max(74.0);
-                let active = ti == db.active_view_idx;
-                let color = if active {
-                    self.theme.text_color()
-                } else {
-                    self.theme.muted_color()
-                };
-                extra_specs.push((
-                    Rc::new(make_cell(
-                        &mut self.font_system,
-                        label,
-                        active,
-                        color,
-                        tw - 8.0,
-                    )),
-                    tx + 10.0,
-                    tab_y + 6.0,
-                    clamp_db(tx, tab_y, tx + tw, tab_y + tab_h),
-                    color,
-                ));
-                tx += tw + 6.0;
-            }
-            if db.filter_count > 0 {
-                let badge = format!("{} filter(s)", db.filter_count);
-                extra_specs.push((
-                    Rc::new(make_cell(
-                        &mut self.font_system,
-                        &badge,
-                        false,
-                        self.theme.muted_color(),
-                        120.0,
-                    )),
-                    tx + 12.0,
-                    tab_y + 6.0,
-                    clamp_db(tx, tab_y, self.logical_width(), tab_y + tab_h),
-                    self.theme.muted_color(),
-                ));
-            }
-            let body_top = tab_y + tab_h + 8.0;
+            let pane_right = self
+                .active_pane_id
+                .and_then(|id| self.pane_rects.iter().find(|p| p.0 == id))
+                .map_or(self.logical_width(), |p| p.1 + p.3);
+            let table_right = (pane_right - 24.0).max(base_x + 180.0);
+            let table_w = (table_right - base_x).max(180.0);
+            let icon_color = self.theme.icon.clone();
+            let muted_icon = if self.theme.light { "#6f737a" } else { "#8c929c" };
+
+            // Minimal active-view pill (left).
+            let (active_label, active_icon) = match db.view_kind {
+                DatabaseViewKind::Table => ("Table", "table"),
+                DatabaseViewKind::Board => ("Board", "list-tree"),
+                DatabaseViewKind::Calendar => ("Calendar", "file-text"),
+            };
+            let pill_w = (active_label.len() as f32 * 8.0 + 44.0).max(86.0);
+            let pill_h = 28.0_f32;
+            let pill_y = tab_y + (tab_h - pill_h) * 0.5;
+            self.last_db_hits
+                .push((base_x, pill_y, pill_w, pill_h, DbHit::ViewPill));
+            self.push_icon(
+                active_icon,
+                &icon_color,
+                base_x + 11.0,
+                pill_y + 7.0,
+                14.0,
+                0.92,
+                &mut media_instances,
+                &mut media_draws,
+            );
+            extra_specs.push((
+                Rc::new(make_cell(
+                    &mut self.font_system,
+                    active_label,
+                    14.0,
+                    true,
+                    self.theme.text_color(),
+                    pill_w - 30.0,
+                )),
+                base_x + 30.0,
+                pill_y + 4.0,
+                clamp_db(base_x, pill_y, base_x + pill_w, pill_y + pill_h),
+                self.theme.text_color(),
+            ));
+
+            // Right-side controls: sliders + split `New | v`.
+            let new_h = 28.0_f32;
+            let new_y = tab_y + (tab_h - new_h) * 0.5;
+            let menu_w = 24.0_f32;
+            let new_main_w = 48.0_f32;
+            let split_x = table_right - (new_main_w + menu_w);
+            self.last_db_hits
+                .push((split_x, new_y, new_main_w, new_h, DbHit::NewRow));
+            self.last_db_hits.push((
+                split_x + new_main_w,
+                new_y,
+                menu_w,
+                new_h,
+                DbHit::NewMenu,
+            ));
+            let on_accent = Color::rgb(255, 255, 255);
+            extra_specs.push((
+                Rc::new(make_cell(
+                    &mut self.font_system,
+                    "New",
+                    13.5,
+                    true,
+                    on_accent,
+                    new_main_w - 6.0,
+                )),
+                split_x + 11.0,
+                new_y + 4.0,
+                clamp_db(split_x, new_y, split_x + new_main_w, new_y + new_h),
+                on_accent,
+            ));
+            self.push_icon(
+                "chevron-down",
+                "#ffffff",
+                split_x + new_main_w + 5.0,
+                new_y + 7.0,
+                14.0,
+                0.95,
+                &mut media_instances,
+                &mut media_draws,
+            );
+
+            let sliders_s = 28.0_f32;
+            let sliders_x = split_x - sliders_s - 8.0;
+            self.last_db_hits
+                .push((sliders_x, new_y, sliders_s, sliders_s, DbHit::ViewSettings));
+            self.push_icon(
+                "sliders-horizontal",
+                muted_icon,
+                sliders_x + 6.5,
+                new_y + 6.5,
+                15.0,
+                0.85 + 0.15 * db.hover.settings_btn,
+                &mut media_instances,
+                &mut media_draws,
+            );
+
+            let body_top = tab_y + tab_h + 4.0;
             let col_widths: Vec<f32> = db
                 .columns
                 .iter()
@@ -12239,31 +13273,100 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 .map(|(i, _)| if i == 0 { DB_FIRST_COL_W } else { DB_COL_W })
                 .collect();
             let origin_x = base_x - db.scroll_x;
+
             if db.view_kind == DatabaseViewKind::Table {
+                // Header row: `Aa Name` + property type glyphs + `+ Add property`.
                 let mut x = origin_x;
-                for (c, label) in db.columns.iter().enumerate() {
+                for (c, col_def) in db.column_defs.iter().enumerate() {
                     let w = col_widths[c];
-                    let display_label = match db.sort_indicator {
-                        Some((sc, true)) if sc == c => format!("{label} ↓"),
-                        Some((sc, false)) if sc == c => format!("{label} ↑"),
-                        _ => label.clone(),
+                    let col_alpha = match db.new_col {
+                        Some((idx, a)) if idx == c => a.clamp(0.0, 1.0),
+                        _ => 1.0,
                     };
                     if x + w >= base_x && x <= self.logical_width() {
+                        self.last_db_hits.push((
+                            x.max(base_x),
+                            body_top,
+                            (x + w - x.max(base_x)).max(0.0),
+                            TABLE_HEADER_H,
+                            DbHit::ColumnHeader(c),
+                        ));
+                        let glyph = crate::app_database::property_kind_glyph(&col_def.kind);
+                        let sort_suffix = match col_def.sort_desc {
+                            Some(true) => " ↓",
+                            Some(false) => " ↑",
+                            None => "",
+                        };
+                        let label_color = faded(self.theme.text_muted, col_alpha);
                         extra_specs.push((
                             Rc::new(make_cell(
                                 &mut self.font_system,
-                                &display_label,
-                                true,
-                                self.theme.text_color(),
-                                w - 16.0,
+                                glyph,
+                                13.0,
+                                false,
+                                label_color,
+                                22.0,
                             )),
                             x + 8.0,
                             body_top + 7.0,
                             clamp_db(x, body_top, x + w, body_top + TABLE_HEADER_H),
-                            self.theme.text_color(),
+                            label_color,
+                        ));
+                        let header_text = format!("{}{}", col_def.name, sort_suffix);
+                        extra_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                &header_text,
+                                13.5,
+                                false,
+                                label_color,
+                                w - 34.0,
+                            )),
+                            x + 28.0,
+                            body_top + 7.0,
+                            clamp_db(x, body_top, x + w, body_top + TABLE_HEADER_H),
+                            label_color,
                         ));
                     }
                     x += w;
+                }
+                // Trailing `+ Add property` header cell.
+                if x <= self.logical_width() {
+                    self.last_db_hits.push((
+                        x.max(base_x),
+                        body_top,
+                        DB_ADD_PROP_W,
+                        TABLE_HEADER_H,
+                        DbHit::AddProperty,
+                    ));
+                    self.push_icon(
+                        "plus",
+                        muted_icon,
+                        x + 10.0,
+                        body_top + 9.0,
+                        14.0,
+                        0.72 + 0.28 * db.hover.add_property,
+                        &mut media_instances,
+                        &mut media_draws,
+                    );
+                    let add_color = faded(
+                        self.theme.text_muted,
+                        0.78 + 0.22 * db.hover.add_property,
+                    );
+                    extra_specs.push((
+                        Rc::new(make_cell(
+                            &mut self.font_system,
+                            "Add property",
+                            13.5,
+                            false,
+                            add_color,
+                            DB_ADD_PROP_W - 32.0,
+                        )),
+                        x + 28.0,
+                        body_top + 7.0,
+                        clamp_db(x, body_top, x + DB_ADD_PROP_W, body_top + TABLE_HEADER_H),
+                        add_color,
+                    ));
                 }
             } else if db.view_kind == DatabaseViewKind::Board {
                 let col_w = 240.0_f32;
@@ -12277,6 +13380,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         Rc::new(make_cell(
                             &mut self.font_system,
                             &header,
+                            14.0,
                             true,
                             self.theme.text_color(),
                             col_w - 16.0,
@@ -12292,6 +13396,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                             Rc::new(make_cell(
                                 &mut self.font_system,
                                 title,
+                                14.0,
                                 true,
                                 self.theme.text_color(),
                                 col_w - 32.0,
@@ -12306,6 +13411,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                                 Rc::new(make_cell(
                                     &mut self.font_system,
                                     subtitle,
+                                    13.0,
                                     false,
                                     self.theme.muted_color(),
                                     col_w - 32.0,
@@ -12321,7 +13427,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     bx += col_w + col_gap;
                 }
             } else if db.view_kind == DatabaseViewKind::Calendar {
-                let cal_w = (self.logical_width() - base_x - 36.0).max(560.0);
+                let cal_w = table_w.max(560.0);
                 let cell_w = cal_w / 7.0;
                 let cell_h = 84.0_f32;
                 let grid_y = body_top + 34.0;
@@ -12330,6 +13436,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     Rc::new(make_cell(
                         &mut self.font_system,
                         &title,
+                        14.0,
                         true,
                         self.theme.text_color(),
                         200.0,
@@ -12346,6 +13453,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         Rc::new(make_cell(
                             &mut self.font_system,
                             d,
+                            13.0,
                             true,
                             self.theme.muted_color(),
                             cell_w - 8.0,
@@ -12370,6 +13478,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         Rc::new(make_cell(
                             &mut self.font_system,
                             &day_num.to_string(),
+                            13.0,
                             true,
                             self.theme.muted_color(),
                             cell_w - 10.0,
@@ -12385,6 +13494,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                                 Rc::new(make_cell(
                                     &mut self.font_system,
                                     item,
+                                    13.0,
                                     false,
                                     self.theme.text_color(),
                                     cell_w - 12.0,
@@ -12398,6 +13508,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                 }
             }
+
+            // Data rows for Table view.
             for (r, row) in db.rows.iter().enumerate() {
                 if db.view_kind != DatabaseViewKind::Table {
                     break;
@@ -12407,30 +13519,45 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     _ => (1.0, 0.0),
                 };
                 let y =
-                    body_top + TABLE_HEADER_H + r as f32 * TABLE_ROW_H - db.scroll_y + row_dy;
-                if y + TABLE_ROW_H < body_top + TABLE_HEADER_H || y > self.logical_height() {
+                    body_top + TABLE_HEADER_H + r as f32 * DB_ROW_H - db.scroll_y + row_dy;
+                if y + DB_ROW_H < body_top + TABLE_HEADER_H || y > self.logical_height() {
                     continue;
                 }
                 let mut x = origin_x;
                 for (c, value) in row.iter().enumerate() {
                     let w = col_widths[c];
+                    let col_alpha = match db.new_col {
+                        Some((idx, a)) if idx == c => row_alpha * a.clamp(0.0, 1.0),
+                        _ => row_alpha,
+                    };
                     if x + w >= base_x && x <= self.logical_width() {
-                        self.last_table_hits.push((x, y, w, TABLE_ROW_H, r, c));
-                        let display = if db.selected == (r, c)
+                        self.last_table_hits.push((x, y, w, DB_ROW_H, r, c));
+                        self.last_db_hits
+                            .push((x, y, w, DB_ROW_H, DbHit::Cell(r, c)));
+                        let is_editing_cell = db.selected == (r, c) && db.editing.is_some();
+                        let display = if is_editing_cell
                             && let Some(editing) = &db.editing
                         {
                             editing.clone()
+                        } else if c == 0 && value.is_empty() {
+                            "Untitled".to_owned()
                         } else {
                             value.clone()
+                        };
+                        let cell_color = if !is_editing_cell && c == 0 && value.is_empty() {
+                            faded(self.theme.text_muted, col_alpha * 0.7)
+                        } else {
+                            faded(self.theme.text, col_alpha)
                         };
                         let cell_buf = Rc::new(make_cell(
                             &mut self.font_system,
                             &display,
-                            c == 0,
-                            faded(self.theme.text, row_alpha),
-                            w - 16.0,
+                            14.0,
+                            c == 0 && !value.is_empty(),
+                            cell_color,
+                            w - 20.0,
                         ));
-                        if db.selected == (r, c) && db.editing.is_some() {
+                        if is_editing_cell {
                             let caret_byte = db.caret_byte.min(display.len());
                             let (cx, cy) = compute_cursor_pos(
                                 &cell_buf,
@@ -12443,20 +13570,20 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                                 .next()
                                 .map(|run| run.line_height)
                                 .unwrap_or(20.0);
-                            let raw = ((x + 8.0 + cx).min(x + w - 4.0), y + 7.0 + cy, h);
+                            let raw = ((x + 10.0 + cx).min(x + w - 4.0), y + 8.0 + cy, h);
                             self.last_db_caret_screen = Some(raw);
                             self.push_range_quads(
                                 &cell_buf,
-                                x + 8.0,
-                                y + 7.0,
+                                x + 10.0,
+                                y + 8.0,
                                 h,
                                 &db.sel,
                                 &db.flash,
-                                row_alpha.clamp(0.0, 1.0),
+                                col_alpha.clamp(0.0, 1.0),
                                 x + w - 2.0,
                                 &mut quads,
                             );
-                            let color = self.caret_color(row_alpha.clamp(0.0, 1.0));
+                            let color = self.caret_color(col_alpha.clamp(0.0, 1.0));
                             let width = caret_block_width(
                                 Some(&cell_buf),
                                 caret_byte,
@@ -12476,13 +13603,564 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         }
                         extra_specs.push((
                             cell_buf,
-                            x + 8.0,
-                            y + 7.0,
-                            clamp_db(x, y, x + w, y + TABLE_ROW_H),
-                            faded(self.theme.text, row_alpha),
+                            x + 10.0,
+                            y + 8.0,
+                            clamp_db(x, y, x + w, y + DB_ROW_H),
+                            cell_color,
                         ));
+                        // Draw `OPEN` / `CLOSE` side-peek pill on hovered Name cell.
+                        if c == 0 && db.hover.hovered_row == Some(r) && !is_editing_cell {
+                            let is_peeked = db.peeked_row_idx == Some(r);
+                            let pill_w = if is_peeked { 68.0_f32 } else { 62.0_f32 };
+                            let pill_h = 22.0_f32;
+                            let px = x + w - pill_w - 8.0;
+                            let py = y + (DB_ROW_H - pill_h) * 0.5;
+                            self.last_db_hits
+                                .push((px, py, pill_w, pill_h, DbHit::OpenRow(r)));
+                            self.push_icon(
+                                "panel-right",
+                                muted_icon,
+                                px + 6.0,
+                                py + 4.5,
+                                13.0,
+                                0.8 + 0.2 * db.hover.open_pill,
+                                &mut media_instances,
+                                &mut media_draws,
+                            );
+                            let label = if is_peeked { "CLOSE" } else { "OPEN" };
+                            let lc = faded(
+                                self.theme.text_muted,
+                                0.82 + 0.18 * db.hover.open_pill,
+                            );
+                            extra_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    label,
+                                    10.5,
+                                    true,
+                                    lc,
+                                    pill_w - 22.0,
+                                )),
+                                px + 22.0,
+                                py + 3.0,
+                                clamp_db(px, py, px + pill_w, py + pill_h),
+                                lc,
+                            ));
+                        }
                     }
                     x += w;
+                }
+            }
+
+            // `+ New page` inline row immediately below the last data row.
+            if db.view_kind == DatabaseViewKind::Table {
+                let ny = body_top + TABLE_HEADER_H + db.rows.len() as f32 * DB_ROW_H - db.scroll_y;
+                if ny + DB_ROW_H >= body_top + TABLE_HEADER_H && ny <= self.logical_height() {
+                    let hit_w = (origin_x + col_widths.iter().sum::<f32>() + DB_ADD_PROP_W)
+                        .max(table_right)
+                        - base_x;
+                    self.last_db_hits
+                        .push((base_x, ny, hit_w.max(200.0), DB_ROW_H, DbHit::NewPageRow));
+                    self.push_icon(
+                        "plus",
+                        muted_icon,
+                        base_x + 10.0,
+                        ny + 11.0,
+                        14.0,
+                        0.68 + 0.32 * db.hover.new_page_row,
+                        &mut media_instances,
+                        &mut media_draws,
+                    );
+                    let np_color = faded(self.theme.text_muted, 0.72 + 0.28 * db.hover.new_page_row);
+                    extra_specs.push((
+                        Rc::new(make_cell(
+                            &mut self.font_system,
+                            "New page",
+                            13.5,
+                            false,
+                            np_color,
+                            180.0,
+                        )),
+                        base_x + 30.0,
+                        ny + 8.0,
+                        clamp_db(base_x, ny, table_right, ny + DB_ROW_H),
+                        np_color,
+                    ));
+                }
+            }
+
+            // Popover overlay text and hit targets.
+            if let Some(pop) = &db.popover
+                && pop.alpha > 0.01
+            {
+                let (pw, ph) = match pop.kind {
+                    DbPopoverKind::AddProperty => (296.0_f32, 310.0_f32),
+                    DbPopoverKind::ViewSettings => (220.0_f32, 168.0_f32),
+                    DbPopoverKind::NewMenu => (188.0_f32, 84.0_f32),
+                    DbPopoverKind::ColumnMenu(_) => (188.0_f32, 124.0_f32),
+                    DbPopoverKind::DatePicker(_, _) => (268.0_f32, 316.0_f32),
+                };
+                let px = pop
+                    .anchor_x
+                    .clamp(8.0, (self.logical_width() - pw - 8.0).max(8.0));
+                let py = (pop.anchor_y + pop.y_offset).clamp(
+                    TOOLBAR_H + 6.0,
+                    (self.logical_height() - STATUS_H - ph - 8.0).max(TOOLBAR_H + 6.0),
+                );
+                let pop_bounds = clamp_db(px, py, px + pw, py + ph);
+                self.last_db_hits
+                    .push((px, py, pw, ph, DbHit::PopoverPanel));
+                let p_text = faded(self.theme.text, pop.alpha);
+                let p_muted = faded(self.theme.text_muted, pop.alpha);
+
+                match pop.kind {
+                    DbPopoverKind::AddProperty => {
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "Add property",
+                                13.0,
+                                true,
+                                p_muted,
+                                pw - 24.0,
+                            )),
+                            px + 12.0,
+                            py + 9.0,
+                            pop_bounds,
+                            p_muted,
+                        ));
+                        let name_y = py + 32.0;
+                        self.last_db_hits
+                            .push((px + 12.0, name_y, pw - 24.0, 28.0, DbHit::PopoverNameInput));
+                        let name_str = if pop.name.is_empty() {
+                            "Property name…"
+                        } else {
+                            &pop.name
+                        };
+                        let name_col = if pop.name.is_empty() { p_muted } else { p_text };
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                name_str,
+                                13.5,
+                                false,
+                                name_col,
+                                pw - 36.0,
+                            )),
+                            px + 18.0,
+                            name_y + 4.0,
+                            pop_bounds,
+                            name_col,
+                        ));
+                        let list_top = py + 70.0;
+                        let row_h = 24.0_f32;
+                        let col_w = (pw - 20.0) * 0.5;
+                        for (idx, (kind_id, label)) in
+                            crate::app_database::ADD_PROPERTY_KINDS.iter().enumerate()
+                        {
+                            let r = idx / 2;
+                            let c_idx = idx % 2;
+                            let rx = px + 8.0 + c_idx as f32 * (col_w + 4.0);
+                            let ry = list_top + r as f32 * row_h;
+                            self.last_db_hits.push((
+                                rx,
+                                ry,
+                                col_w,
+                                row_h,
+                                DbHit::PopoverKind(idx),
+                            ));
+                            let glyph = crate::app_database::property_kind_glyph(kind_id);
+                            let line = format!("{glyph}  {label}");
+                            let c = if idx == pop.selected_kind_idx {
+                                p_text
+                            } else {
+                                p_muted
+                            };
+                            overlay_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    &line,
+                                    12.5,
+                                    idx == pop.selected_kind_idx,
+                                    c,
+                                    col_w - 10.0,
+                                )),
+                                rx + 7.0,
+                                ry + 2.0,
+                                pop_bounds,
+                                c,
+                            ));
+                        }
+                        let btn_y = py + ph - 38.0;
+                        self.last_db_hits.push((
+                            px + 12.0,
+                            btn_y,
+                            pw - 24.0,
+                            26.0,
+                            DbHit::PopoverConfirm,
+                        ));
+                        let on_btn = Color::rgba(255, 255, 255, (pop.alpha * 255.0) as u8);
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "Create property",
+                                13.0,
+                                true,
+                                on_btn,
+                                pw - 24.0,
+                            )),
+                            px + 92.0,
+                            btn_y + 3.0,
+                            pop_bounds,
+                            on_btn,
+                        ));
+                    }
+                    DbPopoverKind::DatePicker(_, _) => {
+                        // Top date display text.
+                        let top_label = match pop.selected_date {
+                            Some((y, m, d)) => crate::app_database::format_date_short(y, m, d),
+                            None => "Select a date".to_owned(),
+                        };
+                        let top_col = if pop.selected_date.is_some() {
+                            p_text
+                        } else {
+                            p_muted
+                        };
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                &top_label,
+                                13.5,
+                                false,
+                                top_col,
+                                pw - 40.0,
+                            )),
+                            px + 22.0,
+                            py + 17.0,
+                            pop_bounds,
+                            top_col,
+                        ));
+
+                        // Month header row (`Dec 2026`, `Today`, `<`, `>`).
+                        let hdr_y = py + 50.0;
+                        let month_title = format!(
+                            "{} {}",
+                            crate::app_database::month_name_short(pop.cal_month),
+                            pop.cal_year
+                        );
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                &month_title,
+                                13.5,
+                                true,
+                                p_text,
+                                110.0,
+                            )),
+                            px + 16.0,
+                            hdr_y + 2.0,
+                            pop_bounds,
+                            p_text,
+                        ));
+                        self.last_db_hits
+                            .push((px + pw - 108.0, hdr_y, 46.0, 22.0, DbHit::DateToday));
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "Today",
+                                12.0,
+                                false,
+                                p_muted,
+                                46.0,
+                            )),
+                            px + pw - 102.0,
+                            hdr_y + 2.0,
+                            pop_bounds,
+                            p_muted,
+                        ));
+                        self.last_db_hits
+                            .push((px + pw - 58.0, hdr_y, 22.0, 22.0, DbHit::DatePrevMonth));
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "‹",
+                                15.0,
+                                false,
+                                p_muted,
+                                20.0,
+                            )),
+                            px + pw - 51.0,
+                            hdr_y,
+                            pop_bounds,
+                            p_muted,
+                        ));
+                        self.last_db_hits
+                            .push((px + pw - 34.0, hdr_y, 22.0, 22.0, DbHit::DateNextMonth));
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "›",
+                                15.0,
+                                false,
+                                p_muted,
+                                20.0,
+                            )),
+                            px + pw - 27.0,
+                            hdr_y,
+                            pop_bounds,
+                            p_muted,
+                        ));
+
+                        // Weekday headers.
+                        let grid_x = px + 14.0;
+                        let cell_w = (pw - 28.0) / 7.0;
+                        for (c_idx, wd) in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].iter().enumerate() {
+                            let cx = grid_x + c_idx as f32 * cell_w;
+                            overlay_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    wd,
+                                    11.5,
+                                    false,
+                                    p_muted,
+                                    cell_w,
+                                )),
+                                cx + 9.0,
+                                py + 76.0,
+                                pop_bounds,
+                                p_muted,
+                            ));
+                        }
+
+                        // 6x7 day numbers & hits.
+                        let grid_y = py + 98.0;
+                        let cell_h = 28.0_f32;
+                        let first_wd =
+                            crate::app_database::weekday_of(pop.cal_year, pop.cal_month, 1) as i32;
+                        let dim =
+                            crate::app_database::days_in_month(pop.cal_year, pop.cal_month) as i32;
+                        let (prev_y, prev_m) = if pop.cal_month == 1 {
+                            (pop.cal_year - 1, 12)
+                        } else {
+                            (pop.cal_year, pop.cal_month - 1)
+                        };
+                        let prev_dim = crate::app_database::days_in_month(prev_y, prev_m) as i32;
+                        let (next_y, next_m) = if pop.cal_month == 12 {
+                            (pop.cal_year + 1, 1)
+                        } else {
+                            (pop.cal_year, pop.cal_month + 1)
+                        };
+                        for slot in 0..42i32 {
+                            let r = slot / 7;
+                            let c_idx = slot % 7;
+                            let day_offset = slot - first_wd + 1;
+                            let (dy, dm, dd, in_month) = if day_offset < 1 {
+                                (prev_y, prev_m, (prev_dim + day_offset) as u32, false)
+                            } else if day_offset > dim {
+                                (next_y, next_m, (day_offset - dim) as u32, false)
+                            } else {
+                                (pop.cal_year, pop.cal_month, day_offset as u32, true)
+                            };
+                            let cx = grid_x + c_idx as f32 * cell_w;
+                            let cy = grid_y + r as f32 * cell_h;
+                            self.last_db_hits.push((
+                                cx,
+                                cy,
+                                cell_w,
+                                cell_h,
+                                DbHit::DateDay(dy, dm, dd),
+                            ));
+                            let is_sel = pop.selected_date == Some((dy, dm, dd));
+                            let num_str = dd.to_string();
+                            let pad_x = if dd < 10 { 13.0 } else { 9.0 };
+                            let col = if is_sel {
+                                Color::rgba(255, 255, 255, (pop.alpha * 255.0) as u8)
+                            } else if in_month {
+                                p_text
+                            } else {
+                                faded(self.theme.text_muted, pop.alpha * 0.55)
+                            };
+                            overlay_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    &num_str,
+                                    12.5,
+                                    is_sel,
+                                    col,
+                                    cell_w,
+                                )),
+                                cx + pad_x,
+                                cy + 5.0,
+                                pop_bounds,
+                                col,
+                            ));
+                        }
+
+                        // `Clear` action row.
+                        let div_y = py + ph - 44.0;
+                        self.last_db_hits.push((
+                            px + 6.0,
+                            div_y + 6.0,
+                            pw - 12.0,
+                            32.0,
+                            DbHit::DateClear,
+                        ));
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "Clear",
+                                13.0,
+                                false,
+                                p_text,
+                                pw - 28.0,
+                            )),
+                            px + 16.0,
+                            div_y + 12.0,
+                            pop_bounds,
+                            p_text,
+                        ));
+                    }
+                    DbPopoverKind::ViewSettings => {
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                "Layout",
+                                12.5,
+                                true,
+                                p_muted,
+                                pw - 24.0,
+                            )),
+                            px + 12.0,
+                            py + 10.0,
+                            pop_bounds,
+                            p_muted,
+                        ));
+                        let views = [
+                            ("Table", DatabaseViewKind::Table),
+                            ("Board", DatabaseViewKind::Board),
+                            ("Calendar", DatabaseViewKind::Calendar),
+                        ];
+                        let list_top = py + 32.0;
+                        let row_h = 30.0_f32;
+                        for (idx, (label, vkind)) in views.iter().enumerate() {
+                            let ry = list_top + idx as f32 * row_h;
+                            self.last_db_hits.push((
+                                px + 6.0,
+                                ry,
+                                pw - 12.0,
+                                row_h,
+                                DbHit::PopoverViewSwitch(*vkind),
+                            ));
+                            let active = pop.active_view_kind == *vkind;
+                            let txt = if active {
+                                format!("✓  {label}")
+                            } else {
+                                format!("    {label}")
+                            };
+                            overlay_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    &txt,
+                                    13.5,
+                                    active,
+                                    if active { p_text } else { p_muted },
+                                    pw - 24.0,
+                                )),
+                                px + 14.0,
+                                ry + 5.0,
+                                pop_bounds,
+                                if active { p_text } else { p_muted },
+                            ));
+                        }
+                        let info = format!(
+                            "{} filter(s) · {} sort(s)",
+                            pop.filter_count, pop.sort_count
+                        );
+                        overlay_specs.push((
+                            Rc::new(make_cell(
+                                &mut self.font_system,
+                                &info,
+                                12.5,
+                                false,
+                                p_muted,
+                                pw - 24.0,
+                            )),
+                            px + 12.0,
+                            py + ph - 32.0,
+                            pop_bounds,
+                            p_muted,
+                        ));
+                    }
+                    DbPopoverKind::NewMenu => {
+                        let list_top = py + 10.0;
+                        let row_h = 30.0_f32;
+                        for (idx, label) in ["+  New page", "+  Add property"].iter().enumerate() {
+                            let ry = list_top + idx as f32 * row_h;
+                            self.last_db_hits.push((
+                                px + 6.0,
+                                ry,
+                                pw - 12.0,
+                                row_h,
+                                DbHit::PopoverNewAction(idx),
+                            ));
+                            overlay_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    label,
+                                    13.5,
+                                    false,
+                                    p_text,
+                                    pw - 24.0,
+                                )),
+                                px + 14.0,
+                                ry + 5.0,
+                                pop_bounds,
+                                p_text,
+                            ));
+                        }
+                    }
+                    DbPopoverKind::ColumnMenu(_) => {
+                        let list_top = py + 12.0;
+                        let row_h = 32.0_f32;
+                        let items = [
+                            "Sort ascending",
+                            "Sort descending",
+                            if pop.column_is_title {
+                                "Delete (locked)"
+                            } else {
+                                "Delete property"
+                            },
+                        ];
+                        for (idx, label) in items.iter().enumerate() {
+                            let ry = list_top + idx as f32 * row_h;
+                            self.last_db_hits.push((
+                                px + 6.0,
+                                ry,
+                                pw - 12.0,
+                                row_h,
+                                DbHit::PopoverColAction(idx),
+                            ));
+                            let c = if idx == 2 && pop.column_is_title {
+                                p_muted
+                            } else {
+                                p_text
+                            };
+                            overlay_specs.push((
+                                Rc::new(make_cell(
+                                    &mut self.font_system,
+                                    label,
+                                    13.5,
+                                    false,
+                                    c,
+                                    pw - 24.0,
+                                )),
+                                px + 14.0,
+                                ry + 6.0,
+                                pop_bounds,
+                                c,
+                            ));
+                        }
+                    }
                 }
             }
         }

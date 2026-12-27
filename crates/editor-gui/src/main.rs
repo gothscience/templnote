@@ -29,11 +29,12 @@ use editor_core::{
 };
 use renderer::{
     BlockMenuHit, BlockMenuRowView, BlockMenuView, BlockSubmenuRowView, BlockSubmenuView,
-    BufferHit, CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, EMOJI_COLS,
-    EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, HeaderHit, HomeDocView, HomeHit, HomeView,
-    PanelHeaderButton, PanelSide, Renderer, RightPanelView, RowCaret, RowCaretKind, SIDEBAR_ROW_H,
-    SettingsView, SidebarRowView, SidebarView, StatusView, SwitcherRowView, SwitcherView,
-    TableFocusView, ToolbarAction, ToolbarView,
+    BufferHit, CaretStyle, DB_COL_W, DB_FIRST_COL_W, DB_ROW_H, DatabaseView, DbColumnView, DbHit,
+    DbHoverView, DbPopoverKind, DbPopoverView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView,
+    FontDropdownView, HeaderHit, HomeDocView, HomeHit, HomeView, InactiveDbView,
+    PanelHeaderButton, PanelSide, Renderer, RightPanelView, RowCaret, RowCaretKind, RowPropHit,
+    RowPropItemView, RowPropsView, SIDEBAR_ROW_H, SettingsView, SidebarRowView, SidebarView,
+    StatusView, SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -481,6 +482,46 @@ struct TableEditState {
     vim: app_fields::FieldVim,
 }
 
+struct DbPopoverState {
+    kind: DbPopoverKind,
+    anchor_x: f32,
+    anchor_y: f32,
+    /// Open animation progress (0..=1).
+    spring: Spring,
+    /// Property name input buffer (Add Property / Rename).
+    name: String,
+    /// Comma-separated options input buffer (for select / multi_select).
+    options: String,
+    /// Selected index inside `ADD_PROPERTY_KINDS` (Add Property).
+    selected_kind_idx: usize,
+    /// 0 = name input, 1 = options input.
+    focused_field: usize,
+    /// Currently hovered item index inside the popover.
+    hover_idx: Option<usize>,
+    /// Currently hovered specific hit inside the popover (date picker controls/days).
+    hover_hit: Option<DbHit>,
+    /// Displayed month/year in the DatePicker popover.
+    cal_year: i64,
+    cal_month: u32,
+    /// Currently selected date `(year, month, day)` in the DatePicker popover.
+    selected_date: Option<(i64, u32, u32)>,
+}
+
+/// State for the inline database-properties block displayed below the title
+/// when the active page is a row inside a database.
+struct RowPropsState {
+    database_id: String,
+    database_page_id: String,
+    row_page_id: String,
+    schema: Vec<PropertyDef>,
+    values: HashMap<String, serde_json::Value>,
+    created_at: i64,
+    updated_at: i64,
+    relation_titles: HashMap<String, String>,
+    hover_row: Option<usize>,
+    editing: Option<(usize, String, usize)>,
+}
+
 struct DatabaseState {
     database_id: String,
     page_id: String,
@@ -521,6 +562,11 @@ struct DatabaseState {
     editor_spring: Spring,
     last_row_count: usize,
     row_birth: Option<(Instant, usize)>,
+    col_birth: Option<(Instant, usize)>,
+    popover: Option<DbPopoverState>,
+    hover_anims: HashMap<DbHit, Spring>,
+    hovered_row: Option<usize>,
+    hovered_col_header: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1427,6 +1473,11 @@ struct App {
     cursor_ew_resize: bool,
     slash_version_counter: u64,
     database: Option<DatabaseState>,
+    /// Tracked vertical split pane used as the Notion-style side peek for
+    /// a database row page: `(peek_pane_id, row_page_id)`.
+    db_peek_pane: Option<(app_panes::PaneId, String)>,
+    /// Inline properties metadata when the active page is a database row page.
+    row_props: Option<RowPropsState>,
     table_focus: Option<(usize, usize, usize)>,
     table_edit: Option<TableEditState>,
     database_focused: bool,
@@ -1462,7 +1513,7 @@ struct App {
     ruled_lines: bool,
     line_numbers: bool,
     /// Active theme preset id (see renderer::themes registry);
-    /// default "sepia".
+    /// default "default-dark" / "default-light" per appearance mode.
     theme_preset: String,
     /// Appearance mode (Light/Dark/System) filtering presets
     /// by family; System follows the portal color-scheme.
@@ -2217,6 +2268,17 @@ impl App {
             db.sel_col_spring.step(dt);
             db.sel_row_spring.step(dt);
             db.editor_spring.step(dt);
+            app_views::step_hover_anims(&mut db.hover_anims, dt);
+            if let Some(pop) = &mut db.popover {
+                pop.spring.step(dt);
+            }
+            if db
+                .popover
+                .as_ref()
+                .is_some_and(|p| p.spring.target <= 0.001 && p.spring.settled(0.01))
+            {
+                db.popover = None;
+            }
         }
         // Panel springs: same rubber-band + pixel-snap settle
         // as the doc spring (overscroll shows while in flight).
@@ -2763,9 +2825,17 @@ impl App {
                 !db.sel_col_spring.settled(0.05)
                     || !db.sel_row_spring.settled(0.05)
                     || !db.editor_spring.settled(0.001)
+                    || db.hover_anims.values().any(|s| !s.settled(0.001))
+                    || db
+                        .popover
+                        .as_ref()
+                        .is_some_and(|p| !p.spring.settled(0.005))
                     || db
                         .row_birth
-                        .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(200))
+                        .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(240))
+                    || db
+                        .col_birth
+                        .is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(240))
             })
             || self
                 .renderer
@@ -3460,6 +3530,8 @@ impl ApplicationHandler<AppUserEvent> for App {
                         },
                         caret_after: state.caret_after,
                         source_blocks: &state.source_blocks,
+                        database: self.inactive_db_view(state.page_id.as_deref()),
+                        row_props: self.row_props_view_for_page(state.page_id.as_deref()),
                     })
                     .collect();
                 inactive_views.sort_by_key(|pane| pane.id);
@@ -3879,6 +3951,8 @@ fn main() {
         cursor_ew_resize: false,
         slash_version_counter: 0,
         database: None,
+        db_peek_pane: None,
+        row_props: None,
         table_focus: None,
         table_edit: None,
         database_focused: false,

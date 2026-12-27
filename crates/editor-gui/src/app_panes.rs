@@ -435,6 +435,13 @@ impl super::App {
         if !self.panes.close_active() {
             return false;
         }
+        if self
+            .db_peek_pane
+            .as_ref()
+            .is_some_and(|(pid, _)| !self.panes.tree.contains(*pid))
+        {
+            self.db_peek_pane = None;
+        }
         let (left, top, width, height) = self.pane_work_rect();
         let remaining = self.panes.tree.layout(left, top, width, height);
         let target = old_rect

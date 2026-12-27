@@ -46,7 +46,8 @@ struct WindowSettings {
     backdrop_blur: Option<f32>,
     #[serde(default)]
     debug_borders: Option<bool>,
-    /// `"sepia"` (paper light, the default) or `"dark"`.
+    /// Theme preset id (see `renderer::themes`); absent →
+    /// `"default-dark"` (swapped to `"default-light"` in Light mode).
     #[serde(default)]
     theme: Option<String>,
     /// Appearance mode: `"light"` / `"dark"` / `"system"`.
@@ -161,7 +162,8 @@ pub struct PersistedSettings {
     pub debug_borders: bool,
     /// Theme preset id (see renderer::themes registry): bundles
     /// a palette with its native background. Absent in older
-    /// configs → "sepia" (paper is the default for everyone).
+    /// configs → "default-dark" (twinned to "default-light" in
+    /// Light mode / on a light OS preference).
     pub theme_preset: String,
     /// Appearance mode filtering presets by light/dark family.
     /// Absent in older configs → System (follow the OS portal).
@@ -275,7 +277,7 @@ fn default_settings() -> PersistedSettings {
         background: "none".to_string(),
         backdrop_blur: 0.6,
         debug_borders: false,
-        theme_preset: "sepia".to_string(),
+        theme_preset: "default-dark".to_string(),
         theme_mode: ThemeMode::System,
         ruled_lines: true,
         line_numbers: true,
@@ -363,7 +365,7 @@ pub(crate) fn load_settings() -> PersistedSettings {
         backdrop_blur: settings.backdrop_blur.unwrap_or(0.6).clamp(0.0, 1.0),
         debug_borders: settings.debug_borders.unwrap_or(false),
         // Legacy/absent theme values migrate via the registry
-        // normalizer (absent/unknown → "sepia", the default).
+        // normalizer (absent/unknown → "default-dark", the default).
         theme_preset: crate::renderer::themes::normalize_preset_id(settings.theme.as_deref()),
         theme_mode: ThemeMode::from_name(settings.theme_mode.as_deref().unwrap_or_default())
             .unwrap_or_default(),
@@ -480,5 +482,12 @@ mod theme_mode_tests {
         assert_eq!(ThemeMode::System.cycle(true), ThemeMode::Light);
         assert_eq!(ThemeMode::Light.cycle(false), ThemeMode::System);
         assert_eq!(ThemeMode::System.cycle(false), ThemeMode::Dark);
+    }
+
+    #[test]
+    fn default_theme_is_default_dark_light_twin() {
+        let defaults = super::default_settings();
+        assert_eq!(defaults.theme_mode, ThemeMode::System);
+        assert_eq!(defaults.theme_preset, "default-dark");
     }
 }

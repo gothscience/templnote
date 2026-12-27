@@ -783,6 +783,114 @@ impl App {
                 .and_then(|r| r.block_at_point(lx, ly))
         };
         let mut changed = false;
+        if self.row_props.is_some() && !self.settings_open && self.pointer_inside {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hit = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.row_prop_hit_at_point(lx, ly));
+            let new_hr = match hit {
+                Some(RowPropHit::Value(i)) => Some(i),
+                _ => None,
+            };
+            if let Some(rp) = &mut self.row_props
+                && rp.hover_row != new_hr
+            {
+                rp.hover_row = new_hr;
+                changed = true;
+            }
+        }
+        if self.database.is_some() && !self.settings_open && self.pointer_inside {
+            let (lx, ly) = self.logical_mouse_pos();
+            let hit = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.db_hit_at_point(lx, ly))
+                .map(|(h, _, _, _, _)| h);
+            if let Some(db) = &mut self.database {
+                let mut touched = false;
+                for key in [
+                    DbHit::ViewPill,
+                    DbHit::ViewSettings,
+                    DbHit::NewRow,
+                    DbHit::NewMenu,
+                    DbHit::AddProperty,
+                    DbHit::NewPageRow,
+                ] {
+                    let target = if hit == Some(key) { 1.0 } else { 0.0 };
+                    if target > 0.5 || db.hover_anims.contains_key(&key) {
+                        let sp = db.hover_anims.entry(key).or_insert_with(Spring::hover);
+                        if (sp.target - target).abs() > 0.01 {
+                            sp.retarget(target);
+                            touched = true;
+                        }
+                    }
+                }
+                let new_row = match hit {
+                    Some(DbHit::Cell(r, _)) | Some(DbHit::OpenRow(r)) => Some(r),
+                    _ => None,
+                };
+                if new_row != db.hovered_row {
+                    db.hovered_row = new_row;
+                    touched = true;
+                }
+                if let Some(r) = new_row {
+                    let target = if hit == Some(DbHit::OpenRow(r)) {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let key = DbHit::OpenRow(r);
+                    if target > 0.5 || db.hover_anims.contains_key(&key) {
+                        let sp = db.hover_anims.entry(key).or_insert_with(Spring::hover);
+                        if (sp.target - target).abs() > 0.01 {
+                            sp.retarget(target);
+                            touched = true;
+                        }
+                    }
+                }
+                let new_col = match hit {
+                    Some(DbHit::ColumnHeader(c)) => Some(c),
+                    _ => None,
+                };
+                if new_col != db.hovered_col_header {
+                    db.hovered_col_header = new_col;
+                    touched = true;
+                }
+                if let Some(pop) = &mut db.popover {
+                    let new_ph = match hit {
+                        Some(DbHit::PopoverKind(i))
+                        | Some(DbHit::PopoverNewAction(i))
+                        | Some(DbHit::PopoverColAction(i)) => Some(i),
+                        Some(DbHit::PopoverViewSwitch(vk)) => Some(match vk {
+                            templnote_storage::DatabaseViewKind::Table => 0,
+                            templnote_storage::DatabaseViewKind::Board => 1,
+                            templnote_storage::DatabaseViewKind::Calendar => 2,
+                        }),
+                        _ => None,
+                    };
+                    if new_ph != pop.hover_idx {
+                        pop.hover_idx = new_ph;
+                        touched = true;
+                    }
+                    let new_hh = match hit {
+                        Some(h @ DbHit::DateToday)
+                        | Some(h @ DbHit::DatePrevMonth)
+                        | Some(h @ DbHit::DateNextMonth)
+                        | Some(h @ DbHit::DateDay(_, _, _))
+                        | Some(h @ DbHit::DateClear) => Some(h),
+                        _ => None,
+                    };
+                    if new_hh != pop.hover_hit {
+                        pop.hover_hit = new_hh;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    changed = true;
+                }
+            }
+        }
         if hovered != self.hover_gutter_block {
             changed = true;
             if let Some(old) = self.hover_gutter_block
@@ -2455,6 +2563,9 @@ impl App {
             self.request_redraw();
             return;
         }
+        if self.handle_row_prop_key(&logical_key) {
+            return;
+        }
         if self.database_focused
             && command
             && self
@@ -2478,6 +2589,9 @@ impl App {
                 _ => false,
             }
         {
+            return;
+        }
+        if self.handle_row_prop_key(&logical_key) {
             return;
         }
         if self.database_focused
@@ -2640,7 +2754,10 @@ impl App {
                     self.doc.place_cursor(target, extend);
                 }
                 Key::Named(NamedKey::Enter) => {
-                    if self.database_focused && self.database.is_some() {
+                    if self.handle_row_prop_key(&logical_key) {
+            return;
+        }
+        if self.database_focused && self.database.is_some() {
                         self.handle_database_key(Key::Named(NamedKey::Enter));
                     } else {
                         self.primary_block_action();
@@ -3518,44 +3635,295 @@ impl App {
         // Clicks outside the panels return keyboard focus to the document.
         self.panel_focus = PanelFocus::Editor;
 
-        // Database cell clicks focus the grid at that cell.
-        if self.database.is_some()
-            && let Some((row, col)) = self
+        // Database hits (toolbar pill, sliders, New | v, + Add property,
+        // column headers, + New page, cells, and popovers).
+        if self.database.is_some() {
+            if let Some((hit, hx, hy, hw, hh)) = self
                 .renderer
                 .as_ref()
-                .and_then(|renderer| renderer.table_cell_at_point(lx, ly))
-        {
-            self.commit_title_edit();
-            self.database_focused = true;
-            if self
+                .and_then(|renderer| renderer.db_hit_at_point(lx, ly))
+            {
+                self.commit_title_edit();
+                self.database_focused = true;
+                match hit {
+                    DbHit::PopoverPanel | DbHit::PopoverNameInput => {
+                        if let Some(pop) = self.database.as_mut().and_then(|d| d.popover.as_mut()) {
+                            pop.focused_field = 0;
+                        }
+                        self.db_touch();
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::PopoverKind(idx) => {
+                        if let Some(pop) = self.database.as_mut().and_then(|d| d.popover.as_mut()) {
+                            pop.selected_kind_idx =
+                                idx.min(app_database::ADD_PROPERTY_KINDS.len() - 1);
+                        }
+                        self.db_touch();
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::PopoverConfirm => {
+                        let req = self.database.as_ref().and_then(|d| {
+                            d.popover.as_ref().map(|pop| {
+                                (
+                                    pop.name.clone(),
+                                    app_database::ADD_PROPERTY_KINDS
+                                        .get(pop.selected_kind_idx)
+                                        .map(|(k, _)| *k)
+                                        .unwrap_or("text"),
+                                    pop.options.clone(),
+                                )
+                            })
+                        });
+                        if let Some((name, kind, opts)) = req {
+                            self.add_database_property(&name, kind, &opts);
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::PopoverViewSwitch(vkind) => {
+                        self.switch_database_view_kind(vkind);
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::PopoverNewAction(idx) => {
+                        self.close_db_popover();
+                        if idx == 0 {
+                            self.add_database_row();
+                        } else {
+                            self.open_db_popover(DbPopoverKind::AddProperty, hx, hy + hh + 6.0);
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::PopoverColAction(idx) => {
+                        let col = self.database.as_ref().and_then(|d| match d.popover.as_ref()?.kind {
+                            DbPopoverKind::ColumnMenu(c) => Some(c),
+                            _ => None,
+                        });
+                        self.close_db_popover();
+                        if let Some(col) = col {
+                            match idx {
+                                0 | 1 => {
+                                    let desc = idx == 1;
+                                    if let Some(db) = &mut self.database
+                                        && let Some(prop) = db.schema.get(col)
+                                    {
+                                        db.view_config.sorts =
+                                            vec![templnote_storage::PropertySort {
+                                                property_id: prop.id.clone(),
+                                                desc,
+                                            }];
+                                    }
+                                    self.refresh_database_state();
+                                }
+                                2 => self.delete_database_property(col),
+                                _ => {}
+                            }
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::ViewPill | DbHit::ViewSettings => {
+                        self.open_db_popover(DbPopoverKind::ViewSettings, hx, hy + hh + 6.0);
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::NewRow | DbHit::NewPageRow => {
+                        self.close_db_popover();
+                        self.add_database_row();
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::NewMenu => {
+                        self.open_db_popover(
+                            DbPopoverKind::NewMenu,
+                            (hx + hw - 188.0).max(8.0),
+                            hy + hh + 6.0,
+                        );
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::AddProperty => {
+                        self.open_db_popover(DbPopoverKind::AddProperty, hx, hy + hh + 4.0);
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::ColumnHeader(c) => {
+                        self.open_db_popover(DbPopoverKind::ColumnMenu(c), hx, hy + hh + 4.0);
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::DatePrevMonth => {
+                        if let Some(pop) = self.database.as_mut().and_then(|d| d.popover.as_mut()) {
+                            if pop.cal_month == 1 {
+                                pop.cal_month = 12;
+                                pop.cal_year -= 1;
+                            } else {
+                                pop.cal_month -= 1;
+                            }
+                        }
+                        self.db_touch();
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::DateNextMonth => {
+                        if let Some(pop) = self.database.as_mut().and_then(|d| d.popover.as_mut()) {
+                            if pop.cal_month == 12 {
+                                pop.cal_month = 1;
+                                pop.cal_year += 1;
+                            } else {
+                                pop.cal_month += 1;
+                            }
+                        }
+                        self.db_touch();
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::DateToday => {
+                        let (ty, tm, td) = app_database::today_ymd();
+                        if let Some(pop) = self.database.as_mut().and_then(|d| d.popover.as_mut()) {
+                            pop.cal_year = ty;
+                            pop.cal_month = tm;
+                            pop.selected_date = Some((ty, tm, td));
+                        }
+                        self.db_touch();
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::DateDay(y, m, d) => {
+                        let target = self.database.as_ref().and_then(|db| match db.popover.as_ref()?.kind {
+                            DbPopoverKind::DatePicker(r, c) => Some((r, c)),
+                            _ => None,
+                        });
+                        if let Some((r, c)) = target {
+                            self.set_date_cell_value(r, c, Some((y, m, d)));
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::DateClear => {
+                        let target = self.database.as_ref().and_then(|db| match db.popover.as_ref()?.kind {
+                            DbPopoverKind::DatePicker(r, c) => Some((r, c)),
+                            _ => None,
+                        });
+                        if let Some((r, c)) = target {
+                            self.set_date_cell_value(r, c, None);
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    DbHit::OpenRow(row) => {
+                        self.close_db_popover();
+                        self.toggle_row_side_peek(row);
+                        return;
+                    }
+                    DbHit::Cell(row, col) => {
+                        if self
+                            .database
+                            .as_ref()
+                            .is_some_and(|db| db.editing.is_some())
+                        {
+                            self.commit_cell_edit();
+                            if self
+                                .database
+                                .as_ref()
+                                .is_some_and(|db| db.editing.is_some())
+                            {
+                                self.request_redraw();
+                                return;
+                            }
+                        }
+                        let (same_cell, col_kind) = match &self.database {
+                            Some(db) => (
+                                db.selected == (row, col),
+                                db.schema
+                                    .get(col)
+                                    .map(|p| p.kind.clone())
+                                    .unwrap_or_default(),
+                            ),
+                            None => (false, String::new()),
+                        };
+                        if col_kind == "date" {
+                            self.open_date_picker_popover(row, col, hx, hy + hh + 4.0);
+                            self.request_redraw();
+                            return;
+                        }
+                        self.close_db_popover();
+                        if let Some(db) = &mut self.database {
+                            db.selected = (row, col);
+                        }
+                        if col_kind == "checkbox" {
+                            self.toggle_checkbox_cell();
+                        } else if col_kind == "status" || (col_kind == "select" && same_cell) {
+                            self.cycle_select_cell();
+                        } else if col_kind == "files" {
+                            self.pick_files_for_cell(row, col);
+                        } else if same_cell
+                            && matches!(
+                                col_kind.as_str(),
+                                "title"
+                                    | "text"
+                                    | "number"
+                                    | "multi_select"
+                                    | "url"
+                                    | "phone"
+                                    | "email"
+                                    | "relation"
+                            )
+                        {
+                            let current = self.db_cell_string(row, col);
+                            if self.begin_modal_field()
+                                && let Some(db) = &mut self.database
+                            {
+                                let caret = current.len();
+                                db.editing = Some(current);
+                                db.edit_sel = None;
+                                db.edit_caret = caret;
+                                db.edit_history = FieldHistory::default();
+                                db.vim.reset(false);
+                                self.db_glide.clear();
+                                db.editor_spring = Spring::new(0.0, 1.0, 340.0, 30.0);
+                            }
+                        }
+                        self.db_touch();
+                        self.request_redraw();
+                        return;
+                    }
+                }
+            } else if self
                 .database
                 .as_ref()
-                .is_some_and(|db| db.editing.is_some())
+                .is_some_and(|db| db.popover.as_ref().is_some_and(|p| p.spring.target > 0.5))
             {
-                self.commit_cell_edit();
-                if self
-                    .database
-                    .as_ref()
-                    .is_some_and(|db| db.editing.is_some())
-                {
-                    // Refused (invalid value): keep editing the
-                    // original cell instead of retargeting the
-                    // pending commit onto the clicked cell.
-                    self.request_redraw();
-                    return;
-                }
+                self.close_db_popover();
+                self.request_redraw();
+                return;
             }
-            if let Some(db) = &mut self.database {
-                db.selected = (row, col);
-            }
-            self.db_touch();
-            self.request_redraw();
-            return;
         }
 
         // Clicks that miss the grid return focus to the document.
         self.database_focused = false;
 
+        if self.row_props.is_some() {
+            if let Some(hit) = self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.row_prop_hit_at_point(lx, ly))
+            {
+                self.commit_title_edit();
+                self.handle_row_prop_hit(hit);
+                return;
+            }
+            if self
+                .row_props
+                .as_ref()
+                .is_some_and(|rp| rp.editing.is_some())
+            {
+                self.commit_row_prop_edit();
+            }
+        }
         // Page header hits (cover band/buttons/ghosts, title, tags)
         // take precedence over document caret placement. A press
         // anywhere else first commits an in-progress title edit.

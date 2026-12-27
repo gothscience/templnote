@@ -446,9 +446,14 @@ pub const VALID_PROPERTY_KINDS: &[&str] = &[
     "number",
     "select",
     "multi_select",
+    "status",
     "checkbox",
     "date",
     "url",
+    "phone",
+    "email",
+    "auto_id",
+    "files",
     "relation",
     "created_time",
     "updated_time",
@@ -458,7 +463,7 @@ pub const VALID_PROPERTY_KINDS: &[&str] = &[
 pub struct PropertyDef {
     pub id: String,
     pub name: String,
-    /// title | text | number | select | multi_select | checkbox | date | url | relation | created_time | updated_time
+    /// title | text | number | select | multi_select | status | checkbox | date | url | phone | email | auto_id | files | relation | created_time | updated_time
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
@@ -467,7 +472,7 @@ pub struct PropertyDef {
     pub target_database_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DatabaseViewKind {
     #[default]

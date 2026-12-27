@@ -8,8 +8,10 @@
 //! matches a built-in replaces it; new ids are appended to the
 //! cycle). Invalid files are skipped with a log line.
 //!
-//! The Sepia family has two presets (`sepia` + `sepia-light`):
-//! paper palettes on warm gradient backgrounds.
+//! `default-dark` + `default-light` are the default presets:
+//! solid surfaces that follow the resolved Light/Dark appearance
+//! mode. Sepia (`sepia` + `sepia-light`) and the gradient families
+//! are optional presets in the cycle.
 
 use super::Theme;
 use serde::Deserialize;
@@ -146,10 +148,10 @@ pub fn registry() -> &'static [ThemeDef] {
             match serde_json::from_str::<BuiltinFile>(BUILTIN_JSON) {
                 Ok(parsed) => parsed.presets,
                 Err(e) => {
-                    eprintln!("themes: embedded themes.json failed to parse ({e}); falling back to built-in dark");
+                    eprintln!("themes: embedded themes.json failed to parse ({e}); falling back to built-in default dark");
                     vec![ThemeDef {
-                        id: "dark".to_string(),
-                        name: "Dark".to_string(),
+                        id: "default-dark".to_string(),
+                        name: "Default Dark".to_string(),
                         palette: Theme::dark(),
                         background: BgDef::Solid,
                     }]
@@ -177,7 +179,7 @@ pub fn find_preset(id: &str) -> &'static ThemeDef {
     let reg = registry();
     reg.iter()
         .find(|d| d.id == id)
-        .or_else(|| reg.iter().find(|d| d.id == "sepia"))
+        .or_else(|| reg.iter().find(|d| d.id == "default-dark"))
         .unwrap_or(&reg[0])
 }
 
@@ -225,8 +227,9 @@ pub fn twin_id(id: &str, light: bool) -> String {
 /// Maps any persisted/legacy theme value to a registry preset id:
 /// `"sepia-dawn"` → `"sepia"` (the one Sepia preset now ships
 /// with the Dawn gradient), `"gradient:N"` → the named gradient,
-/// unknown/absent → `"sepia"`. User theme ids pass through if
-/// they exist in the registry.
+/// unknown/absent → `"default-dark"` (the default; System mode's
+/// watcher swaps in `"default-light"` on a light OS preference).
+/// User theme ids pass through if they exist in the registry.
 pub fn normalize_preset_id(raw: Option<&str>) -> String {
     let raw = raw.unwrap_or_default();
     let mapped = match raw {
@@ -244,7 +247,7 @@ pub fn normalize_preset_id(raw: Option<&str>) -> String {
     if registry().iter().any(|d| d.id == mapped) {
         mapped.to_string()
     } else {
-        "sepia".to_string()
+        "default-dark".to_string()
     }
 }
 
@@ -346,19 +349,24 @@ mod tests {
 
     #[test]
     fn normalize_migrates_legacy_ids() {
-        assert_eq!(normalize_preset_id(None), "sepia");
-        assert_eq!(normalize_preset_id(Some("")), "sepia");
+        // Absent/unknown defaults to the Default Dark preset.
+        assert_eq!(normalize_preset_id(None), "default-dark");
+        assert_eq!(normalize_preset_id(Some("")), "default-dark");
+        assert_eq!(normalize_preset_id(Some("bogus")), "default-dark");
+        // Explicit presets (including legacy sepia choices) survive.
         assert_eq!(normalize_preset_id(Some("sepia")), "sepia");
         assert_eq!(normalize_preset_id(Some("sepia-dawn")), "sepia");
         assert_eq!(normalize_preset_id(Some("dark")), "default-dark");
+        assert_eq!(normalize_preset_id(Some("default-dark")), "default-dark");
         assert_eq!(normalize_preset_id(Some("default-light")), "default-light");
         assert_eq!(normalize_preset_id(Some("gradient:0")), "dusk");
         assert_eq!(normalize_preset_id(Some("gradient:1")), "aurora");
         assert_eq!(normalize_preset_id(Some("gradient:2")), "ocean");
         assert_eq!(normalize_preset_id(Some("gradient:3")), "ember");
         assert_eq!(normalize_preset_id(Some("gradient:4")), "sepia");
-        assert_eq!(normalize_preset_id(Some("bogus")), "sepia");
         assert_eq!(normalize_preset_id(Some("dusk")), "dusk");
+        // Unknown ids fall back to the default preset, not Sepia.
+        assert_eq!(find_preset("bogus").id, "default-dark");
     }
 
     #[test]
