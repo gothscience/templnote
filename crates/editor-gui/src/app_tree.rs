@@ -4,6 +4,7 @@ use super::*;
 
 impl App {
     pub(crate) fn rebuild_library_tree(&mut self) {
+        self.refresh_database_page_ids();
         let before_nodes = self.tree_nodes.clone();
         let (indexed_pages, db_page_ids, active_db_path): (
             Vec<templnote_storage::IndexedPage>,
@@ -1098,8 +1099,12 @@ impl App {
         };
         match pending {
             PendingDelete::Node { node_id, .. } => self.execute_delete_node(&node_id),
-            PendingDelete::DatabaseBlock { db_page_id, .. } => {
-                self.execute_delete_database_block(db_page_id);
+            PendingDelete::DatabaseBlock {
+                db_page_id,
+                block_path,
+                ..
+            } => {
+                self.execute_delete_database_block(db_page_id, Some(block_path));
             }
         }
     }

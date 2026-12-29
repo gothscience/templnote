@@ -1971,11 +1971,47 @@ impl App {
         self.refresh_database_state();
     }
 
-    /// Intercepts Backspace/Delete when the cursor is on a `DatabaseView`
-    /// block and opens the in-app delete confirmation modal.
+    /// Refreshes the database id -> hosting page id map used by the
+    /// renderer to turn database button blocks into clickable/hoverable
+    /// links to their database page.
+    pub(crate) fn refresh_database_page_ids(&mut self) {
+        let map: HashMap<String, String> = self
+            .storage
+            .as_ref()
+            .and_then(|s| s.list_databases().ok())
+            .map(|dbs| {
+                dbs.into_iter()
+                    .map(|db| (db.id, db.page_id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.database_page_ids = map;
+    }
+
+    /// Intercepts Backspace/Delete on a `DatabaseView` button block
+    /// (at `path`, or at the cursor when `None`) and opens the
+    /// in-app delete confirmation modal.
     pub(crate) fn try_confirm_delete_database_block(&mut self) -> bool {
-        let cur = self.doc.cursor();
-        let Some(block) = self.doc.block_at_cursor_path(&cur) else {
+        let path = self.doc.cursor();
+        self.try_confirm_delete_database_block_at(path)
+    }
+
+    /// If the current multi-block selection contains a database
+    /// button, opens its delete confirmation dialog instead of
+    /// letting bulk deletion remove the button silently.
+    pub(crate) fn try_confirm_delete_selected_database_block(&mut self) -> bool {
+        let Some(path) = self.doc.selected_block_paths().into_iter().find(|p| {
+            self.doc
+                .block_at_cursor_path(p)
+                .is_some_and(|b| b.kind == BlockKind::DatabaseView)
+        }) else {
+            return false;
+        };
+        self.try_confirm_delete_database_block_at(path)
+    }
+
+    pub(crate) fn try_confirm_delete_database_block_at(&mut self, path: Cursor) -> bool {
+        let Some(block) = self.doc.block_at_cursor_path(&path) else {
             return false;
         };
         if block.kind != BlockKind::DatabaseView {
@@ -1994,6 +2030,7 @@ impl App {
             .unwrap_or_else(|| block.plain_text());
         self.delete_dialog = Some(PendingDelete::DatabaseBlock {
             db_page_id: db_info.map(|d| d.page_id),
+            block_path: path,
             title: format!("Delete database \"{label}\"?"),
             message: format!(
                 "Permanently delete \"{label}\" and all of its rows, properties, views, and contents?"
@@ -2003,7 +2040,11 @@ impl App {
         true
     }
 
-    pub(crate) fn execute_delete_database_block(&mut self, db_page_id: Option<String>) {
+    pub(crate) fn execute_delete_database_block(
+        &mut self,
+        db_page_id: Option<String>,
+        block_path: Option<Cursor>,
+    ) {
         if let Some(page_id) = db_page_id {
             let db_file = self.storage.as_ref().map(|s| s.db_path().to_path_buf());
             if let Some(storage) = &mut self.storage
@@ -2014,6 +2055,9 @@ impl App {
             if let (Some(index), Some(file)) = (&mut self.index, db_file) {
                 let _ = index.refresh_file(&file);
             }
+        }
+        if let Some(path) = block_path {
+            self.doc.place_cursor(path, false);
         }
         self.doc.remove_block_at_cursor();
         self.save_pending_blocks(true, Instant::now());

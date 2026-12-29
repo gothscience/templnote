@@ -148,12 +148,11 @@ impl App {
             self.left_panel.open = left;
             self.right_panel.open = right;
         }
-        if let Some(spring) = &mut self.settings_alpha_spring {
-            spring.retarget(0.0);
-        }
-        if let Some(spring) = &mut self.settings_y_spring {
-            spring.retarget(10.0);
-        }
+        // Drop the closing springs immediately so the Editor card, document,
+        // and status bar render on the very next frame while
+        // `begin_view_transition()` crossfades smoothly from Settings.
+        self.settings_alpha_spring = None;
+        self.settings_y_spring = None;
         self.close_font_dropdown();
     }
 
@@ -586,7 +585,9 @@ impl App {
                 self.doc.duplicate_at(path);
             }
             BlockMenuAction::Delete => {
-                self.doc.delete_at(path);
+                if !self.try_confirm_delete_database_block_at(*path) {
+                    self.doc.delete_at(path);
+                }
             }
             BlockMenuAction::MoveUp => {
                 if path.block_index > 0 {
@@ -1359,7 +1360,6 @@ impl App {
         self.right_panel.open = false;
         self.begin_view_transition();
         self.settings_open = true;
-        self.settings_pane = None;
         self.close_link_popup();
         self.close_block_menu();
         // Mutual exclusion: opening Settings closes the other
@@ -1921,6 +1921,56 @@ impl App {
         });
     }
 
+    /// Inserts a non-editable database button block in place of the
+    /// active slash-command line, then moves the caret into a fresh
+    /// paragraph below so typing can continue naturally.
+    fn insert_database_button(&mut self, db_id: &str, title: &str) {
+        if self.doc.cursor().column.is_some() {
+            self.doc.execute_slash_command(BlockKind::Table);
+            return;
+        }
+        // Convert to a paragraph first so the remaining slash query
+        // text can be cleared with ordinary text editing.
+        if !self.doc.execute_slash_command(BlockKind::Paragraph) {
+            return;
+        }
+        let cur = self.doc.cursor();
+        let block_len = self
+            .doc
+            .block_at_cursor_path(&cur)
+            .map(|b| b.plain_text().len())
+            .unwrap_or(0);
+        if block_len > 0 {
+            let start = Cursor {
+                block_index: cur.block_index,
+                byte_offset: 0,
+                column: cur.column,
+            };
+            let end = Cursor {
+                block_index: cur.block_index,
+                byte_offset: block_len,
+                column: cur.column,
+            };
+            self.doc.place_cursor(start, false);
+            self.doc.place_cursor(end, true);
+            self.doc.backspace();
+        }
+        let path = self.doc.cursor();
+        self.doc.set_block_kind_at(&path, BlockKind::DatabaseView);
+        self.doc.set_block_database_ref(
+            &path,
+            Some(editor_core::DatabaseRef {
+                database_id: db_id.to_owned(),
+                view_id: None,
+            }),
+        );
+        self.doc.set_database_view_label(&path, title);
+        self.doc.insert_blocks_after(
+            &path,
+            vec![editor_core::Block::new(BlockKind::Paragraph, "")],
+        );
+    }
+
     pub(crate) fn activate_slash_selection(&mut self) {
         if let Some(state) = &mut self.slash_menu {
             refresh_slash_filter(state, self.doc.cursor().column.is_some());
@@ -1954,83 +2004,14 @@ impl App {
                     self.refresh_media_cache();
                 }
             }
-            SlashAction::Database => {
-                if self.doc.cursor().column.is_some() {
-                    self.doc.execute_slash_command(BlockKind::Table);
-                } else if self.doc.execute_slash_command(BlockKind::Paragraph) {
-                    if let Some((db_page_id, _db_id, title)) =
+            SlashAction::Database | SlashAction::DatabaseInline => {
+                if self.doc.cursor().column.is_none()
+                    && let Some((_db_page_id, db_id, title)) =
                         self.create_database_child_page("Untitled Database")
-                    {
-                        // Clear any remaining slash query text (e.g. "data" from "/data").
-                        let cur = self.doc.cursor();
-                        let block_len = self
-                            .doc
-                            .block_at_cursor_path(&cur)
-                            .map(|b| b.plain_text().len())
-                            .unwrap_or(0);
-                        if block_len > 0 {
-                            let start = editor_core::Cursor {
-                                block_index: cur.block_index,
-                                byte_offset: 0,
-                                column: cur.column,
-                            };
-                            let end = editor_core::Cursor {
-                                block_index: cur.block_index,
-                                byte_offset: block_len,
-                                column: cur.column,
-                            };
-                            self.doc.place_cursor(start, false);
-                            self.doc.place_cursor(end, true);
-                            self.doc.backspace();
-                        }
-                        let start = self.doc.cursor();
-                        self.doc.insert_text(&title);
-                        let end = self.doc.cursor();
-                        self.doc.place_cursor(start, false);
-                        self.doc.place_cursor(end, true);
-                        self.doc
-                            .set_link_target_on_selection(editor_core::LinkTarget::Page(db_page_id));
-                        self.doc.place_cursor(end, false);
-                    }
-                }
-            }
-            SlashAction::DatabaseInline => {
-                if self.doc.cursor().column.is_some() {
-                    self.doc.execute_slash_command(BlockKind::Table);
-                } else if let Some((_db_page_id, db_id, title)) =
-                    self.create_database_child_page("Untitled Database")
-                    && self.doc.execute_slash_command(BlockKind::DatabaseView)
                 {
-                    let cur = self.doc.cursor();
-                    let block_len = self
-                        .doc
-                        .block_at_cursor_path(&cur)
-                        .map(|b| b.plain_text().len())
-                        .unwrap_or(0);
-                    if block_len > 0 {
-                        let start = editor_core::Cursor {
-                            block_index: cur.block_index,
-                            byte_offset: 0,
-                            column: cur.column,
-                        };
-                        let end = editor_core::Cursor {
-                            block_index: cur.block_index,
-                            byte_offset: block_len,
-                            column: cur.column,
-                        };
-                        self.doc.place_cursor(start, false);
-                        self.doc.place_cursor(end, true);
-                        self.doc.backspace();
-                    }
-                    let path = self.doc.cursor();
-                    self.doc.set_block_database_ref(
-                        &path,
-                        Some(editor_core::DatabaseRef {
-                            database_id: db_id,
-                            view_id: None,
-                        }),
-                    );
-                    self.doc.set_database_view_label(&path, &title);
+                    self.insert_database_button(&db_id, &title);
+                } else if self.doc.cursor().column.is_some() {
+                    self.doc.execute_slash_command(BlockKind::Table);
                 }
             }
             SlashAction::Template => {
@@ -2693,26 +2674,32 @@ impl App {
                 },
                 Key::Named(NamedKey::Backspace) if alt && !self.database_focused => {
                     if self.doc.has_block_selection() {
-                        self.doc.delete_selected_blocks();
-                        self.refresh_media_cache();
-                    } else {
+                        if !self.try_confirm_delete_selected_database_block() {
+                            self.doc.delete_selected_blocks();
+                            self.refresh_media_cache();
+                        }
+                    } else if !self.try_confirm_delete_database_block() {
                         self.doc.delete_block();
                     }
                     self.desired_column = None;
                 }
                 Key::Named(NamedKey::Backspace) => {
                     if self.doc.has_block_selection() {
-                        self.doc.delete_selected_blocks();
-                        self.refresh_media_cache();
-                    } else {
+                        if !self.try_confirm_delete_selected_database_block() {
+                            self.doc.delete_selected_blocks();
+                            self.refresh_media_cache();
+                        }
+                    } else if !self.try_confirm_delete_database_block() {
                         self.doc.delete_word_left();
                     }
                 }
                 Key::Named(NamedKey::Delete) => {
                     if self.doc.has_block_selection() {
-                        self.doc.delete_selected_blocks();
-                        self.refresh_media_cache();
-                    } else {
+                        if !self.try_confirm_delete_selected_database_block() {
+                            self.doc.delete_selected_blocks();
+                            self.refresh_media_cache();
+                        }
+                    } else if !self.try_confirm_delete_database_block() {
                         self.doc.delete_word_right();
                     }
                 }
@@ -2850,22 +2837,22 @@ impl App {
             }
             Key::Named(NamedKey::Backspace) => {
                 if self.doc.has_block_selection() {
-                    self.doc.delete_selected_blocks();
-                    self.refresh_media_cache();
-                } else if self.try_confirm_delete_database_block() {
-                    // Handled (deleted with confirmation or cancelled).
-                } else {
+                    if !self.try_confirm_delete_selected_database_block() {
+                        self.doc.delete_selected_blocks();
+                        self.refresh_media_cache();
+                    }
+                } else if !self.try_confirm_delete_database_block() {
                     self.doc.backspace();
                 }
                 self.after_text_insert();
             }
             Key::Named(NamedKey::Delete) => {
                 if self.doc.has_block_selection() {
-                    self.doc.delete_selected_blocks();
-                    self.refresh_media_cache();
-                } else if self.try_confirm_delete_database_block() {
-                    // Handled (deleted with confirmation or cancelled).
-                } else {
+                    if !self.try_confirm_delete_selected_database_block() {
+                        self.doc.delete_selected_blocks();
+                        self.refresh_media_cache();
+                    }
+                } else if !self.try_confirm_delete_database_block() {
                     self.doc.delete_forward();
                 }
             }
@@ -3149,8 +3136,15 @@ impl App {
             }
             return;
         }
-        if self.pane_divider_hit(lx, ly) {
-            self.pane_divider_drag = Some((lx, ly));
+        if let Some(hit) = self.pane_divider_hit(lx, ly) {
+            if let Some(window) = &self.window {
+                use winit::window::CursorIcon;
+                window.set_cursor(match hit.orientation {
+                    app_panes::SplitOrientation::Vertical => CursorIcon::EwResize,
+                    app_panes::SplitOrientation::Horizontal => CursorIcon::NsResize,
+                });
+            }
+            self.pane_divider_drag = Some(hit);
             self.request_redraw();
             return;
         }
@@ -4268,7 +4262,13 @@ impl App {
                         stops,
                         band_color,
                         band_strength,
-                    } => renderer.set_backdrop_gradient(*stops, *band_color, *band_strength),
+                        pattern,
+                    } => renderer.set_backdrop_gradient(
+                        renderer::themes::BgDef::expand_stops(stops),
+                        *band_color,
+                        *band_strength,
+                        pattern.as_id(),
+                    ),
                     renderer::themes::BgDef::Solid => renderer.set_background("none"),
                 }
             }

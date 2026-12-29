@@ -28,7 +28,8 @@ pub use views::{
     BufferHit, BufferTabView, CaretStyle, DB_ADD_PROP_W, DB_COL_W, DB_FIRST_COL_W,
     DB_MIN_GHOST_ROWS, DB_ROW_H, DatabaseView, DbColumnView, DbHit, DbHoverView, DbPopoverKind,
     DbPopoverView, EMOJI_COLS, EMOJI_VISIBLE_ROWS, EmojiView, FontDropdownView, HeaderHit,
-    HeaderView, HomeDocView, HomeHit, HomeView, InactiveDbView, LinkPopupView, LinkPreviewView,
+    HeaderView, HomeDocView, HomeHit, HomeView, InactiveDbView, LinkPopupView, LinkPreviewDatabase,
+    LinkPreviewView,
     PaneDocView, PanelHeaderButton, PanelSide, RightPanelView, RowCaret, RowCaretKind, RowPropHit,
     RowPropItemView, RowPropsView, SettingsView, SidebarRowView, SidebarView, SlashView,
     StatusView, SwitcherRowView, SwitcherView, TableFocusView, ToolbarAction, ToolbarView,
@@ -64,9 +65,15 @@ pub const PANEL_HEADER_H: f32 = 36.0;
 /// Height of the File Explorer action row (create file/folder
 /// icons) directly below the header border, above the tree.
 pub const PANEL_ACTION_ROW_H: f32 = 32.0;
-pub const TOOLBAR_H: f32 = 40.0;
-/// Height of the bottom status bar (excluded from the document viewport).
-pub const STATUS_H: f32 = 26.0;
+pub const TOOLBAR_H: f32 = 52.0;
+/// Height of the bottom status bar band (including outer gap).
+pub const STATUS_H: f32 = 42.0;
+/// Gap around every floating card surface (px).
+pub const CARD_GAP: f32 = 8.0;
+/// Corner radius of every floating card surface (px).
+pub const CARD_RADIUS: f32 = 12.0;
+/// Border width of every floating card surface (px).
+pub const CARD_BORDER_W: f32 = 1.0;
 
 /// Icon name for a panel item's header switcher button.
 fn panel_item_icon(item: crate::PanelItem) -> &'static str {
@@ -380,6 +387,7 @@ pub(crate) struct EditorPalette {
     pub divider: [f32; 4],
     pub bullet: [f32; 4],
     pub code_span_bg: [f32; 4],
+    pub db_row: [f32; 4],
     pub table_header: [f32; 4],
     pub table_sep: [f32; 4],
     pub table_focus: [f32; 4],
@@ -431,6 +439,7 @@ pub(crate) const EDITOR_DARK: EditorPalette = EditorPalette {
     divider: [0.45, 0.47, 0.50, 1.0],
     bullet: [0.75, 0.77, 0.80, 1.0],
     code_span_bg: [0.18, 0.20, 0.23, 1.0],
+    db_row: [0.16, 0.19, 0.24, 1.0],
     table_header: [0.15, 0.16, 0.18, 0.95],
     table_sep: [0.30, 0.32, 0.35, 1.0],
     table_focus: [0.40, 0.60, 0.95, 1.0],
@@ -463,6 +472,7 @@ pub(crate) const EDITOR_LIGHT: EditorPalette = EditorPalette {
     divider: [0.72, 0.72, 0.70, 1.0],
     bullet: [0.45, 0.47, 0.50, 1.0],
     code_span_bg: [0.9804, 0.9569, 0.9294, 1.0],
+    db_row: [0.91, 0.93, 0.97, 1.0],
     table_header: [0.93, 0.93, 0.92, 0.95],
     table_sep: [0.78, 0.78, 0.76, 1.0],
     table_focus: [0.25, 0.50, 0.85, 1.0],
@@ -1124,6 +1134,8 @@ struct LaidOutBlock {
     attachment_id: Option<String>,
     is_empty: bool,
     kind: BlockKind,
+    /// Atomic page-link / database button block: never shows a caret.
+    non_editable: bool,
     /// Screen x of the text (after indent + prefix).
     left: f32,
     /// Screen x where indent/prefixes begin.
@@ -1157,6 +1169,7 @@ struct FrameBlock {
     attachment_id: Option<String>,
     is_empty: bool,
     kind: BlockKind,
+    non_editable: bool,
     left: f32,
     buffer: Rc<Buffer>,
     /// Table cells in screen coords: (row, col, x1, y1, x2, y2).
@@ -1789,6 +1802,199 @@ fn create_instanced_quad_pipeline(
     })
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct RoundedQuadInstance {
+    pub(crate) pos: [f32; 2],
+    pub(crate) size: [f32; 2],
+    pub(crate) color: [f32; 4],
+    pub(crate) border_color: [f32; 4],
+    pub(crate) radius: f32,
+    pub(crate) border_width: f32,
+    pub(crate) _pad: [f32; 2],
+}
+
+const ROUNDED_QUAD_SHADER: &str = r#"
+struct Globals {
+    screen_size: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+struct VsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) border_color: vec4<f32>,
+    @location(4) params: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) border_color: vec4<f32>,
+    @location(4) params: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32, inst: VsIn) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0),
+        vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0),
+    );
+    let local_pos = corners[vid] * inst.size;
+    let pixel_pos = inst.pos + local_pos;
+    let ndc = (pixel_pos / globals.screen_size) * 2.0 - 1.0;
+
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out.local_pos = local_pos;
+    out.size = inst.size;
+    out.color = inst.color;
+    out.border_color = inst.border_color;
+    out.params = inst.params;
+    return out;
+}
+
+fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p - half_size) - (half_size - vec2<f32>(r));
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let half_size = in.size * 0.5;
+    let r = min(in.params.x, min(half_size.x, half_size.y));
+    let bw = max(in.params.y, 0.0);
+    let d = rounded_box_sdf(in.local_pos, half_size, r);
+    let aa = max(fwidth(d), 0.5);
+    let outer = 1.0 - smoothstep(-aa, aa, d);
+    if outer <= 0.001 {
+        discard;
+    }
+    var col = in.color.rgb;
+    var alpha = in.color.a;
+    if bw > 0.0 && in.border_color.a > 0.001 {
+        let inner = 1.0 - smoothstep(-aa, aa, d + bw);
+        let ring = clamp(1.0 - inner, 0.0, 1.0) * in.border_color.a;
+        if alpha <= 0.001 {
+            col = in.border_color.rgb;
+            alpha = ring;
+        } else {
+            col = mix(col, in.border_color.rgb, ring);
+            alpha = max(alpha, ring);
+        }
+    }
+    if alpha <= 0.001 {
+        discard;
+    }
+    return vec4<f32>(col, alpha * outer);
+}
+"#;
+
+fn create_rounded_quad_pipeline(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    globals_layout: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("Rounded Quad Shader"),
+        source: wgpu::ShaderSource::Wgsl(ROUNDED_QUAD_SHADER.into()),
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Rounded Quad Pipeline Layout"),
+        bind_group_layouts: &[Some(globals_layout)],
+        immediate_size: 0,
+    });
+    let vertex_buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<RoundedQuadInstance>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 8,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 16,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 32,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+        ],
+    })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Rounded Quad Pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &vertex_buffers,
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Insets internal edges of a split pane rect by `CARD_GAP / 2` so adjacent
+/// floating panes always sit `CARD_GAP` pixels apart while outer edges align
+/// cleanly with the surrounding work-area gap.
+pub(crate) fn inset_floating_pane_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    work_x: f32,
+    work_y: f32,
+    work_w: f32,
+    work_h: f32,
+) -> (f32, f32, f32, f32) {
+    let half = CARD_GAP * 0.5;
+    let eps = 0.5;
+    let left_pad = if x > work_x + eps { half } else { 0.0 };
+    let top_pad = if y > work_y + eps { half } else { 0.0 };
+    let right_pad = if x + w < work_x + work_w - eps { half } else { 0.0 };
+    let bottom_pad = if y + h < work_y + work_h - eps { half } else { 0.0 };
+    (
+        x + left_pad,
+        y + top_pad,
+        (w - left_pad - right_pad).max(0.0),
+        (h - top_pad - bottom_pad).max(0.0),
+    )
+}
+
 /// Fullscreen textured-triangle blit of the cached scene texture.
 fn create_blit_pipeline(
     device: &wgpu::Device,
@@ -2374,6 +2580,7 @@ pub struct Renderer {
     overlay_text_renderer: TextRenderer,
     viewport: Viewport,
     quad_pipeline: wgpu::RenderPipeline,
+    rounded_quad_pipeline: wgpu::RenderPipeline,
     corner_pipeline: wgpu::RenderPipeline,
     corner_params_buf: wgpu::Buffer,
     corner_bind_group: wgpu::BindGroup,
@@ -2546,6 +2753,8 @@ pub struct Renderer {
     delete_dialog_step_at: Instant,
     unsaved_save_all_visible: bool,
     last_link_hits: Vec<(f32, f32, f32, f32, String)>,
+    /// Database id -> hosting page id (for database button links).
+    database_page_ids: HashMap<String, String>,
     /// (x, thumb_y, w, thumb_h, track_top, track_h)
     last_scrollbar: Option<(f32, f32, f32, f32, f32, f32)>,
     /// Scrollbar fade (0 = idle-hidden … 1 = fully shown):
@@ -2628,10 +2837,18 @@ pub struct Renderer {
     backdrop: backdrop::Backdrop,
     /// Frosted-surface rects collected during `draw_frame_quads`.
     pending_frost: Vec<QuadInstance>,
+    /// Rounded frosted-surface rects drawn in the scene pass.
+    pending_rounded_frost: Vec<RoundedQuadInstance>,
+    /// Solid rounded card fills drawn before doc quads in the scene pass.
+    pending_card_quads: Vec<RoundedQuadInstance>,
+    /// Crisp 1px rounded borders drawn after doc quads/media in the scene pass.
+    pending_card_borders: Vec<RoundedQuadInstance>,
     /// Toolbar/status-bar frost quads: drawn in the OVERLAY
     /// pass (above doc text) so scrolling content hides behind
     /// the blurry bars instead of painting over them.
     pending_bar_frost: Vec<QuadInstance>,
+    /// Rounded toolbar/status-bar frost cards drawn in the overlay pass.
+    pending_bar_rounded_frost: Vec<RoundedQuadInstance>,
     pending_overlay_frost: Vec<QuadInstance>,
     depth_texture: Option<wgpu::Texture>,
     last_snow_frame: Option<Instant>,
@@ -3239,6 +3456,8 @@ impl Renderer {
             include_str!("shadow.wgsl"),
             "Shadow",
         );
+        let rounded_quad_pipeline =
+            create_rounded_quad_pipeline(&device, config.format, &globals_layout);
         let (blit_pipeline, blit_layout, scene_blit_layout, blit_sampler) =
             create_blit_pipeline(&device, config.format);
         let media_pipeline =
@@ -3414,6 +3633,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             overlay_text_renderer,
             viewport,
             quad_pipeline,
+            rounded_quad_pipeline,
             corner_pipeline,
             corner_params_buf,
             corner_bind_group,
@@ -3535,6 +3755,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             delete_dialog_step_at: Instant::now(),
             unsaved_save_all_visible: false,
             last_link_hits: Vec::new(),
+            database_page_ids: HashMap::new(),
             last_scrollbar: None,
             scrollbar_alpha: Spring::hover(),
             scrollbar_hot: false,
@@ -3583,7 +3804,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             bloom,
             backdrop,
             pending_frost: Vec::new(),
+            pending_rounded_frost: Vec::new(),
+            pending_card_quads: Vec::new(),
+            pending_card_borders: Vec::new(),
             pending_bar_frost: Vec::new(),
+            pending_bar_rounded_frost: Vec::new(),
             pending_overlay_frost: Vec::new(),
             depth_texture: None,
             last_snow_frame: None,
@@ -3880,11 +4105,13 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     /// caller chooses gradient vs solid vs wallpaper.
     pub fn set_backdrop_gradient(
         &mut self,
-        stops: [[f32; 3]; 3],
+        stops: [[f32; 3]; 6],
         band_color: [f32; 3],
         band_strength: f32,
+        pattern: f32,
     ) {
-        self.backdrop.set_gradient(stops, band_color, band_strength);
+        self.backdrop
+            .set_gradient(stops, band_color, band_strength, pattern);
         self.scene_epoch += 1;
     }
 
@@ -5338,6 +5565,13 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
+    pub fn set_database_page_ids(&mut self, ids: &HashMap<String, String>) {
+        if self.database_page_ids != *ids {
+            self.database_page_ids = ids.clone();
+            self.scene_epoch += 1;
+        }
+    }
+
     fn set_tick(set: &HashSet<String>) -> u64 {
         let mut tick = 0u64;
         for item in set {
@@ -5421,6 +5655,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             .frame_blocks
             .iter()
             .find(|b| b.path == path_from_cursor(&cursor))?;
+        if block.non_editable {
+            return None;
+        }
         if block.kind == BlockKind::Table {
             if let Some(tf) = &self.last_table_focus
                 && block.path.column.is_none()
@@ -5727,6 +5964,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             .frame_blocks
             .iter()
             .find(|b| b.path == path_from_cursor(&cursor))?;
+        if block.non_editable {
+            return None;
+        }
         let color = self.caret_color(1.0);
         let style = self.doc_caret_style;
         let (line_y_off, line_h) = match style {
@@ -6957,6 +7197,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     attachment_id: None,
                     is_empty: true,
                     kind: block.kind,
+                    non_editable: block.is_non_editable_link(),
                     left: base_x + block.level as f32 * LEVEL_INDENT,
                     prefix_left: base_x + block.level as f32 * LEVEL_INDENT,
                     table_cells: Vec::new(),
@@ -7090,6 +7331,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     attachment_id: None,
                     is_empty: true,
                     kind: block.kind,
+                    non_editable: block.is_non_editable_link(),
                     left: base_x,
                     prefix_left: base_x,
                     table_cells: Vec::new(),
@@ -7139,6 +7381,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                                 .all(|cell| cell.iter().all(|s| s.text.is_empty()))
                         }),
                         kind: BlockKind::Table,
+                        non_editable: false,
                         left: base_x,
                         prefix_left: base_x,
                         table_cells: Vec::new(),
@@ -7410,6 +7653,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                             .all(|cell| cell.iter().all(|s| s.text.is_empty()))
                     }),
                     kind: BlockKind::Table,
+                    non_editable: false,
                     left: base_x,
                     prefix_left: base_x,
                     table_cells: cells,
@@ -7442,6 +7686,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     (Some(label), measured + 14.0)
                 }
                 BlockKind::Quote => (None, 20.0),
+                BlockKind::DatabaseView => (None, 28.0),
                 BlockKind::Footnote => {
                     let label = format!("[{}]", block.language.as_deref().unwrap_or("?"));
                     let measured = self.measure_prefix(&label, metrics);
@@ -7470,6 +7715,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 } else {
                     "square"
                 }),
+                BlockKind::DatabaseView => Some("table"),
                 _ => None,
             });
             let text_left = prefix_left + prefix_width;
@@ -7504,9 +7750,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         }
                         None => (None, max_width, 80.0),
                     },
-                    BlockKind::Audio | BlockKind::File | BlockKind::DatabaseView => {
-                        (None, max_width, 56.0)
-                    }
+                    BlockKind::Audio | BlockKind::File => (None, max_width, 56.0),
                     _ => (None, 0.0, 0.0),
                 };
                 let offset = if block.kind == BlockKind::Image
@@ -7515,7 +7759,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     height + 8.0
                 } else if matches!(
                     block.kind,
-                    BlockKind::Audio | BlockKind::Video | BlockKind::File | BlockKind::DatabaseView
+                    BlockKind::Audio | BlockKind::Video | BlockKind::File
                 ) {
                     // Centre the placeholder label in its row.
                     ((height - metrics.line_height) / 2.0).max(0.0)
@@ -7541,7 +7785,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 media_offset + est_buffer_h
             } else if matches!(
                 block.kind,
-                BlockKind::Audio | BlockKind::Video | BlockKind::File | BlockKind::DatabaseView
+                BlockKind::Audio | BlockKind::Video | BlockKind::File
             ) {
                 media_height.max(est_buffer_h)
             } else {
@@ -7569,6 +7813,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     attachment_id: block.attachment_id.clone(),
                     is_empty: block.is_text_empty(),
                     kind: block.kind,
+                    non_editable: block.is_non_editable_link(),
                     left: text_left,
                     prefix_left,
                     table_cells: Vec::new(),
@@ -7921,7 +8166,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 media_offset + buffer_height
             } else if matches!(
                 block.kind,
-                BlockKind::Audio | BlockKind::Video | BlockKind::File | BlockKind::DatabaseView
+                BlockKind::Audio | BlockKind::Video | BlockKind::File
             ) {
                 media_height.max(buffer_height)
             } else {
@@ -7944,6 +8189,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 attachment_id: block.attachment_id.clone(),
                 is_empty: block.is_text_empty(),
                 kind: block.kind,
+                non_editable: block.is_non_editable_link(),
                 left: text_left,
                 prefix_left,
                 table_cells: Vec::new(),
@@ -8015,6 +8261,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     attachment_id: block.attachment_id.clone(),
                     is_empty: block.is_empty,
                     kind: block.kind,
+                    non_editable: block.non_editable,
                     left: block.left,
                     buffer: block.buffer.clone(),
                     table_cells: block
@@ -8202,6 +8449,33 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         w
     }
 
+    /// Like `push_overlay_text`, but bold (for rich hover-card titles).
+    #[allow(clippy::too_many_arguments)]
+    fn push_overlay_bold_text(
+        &mut self,
+        specs: &mut Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)>,
+        text: &str,
+        x: f32,
+        y: f32,
+        bounds: TextBounds,
+        rgb: (u8, u8, u8),
+        alpha: f32,
+        font_size: f32,
+        line_height: f32,
+        width: f32,
+    ) {
+        let mut buf = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
+        buf.set_size(Some(width), None);
+        let color = faded(self.theme.popup_text(rgb), alpha);
+        let attrs = Attrs::new()
+            .family(Family::Name(&self.ui_font))
+            .weight(Weight::BOLD)
+            .color(color);
+        buf.set_text(text, &attrs, Shaping::Advanced, None);
+        buf.shape_until_scroll(&mut self.font_system, false);
+        specs.push((Rc::new(buf), x, y, bounds, color));
+    }
+
     /// Shared popup-window chrome: soft shadow + frosted-glass
     /// surface + crisp border, all scaled by the popup fade alpha.
     #[allow(clippy::too_many_arguments)]
@@ -8268,6 +8542,34 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 pos: [panel_x, TOOLBAR_H + PANEL_HEADER_H],
                 size: [width, 1.0],
                 color: self.theme.border4(1.0),
+            });
+        }
+    }
+
+    /// Screen rectangle of a full-width, single-line database button
+    /// row (spans the whole text track, at normal line height).
+    fn database_row_rect(&self, block: &LaidOutBlock, top_screen: f32) -> (f32, f32, f32, f32) {
+        (block.track_left, top_screen, block.width, block.height)
+    }
+
+    /// Flat tinted row background with a subtle hover highlight.
+    fn push_database_row(
+        &self,
+        quads: &mut Vec<QuadInstance>,
+        rect: (f32, f32, f32, f32),
+        hovered: bool,
+    ) {
+        let (x, y, w, h) = rect;
+        quads.push(QuadInstance {
+            pos: [x, y],
+            size: [w, h],
+            color: self.editor_palette.db_row,
+        });
+        if hovered {
+            quads.push(QuadInstance {
+                pos: [x, y],
+                size: [w, h],
+                color: self.editor_palette.flash4(0.10),
             });
         }
     }
@@ -8712,11 +9014,30 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         shadow_quads: &mut Vec<QuadInstance>,
         ruled_lines: bool,
         line_numbers: bool,
+        mouse_pos: (f32, f32),
         text_specs: &mut Vec<(Rc<Buffer>, f32, f32, TextBounds, Color)>,
     ) -> PopupRects {
         self.pending_frost.clear();
+        self.pending_rounded_frost.clear();
+        self.pending_card_quads.clear();
+        self.pending_card_borders.clear();
         self.pending_bar_frost.clear();
+        self.pending_bar_rounded_frost.clear();
         self.pending_overlay_frost.clear();
+        let panel_bottom = if home.is_none() && settings.is_none() {
+            self.logical_height() - STATUS_H
+        } else {
+            self.logical_height() - CARD_GAP
+        };
+        let panel_h = (panel_bottom - TOOLBAR_H).max(0.0);
+        // Full-window main background shown inside all gaps between floating cards.
+        if self.backdrop_on() {
+            self.pending_frost.push(QuadInstance {
+                pos: [0.0, 0.0],
+                size: [self.logical_width(), self.logical_height()],
+                color: [1.0, 1.0, 1.0, 1.0],
+            });
+        }
         self.last_sidebar_trash_hits.clear();
         self.last_right_trash_hits.clear();
         self.last_gutter_hits.clear();
@@ -8724,9 +9045,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         self.last_block_menu_panels = (None, None);
         self.last_blur_slider = None;
         self.last_toggle_hits.clear();
-        let settings_pane_id = settings.map(|view| view.pane_id);
-        let active_settings = settings_pane_id == self.active_pane_id;
-        let show_doc = database.is_none() && !active_settings && home.is_none();
+        let show_doc = database.is_none() && settings.is_none() && home.is_none();
         // Top toolbar (full width, above the panels). Its
         // background draws ON TOP of doc content (frost bars
         // in the overlay pass; the flat bar is deferred to
@@ -8737,16 +9056,19 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // The bar frosts over blurred scene content in every
         // preset (sampled in the overlay pass), so it is queued
         // unconditionally; the flat-toolbar path is gone.
-        self.pending_bar_frost.push(QuadInstance {
-            pos: [0.0, 0.0],
-            size: [self.logical_width(), TOOLBAR_H],
+        let toolbar_y = CARD_GAP;
+        let toolbar_h = (TOOLBAR_H - 2.0 * CARD_GAP).max(0.0);
+        self.pending_bar_rounded_frost.push(RoundedQuadInstance {
+            pos: [CARD_GAP, toolbar_y],
+            size: [(self.logical_width() - 2.0 * CARD_GAP).max(0.0), toolbar_h],
             color: self.theme.panel_dark4(1.0),
+            border_color: self.theme.border4(1.0),
+            radius: CARD_RADIUS,
+            border_width: CARD_BORDER_W,
+            _pad: [0.0, 0.0],
         });
-        let toolbar_border = QuadInstance {
-            pos: [0.0, TOOLBAR_H - 1.0],
-            size: [self.logical_width(), 1.0],
-            color: self.theme.border4(1.0),
-        };
+        let toolbar_btn_y = toolbar_y + 4.0;
+        let toolbar_btn_h = (toolbar_h - 8.0).max(0.0);
         self.last_toolbar_hits.clear();
         self.last_window_control_hits.clear();
         self.last_panel_header_hits.clear();
@@ -8760,7 +9082,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 continue;
             }
             self.last_toolbar_hits
-                .push((bx, 6.0, bw, TOOLBAR_H - 12.0, action));
+                .push((bx, toolbar_btn_y, bw, toolbar_btn_h, action));
             let (icon, enabled) = match action {
                 ToolbarAction::ToggleLeft => ("panel-left", true),
                 ToolbarAction::ToggleRight => ("panel-right", true),
@@ -8785,8 +9107,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             };
             if hover_a > 0.001 {
                 overlay_quads.push(QuadInstance {
-                    pos: [bx, 6.0],
-                    size: [bw, TOOLBAR_H - 12.0],
+                    pos: [bx, toolbar_btn_y],
+                    size: [bw, toolbar_btn_h],
                     color: self.theme.raised4(hover_a),
                 });
             }
@@ -8799,7 +9121,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 icon,
                 &color,
                 bx + (bw - 18.0) / 2.0,
-                (TOOLBAR_H - 18.0) / 2.0,
+                toolbar_y + (toolbar_h - 18.0) / 2.0,
                 18.0,
                 1.0,
                 overlay_media_instances,
@@ -8820,12 +9142,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             (WindowControl::Close, self.logical_width() - 40.0, "x"),
         ] {
             self.last_window_control_hits
-                .push((bx, 0.0, 40.0, TOOLBAR_H, control));
+                .push((bx, toolbar_y, 40.0, toolbar_h, control));
             self.push_icon(
                 icon,
                 &self.theme.icon.clone(),
                 bx + 12.0,
-                12.0,
+                toolbar_y + (toolbar_h - 16.0) / 2.0,
                 16.0,
                 1.0,
                 overlay_media_instances,
@@ -8834,19 +9156,37 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         }
         // Left panel background + selected row + divider.
         if sidebar.open {
+            let left_w = (sidebar.width - CARD_GAP).max(0.0);
             if self.backdrop_on() {
-                self.pending_frost.push(QuadInstance {
-                    pos: [0.0, TOOLBAR_H],
-                    size: [sidebar.width, self.logical_height() - TOOLBAR_H],
+                self.pending_rounded_frost.push(RoundedQuadInstance {
+                    pos: [CARD_GAP, TOOLBAR_H],
+                    size: [left_w, panel_h],
                     color: self.theme.panel4(1.0),
+                    border_color: self.theme.border4(1.0),
+                    radius: CARD_RADIUS,
+                    border_width: CARD_BORDER_W,
+                    _pad: [0.0, 0.0],
                 });
             } else {
-                quads.push(QuadInstance {
-                    pos: [0.0, TOOLBAR_H],
-                    size: [sidebar.width, self.logical_height() - TOOLBAR_H],
+                self.pending_card_quads.push(RoundedQuadInstance {
+                    pos: [CARD_GAP, TOOLBAR_H],
+                    size: [left_w, panel_h],
                     color: self.theme.panel4(1.0),
+                    border_color: [0.0; 4],
+                    radius: CARD_RADIUS,
+                    border_width: 0.0,
+                    _pad: [0.0, 0.0],
                 });
             }
+            self.pending_card_borders.push(RoundedQuadInstance {
+                pos: [CARD_GAP, TOOLBAR_H],
+                size: [left_w, panel_h],
+                color: [0.0; 4],
+                border_color: self.theme.border4(1.0),
+                radius: CARD_RADIUS,
+                border_width: CARD_BORDER_W,
+                _pad: [0.0, 0.0],
+            });
             // Left icons ride the panel's moving (right) edge
             // during slide animations: offset by the width delta
             // from steady state, mirroring the right panel whose
@@ -8857,8 +9197,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 media_instances,
                 media_draws,
                 PanelSide::Left,
-                0.0,
-                sidebar.width,
+                CARD_GAP,
+                left_w,
                 &sidebar.header,
                 true,
                 slide_offset,
@@ -8870,8 +9210,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 media_instances,
                 media_draws,
                 PanelSide::Left,
-                0.0,
-                sidebar.width,
+                CARD_GAP,
+                left_w,
                 &sidebar.actions,
                 false,
                 slide_offset,
@@ -8880,15 +9220,15 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 let row_y = row.y + row.y_offset;
                 if self.tree_drop_node.as_deref() == Some(row.node_id.as_str()) {
                     quads.push(QuadInstance {
-                        pos: [0.0, row_y],
-                        size: [sidebar.width, SIDEBAR_ROW_H],
+                        pos: [CARD_GAP, row_y],
+                        size: [left_w, SIDEBAR_ROW_H],
                         color: self.theme.sel_soft4(row.alpha),
                     });
                 }
                 if row.selected {
                     quads.push(QuadInstance {
-                        pos: [0.0, sidebar.selected_y.unwrap_or(row_y)],
-                        size: [sidebar.width, SIDEBAR_ROW_H],
+                        pos: [CARD_GAP, sidebar.selected_y.unwrap_or(row_y)],
+                        size: [left_w, SIDEBAR_ROW_H],
                         color: if sidebar.focused {
                             self.theme.sel_soft4(row.alpha)
                         } else {
@@ -8897,8 +9237,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     });
                 } else if row.hover_p > 0.001 {
                     quads.push(QuadInstance {
-                        pos: [0.0, row_y],
-                        size: [sidebar.width, SIDEBAR_ROW_H],
+                        pos: [CARD_GAP, row_y],
+                        size: [left_w, SIDEBAR_ROW_H],
                         color: self.theme.hover_color(row.alpha * row.hover_p),
                     });
                 }
@@ -8907,7 +9247,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 } else {
                     self.theme.icon.clone()
                 };
-                let x = slide_offset + 10.0 + row.depth as f32 * 16.0;
+                let x = CARD_GAP + slide_offset + 10.0 + row.depth as f32 * 16.0;
                 // Kind icon normally; hovering an expandable row
                 // crossfades it into the expand/collapse chevron.
                 // Clipped to the (possibly animating) panel width so
@@ -8988,26 +9328,44 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // Right panel background + selected row + divider.
         if right.open {
             let panel_x = self.logical_width() - right.width;
+            let right_w = (right.width - CARD_GAP).max(0.0);
             if self.backdrop_on() {
-                self.pending_frost.push(QuadInstance {
+                self.pending_rounded_frost.push(RoundedQuadInstance {
                     pos: [panel_x, TOOLBAR_H],
-                    size: [right.width, self.logical_height() - TOOLBAR_H],
+                    size: [right_w, panel_h],
                     color: self.theme.panel4(1.0),
+                    border_color: self.theme.border4(1.0),
+                    radius: CARD_RADIUS,
+                    border_width: CARD_BORDER_W,
+                    _pad: [0.0, 0.0],
                 });
             } else {
-                quads.push(QuadInstance {
+                self.pending_card_quads.push(RoundedQuadInstance {
                     pos: [panel_x, TOOLBAR_H],
-                    size: [right.width, self.logical_height() - TOOLBAR_H],
+                    size: [right_w, panel_h],
                     color: self.theme.panel4(1.0),
+                    border_color: [0.0; 4],
+                    radius: CARD_RADIUS,
+                    border_width: 0.0,
+                    _pad: [0.0, 0.0],
                 });
             }
+            self.pending_card_borders.push(RoundedQuadInstance {
+                pos: [panel_x, TOOLBAR_H],
+                size: [right_w, panel_h],
+                color: [0.0; 4],
+                border_color: self.theme.border4(1.0),
+                radius: CARD_RADIUS,
+                border_width: CARD_BORDER_W,
+                _pad: [0.0, 0.0],
+            });
             self.draw_panel_header(
                 quads,
                 media_instances,
                 media_draws,
                 PanelSide::Right,
                 panel_x,
-                right.width,
+                right_w,
                 &right.header,
                 true,
                 0.0,
@@ -9017,7 +9375,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 if row.selected {
                     quads.push(QuadInstance {
                         pos: [panel_x, right.selected_y.unwrap_or(row_y)],
-                        size: [right.width, SIDEBAR_ROW_H],
+                        size: [right_w, SIDEBAR_ROW_H],
                         color: if right.focused {
                             self.theme.sel_soft4(row.alpha)
                         } else {
@@ -9027,7 +9385,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 } else if row.hover_p > 0.001 {
                     quads.push(QuadInstance {
                         pos: [panel_x, row_y],
-                        size: [right.width, SIDEBAR_ROW_H],
+                        size: [right_w, SIDEBAR_ROW_H],
                         color: self.theme.hover_color(row.alpha * row.hover_p),
                     });
                 }
@@ -9113,34 +9471,53 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 }
             }
         }
-        if home.is_none() {
-            // Editor surface lock: the whole center pane is ALWAYS
-            // solid black (dark presets) or white (light presets) —
-            // gradients/wallpapers only ever show behind the frosted
-            // toolbar/panels/status bar, never behind document text.
-            let center_x = if sidebar.open { sidebar.width } else { 0.0 };
-            let center_right = self.logical_width() - if right.open { right.width } else { 0.0 };
-            quads.push(QuadInstance {
-                pos: [center_x, TOOLBAR_H],
-                size: [
+        if home.is_none() && settings.is_none() {
+            // Each editor split pane floats as its own rounded card with 8px gaps
+            // and a crisp 1px border over the main background.
+            let panes_to_draw: Vec<(f32, f32, f32, f32)> = if !self.pane_rects.is_empty() {
+                self.pane_rects
+                    .iter()
+                    .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
+                    .collect()
+            } else {
+                let center_x = if sidebar.open {
+                    sidebar.width + CARD_GAP
+                } else {
+                    CARD_GAP
+                };
+                let center_right = self.logical_width()
+                    - if right.open {
+                        right.width + CARD_GAP
+                    } else {
+                        CARD_GAP
+                    };
+                vec![(
+                    center_x,
+                    TOOLBAR_H,
                     (center_right - center_x).max(0.0),
                     (self.logical_height() - TOOLBAR_H - STATUS_H).max(0.0),
-                ],
-                color: self.theme.editor_surface4(1.0),
-            });
-        }
-        if home.is_some() {
-            // Home lets the active theme backdrop show through a
-            // soft frost instead of locking the center to the
-            // opaque editor surface.
-            self.pending_frost.push(QuadInstance {
-                pos: [0.0, TOOLBAR_H],
-                size: [
-                    self.logical_width(),
-                    (self.logical_height() - TOOLBAR_H).max(0.0),
-                ],
-                color: self.theme.panel4(0.35),
-            });
+                )]
+            };
+            for (px, py, pw, ph) in panes_to_draw {
+                self.pending_card_quads.push(RoundedQuadInstance {
+                    pos: [px, py],
+                    size: [pw, ph],
+                    color: self.theme.editor_surface4(1.0),
+                    border_color: [0.0; 4],
+                    radius: CARD_RADIUS,
+                    border_width: 0.0,
+                    _pad: [0.0, 0.0],
+                });
+                self.pending_card_borders.push(RoundedQuadInstance {
+                    pos: [px, py],
+                    size: [pw, ph],
+                    color: [0.0; 4],
+                    border_color: self.theme.border4(1.0),
+                    radius: CARD_RADIUS,
+                    border_width: CARD_BORDER_W,
+                    _pad: [0.0, 0.0],
+                });
+            }
         }
         // Doc/database quad range: scissored to the center pane
         // at draw time so scrolled content can't bleed over
@@ -9292,6 +9669,50 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     continue;
                 }
                 let top_screen = laid_out.buffer_top - scroll;
+                if laid_out.kind == BlockKind::DatabaseView {
+                    let rect = self.database_row_rect(laid_out, laid_out.base_top - scroll);
+                    let hovered = mouse_pos.0 >= rect.0
+                        && mouse_pos.0 < rect.0 + rect.2
+                        && mouse_pos.1 >= rect.1
+                        && mouse_pos.1 < rect.1 + rect.3;
+                    self.push_database_row(quads, rect, hovered);
+                    if let Some(page_id) = doc
+                        .block_at_path(
+                            laid_out.path.top,
+                            laid_out.path.column,
+                            laid_out.path.index,
+                        )
+                        .and_then(|b| b.database_ref.as_ref())
+                        .and_then(|r| self.database_page_ids.get(&r.database_id))
+                    {
+                        self.last_link_hits.push((
+                            rect.0,
+                            rect.1,
+                            rect.2,
+                            rect.3,
+                            format!("page:{page_id}"),
+                        ));
+                    }
+                } else if let Some(href) = doc
+                    .block_at_path(
+                        laid_out.path.top,
+                        laid_out.path.column,
+                        laid_out.path.index,
+                    )
+                    .filter(|b| b.is_non_editable_link())
+                    .and_then(|b| b.content.first())
+                    .and_then(|s| s.link.clone())
+                {
+                    // Whole-block page links are clickable across the
+                    // entire row, not just the text span.
+                    self.last_link_hits.push((
+                        laid_out.track_left,
+                        laid_out.base_top - scroll,
+                        laid_out.width,
+                        laid_out.height,
+                        href,
+                    ));
+                }
                 if laid_out.kind == BlockKind::Table {
                     let top = laid_out.base_top - scroll;
                     let grid_x = laid_out.track_left;
@@ -10512,7 +10933,11 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let mut link_preview_rect: Option<(f32, f32, f32, f32)> = None;
         if let Some(lp) = link_preview {
             let panel_w = 340.0f32.min(self.logical_width() - 16.0).max(200.0);
-            let panel_h = 20.0 + lp.lines.len() as f32 * 20.0;
+            let panel_h = if lp.database.is_some() {
+                178.0
+            } else {
+                20.0 + lp.lines.len() as f32 * 20.0
+            };
             let x =
                 lp.x.clamp(8.0, (self.logical_width() - panel_w - 8.0).max(8.0));
             let mut y = lp.y + 6.0 + lp.y_offset;
@@ -10537,43 +10962,60 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 });
             }
         }
-        // Settings page belongs to one pane; other panes retain their
-        // documents and independent layout.
+        // Settings is a standalone floating card filling the work area.
         let mut settings_rect: Option<(f32, f32, f32, f32)> = None;
         if let Some(sv) = settings {
-            let (page_x, page_y, page_w, page_h) = self
-                .pane_rects
-                .iter()
-                .find(|pane| pane.0 == sv.pane_id)
-                .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
-                .unwrap_or_else(|| {
-                    let x = if sidebar.open { sidebar.width } else { 0.0 };
-                    let right_edge =
-                        self.logical_width() - if right.open { right.width } else { 0.0 };
-                    (
-                        x,
-                        TOOLBAR_H,
-                        (right_edge - x).max(0.0),
-                        self.logical_height() - STATUS_H - TOOLBAR_H,
-                    )
-                });
+            let x = if sidebar.open {
+                sidebar.width + CARD_GAP
+            } else {
+                CARD_GAP
+            };
+            let right_edge = self.logical_width()
+                - if right.open {
+                    right.width + CARD_GAP
+                } else {
+                    CARD_GAP
+                };
+            let (page_x, page_y, page_w, page_h) = (
+                x,
+                TOOLBAR_H,
+                (right_edge - x).max(0.0),
+                (self.logical_height() - CARD_GAP - TOOLBAR_H).max(0.0),
+            );
             let settings_column_width = 720.0f32.min((page_w - 2.0 * MARGIN_LEFT).max(100.0));
             let settings_base_x =
                 page_x + ((page_w - settings_column_width) / 2.0).max(MARGIN_LEFT);
             let settings_content_top = page_y + MARGIN_TOP;
             if self.backdrop_on() {
-                self.pending_frost.push(QuadInstance {
+                self.pending_rounded_frost.push(RoundedQuadInstance {
                     pos: [page_x, page_y],
                     size: [page_w, page_h],
                     color: self.theme.raised4(sv.alpha),
+                    border_color: self.theme.border4(sv.alpha),
+                    radius: CARD_RADIUS,
+                    border_width: CARD_BORDER_W,
+                    _pad: [0.0, 0.0],
                 });
             } else {
-                quads.push(QuadInstance {
+                self.pending_card_quads.push(RoundedQuadInstance {
                     pos: [page_x, page_y],
                     size: [page_w, page_h],
                     color: self.theme.panel4(sv.alpha),
+                    border_color: [0.0; 4],
+                    radius: CARD_RADIUS,
+                    border_width: 0.0,
+                    _pad: [0.0, 0.0],
                 });
             }
+            self.pending_card_borders.push(RoundedQuadInstance {
+                pos: [page_x, page_y],
+                size: [page_w, page_h],
+                color: [0.0; 4],
+                border_color: self.theme.border4(sv.alpha),
+                radius: CARD_RADIUS,
+                border_width: CARD_BORDER_W,
+                _pad: [0.0, 0.0],
+            });
             for (i, _) in sv.rows.iter().enumerate() {
                 if i < sv.first_row || i == sv.selected {
                     continue;
@@ -10637,25 +11079,55 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             settings_rect = Some((page_x, page_y, page_w, page_h));
         }
         self.last_settings_rect = settings_rect;
-        // Home screen fills the active center pane (or the whole
-        // area between side panels when no pane rect is available).
+        // Home screen is a standalone floating card filling the work area.
         let home_rect = home.and_then(|hv| {
-            let rect = self
-                .pane_rects
-                .iter()
-                .find(|pane| Some(pane.0) == self.active_pane_id)
-                .map(|(_, x, y, w, h)| (*x, *y, *w, *h))
-                .unwrap_or_else(|| {
-                    let x = if sidebar.open { sidebar.width } else { 0.0 };
-                    let right_edge =
-                        self.logical_width() - if right.open { right.width } else { 0.0 };
-                    (
-                        x,
-                        TOOLBAR_H,
-                        (right_edge - x).max(0.0),
-                        self.logical_height() - TOOLBAR_H,
-                    )
+            let x = if sidebar.open {
+                sidebar.width + CARD_GAP
+            } else {
+                CARD_GAP
+            };
+            let right_edge = self.logical_width()
+                - if right.open {
+                    right.width + CARD_GAP
+                } else {
+                    CARD_GAP
+                };
+            let rect = (
+                x,
+                TOOLBAR_H,
+                (right_edge - x).max(0.0),
+                (self.logical_height() - CARD_GAP - TOOLBAR_H).max(0.0),
+            );
+            if self.backdrop_on() {
+                self.pending_rounded_frost.push(RoundedQuadInstance {
+                    pos: [rect.0, rect.1],
+                    size: [rect.2, rect.3],
+                    color: self.theme.panel4(1.0),
+                    border_color: self.theme.border4(1.0),
+                    radius: CARD_RADIUS,
+                    border_width: CARD_BORDER_W,
+                    _pad: [0.0, 0.0],
                 });
+            } else {
+                self.pending_card_quads.push(RoundedQuadInstance {
+                    pos: [rect.0, rect.1],
+                    size: [rect.2, rect.3],
+                    color: self.theme.panel4(1.0),
+                    border_color: [0.0; 4],
+                    radius: CARD_RADIUS,
+                    border_width: 0.0,
+                    _pad: [0.0, 0.0],
+                });
+            }
+            self.pending_card_borders.push(RoundedQuadInstance {
+                pos: [rect.0, rect.1],
+                size: [rect.2, rect.3],
+                color: [0.0; 4],
+                border_color: self.theme.border4(1.0),
+                radius: CARD_RADIUS,
+                border_width: CARD_BORDER_W,
+                _pad: [0.0, 0.0],
+            });
             self.draw_home(hv, rect, quads, media_instances, media_draws, text_specs)
         });
         self.last_home_rect = home_rect;
@@ -10917,7 +11389,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         }
         // Toolbar bottom border rides the overlay pass (above
         // the bar frost), like the status bar's border/gear.
-        overlay_quads.push(toolbar_border);
+
         (
             slash_rect,
             settings_rect,
@@ -10991,9 +11463,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             // freezing on the cached scene.
             self.scene_epoch += 1;
         }
-        let settings_pane_id = settings.map(|view| view.pane_id);
-        let show_doc =
-            database.is_none() && settings_pane_id != self.active_pane_id && home.is_none();
+        let show_doc = database.is_none() && settings.is_none() && home.is_none();
         // Field-caret raw positions are rebuilt by this frame's
         // draw; clear up front so fast-path frames (which skip
         // the draw sections) can't leave stale samples behind.
@@ -11021,8 +11491,6 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let mut pane_signature = 0xcbf29ce484222325u64;
         for pane in inactive_panes {
             pane_signature ^= pane.id;
-            pane_signature = pane_signature.wrapping_mul(0x100000001b3);
-            pane_signature ^= pane.settings_page as u64;
             pane_signature = pane_signature.wrapping_mul(0x100000001b3);
             pane_signature ^= pane.doc.revision();
             pane_signature = pane_signature.wrapping_mul(0x100000001b3);
@@ -11258,7 +11726,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     base_x: pane_base_x,
                     column_width: pane_column_width,
                     content_top: py + MARGIN_TOP,
-                    show_doc: !pane.settings_page && pane.database.is_none(),
+                    show_doc: pane.database.is_none(),
                     header: Some(&pane_header),
                     surface_left: px,
                     surface_top: py,
@@ -11365,6 +11833,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             &mut shadow_quads,
             ruled_lines,
             line_numbers,
+            mouse_pos,
             &mut extra_specs,
         );
         let mut doc_media = doc_media;
@@ -11401,7 +11870,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             inactive_row_props,
         ) in &inactive_layouts
         {
-            if settings.is_some_and(|view| view.pane_id == *_id) {
+            if settings.is_some() {
                 continue;
             }
             let start = quads.len();
@@ -11810,6 +12279,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                             color: self.editor_palette.divider,
                         });
                     }
+                    BlockKind::DatabaseView => {
+                        let rect = self.database_row_rect(block, y);
+                        self.push_database_row(&mut quads, rect, false);
+                    }
                     _ => {}
                 }
                 for (_, _, x1, y1, x2, y2) in &block.table_cells {
@@ -11982,46 +12455,25 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 self.last_scrollbar = None;
             }
         }
-        // Panel dividers draw LAST among the pane backgrounds:
-        // the editor surface, settings page, and database grid
-        // all start at the left panel's edge x, so any divider
-        // pushed before them gets painted over (the right
-        // divider survived only because those quads end at its
-        // x instead of starting there). Popups use the overlay
-        // pass and still draw above the dividers.
-        if sidebar.open {
-            quads.push(QuadInstance {
-                pos: [sidebar.width, TOOLBAR_H],
-                size: [1.0, self.logical_height() - TOOLBAR_H],
-                color: self.theme.border4(1.0),
-            });
-        }
-        if right.open {
-            quads.push(QuadInstance {
-                pos: [self.logical_width() - right.width, TOOLBAR_H],
-                size: [1.0, self.logical_height() - TOOLBAR_H],
-                color: self.theme.border4(1.0),
-            });
-        }
-        // Bottom status bar (background; text is added via extra_specs).
+        // Bottom status bar floats as its own rounded card with 8px gaps.
         if settings.is_none() && home.is_none() {
-            let bar_y = self.logical_height() - STATUS_H;
-            self.pending_bar_frost.push(QuadInstance {
-                pos: [0.0, bar_y],
-                size: [self.logical_width(), STATUS_H],
+            let bar_y = self.logical_height() - STATUS_H + CARD_GAP;
+            let bar_h = (STATUS_H - 2.0 * CARD_GAP).max(0.0);
+            self.pending_bar_rounded_frost.push(RoundedQuadInstance {
+                pos: [CARD_GAP, bar_y],
+                size: [(self.logical_width() - 2.0 * CARD_GAP).max(0.0), bar_h],
                 color: self.theme.panel4(1.0),
-            });
-            overlay_quads.push(QuadInstance {
-                pos: [0.0, bar_y],
-                size: [self.logical_width(), 1.0],
-                color: self.theme.border4(1.0),
+                border_color: self.theme.border4(1.0),
+                radius: CARD_RADIUS,
+                border_width: CARD_BORDER_W,
+                _pad: [0.0, 0.0],
             });
             self.last_buffer_hits.clear();
             if !status.buffers.is_empty() {
                 let (first_x, tab_width, visible, start, overflow) =
                     bufferline_geometry(status, self.logical_width());
                 let tab_y = bar_y + 3.0;
-                let tab_h = STATUS_H - 6.0;
+                let tab_h = (bar_h - 6.0).max(0.0);
                 if overflow {
                     self.last_buffer_hits
                         .push((66.0, tab_y, 18.0, tab_h, BufferHit::ScrollBack));
@@ -12037,7 +12489,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                             "chevron-left",
                             &self.theme.icon.clone(),
                             69.0,
-                            tab_y + 2.0,
+                            tab_y + (tab_h - 14.0) / 2.0,
                             14.0,
                             1.0,
                             &mut overlay_media_instances,
@@ -12049,7 +12501,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                             "chevron-right",
                             &self.theme.icon.clone(),
                             87.0,
-                            tab_y + 2.0,
+                            tab_y + (tab_h - 14.0) / 2.0,
                             14.0,
                             1.0,
                             &mut overlay_media_instances,
@@ -12096,7 +12548,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                         "x",
                         &close_color,
                         close_x + 4.0,
-                        tab_y + 4.0,
+                        tab_y + (tab_h - 11.0) / 2.0,
                         11.0,
                         0.85,
                         &mut overlay_media_instances,
@@ -12140,7 +12592,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             _inactive_row_props,
         ) in &inactive_layouts
         {
-            if settings.is_some_and(|view| view.pane_id == *_id) || inactive_db.is_some() {
+            if settings.is_some() || inactive_db.is_some() {
                 continue;
             }
             let clip = pane_scissor_rect(
@@ -14173,15 +14625,19 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let slide_offset = sidebar.width - sidebar.target_width;
             for row in &sidebar.rows {
                 self.last_sidebar_hits.push((
-                    0.0,
+                    CARD_GAP,
                     row.y + row.y_offset,
-                    sidebar.width,
+                    (sidebar.width - CARD_GAP).max(0.0),
                     SIDEBAR_ROW_H,
                     row.node_id.clone(),
                 ));
                 let mut buf = Buffer::new(&mut self.font_system, Metrics::new(15.0, 20.0));
-                let text_x =
-                    slide_offset + 10.0 + row.depth as f32 * 16.0 + 18.0 + 2.0 * row.hover_p;
+                let text_x = CARD_GAP
+                    + slide_offset
+                    + 10.0
+                    + row.depth as f32 * 16.0
+                    + 18.0
+                    + 2.0 * row.hover_p;
                 let right_pad = if row.deletable { 30.0 } else { 8.0 };
                 buf.set_size(Some((sidebar.width - text_x - right_pad).max(20.0)), None);
                 buf.set_ellipsize(glyphon::cosmic_text::Ellipsize::End(
@@ -14566,37 +15022,167 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
 
-        // Link hover preview card text.
+        // Link hover preview card content.
         if let (Some(lp), Some((px, py, pw, ph))) = (link_preview, link_preview_rect) {
-            for (i, line) in lp.lines.iter().enumerate() {
-                let y = py + 10.0 + i as f32 * 20.0;
-                let rgb = if i == 0 {
-                    if lp.broken {
-                        (255, 150, 150)
-                    } else {
-                        (240, 243, 248)
-                    }
-                } else {
-                    (200, 210, 226)
-                };
+            let bounds = TextBounds {
+                left: px as i32,
+                top: py as i32,
+                right: (px + pw) as i32,
+                bottom: (py + ph) as i32,
+            };
+            if let Some(db) = &lp.database {
+                // Breadcrumb row: database icon + workspace / parent.
+                self.push_icon(
+                    "table",
+                    &self.theme.icon.clone(),
+                    px + 12.0,
+                    py + 10.0,
+                    16.0,
+                    0.9,
+                    &mut overlay_media_instances,
+                    &mut overlay_media_draws,
+                );
                 self.push_overlay_text(
                     &mut overlay_specs,
-                    line,
-                    px + 12.0,
-                    y,
-                    TextBounds {
-                        left: px as i32,
-                        top: py as i32,
-                        right: (px + pw) as i32,
-                        bottom: (py + ph) as i32,
-                    },
-                    rgb,
-                    rgb,
+                    &db.crumb,
+                    px + 34.0,
+                    py + 9.0,
+                    bounds,
+                    (165, 175, 190),
+                    (165, 175, 190),
                     lp.alpha,
-                    14.0,
-                    19.0,
+                    12.0,
+                    18.0,
+                    pw - 46.0,
+                );
+                self.push_overlay_bold_text(
+                    &mut overlay_specs,
+                    &db.title,
+                    px + 12.0,
+                    py + 33.0,
+                    bounds,
+                    (240, 243, 248),
+                    lp.alpha,
+                    16.0,
+                    22.0,
                     pw - 24.0,
                 );
+                // Miniature table preview with a blue "New" action.
+                let (tx, ty, tw, th) = (px + 12.0, py + 62.0, pw - 24.0, 104.0);
+                let border = self.theme.border4(lp.alpha * 0.75);
+                overlay_quads.push(QuadInstance {
+                    pos: [tx, ty],
+                    size: [tw, th],
+                    color: self.theme.panel4(lp.alpha * 0.55),
+                });
+                overlay_quads.push(QuadInstance {
+                    pos: [tx, ty],
+                    size: [tw, 26.0],
+                    color: self.theme.raised4(lp.alpha * 0.55),
+                });
+                for r in 1..4 {
+                    overlay_quads.push(QuadInstance {
+                        pos: [tx, ty + 26.0 * r as f32],
+                        size: [tw, 1.0],
+                        color: border,
+                    });
+                }
+                let ncols = db.columns.len().clamp(1, 3);
+                let col_w = tw / ncols as f32;
+                for c in 1..ncols {
+                    overlay_quads.push(QuadInstance {
+                        pos: [tx + col_w * c as f32, ty],
+                        size: [1.0, th],
+                        color: border,
+                    });
+                }
+                let btn_w = 44.0;
+                let btn_h = 18.0;
+                let btn_x = tx + tw - btn_w - 6.0;
+                let btn_y = ty + 4.0;
+                Self::push_rounded_rect(
+                    &mut overlay_quads,
+                    btn_x,
+                    btn_y,
+                    btn_w,
+                    btn_h,
+                    4.0,
+                    self.theme.accent4(lp.alpha),
+                );
+                self.push_overlay_text(
+                    &mut overlay_specs,
+                    &db.button_label,
+                    btn_x + 6.0,
+                    btn_y + 2.0,
+                    bounds,
+                    (255, 255, 255),
+                    (255, 255, 255),
+                    lp.alpha,
+                    11.0,
+                    14.0,
+                    btn_w - 12.0,
+                );
+                for (c, title) in db.columns.iter().take(3).enumerate() {
+                    self.push_overlay_text(
+                        &mut overlay_specs,
+                        title,
+                        tx + 8.0 + c as f32 * col_w,
+                        ty + 5.0,
+                        bounds,
+                        (175, 185, 200),
+                        (175, 185, 200),
+                        lp.alpha,
+                        11.0,
+                        15.0,
+                        (col_w - 12.0).max(20.0),
+                    );
+                }
+                for (r, row) in db.rows.iter().take(3).enumerate() {
+                    for (c, cell) in row.iter().take(3).enumerate() {
+                        if cell.is_empty() {
+                            continue;
+                        }
+                        self.push_overlay_text(
+                            &mut overlay_specs,
+                            cell,
+                            tx + 8.0 + c as f32 * col_w,
+                            ty + 26.0 + r as f32 * 26.0 + 5.0,
+                            bounds,
+                            (205, 213, 226),
+                            (205, 213, 226),
+                            lp.alpha,
+                            11.0,
+                            15.0,
+                            (col_w - 12.0).max(20.0),
+                        );
+                    }
+                }
+            } else {
+                for (i, line) in lp.lines.iter().enumerate() {
+                    let y = py + 10.0 + i as f32 * 20.0;
+                    let rgb = if i == 0 {
+                        if lp.broken {
+                            (255, 150, 150)
+                        } else {
+                            (240, 243, 248)
+                        }
+                    } else {
+                        (200, 210, 226)
+                    };
+                    self.push_overlay_text(
+                        &mut overlay_specs,
+                        line,
+                        px + 12.0,
+                        y,
+                        bounds,
+                        rgb,
+                        rgb,
+                        lp.alpha,
+                        14.0,
+                        19.0,
+                        pw - 24.0,
+                    );
+                }
             }
         }
 
@@ -15012,15 +15598,16 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
 
-        // Status bar text (left/right aligned within the bottom bar).
+        // Status bar text (left/right aligned within the floating bottom card).
         if settings.is_none() && home.is_none() {
-            let bar_top = self.logical_height() - STATUS_H;
+            let bar_top = self.logical_height() - STATUS_H + CARD_GAP;
+            let bar_h = (STATUS_H - 2.0 * CARD_GAP).max(0.0);
             let status_metrics = Metrics::new(14.0, 20.0);
             let status_bounds = TextBounds {
-                left: 0,
+                left: (CARD_GAP * self.scale) as i32,
                 top: (bar_top * self.scale) as i32,
-                right: self.config.width as i32,
-                bottom: self.config.height as i32,
+                right: ((self.logical_width() - CARD_GAP) * self.scale) as i32,
+                bottom: ((bar_top + bar_h) * self.scale) as i32,
             };
             let mut left_buf = Buffer::new(&mut self.font_system, status_metrics);
             let left_text = if status.mode.is_empty() {
@@ -15030,14 +15617,15 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             } else {
                 format!("{}   {}", status.mode, status.left)
             };
+            let left_x = CARD_GAP + 14.0;
             let left_max_w = if status.buffers.is_empty() {
                 None
             } else {
                 let (first_x, _, _, _, overflow) =
                     bufferline_geometry(status, self.logical_width());
-                Some((first_x - if overflow { 40.0 } else { 18.0 }).max(54.0))
+                Some((first_x - left_x - if overflow { 32.0 } else { 10.0 }).max(54.0))
             };
-            left_buf.set_size(left_max_w, Some(STATUS_H - 2.0));
+            left_buf.set_size(left_max_w, Some(bar_h));
             left_buf.set_text(
                 &left_text,
                 &Attrs::new()
@@ -15047,18 +15635,20 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 None,
             );
             left_buf.shape_until_scroll(&mut self.font_system, false);
+            let status_text_y = bar_top + (bar_h - 20.0) / 2.0;
             // Overlay specs: drawn after the bar frost pass so
             // the status text sits on top of its frosted bar.
             overlay_specs.push((
                 Rc::new(left_buf),
-                10.0,
-                bar_top + 3.0,
+                left_x,
+                status_text_y,
                 status_bounds,
                 self.theme.text_color(),
             ));
             if !status.buffers.is_empty() {
                 let (first_x, tab_width, visible, start, _) =
                     bufferline_geometry(status, self.logical_width());
+                let tab_text_y = bar_top + (bar_h - 16.0) / 2.0;
                 for index in start..(start + visible).min(status.buffers.len()) {
                     let title = &status.buffers[index].title;
                     let active = status.active_buffer == Some(index);
@@ -15086,7 +15676,7 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     overlay_specs.push((
                         Rc::new(buf),
                         first_x + (index - start) as f32 * tab_width + 7.0,
-                        bar_top + 5.0,
+                        tab_text_y,
                         status_bounds,
                         Color::rgb(color.0, color.1, color.2),
                     ));
@@ -15110,8 +15700,8 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 .unwrap_or(0.0);
             overlay_specs.push((
                 Rc::new(right_buf),
-                self.logical_width() - right_w - 52.0,
-                bar_top + 3.0,
+                self.logical_width() - CARD_GAP - 14.0 - right_w,
+                status_text_y,
                 status_bounds,
                 self.theme.text_color(),
             ));
@@ -15187,17 +15777,41 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
                 quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
             }
+            for quad in &mut self.pending_rounded_frost {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+                quad.radius *= self.scale;
+                quad.border_width *= self.scale;
+            }
+            for quad in &mut self.pending_card_quads {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+                quad.radius *= self.scale;
+                quad.border_width *= self.scale;
+            }
+            for quad in &mut self.pending_card_borders {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+                quad.radius *= self.scale;
+                quad.border_width *= self.scale;
+            }
+            for quad in &mut self.pending_bar_rounded_frost {
+                quad.pos = [quad.pos[0] * self.scale, quad.pos[1] * self.scale];
+                quad.size = [quad.size[0] * self.scale, quad.size[1] * self.scale];
+                quad.radius *= self.scale;
+                quad.border_width *= self.scale;
+            }
         }
 
-        // A single procedural overlay textures all fixed app surfaces.
-        // Floating panels/popups are rendered in later passes and stay
-        // clean; document glyphs and media are also drawn above it.
+        // Procedural diagonal hatch textures ONLY the main background behind
+        // floating cards; all cards (editor panes, settings, opaque home,
+        // side panels, toolbar, status bar) draw above it and stay clean.
         let hatch_color = if self.theme.light {
             ([0.43, 0.31, 0.34], 0.085)
         } else {
-            ([0.42, 0.44, 0.49], 0.015)
+            ([0.82, 0.85, 0.90], 0.085)
         };
-        quads.push(QuadInstance {
+        let hatch_quad = [QuadInstance {
             pos: [0.0, 0.0],
             size: [self.config.width as f32, self.config.height as f32],
             color: [
@@ -15206,7 +15820,14 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 hatch_color.0[2],
                 -hatch_color.1,
             ],
-        });
+        }];
+        let hatch_buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Main Background Hatch"),
+                contents: bytemuck::cast_slice(&hatch_quad),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
 
         // Reuse one quad vertex buffer, growing it only when needed.
         let quad_buffer = if quads.is_empty() {
@@ -15425,6 +16046,54 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         } else {
             None
         };
+        let rounded_frost_buffer = if self.backdrop_on() && !self.pending_rounded_frost.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Backdrop Rounded Frost Quads"),
+                        contents: bytemuck::cast_slice(&self.pending_rounded_frost),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
+        let card_quad_buffer = if !self.pending_card_quads.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Floating Card Quads"),
+                        contents: bytemuck::cast_slice(&self.pending_card_quads),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
+        let card_border_buffer = if !self.pending_card_borders.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Floating Card Borders"),
+                        contents: bytemuck::cast_slice(&self.pending_card_borders),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
+        let bar_rounded_frost_buffer = if !self.pending_bar_rounded_frost.is_empty() {
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Bar Rounded Frost Quads"),
+                        contents: bytemuck::cast_slice(&self.pending_bar_rounded_frost),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
         // Toolbar/status frost: drawn in the overlay pass (above
         // doc text, sampling the blurred scene) instead of here
         // at the back of the scene. Always active: the bars are
@@ -15474,9 +16143,9 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     depth_slice: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: self.theme.editor_surface()[0] as f64,
-                            g: self.theme.editor_surface()[1] as f64,
-                            b: self.theme.editor_surface()[2] as f64,
+                            r: self.theme.panel_dark[0] as f64,
+                            g: self.theme.panel_dark[1] as f64,
+                            b: self.theme.panel_dark[2] as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
@@ -15495,6 +16164,28 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 pass.set_bind_group(0, frost_bg, &[]);
                 pass.set_vertex_buffer(0, frost_buffer.slice(..));
                 pass.draw(0..6, 0..self.pending_frost.len() as u32);
+            }
+
+            // Hatch sits strictly on the main background beneath every floating card.
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+            pass.set_vertex_buffer(0, hatch_buffer.slice(..));
+            pass.draw(0..6, 0..1);
+
+            if let Some(rfrost_buffer) = &rounded_frost_buffer
+                && let Some(frost_bg) = self.backdrop.frost_bind_group()
+            {
+                pass.set_pipeline(self.backdrop.rounded_frost_pipeline());
+                pass.set_bind_group(0, frost_bg, &[]);
+                pass.set_vertex_buffer(0, rfrost_buffer.slice(..));
+                pass.draw(0..6, 0..self.pending_rounded_frost.len() as u32);
+            }
+
+            if let Some(card_buffer) = &card_quad_buffer {
+                pass.set_pipeline(&self.rounded_quad_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_vertex_buffer(0, card_buffer.slice(..));
+                pass.draw(0..6, 0..self.pending_card_quads.len() as u32);
             }
 
             if let Some(quad_buffer) = &quad_buffer {
@@ -15643,6 +16334,13 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                     }
                 }
             }
+            if let Some(border_buffer) = &card_border_buffer {
+                pass.set_pipeline(&self.rounded_quad_pipeline);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                pass.set_vertex_buffer(0, border_buffer.slice(..));
+                pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                pass.draw(0..6, 0..self.pending_card_borders.len() as u32);
+            }
         }
 
         // Overlay pass: the search palette floats above the base
@@ -15652,15 +16350,18 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // of sharp text drawn over the popup.
         if !overlay_quads.is_empty()
             || bar_frost_buffer.is_some()
+            || bar_rounded_frost_buffer.is_some()
             || !overlay_media_draws.is_empty()
         {
             // Scene blur feeds popup frost and the bar frost;
             // the overlay pass also runs for icons alone, so
             // skip the full-scene pyramid when neither needs it.
-            let scene_frost_bg =
-                if self.pending_overlay_frost.is_empty() && self.pending_bar_frost.is_empty() {
-                    None
-                } else {
+            let scene_frost_bg = if self.pending_overlay_frost.is_empty()
+                && self.pending_bar_frost.is_empty()
+                && self.pending_bar_rounded_frost.is_empty()
+            {
+                None
+            } else {
                     self.backdrop.blur_scene(
                         &self.device,
                         &self.queue,
@@ -15708,6 +16409,12 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
                 pass.set_vertex_buffer(0, bar_buffer.slice(..));
                 pass.draw(0..6, 0..self.pending_bar_frost.len() as u32);
             }
+            if let (Some(bar_buffer), Some(bar_bg)) = (&bar_rounded_frost_buffer, &scene_frost_bg) {
+                pass.set_pipeline(self.backdrop.rounded_frost_pipeline());
+                pass.set_bind_group(0, bar_bg, &[]);
+                pass.set_vertex_buffer(0, bar_buffer.slice(..));
+                pass.draw(0..6, 0..self.pending_bar_rounded_frost.len() as u32);
+            }
             if let Some(quad_buffer) = &overlay_quad_buffer {
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
@@ -15744,7 +16451,18 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
         let blit_bind_group = self.blit_bind_group();
 
-        let caret = {
+        let hide_caret = self
+            .frame_blocks
+            .iter()
+            .find(|b| b.path == path_from_cursor(&doc.cursor()))
+            .is_some_and(|b| b.non_editable);
+        let caret = if hide_caret {
+            QuadInstance {
+                pos: [0.0, 0.0],
+                size: [0.0, 0.0],
+                color: [0.0, 0.0, 0.0, 0.0],
+            }
+        } else {
             let color = self.caret_color(1.0);
             let cursor = doc.cursor();
             let cursor_path = path_from_cursor(&cursor);

@@ -18,18 +18,73 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+/// Procedural pattern style for gradient backgrounds.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GradientPattern {
+    #[default]
+    Mesh,
+    /// Layered horizontal/warped watercolor strata (Sepia).
+    Strata,
+    /// Sweeping curved optical ridge splitting cool/warm fields (Dusk).
+    Ridge,
+    /// Flowing diagonal northern-lights curtains (Aurora).
+    Aurora,
+    /// Swirling fluid currents and caustic bands (Ocean).
+    Waves,
+    /// Molten radial bloom and diagonal light-leak sweep (Ember).
+    Bloom,
+}
+
+impl GradientPattern {
+    pub fn as_id(self) -> f32 {
+        match self {
+            Self::Mesh => 0.0,
+            Self::Strata => 1.0,
+            Self::Ridge => 2.0,
+            Self::Aurora => 3.0,
+            Self::Waves => 4.0,
+            Self::Bloom => 5.0,
+        }
+    }
+}
+
 /// Native background of a preset.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum BgDef {
     Solid,
     Gradient {
-        stops: [[f32; 3]; 3],
+        stops: Vec<[f32; 3]>,
         #[serde(default)]
         band_color: [f32; 3],
         #[serde(default)]
         band_strength: f32,
+        #[serde(default)]
+        pattern: GradientPattern,
     },
+}
+
+impl BgDef {
+    /// Expands 1..=6 gradient stops into a full 6-stop mesh palette,
+    /// preserving backward compatibility with 3-stop user themes.
+    pub fn expand_stops(stops: &[[f32; 3]]) -> [[f32; 3]; 6] {
+        if stops.len() >= 6 {
+            return [stops[0], stops[1], stops[2], stops[3], stops[4], stops[5]];
+        }
+        let s = |i: usize| stops.get(i).copied().unwrap_or([0.05, 0.05, 0.08]);
+        let mix = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        let a = s(0);
+        let b = stops.get(1).copied().unwrap_or(a);
+        let c = stops.get(2).copied().unwrap_or(b);
+        [a, b, c, mix(a, c, 0.55), mix(b, c, 0.45), mix(a, b, 0.65)]
+    }
 }
 
 /// One theme preset: palette + native background.
@@ -80,6 +135,7 @@ fn sanitize_def(def: &mut ThemeDef) {
         stops,
         band_color,
         band_strength,
+        ..
     } = &mut def.background
     {
         for s in stops.iter_mut() {

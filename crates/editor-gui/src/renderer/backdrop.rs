@@ -12,9 +12,11 @@ const BG_SHADER: &str = r#"
 struct BgU {
     src_size: vec2<f32>,
     dst_size: vec2<f32>,
-    stops: array<vec4<f32>, 3>,
+    stops: array<vec4<f32>, 6>,
     band: vec4<f32>,
     use_image: f32,
+    pattern: f32,
+    _p1: vec2<f32>,
     _p0: vec3<f32>,
 }
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -38,6 +40,122 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
     out.uv = uvs[vid];
     return out;
 }
+fn mesh_lobe(p: vec2<f32>, center: vec2<f32>, radius: vec2<f32>) -> f32 {
+    let q = (p - center) / radius;
+    return exp(-dot(q, q));
+}
+fn warp_field(uv: vec2<f32>, amp: f32, freq: f32) -> vec2<f32> {
+    let w1 = vec2<f32>(
+        sin(uv.y * freq * 1.15 + uv.x * freq * 0.55),
+        cos(uv.x * freq * 1.05 - uv.y * freq * 0.60),
+    );
+    let p = uv + w1 * amp;
+    let w2 = vec2<f32>(
+        cos(p.y * freq * 1.9 - p.x * freq * 0.8),
+        sin(p.x * freq * 1.8 + p.y * freq * 0.75),
+    );
+    return p + w2 * (amp * 0.4);
+}
+fn bg_mesh(uv: vec2<f32>) -> vec3<f32> {
+    let p = warp_field(uv, 0.085, 3.2);
+    let base_t = clamp(p.y * 0.65 + p.x * 0.35, 0.0, 1.0);
+    var col = mix(u.stops[0].rgb, u.stops[1].rgb, smoothstep(0.0, 1.0, base_t));
+    col = mix(col, u.stops[2].rgb, clamp(mesh_lobe(p, vec2<f32>(0.18, 0.24), vec2<f32>(0.52, 0.46)) * 0.82, 0.0, 1.0));
+    col = mix(col, u.stops[3].rgb, clamp(mesh_lobe(p, vec2<f32>(0.82, 0.22), vec2<f32>(0.50, 0.48)) * 0.78, 0.0, 1.0));
+    col = mix(col, u.stops[4].rgb, clamp(mesh_lobe(p, vec2<f32>(0.26, 0.80), vec2<f32>(0.56, 0.44)) * 0.74, 0.0, 1.0));
+    col = mix(col, u.stops[5].rgb, clamp(mesh_lobe(p, vec2<f32>(0.78, 0.74), vec2<f32>(0.54, 0.50)) * 0.76, 0.0, 1.0));
+    return col;
+}
+fn bg_strata(uv: vec2<f32>) -> vec3<f32> {
+    // Soft warm watercolor wash with undulating horizontal strata.
+    let und = sin(uv.x * 3.1 + sin(uv.x * 1.4) * 1.2) * 0.09
+        + cos(uv.x * 6.0 + uv.y * 2.1) * 0.035;
+    let y = uv.y + und;
+    var col = mix(u.stops[0].rgb, u.stops[1].rgb, smoothstep(0.0, 0.34, y));
+    col = mix(col, u.stops[2].rgb, smoothstep(0.22, 0.56, y));
+    col = mix(col, u.stops[3].rgb, smoothstep(0.45, 0.78, y));
+    col = mix(col, u.stops[4].rgb, smoothstep(0.68, 1.02, y));
+    // Warm sunlit wash drifting across the upper-right / lower-left.
+    col = mix(col, u.stops[5].rgb, mesh_lobe(uv, vec2<f32>(0.78, 0.36), vec2<f32>(0.55, 0.38)) * 0.62);
+    col = mix(col, u.stops[2].rgb, mesh_lobe(uv, vec2<f32>(0.20, 0.72), vec2<f32>(0.48, 0.32)) * 0.45);
+    return col;
+}
+fn bg_ridge(uv: vec2<f32>) -> vec3<f32> {
+    // Sweeping curved optical ridge splitting cool/upper and warm/lower fields,
+    // blending crisp contoured edges with wide creamy glows.
+    let p = warp_field(uv, 0.06, 2.6);
+    let ridge_y = 0.44 + 0.14 * sin(uv.x * 4.4 - 0.6) - 0.09 * cos(uv.x * 2.3 + 0.4)
+        + 0.035 * sin(uv.x * 10.5 + uv.y * 2.5);
+    let d = uv.y - ridge_y;
+    let upper = mix(
+        u.stops[0].rgb,
+        u.stops[1].rgb,
+        clamp(mesh_lobe(p, vec2<f32>(0.74, 0.18), vec2<f32>(0.46, 0.36)) * 0.95, 0.0, 1.0),
+    );
+    let upper2 = mix(
+        upper,
+        u.stops[4].rgb,
+        clamp(mesh_lobe(p, vec2<f32>(0.22, 0.16), vec2<f32>(0.42, 0.34)) * 0.80, 0.0, 1.0),
+    );
+    var lower = mix(
+        u.stops[3].rgb,
+        u.stops[2].rgb,
+        clamp(smoothstep(-0.08, 0.35, uv.x * 0.7 + uv.y * 0.3), 0.0, 1.0),
+    );
+    lower = mix(
+        lower,
+        u.stops[5].rgb,
+        clamp(mesh_lobe(p, vec2<f32>(0.56, 0.74), vec2<f32>(0.42, 0.30)) * 0.92, 0.0, 1.0),
+    );
+    // Sharper fold right along the ridge, softer glow further away.
+    let split = smoothstep(-0.075, 0.085, d);
+    var col = mix(upper2, lower, split);
+    // Luminous prism ribbon hugging the curved ridge.
+    let halo = exp(-(d * d) / 0.016);
+    col = mix(col, u.stops[2].rgb, halo * 0.55);
+    return col;
+}
+fn bg_aurora(uv: vec2<f32>) -> vec3<f32> {
+    // Flowing diagonal northern-lights curtains and glowing ribbons.
+    let p = warp_field(uv, 0.075, 2.8);
+    let base = mix(u.stops[0].rgb, u.stops[1].rgb, smoothstep(0.0, 1.0, p.y));
+    var col = mix(base, u.stops[3].rgb, mesh_lobe(p, vec2<f32>(0.80, 0.25), vec2<f32>(0.55, 0.45)) * 0.75);
+    let flow = p.x * 4.2 + p.y * 1.4;
+    let curtain1 = pow(max(sin(flow + sin(p.y * 3.8) * 1.5), 0.0), 2.2);
+    let curtain2 = pow(max(sin(flow * 1.35 - 2.1 + cos(p.y * 3.1) * 1.2), 0.0), 2.6);
+    let curtain3 = pow(max(cos(p.x * 5.0 - p.y * 2.2), 0.0), 3.0);
+    let vert_fade = smoothstep(-0.1, 0.45, 1.0 - uv.y) * smoothstep(-0.05, 0.30, uv.y);
+    col = mix(col, u.stops[2].rgb, clamp(curtain1 * (0.45 + 0.55 * vert_fade) * 0.85, 0.0, 1.0));
+    col = mix(col, u.stops[4].rgb, clamp(curtain2 * 0.72, 0.0, 1.0));
+    col = mix(col, u.stops[5].rgb, clamp(curtain3 * 0.52, 0.0, 1.0));
+    return col;
+}
+fn bg_waves(uv: vec2<f32>) -> vec3<f32> {
+    // Swirling fluid currents with overlapping caustic wave bands.
+    let p = warp_field(uv, 0.11, 3.4);
+    let wave_a = 0.5 + 0.5 * sin(p.x * 5.2 + p.y * 2.8 + sin(p.y * 4.5) * 1.2);
+    let wave_b = 0.5 + 0.5 * cos(p.y * 4.6 - p.x * 3.1 + cos(p.x * 3.8) * 1.1);
+    var col = mix(u.stops[0].rgb, u.stops[1].rgb, smoothstep(0.15, 0.85, wave_a));
+    col = mix(col, u.stops[2].rgb, pow(wave_b, 1.6) * 0.76);
+    col = mix(col, u.stops[3].rgb, mesh_lobe(p, vec2<f32>(0.24, 0.28), vec2<f32>(0.48, 0.42)) * 0.72);
+    col = mix(col, u.stops[4].rgb, smoothstep(0.55, 0.96, wave_a * wave_b * 1.45) * 0.68);
+    col = mix(col, u.stops[5].rgb, mesh_lobe(p, vec2<f32>(0.78, 0.76), vec2<f32>(0.50, 0.44)) * 0.68);
+    return col;
+}
+fn bg_bloom(uv: vec2<f32>) -> vec3<f32> {
+    // Molten radial bloom with an angled optical light-leak sweep.
+    let p = warp_field(uv, 0.07, 2.4);
+    let dist_main = length((p - vec2<f32>(0.34, 0.68)) / vec2<f32>(0.68, 0.58));
+    var col = mix(u.stops[2].rgb, u.stops[1].rgb, smoothstep(0.0, 0.72, dist_main));
+    col = mix(col, u.stops[0].rgb, smoothstep(0.52, 1.22, dist_main));
+    // Secondary hot core and sweeping diagonal light leak.
+    let leak_d = (p.x * 0.65 - p.y * 0.76) + 0.18;
+    let leak = exp(-(leak_d * leak_d) / 0.045);
+    col = mix(col, u.stops[3].rgb, mesh_lobe(p, vec2<f32>(0.74, 0.30), vec2<f32>(0.44, 0.42)) * 0.85);
+    col = mix(col, u.stops[4].rgb, clamp(leak * 0.70, 0.0, 1.0));
+    col = mix(col, u.stops[5].rgb, mesh_lobe(p, vec2<f32>(0.82, 0.78), vec2<f32>(0.46, 0.40)) * 0.65);
+    return col;
+}
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (u.use_image > 0.5) {
@@ -52,17 +170,25 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
         return vec4<f32>(textureSample(tex, samp, uv).rgb, 1.0);
     }
-    let t = clamp(in.uv.y * 0.75 + in.uv.x * 0.25, 0.0, 1.0);
-    var col = mix(u.stops[0].rgb, u.stops[1].rgb, smoothstep(0.0, 0.55, t));
-    col = mix(col, u.stops[2].rgb, smoothstep(0.5, 1.0, t));
-    // Soft diagonal banding so gradients feel photographic.
-    col *= 1.0 + 0.05 * sin(in.uv.x * 12.56 + in.uv.y * 4.0 + t * 9.0);
-    if (u.band.a > 0.001) {
-        // Optional curtain banding (e.g. Aurora), tinted by data.
-        let band = pow(max(sin(in.uv.x * 18.0 + t * 10.0), 0.0), 3.0);
-        col += u.band.rgb * band * u.band.a;
+    var col: vec3<f32>;
+    if (u.pattern < 0.5) {
+        col = bg_mesh(in.uv);
+    } else if (u.pattern < 1.5) {
+        col = bg_strata(in.uv);
+    } else if (u.pattern < 2.5) {
+        col = bg_ridge(in.uv);
+    } else if (u.pattern < 3.5) {
+        col = bg_aurora(in.uv);
+    } else if (u.pattern < 4.5) {
+        col = bg_waves(in.uv);
+    } else {
+        col = bg_bloom(in.uv);
     }
-    // Dither: hides 8-bit gradient banding at blur resolutions.
+    if (u.band.a > 0.001) {
+        let band = pow(max(sin(in.uv.x * 11.0 + in.uv.y * 5.0), 0.0), 2.5);
+        col += u.band.rgb * band * u.band.a * 0.45;
+    }
+    // Subtle anti-banding dither for 8-bit outputs (no visible film grain).
     var p3 = fract(vec3<f32>(in.clip_pos.xy, 0.0).xyx * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
     let dither = (fract((p3.x + p3.y) * p3.z) - 0.5) * (1.5 / 255.0);
@@ -190,17 +316,106 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+const ROUNDED_FROST_SHADER: &str = r#"
+struct Globals {
+    screen_size: vec2<f32>,
+    transition: f32,
+    _pad: f32,
+    texel_size: vec2<f32>,
+}
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> globals: Globals;
+@group(0) @binding(3) var prev_tex: texture_2d<f32>;
+
+struct VsIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) size: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) border_color: vec4<f32>,
+    @location(4) params: vec2<f32>,
+}
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local_pos: vec2<f32>,
+    @location(2) size: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) border_color: vec4<f32>,
+    @location(5) params: vec2<f32>,
+}
+@vertex
+fn vs_main(in: VsIn, @builtin(vertex_index) vid: u32) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let local_pos = corners[vid] * in.size;
+    let pixel_pos = in.pos + local_pos;
+    let ndc = (pixel_pos / globals.screen_size) * 2.0 - 1.0;
+    var out: VsOut;
+    out.clip_pos = vec4<f32>(ndc.x, -ndc.y, 0.0, 1.0);
+    out.uv = pixel_pos / globals.screen_size;
+    out.local_pos = local_pos;
+    out.size = in.size;
+    out.color = in.color;
+    out.border_color = in.border_color;
+    out.params = in.params;
+    return out;
+}
+fn frost_sample(t: texture_2d<f32>, s: sampler, uv: vec2<f32>) -> vec3<f32> {
+    let e = globals.texel_size * 0.5;
+    let a = textureSample(t, s, uv + vec2<f32>(-e.x, -e.y)).rgb;
+    let b = textureSample(t, s, uv + vec2<f32>(e.x, -e.y)).rgb;
+    let c = textureSample(t, s, uv + vec2<f32>(-e.x, e.y)).rgb;
+    let d = textureSample(t, s, uv + vec2<f32>(e.x, e.y)).rgb;
+    return (a + b + c + d) * 0.25;
+}
+fn hash12(p: vec2<f32>) -> f32 {
+    var p3 = fract(vec3<f32>(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+fn rounded_box_sdf(p: vec2<f32>, half_size: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p - half_size) - (half_size - vec2<f32>(r));
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let half_size = in.size * 0.5;
+    let r = min(in.params.x, min(half_size.x, half_size.y));
+    let bw = max(in.params.y, 0.0);
+    let d = rounded_box_sdf(in.local_pos, half_size, r);
+    let aa = max(fwidth(d), 0.5);
+    let outer = 1.0 - smoothstep(-aa, aa, d);
+    if outer <= 0.001 {
+        discard;
+    }
+    let bg = frost_sample(tex, samp, in.uv);
+    let prev = frost_sample(prev_tex, samp, in.uv);
+    let dither = (hash12(in.clip_pos.xy) - 0.5) * (1.5 / 255.0);
+    var col = mix(prev, bg, globals.transition) + vec3<f32>(dither);
+    var alpha = in.color.a;
+    if bw > 0.0 && in.border_color.a > 0.001 {
+        let inner = 1.0 - smoothstep(-aa, aa, d + bw);
+        let border_mix = (1.0 - inner) * in.border_color.a;
+        col = mix(col, in.border_color.rgb, border_mix);
+        alpha = max(alpha, border_mix);
+    }
+    return vec4<f32>(col, alpha * outer);
+}
+"#;
+
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct BgUniforms {
     src_size: [f32; 2],
     dst_size: [f32; 2],
-    stops: [[f32; 4]; 3],
+    stops: [[f32; 4]; 6],
     band: [f32; 4],
     use_image: f32,
-    // WGSL pads the trailing vec3 to a 16-byte boundary
-    // (struct size 112); mirror it exactly.
-    _pad: [f32; 3],
+    pattern: f32,
+    _p1: [f32; 2],
     _p0: [f32; 3],
     _pad2: f32,
 }
@@ -236,13 +451,14 @@ const SLOT_STRIDE: u64 = 256;
 type DecodedWallpaper = Option<(Vec<u8>, u32, u32)>;
 
 /// Gradient shown while a wallpaper decodes (never a wrong preset).
-const NEUTRAL_LOADING_STOPS: [[f32; 4]; 3] = [[0.02, 0.02, 0.03, 1.0]; 3];
+const NEUTRAL_LOADING_STOPS: [[f32; 4]; 6] = [[0.02, 0.02, 0.03, 1.0]; 6];
 
 pub struct Backdrop {
     format: wgpu::TextureFormat,
     enabled: bool,
-    stops: [[f32; 4]; 3],
+    stops: [[f32; 4]; 6],
     band: [f32; 4],
+    pattern: f32,
     image_tex: Option<wgpu::Texture>,
     image_size: (u32, u32),
     /// Path of the currently decoded/cached wallpaper, if any.
@@ -266,6 +482,7 @@ pub struct Backdrop {
     kawase_pipeline: wgpu::RenderPipeline,
     kawase_layout: wgpu::BindGroupLayout,
     frost_pipeline: wgpu::RenderPipeline,
+    rounded_frost_pipeline: wgpu::RenderPipeline,
     source_layout: wgpu::BindGroupLayout,
     frost_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -547,6 +764,67 @@ impl Backdrop {
             multiview_mask: None,
             cache: None,
         });
+        let rounded_frost_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Backdrop Rounded Frost"),
+            source: wgpu::ShaderSource::Wgsl(ROUNDED_FROST_SHADER.into()),
+        });
+        let rounded_quad_layout = wgpu::VertexBufferLayout {
+            array_stride: 64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 8,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: 16,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 32,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+            ],
+        };
+        let rounded_frost_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Backdrop Rounded Frost Pipeline"),
+                layout: Some(&frost_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &rounded_frost_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(rounded_quad_layout)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &rounded_frost_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Backdrop Sampler"),
@@ -610,8 +888,9 @@ impl Backdrop {
         Self {
             format,
             enabled: false,
-            stops: [[0.02, 0.02, 0.03, 1.0]; 3],
+            stops: [[0.02, 0.02, 0.03, 1.0]; 6],
             band: [0.0, 0.0, 0.0, 0.0],
+            pattern: 0.0,
             image_tex: None,
             image_size: (1, 1),
             image_path: None,
@@ -631,6 +910,7 @@ impl Backdrop {
             kawase_pipeline,
             kawase_layout,
             frost_pipeline,
+            rounded_frost_pipeline,
             source_layout,
             frost_layout,
             sampler,
@@ -658,6 +938,10 @@ impl Backdrop {
 
     pub fn frost_pipeline(&self) -> &wgpu::RenderPipeline {
         &self.frost_pipeline
+    }
+
+    pub fn rounded_frost_pipeline(&self) -> &wgpu::RenderPipeline {
+        &self.rounded_frost_pipeline
     }
 
     pub fn frost_bind_group(&self) -> Option<&wgpu::BindGroup> {
@@ -873,9 +1157,16 @@ impl Backdrop {
     /// Sets a data-driven gradient as the active backdrop
     /// (stops + optional banding tint/strength from theme data).
     /// Any decoded wallpaper stays cached for instant re-use.
-    pub fn set_gradient(&mut self, stops: [[f32; 3]; 3], band_color: [f32; 3], band_strength: f32) {
+    pub fn set_gradient(
+        &mut self,
+        stops: [[f32; 3]; 6],
+        band_color: [f32; 3],
+        band_strength: f32,
+        pattern: f32,
+    ) {
         self.stops = stops.map(|s| [s[0], s[1], s[2], 1.0]);
         self.band = [band_color[0], band_color[1], band_color[2], band_strength];
+        self.pattern = pattern;
         self.active_image = false;
         self.enabled = true;
         self.source_dirty = true;
@@ -1095,7 +1386,8 @@ impl Backdrop {
                     stops: self.stops,
                     band: self.band,
                     use_image: 1.0,
-                    _pad: [0.0; 3],
+                    pattern: self.pattern,
+                    _p1: [0.0; 2],
                     _p0: [0.0; 3],
                     _pad2: 0.0,
                 }),
@@ -1183,7 +1475,8 @@ impl Backdrop {
                     } else {
                         0.0
                     },
-                    _pad: [0.0; 3],
+                    pattern: self.pattern,
+                    _p1: [0.0; 2],
                     _p0: [0.0; 3],
                     _pad2: 0.0,
                 }),
@@ -1239,11 +1532,27 @@ impl Backdrop {
 
         // 2) Dual-Kawase pyramid: src_q (L0) down to the deepest
         //    level and back up, final result lands in src_q.
-        //    Uniform slot 1 throughout (passes are sequential).
+        //    Procedural gradients are already optically smooth, so keep
+        //    their blur gentle (preserve sweeping ridges/curtains/waves)
+        //    while wallpapers still get the full Blur slider range.
         {
-            let level = self.blur_level.clamp(0.0, 1.0);
-            let n = kawase_level_count(level);
-            let base = 0.5 + level * 1.5;
+            let raw_level = self.blur_level.clamp(0.0, 1.0);
+            let is_photo = self.active_image && self.image_tex.is_some();
+            let level = if is_photo {
+                raw_level
+            } else {
+                raw_level * 0.22
+            };
+            let n = if is_photo {
+                kawase_level_count(level)
+            } else {
+                2
+            };
+            let base = if is_photo {
+                0.5 + level * 1.5
+            } else {
+                0.25 + raw_level * 0.85
+            };
             let (qw, qh) = ((phys_w / 2).max(1), (phys_h / 2).max(1));
             let mut slot = 1u64;
             for i in 1..n {

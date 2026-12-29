@@ -504,6 +504,7 @@ impl App {
             Ok(Some((title, doc, revision))) => {
                 self.begin_view_transition();
                 self.doc = doc;
+                let mut pre_upgrade: Option<Document> = None;
                 // Keep internal `page:<id>` link labels synchronized with
                 // the target pages' current titles in workspace.db.
                 if let Some(storage) = &self.storage {
@@ -513,6 +514,24 @@ impl App {
                     {
                         self.doc.sync_page_link_labels(&titles);
                     }
+                    // Turn database link labels into non-editable button
+                    // blocks, and refresh existing buttons' titles.
+                    if let Ok(dbs) = storage.list_databases() {
+                        let db_by_page: HashMap<String, (String, String)> = dbs
+                            .iter()
+                            .map(|d| (d.page_id.clone(), (d.id.clone(), d.title.clone())))
+                            .collect();
+                        let title_by_db: HashMap<String, String> =
+                            dbs.into_iter().map(|d| (d.id, d.title)).collect();
+                        let before = self.doc.clone();
+                        if self
+                            .doc
+                            .upgrade_database_buttons(&db_by_page, &title_by_db)
+                        {
+                            pre_upgrade = Some(before);
+                        }
+                    }
+                    self.refresh_database_page_ids();
                 }
                 self.doc_vim.reset_transient();
                 self.doc_vim.set_mode(vim::VimMode::Normal);
@@ -520,7 +539,6 @@ impl App {
                 self.page_id = Some(page_id.to_owned());
                 self.home_open = false;
                 self.settings_open = false;
-                self.settings_pane = None;
                 self.settings_alpha_spring = None;
                 self.settings_y_spring = None;
                 self.font_dropdown = None;
@@ -535,9 +553,21 @@ impl App {
                 self.panel_focus = PanelFocus::Editor;
                 self.page_title = title.clone();
                 self.page_revision = revision;
-                self.saved_doc_revision = self.doc.revision();
-                self.last_seen_doc_revision = self.doc.revision();
-                self.reset_saved_blocks();
+                if let Some(before) = pre_upgrade {
+                    // Persist the one-time upgrade from database link
+                    // paragraphs to button blocks so the index sees it.
+                    let after = self.doc.clone();
+                    self.doc = before;
+                    self.reset_saved_blocks();
+                    self.doc = after;
+                    self.saved_doc_revision = revision;
+                    self.last_seen_doc_revision = revision;
+                    self.save_pending_blocks(true, Instant::now());
+                } else {
+                    self.saved_doc_revision = self.doc.revision();
+                    self.last_seen_doc_revision = self.doc.revision();
+                    self.reset_saved_blocks();
+                }
                 self.save_deadline = None;
                 self.desired_column = None;
                 // Restore this page's saved caret/scroll, if any.

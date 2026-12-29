@@ -133,7 +133,7 @@ impl App {
             return None;
         }
         // Settings takes over the active pane while it is open.
-        if self.settings_open || self.settings_pane.is_some() {
+        if self.settings_open {
             return None;
         }
         let doc_count = self.home_favorites.len() + self.home_recents.len();
@@ -202,7 +202,6 @@ impl App {
         }
         self.home_open = true;
         self.settings_open = false;
-        self.settings_pane = None;
         self.settings_alpha_spring = None;
         self.settings_y_spring = None;
         self.dragging_blur = false;
@@ -270,7 +269,6 @@ impl App {
             if self.home_open {
                 // Close Settings and reopen the active/first buffer if one exists.
                 self.settings_open = false;
-                self.settings_pane = None;
                 self.settings_alpha_spring = None;
                 self.settings_y_spring = None;
                 self.font_dropdown = None;

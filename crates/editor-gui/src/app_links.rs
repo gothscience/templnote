@@ -500,9 +500,12 @@ impl App {
         }
     }
 
-    /// Builds preview lines for a hovered link (once per href;
+    /// Builds preview content for a hovered link (once per href;
     /// page text loads through the current/indexed storage).
-    fn link_preview_content(&mut self, href: &str) -> (Vec<String>, bool) {
+    fn link_preview_content(
+        &mut self,
+        href: &str,
+    ) -> (Vec<String>, bool, Option<renderer::LinkPreviewDatabase>) {
         if let Some(cached) = self.preview_cache.get(href) {
             return cached.clone();
         }
@@ -516,11 +519,94 @@ impl App {
         result
     }
 
-    fn link_preview_content_uncached(&mut self, href: &str) -> (Vec<String>, bool) {
+    /// Rich hover-card content for a database page in the current
+    /// workspace: workspace/parent breadcrumb and a mini table.
+    fn database_preview(
+        &self,
+        page_id: &str,
+        title: &str,
+    ) -> Option<renderer::LinkPreviewDatabase> {
+        let storage = self.storage.as_ref()?;
+        let db = storage.get_database_for_page(page_id).ok().flatten()?;
+        let crumb = {
+            let ws = self
+                .library_dir
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let parent = storage
+                .get_page(page_id)
+                .ok()
+                .flatten()
+                .and_then(|p| p.parent_id)
+                .and_then(|pid| storage.get_page(&pid).ok().flatten())
+                .map(|p| p.title)
+                .unwrap_or_default();
+            match (ws.is_empty(), parent.is_empty()) {
+                (false, false) => format!("{ws} / {parent}"),
+                (false, true) => ws,
+                (true, false) => parent,
+                (true, true) => String::new(),
+            }
+        };
+        let columns: Vec<String> = db
+            .schema
+            .iter()
+            .take(3)
+            .map(|prop| prop.name.clone())
+            .collect();
+        let rows: Vec<Vec<String>> = storage
+            .list_rows(page_id)
+            .unwrap_or_default()
+            .into_iter()
+            .take(3)
+            .map(|row| {
+                let preview_row = crate::DbRow {
+                    page_id: row.page_id,
+                    title: row.title,
+                    values: row.properties,
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                };
+                db.schema
+                    .iter()
+                    .take(3)
+                    .map(|prop| {
+                        let mut text = crate::app_database::format_db_cell(
+                            &preview_row,
+                            prop,
+                            &std::collections::HashMap::new(),
+                        );
+                        if text.chars().count() > 20 {
+                            text = format!("{}…", text.chars().take(19).collect::<String>());
+                        }
+                        text
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(renderer::LinkPreviewDatabase {
+            crumb,
+            title: if title.trim().is_empty() {
+                db.title
+            } else {
+                title.to_owned()
+            },
+            columns,
+            rows,
+            button_label: "New".to_owned(),
+        })
+    }
+
+    fn link_preview_content_uncached(
+        &mut self,
+        href: &str,
+    ) -> (Vec<String>, bool, Option<renderer::LinkPreviewDatabase>) {
         let target = LinkTarget::parse(href);
         match &target {
-            LinkTarget::External(url) => (vec![url.clone()], false),
-            LinkTarget::Citation(key) => (vec![format!("[{key}]")], false),
+            LinkTarget::External(url) => (vec![url.clone()], false, None),
+            LinkTarget::Citation(key) => (vec![format!("[{key}]")], false, None),
             LinkTarget::Attachment(id) => {
                 let name = self
                     .storage
@@ -528,8 +614,8 @@ impl App {
                     .and_then(|s| s.get_attachment_info(id).ok().flatten())
                     .map(|(name, _)| name);
                 match name {
-                    Some(name) => (vec![format!("Attachment · {name}")], false),
-                    None => (vec!["Attachment unavailable".to_owned()], true),
+                    Some(name) => (vec![format!("Attachment · {name}")], false, None),
+                    None => (vec!["Attachment unavailable".to_owned()], true, None),
                 }
             }
             LinkTarget::Page(_) | LinkTarget::PageBlock { .. } | LinkTarget::Wiki(_) => {
@@ -568,6 +654,7 @@ impl App {
                             format!("Target not found: {href}"),
                         ],
                         true,
+                        None,
                     );
                 };
                 let page = if self.page_id.as_deref() == Some(page_id.as_str()) {
@@ -607,7 +694,16 @@ impl App {
                             let snippet: String = snippet.chars().take(240).collect();
                             lines.push(snippet);
                         }
-                        (lines, false)
+                        let database = if self
+                            .storage
+                            .as_ref()
+                            .is_some_and(|s| s.db_path() == file)
+                        {
+                            self.database_preview(&page_id, &lines[0])
+                        } else {
+                            None
+                        };
+                        (lines, false, database)
                     }
                     None => (
                         vec![
@@ -615,6 +711,7 @@ impl App {
                             format!("Target not found: {href}"),
                         ],
                         true,
+                        None,
                     ),
                 }
             }
@@ -657,13 +754,14 @@ impl App {
             return false;
         }
         // New target (or reopening mid-close): fresh copy springs.
-        let (lines, broken) = self.link_preview_content(&href);
+        let (lines, broken, database) = self.link_preview_content(&href);
         let version = next_version(&mut self.link_version_counter);
         self.link_preview = Some(LinkPreviewState {
             href,
             x,
             y: y + h,
             lines,
+            database,
             broken,
             version,
             alpha_spring: Spring::popup_in(),

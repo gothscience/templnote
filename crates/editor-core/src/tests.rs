@@ -1658,3 +1658,141 @@ fn insert_blocks_after_uses_fresh_ids() {
     );
     assert!(!doc.has_block_selection());
 }
+
+#[test]
+fn database_button_is_not_text_editable() {
+    let mut doc = Document::new();
+    type_str(&mut doc, "Tasks");
+    let path = doc.cursor();
+    assert!(doc.set_block_kind_at(&path, BlockKind::DatabaseView));
+    doc.set_block_database_ref(
+        &path,
+        Some(DatabaseRef {
+            database_id: "db-1".into(),
+            view_id: None,
+        }),
+    );
+    doc.set_database_view_label(&path, "Tasks");
+    doc.insert_blocks_after(&path, vec![Block::new(BlockKind::Paragraph, "body")]);
+
+    // Cursor placement on the button is redirected to an editable block.
+    doc.place_cursor(Cursor::new(0, 2), false);
+    assert_eq!(doc.cursor().block_index, 1);
+
+    // Navigation never lands on the button.
+    doc.move_up(false);
+    assert_eq!(doc.cursor().block_index, 1);
+    doc.move_left(false);
+    assert_eq!(doc.cursor().block_index, 1);
+
+    assert_eq!(doc.blocks()[0].kind, BlockKind::DatabaseView);
+    assert_eq!(
+        doc.blocks()[0]
+            .database_ref
+            .as_ref()
+            .map(|r| r.database_id.as_str()),
+        Some("db-1")
+    );
+
+    // Text-range selection across the button never mutates it.
+    doc.place_cursor(Cursor::new(0, 0), false);
+    doc.place_cursor(Cursor::new(1, 0), true);
+    doc.backspace();
+    assert_eq!(doc.blocks()[0].plain_text(), "Tasks");
+
+    // Bulk block deletion skips the button.
+    doc.select_block_at(&Cursor::new(0, 0));
+    doc.delete_selected_blocks();
+    assert_eq!(doc.blocks()[0].kind, BlockKind::DatabaseView);
+}
+
+#[test]
+fn whole_block_page_link_skips_caret_and_is_not_editable() {
+    let mut span = InlineSpan::new("Other Page");
+    span.link = Some(LinkTarget::Page("p-1".into()).href());
+    let mut doc = Document::from_blocks(vec![
+        Block::new(BlockKind::Paragraph, "before"),
+        Block {
+            content: vec![span],
+            ..Block::new(BlockKind::Paragraph, "")
+        },
+        Block::new(BlockKind::Paragraph, "after"),
+    ]);
+    assert!(doc.blocks()[1].is_non_editable_link());
+    assert!(!doc.blocks()[0].is_non_editable_link());
+
+    doc.place_cursor(Cursor::new(1, 0), false);
+    assert_eq!(doc.cursor().block_index, 2);
+
+    doc.move_up(false);
+    assert_eq!(doc.cursor().block_index, 0);
+    doc.move_down(false);
+    assert_eq!(doc.cursor().block_index, 2);
+    doc.move_left(false);
+    assert_eq!(doc.cursor().block_index, 0);
+    doc.move_left(false);
+    assert_eq!(doc.cursor().block_index, 0);
+    doc.move_right(false);
+    doc.move_right(false);
+    assert_eq!(doc.cursor().block_index, 2);
+
+    // Editing from an adjacent block cannot alter the link block.
+    doc.place_cursor(Cursor::new(0, 6), false);
+    doc.backspace();
+    doc.insert_str("x");
+    assert_eq!(doc.blocks()[1].plain_text(), "Other Page");
+    assert_eq!(
+        doc.blocks()[1].content[0].link.as_deref(),
+        Some("page:p-1")
+    );
+    // Block-menu / Alt+Backspace deletion still removes it.
+    assert!(doc.delete_at(&Cursor::new(1, 0)));
+    assert_eq!(texts(&doc), ["beforx", "after"]);
+}
+
+#[test]
+fn upgrade_database_buttons_converts_links_and_syncs_labels() {
+    let mut link = InlineSpan::new("Old Name");
+    link.link = Some(LinkTarget::Page("db-page-1".into()).href());
+    let mut mixed = InlineSpan::new("see ");
+    let mut link2 = InlineSpan::new("Old Name");
+    link2.link = Some(LinkTarget::Page("db-page-1".into()).href());
+    let mut existing = Block::new(BlockKind::DatabaseView, "Stale Title");
+    existing.database_ref = Some(DatabaseRef {
+        database_id: "db-1".into(),
+        view_id: None,
+    });
+    let mut doc = Document::from_blocks(vec![
+        Block {
+            content: vec![link],
+            ..Block::new(BlockKind::Paragraph, "")
+        },
+        Block {
+            content: vec![mixed, link2],
+            ..Block::new(BlockKind::Paragraph, "")
+        },
+        existing,
+    ]);
+
+    let db_by_page: HashMap<String, (String, String)> = [(
+        "db-page-1".into(),
+        ("db-1".into(), "Current Name".into()),
+    )]
+    .into_iter()
+    .collect();
+    let title_by_db: HashMap<String, String> =
+        [("db-1".into(), "Current Name".into())].into_iter().collect();
+
+    assert!(doc.upgrade_database_buttons(&db_by_page, &title_by_db));
+    assert_eq!(doc.blocks()[0].kind, BlockKind::DatabaseView);
+    assert_eq!(doc.blocks()[0].plain_text(), "Current Name");
+    assert_eq!(
+        doc.blocks()[0].database_ref.as_ref().map(|r| r.database_id.as_str()),
+        Some("db-1")
+    );
+    // Mixed-content paragraphs stay ordinary links.
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    // Existing buttons refresh their label.
+    assert_eq!(doc.blocks()[2].plain_text(), "Current Name");
+    assert!(!doc.upgrade_database_buttons(&db_by_page, &title_by_db));
+}

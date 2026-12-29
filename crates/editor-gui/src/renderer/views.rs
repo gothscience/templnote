@@ -148,8 +148,6 @@ pub enum BufferHit {
 
 /// Settings popup rows: (label, current value) pairs.
 pub struct SettingsView {
-    /// Pane which owns this settings page.
-    pub pane_id: u64,
     pub rows: Vec<(String, String)>,
     pub selected: usize,
     pub version: u64,
@@ -422,6 +420,17 @@ pub struct LinkPopupView {
     pub hover_p: Vec<f32>,
 }
 
+/// Rich hover-card content for a database page link: breadcrumb,
+/// bold title, and a miniature table preview.
+#[derive(Debug, Clone)]
+pub struct LinkPreviewDatabase {
+    pub crumb: String,
+    pub title: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub button_label: String,
+}
+
 /// Hover preview card for a link (internal targets preview their
 /// page; broken targets are flagged).
 pub struct LinkPreviewView {
@@ -430,6 +439,8 @@ pub struct LinkPreviewView {
     pub y: f32,
     /// Card lines: title first, then snippet lines.
     pub lines: Vec<String>,
+    /// Present for database page links: renders the rich card.
+    pub database: Option<LinkPreviewDatabase>,
     pub broken: bool,
     pub alpha: f32,
     pub y_offset: f32,
@@ -489,7 +500,6 @@ pub enum RowPropHit {
 /// decoration pipeline as the active editor document.
 pub struct PaneDocView<'a> {
     pub id: u64,
-    pub settings_page: bool,
     pub doc: &'a editor_core::Document,
     pub title: &'a str,
     pub tags: &'a [String],

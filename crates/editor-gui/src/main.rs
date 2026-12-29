@@ -1215,6 +1215,7 @@ struct LinkPreviewState {
     x: f32,
     y: f32,
     lines: Vec<String>,
+    database: Option<renderer::LinkPreviewDatabase>,
     broken: bool,
     version: u64,
     alpha_spring: Spring,
@@ -1265,6 +1266,7 @@ enum PendingDelete {
     },
     DatabaseBlock {
         db_page_id: Option<String>,
+        block_path: Cursor,
         title: String,
         message: String,
     },
@@ -1277,7 +1279,7 @@ struct App {
     /// Split topology and snapshots for unfocused document panes.
     panes: app_panes::PaneSet,
     pane_prefix: bool,
-    pane_divider_drag: Option<(f32, f32)>,
+    pane_divider_drag: Option<app_panes::DividerHit>,
     quit_requested: bool,
     close_warning: bool,
     delete_dialog: Option<PendingDelete>,
@@ -1396,7 +1398,7 @@ struct App {
     link_preview: Option<LinkPreviewState>,
     /// Bounded hover-preview content cache (href → lines/broken);
     /// broken results are never cached. Cleared on inspector refresh.
-    preview_cache: HashMap<String, (Vec<String>, bool)>,
+    preview_cache: HashMap<String, (Vec<String>, bool, Option<renderer::LinkPreviewDatabase>)>,
     /// Wiki title resolution cache (trimmed/lowercased title →
     /// candidate; None = known missing, so repeated hovers and
     /// broken-link checks don't rescan every page title).
@@ -1448,6 +1450,9 @@ struct App {
     /// Broken internal links in the current page (hrefs, for the
     /// renderer's red broken-link styling) — recomputed on save.
     broken_link_hrefs: HashSet<String>,
+    /// Maps database id -> hosting page id, so database button
+    /// blocks can render link hits to their database page.
+    database_page_ids: HashMap<String, String>,
     /// Broken links library-wide (backlinks panel section).
     broken_links_all: Vec<LinkRef>,
     inspector_version: u64,
@@ -1503,9 +1508,6 @@ struct App {
     font_dropdown: Option<FontDropdownState>,
     /// Whether the settings popup (from the status-bar gear) is open.
     settings_open: bool,
-    /// Pane displaying the Settings page; unlike the input-focus flag,
-    /// this remains set while that pane is inactive or closing.
-    settings_pane: Option<app_panes::PaneId>,
     /// Trial 3D snow theme on/off (Settings row).
     snow_theme: bool,
     /// Debug block borders overlay on/off (Settings row, persisted).
@@ -2461,7 +2463,6 @@ impl App {
                 .as_ref()
                 .is_some_and(|spring| spring.target == 0.0 && spring.settled(0.001))
         {
-            self.settings_pane = None;
             self.settings_alpha_spring = None;
             self.settings_y_spring = None;
         }
@@ -2918,7 +2919,13 @@ impl ApplicationHandler<AppUserEvent> for App {
                         stops,
                         band_color,
                         band_strength,
-                    } => renderer.set_backdrop_gradient(*stops, *band_color, *band_strength),
+                        pattern,
+                    } => renderer.set_backdrop_gradient(
+                        renderer::themes::BgDef::expand_stops(stops),
+                        *band_color,
+                        *band_strength,
+                        pattern.as_id(),
+                    ),
                     renderer::themes::BgDef::Solid => renderer.set_background("none"),
                 }
             }
@@ -3368,19 +3375,23 @@ impl ApplicationHandler<AppUserEvent> for App {
                 if self.dragging_divider.take().is_some() {
                     self.mark_settings_dirty();
                 }
-                self.pane_divider_drag = None;
+                if self.pane_divider_drag.take().is_some()
+                    && let Some(window) = &self.window
+                {
+                    window.set_cursor(winit::window::CursorIcon::Default);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (lx, ly) = self.logical_mouse_pos();
                 let left = if self.left_panel.open {
-                    self.effective_panel_width(PanelSide::Left)
+                    self.effective_panel_width(PanelSide::Left) + renderer::CARD_GAP
                 } else {
-                    0.0
+                    renderer::CARD_GAP
                 };
                 let right = if self.right_panel.open {
-                    self.effective_panel_width(PanelSide::Right)
+                    self.effective_panel_width(PanelSide::Right) + renderer::CARD_GAP
                 } else {
-                    0.0
+                    renderer::CARD_GAP
                 };
                 let work_w = (self.logical_window_width() - left - right).max(0.0);
                 let work_h =
@@ -3396,10 +3407,23 @@ impl ApplicationHandler<AppUserEvent> for App {
                         .tree
                         .layout(left, renderer::TOOLBAR_H, work_w, work_h)
                         .into_iter()
-                        .find(|r| {
-                            lx >= r.x && lx <= r.x + r.width && ly >= r.y && ly <= r.y + r.height
+                        .map(|r| {
+                            let (ix, iy, iw, ih) = renderer::inset_floating_pane_rect(
+                                r.x,
+                                r.y,
+                                r.width,
+                                r.height,
+                                left,
+                                renderer::TOOLBAR_H,
+                                work_w,
+                                work_h,
+                            );
+                            (r.id, ix, iy, iw, ih)
                         })
-                        .map(|r| r.id)
+                        .find(|(_, rx, ry, rw, rh)| {
+                            lx >= *rx && lx <= *rx + *rw && ly >= *ry && ly <= *ry + *rh
+                        })
+                        .map(|(id, _, _, _, _)| id)
                         && target != self.panes.active
                     {
                         self.pane_focus(target);
@@ -3513,7 +3537,6 @@ impl ApplicationHandler<AppUserEvent> for App {
                     .filter(|(id, _)| self.panes.tree.contains(**id))
                     .map(|(id, state)| renderer::PaneDocView {
                         id: id.0,
-                        settings_page: self.settings_pane == Some(*id),
                         doc: &state.doc,
                         title: &state.title,
                         tags: &state.tags,
@@ -3537,11 +3560,15 @@ impl ApplicationHandler<AppUserEvent> for App {
                 inactive_views.sort_by_key(|pane| pane.id);
                 let modal_mouse_pos = self.logical_mouse_pos();
                 if let Some(renderer) = &mut self.renderer {
-                    let left = if sidebar.open { sidebar.width } else { 0.0 };
-                    let right = if right_panel.open {
-                        right_panel.width
+                    let left = if sidebar.open {
+                        sidebar.width + renderer::CARD_GAP
                     } else {
-                        0.0
+                        renderer::CARD_GAP
+                    };
+                    let right = if right_panel.open {
+                        right_panel.width + renderer::CARD_GAP
+                    } else {
+                        renderer::CARD_GAP
                     };
                     let work_w = (renderer.logical_width() - left - right).max(0.0);
                     let work_h =
@@ -3552,7 +3579,19 @@ impl ApplicationHandler<AppUserEvent> for App {
                         .tree
                         .layout(left, renderer::TOOLBAR_H, work_w, work_h)
                         .into_iter()
-                        .map(|r| (r.id.0, r.x, r.y, r.width, r.height))
+                        .map(|r| {
+                            let (ix, iy, iw, ih) = renderer::inset_floating_pane_rect(
+                                r.x,
+                                r.y,
+                                r.width,
+                                r.height,
+                                left,
+                                renderer::TOOLBAR_H,
+                                work_w,
+                                work_h,
+                            );
+                            (r.id.0, ix, iy, iw, ih)
+                        })
                         .collect();
                     renderer.set_pane_layout(self.panes.active.0, panes);
                     renderer.set_caret_after(self.caret_after);
@@ -3562,6 +3601,7 @@ impl ApplicationHandler<AppUserEvent> for App {
                     });
                     renderer.set_source_blocks(&self.source_blocks);
                     renderer.set_broken_hrefs(&self.broken_link_hrefs);
+                    renderer.set_database_page_ids(&self.database_page_ids);
                     let delete_dialog_view = self.delete_dialog.as_ref().map(|d| match d {
                         PendingDelete::Node { title, message, .. }
                         | PendingDelete::DatabaseBlock { title, message, .. } => {
@@ -3934,6 +3974,7 @@ fn main() {
         title_glide: CaretGlide::default(),
         page_backlinks: Vec::new(),
         broken_link_hrefs: HashSet::new(),
+        database_page_ids: HashMap::new(),
         broken_links_all: Vec::new(),
         inspector_version: 0,
         meta_edit: None,
@@ -3973,7 +4014,6 @@ fn main() {
         editor_font_size: persisted.editor_font_size,
         font_dropdown: None,
         settings_open: false,
-        settings_pane: None,
         snow_theme: persisted.snow_theme,
         debug_borders: persisted.debug_borders,
         ruled_lines: persisted.ruled_lines,

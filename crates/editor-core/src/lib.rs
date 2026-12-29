@@ -6,7 +6,7 @@
 //! of its segment texts; cursor byte offsets always refer to that plain
 //! text. This is the canonical model that storage and MCP serialize.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -551,6 +551,25 @@ impl Block {
             database_ref: None,
             content,
         }
+    }
+
+    /// True for database button rows and for blocks consisting solely
+    /// of a link to another page: they are non-editable, have no caret,
+    /// and are skipped by cursor navigation.
+    pub fn is_non_editable_link(&self) -> bool {
+        if self.kind == BlockKind::DatabaseView {
+            return true;
+        }
+        if self.content.len() != 1 || self.content[0].text.is_empty() {
+            return false;
+        }
+        matches!(
+            self.content[0]
+                .link
+                .as_deref()
+                .map(LinkTarget::parse),
+            Some(LinkTarget::Page(_)) | Some(LinkTarget::PageBlock { .. })
+        )
     }
 
     pub fn plain_text(&self) -> String {
@@ -1343,6 +1362,18 @@ impl Document {
     }
 
     fn clamp_cursor(&self, cursor: Cursor) -> Cursor {
+        let clamped = self.clamp_cursor_raw(cursor);
+        if self
+            .block_at_cursor_path(&clamped)
+            .is_some_and(|b| b.is_non_editable_link())
+            && let Some(alt) = self.nearest_editable_cursor(&clamped)
+        {
+            return alt;
+        }
+        clamped
+    }
+
+    fn clamp_cursor_raw(&self, cursor: Cursor) -> Cursor {
         if let Some((top, col)) = cursor.column {
             let container_ok = self
                 .blocks
@@ -1430,7 +1461,7 @@ impl Document {
 
     fn restore(&mut self, snapshot: Snapshot) {
         self.blocks = snapshot.blocks;
-        self.cursor = snapshot.cursor;
+        self.cursor = self.clamp_cursor(snapshot.cursor);
         self.selection_anchor = snapshot.selection_anchor;
         self.selected_blocks = snapshot.selected_blocks;
         self.last_edit_kind = None;
@@ -1532,7 +1563,7 @@ impl Document {
     // ----- editing ---------------------------------------------------------
 
     pub fn insert_char(&mut self, ch: char) {
-        if self.block_at_cursor().kind == BlockKind::DatabaseView {
+        if self.block_at_cursor().is_non_editable_link() {
             if ch == '\n' {
                 self.press_enter();
             }
@@ -1556,6 +1587,9 @@ impl Document {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        if self.block_at_cursor().is_non_editable_link() {
+            return;
+        }
         if s.contains('\n') || s.contains('\r') {
             self.insert_text(s);
         } else {
@@ -1676,7 +1710,7 @@ impl Document {
     /// is parsed into formatted segments.
     pub fn insert_text(&mut self, text: &str) {
         self.cursor = self.clamp_cursor(self.cursor);
-        if self.block_at_cursor().kind == BlockKind::DatabaseView {
+        if self.block_at_cursor().is_non_editable_link() {
             return;
         }
         let normalized: String = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1774,6 +1808,9 @@ impl Document {
     }
 
     fn insert_segment(&mut self, s: &str, kind: EditKind) {
+        if self.block_at_cursor().is_non_editable_link() {
+            return;
+        }
         self.cursor = self.clamp_cursor(self.cursor);
         if s.is_empty() {
             return;
@@ -1826,6 +1863,15 @@ impl Document {
             let block = self.block_at_cursor();
             (block.kind, block.level)
         };
+        if self.block_at_cursor().is_non_editable_link() {
+            // Link blocks are non-editable: Enter writes into a
+            // fresh paragraph below instead of splitting the block.
+            self.cursor_list_mut()
+                .insert(idx + 1, Block::new(BlockKind::Paragraph, ""));
+            self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
+            self.selection_anchor = None;
+            return;
+        }
         match kind {
             // Shift+Enter: soft newline inside multi-line-capable blocks.
             _ if soft
@@ -1926,6 +1972,14 @@ impl Document {
         if let Some(range) = self.selection_range() {
             self.delete_range_internal(range);
         }
+        if self.block_at_cursor().is_non_editable_link() {
+            let idx = self.cursor.block_index;
+            self.cursor_list_mut()
+                .insert(idx + 1, Block::new(BlockKind::Paragraph, ""));
+            self.cursor = self.same_list_cursor(&self.cursor, idx + 1, 0);
+            self.selection_anchor = None;
+            return;
+        }
         let (kind, level, checked, language) = {
             let block = self.block_at_cursor();
             (
@@ -1967,13 +2021,16 @@ impl Document {
 
     pub fn backspace(&mut self) {
         self.selected_blocks.clear();
+        if self.block_at_cursor().is_non_editable_link() {
+            return;
+        }
         if let Some(range) = self.selection_range() {
             self.begin_edit(EditKind::Deleting);
             self.delete_range_internal(range);
             return;
         }
         if self.cursor.byte_offset == 0 {
-            if self.block_at_cursor().kind == BlockKind::DatabaseView {
+            if self.block_at_cursor().is_non_editable_link() {
                 return;
             }
             match self.block_at_cursor().kind {
@@ -2143,6 +2200,14 @@ impl Document {
             return;
         }
         let prev_path = paths[pos - 1];
+        // A database button is never merged into or removed by
+        // backspacing from the following block.
+        if self
+            .block_at_cursor_path(&prev_path)
+            .is_some_and(|b| b.is_non_editable_link())
+        {
+            return;
+        }
         if prev_path.column == cursor.column {
             // Same list: merge into the previous block (or remove
             // a nontextual previous block, as before).
@@ -2187,6 +2252,16 @@ impl Document {
             // container when that block is a plain top-level block;
             // otherwise (previous container) jump to its end.
             Some((top, 0)) => {
+                if prev_path.column.is_none()
+                    && self.blocks[prev_path.block_index].is_non_editable_link()
+                {
+                    self.cursor = Cursor {
+                        block_index: prev_path.block_index,
+                        byte_offset: 0,
+                        column: None,
+                    };
+                    return;
+                }
                 if prev_path.column.is_none() {
                     let current = {
                         let list = self.cursor_list_mut();
@@ -2252,10 +2327,10 @@ impl Document {
             self.delete_range_internal(range);
             return;
         }
+        if self.block_at_cursor().is_non_editable_link() {
+            return;
+        }
         match self.block_at_cursor().kind {
-            BlockKind::DatabaseView => {
-                return;
-            }
             BlockKind::Divider => {
                 self.begin_edit(EditKind::Other);
                 self.block_at_cursor_mut().kind = BlockKind::Paragraph;
@@ -2304,6 +2379,12 @@ impl Document {
             }
             let next_path = paths[pos + 1];
             if next_path.column == cursor.column {
+                if self
+                    .block_at_cursor_path(&next_path)
+                    .is_some_and(|b| b.is_non_editable_link())
+                {
+                    return;
+                }
                 // Same list: remove a nontextual next block, else merge.
                 {
                     let list = self.cursor_list_mut();
@@ -2329,6 +2410,9 @@ impl Document {
                 let next_content = {
                     let (next_top, _) = next_path.column.unwrap();
                     let list = self.list_at_mut(next_top, Some(0)).unwrap();
+                    if list.first().is_some_and(|b| b.is_non_editable_link()) {
+                        return;
+                    }
                     let nb = list.remove(0);
                     if list.is_empty() {
                         list.push(Block::new(BlockKind::Paragraph, ""));
@@ -2725,7 +2809,11 @@ impl Document {
         // would otherwise wipe the block (fresh table grid, cleared
         // attachment/language/level) when the user picks the kind
         // the block already has.
-        if kind == existing_kind {
+        if kind == existing_kind
+            || self
+                .block_at_cursor_path(path)
+                .is_some_and(|b| b.is_non_editable_link())
+        {
             return false;
         }
         self.begin_edit(EditKind::Other);
@@ -2745,7 +2833,13 @@ impl Document {
         {
             return false;
         }
-        if kind == existing_kind {
+        // Database buttons are fixed reference blocks, never
+        // converted into editable text by a block-kind change.
+        if kind == existing_kind
+            || self
+                .block_at_cursor_path(path)
+                .is_some_and(|b| b.is_non_editable_link())
+        {
             return false;
         }
         if kind == BlockKind::Columns {
@@ -2800,6 +2894,7 @@ impl Document {
             block.column_weights.clear();
             block.callout_kind = CalloutKind::Note;
             block.collapsed = false;
+            block.database_ref = None;
             if kind == BlockKind::Divider {
                 block.content = Vec::new();
             }
@@ -3083,6 +3178,15 @@ impl Document {
     /// when nothing is selected.
     pub fn delete_selected_blocks(&mut self) -> bool {
         self.prune_selected_blocks();
+        // Bulk block deletion never removes a database button:
+        // that must go through the database delete dialog.
+        let protected: HashSet<String> = self
+            .flat_blocks()
+            .into_iter()
+            .filter(|b| b.is_non_editable_link())
+            .map(|b| b.id.clone())
+            .collect();
+        self.selected_blocks.retain(|id| !protected.contains(id));
         if self.selected_blocks.is_empty() {
             return false;
         }
@@ -4091,6 +4195,7 @@ impl Document {
             block.column_weights.clear();
             block.callout_kind = CalloutKind::Note;
             block.collapsed = false;
+            block.database_ref = None;
             if kind == BlockKind::Divider {
                 block.content = Vec::new();
             }
@@ -4206,6 +4311,78 @@ impl Document {
         };
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Upgrades database references on a loaded document:
+    /// - Paragraphs consisting solely of a `page:<id>` link to a database
+    ///   page become non-editable `DatabaseView` button blocks.
+    /// - Existing `DatabaseView` buttons refresh their display label from
+    ///   the current database title (markdown only stores the db id).
+    ///
+    /// `db_by_page` maps database page id -> (database id, title);
+    /// `title_by_db` maps database id -> title. Returns true on a change.
+    pub fn upgrade_database_buttons(
+        &mut self,
+        db_by_page: &HashMap<String, (String, String)>,
+        title_by_db: &HashMap<String, String>,
+    ) -> bool {
+        fn upgrade_list(
+            blocks: &mut [Block],
+            db_by_page: &HashMap<String, (String, String)>,
+            title_by_db: &HashMap<String, String>,
+        ) -> bool {
+            let mut changed = false;
+            for block in blocks.iter_mut() {
+                if let Some(cols) = block.columns.as_mut() {
+                    for col in cols.iter_mut() {
+                        changed |= upgrade_list(&mut col.blocks, db_by_page, title_by_db);
+                    }
+                }
+                match block.kind {
+                    BlockKind::DatabaseView => {
+                        let title = block
+                            .database_ref
+                            .as_ref()
+                            .and_then(|r| title_by_db.get(&r.database_id))
+                            .cloned();
+                        if let Some(title) = title
+                            && !title.is_empty()
+                            && block.plain_text() != title
+                        {
+                            block.content = vec![InlineSpan::new(title)];
+                            changed = true;
+                        }
+                    }
+                    BlockKind::Paragraph if block.content.len() == 1 => {
+                        let target = block.content[0]
+                            .link
+                            .as_deref()
+                            .and_then(|href| match LinkTarget::parse(href) {
+                                LinkTarget::Page(id) => Some(id),
+                                _ => None,
+                            });
+                        if let Some((db_id, title)) = target.and_then(|id| db_by_page.get(&id)) {
+                            block.kind = BlockKind::DatabaseView;
+                            block.database_ref = Some(DatabaseRef {
+                                database_id: db_id.clone(),
+                                view_id: None,
+                            });
+                            block.content = vec![InlineSpan::new(title.clone())];
+                            block.level = 0;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        }
+        if upgrade_list(&mut self.blocks, db_by_page, title_by_db) {
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// Removes the block at the current cursor (leaving at least one empty
@@ -4607,6 +4784,16 @@ impl Document {
             self.selection_anchor = None;
             return;
         };
+        // Database buttons are non-editable and are only removed
+        // through the database deletion confirmation dialog.
+        if paths[sp..=ep].iter().any(|p| {
+            self.block_at_cursor_path(p)
+                .is_some_and(|b| b.is_non_editable_link())
+        }) {
+            self.cursor = start;
+            self.selection_anchor = None;
+            return;
+        }
         // Remember the start block's id so the cursor can be
         // remapped after column normalization (dissolving a
         // container shifts top-level indices at/after it).
@@ -5045,7 +5232,11 @@ impl Document {
         let mut i = pos;
         while i > 0 {
             i -= 1;
-            if !self.is_block_hidden_path(&paths[i]) {
+            if !self.is_block_hidden_path(&paths[i])
+                && !self
+                    .block_at_cursor_path(&paths[i])
+                    .is_some_and(|b| b.is_non_editable_link())
+            {
                 return Some(paths[i]);
             }
         }
@@ -5058,8 +5249,63 @@ impl Document {
         let mut i = pos;
         while i + 1 < paths.len() {
             i += 1;
-            if !self.is_block_hidden_path(&paths[i]) {
+            if !self.is_block_hidden_path(&paths[i])
+                && !self
+                    .block_at_cursor_path(&paths[i])
+                    .is_some_and(|b| b.is_non_editable_link())
+            {
                 return Some(paths[i]);
+            }
+        }
+        None
+    }
+
+    /// Nearest editable cursor when a placement would land on a
+    /// non-editable link block. Follows the direction of travel from
+    /// the current caret so ArrowUp/ArrowDown skip cleanly.
+    fn nearest_editable_cursor(&self, target: &Cursor) -> Option<Cursor> {
+        let paths = self.flat_paths();
+        let pos = Self::flat_pos_in(&paths, target)?;
+        let anchor = Self::flat_pos_in(&paths, &self.cursor).unwrap_or(pos);
+        let make_cursor = |i: usize| {
+            let p = paths[i];
+            let byte_offset = if i < anchor {
+                self.block_at_cursor_path(&p)
+                    .map(|b| b.byte_len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            Cursor {
+                block_index: p.block_index,
+                byte_offset,
+                column: p.column,
+            }
+        };
+        let editable = |i: usize| {
+            paths.get(i).is_some_and(|p| {
+                !self.is_block_hidden_path(p)
+                    && !self
+                        .block_at_cursor_path(p)
+                        .is_some_and(|b| b.is_non_editable_link())
+            })
+        };
+        if pos > anchor {
+            for i in pos..paths.len() {
+                if editable(i) {
+                    return Some(make_cursor(i));
+                }
+            }
+        } else if pos < anchor {
+            for i in (0..=pos).rev() {
+                if editable(i) {
+                    return Some(make_cursor(i));
+                }
+            }
+        }
+        for i in 0..paths.len() {
+            if editable(i) {
+                return Some(make_cursor(i));
             }
         }
         None

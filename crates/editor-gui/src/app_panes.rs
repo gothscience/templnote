@@ -11,6 +11,28 @@ use editor_core::{Cursor, Document};
 use crate::{app_vim::VimVisualState, vim::VimEngine};
 
 const MIN_PANE_EXTENT: f32 = 240.0;
+const DIVIDER_HIT_HALF: f32 = 6.0;
+
+/// Stable identity of a divider inside the split tree, so a drag keeps
+/// targeting the same boundary even after it moves away from the press
+/// point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DividerRef {
+    /// Child indices from the root split down to the split owning the
+    /// boundary; empty means the root split.
+    path: Vec<usize>,
+    /// Trailing boundary of this child within its parent split.
+    boundary: usize,
+}
+
+/// Divider captured on press, including the pointer's offset from the
+/// boundary along the divider's axis.
+#[derive(Debug, Clone)]
+pub(crate) struct DividerHit {
+    pub(crate) divider: DividerRef,
+    pub(crate) grab_offset: f32,
+    pub(crate) orientation: SplitOrientation,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct PaneId(pub(crate) u64);
@@ -145,24 +167,17 @@ impl PaneSet {
 }
 
 impl super::App {
-    fn sync_settings_focus(&mut self, id: PaneId) {
-        let still_open = self
-            .settings_alpha_spring
-            .as_ref()
-            .is_none_or(|spring| spring.target > 0.0);
-        self.settings_open = self.settings_pane == Some(id) && still_open;
-    }
-
     pub(crate) fn pane_work_rect(&self) -> (f32, f32, f32, f32) {
+        let gap = super::renderer::CARD_GAP;
         let left = if self.left_panel.open {
-            self.effective_panel_width(super::PanelSide::Left)
+            self.effective_panel_width(super::PanelSide::Left) + gap
         } else {
-            0.0
+            gap
         };
         let right = if self.right_panel.open {
-            self.effective_panel_width(super::PanelSide::Right)
+            self.effective_panel_width(super::PanelSide::Right) + gap
         } else {
-            0.0
+            gap
         };
         (
             left,
@@ -173,23 +188,20 @@ impl super::App {
         )
     }
 
-    pub(crate) fn pane_divider_hit(&self, x: f32, y: f32) -> bool {
+    /// Captures the divider under `(x, y)` for a continuous drag.
+    pub(crate) fn pane_divider_hit(&self, x: f32, y: f32) -> Option<DividerHit> {
         let (rx, ry, w, h) = self.pane_work_rect();
-        self.panes.tree.divider_hit(x, y, rx, ry, w, h)
+        self.panes.tree.divider_at(x, y, rx, ry, w, h)
     }
 
     pub(crate) fn pane_divider_drag_to(&mut self, x: f32, y: f32) {
-        let Some((px, py)) = self.pane_divider_drag else {
+        let Some(drag) = self.pane_divider_drag.as_ref() else {
             return;
         };
         let (rx, ry, w, h) = self.pane_work_rect();
-        if self
-            .panes
+        self.panes
             .tree
-            .drag_divider(px, py, x - px, y - py, rx, ry, w, h)
-        {
-            self.pane_divider_drag = Some((x, y));
-        }
+            .drag_divider_to(&drag.divider, drag.grab_offset, x, y, rx, ry, w, h);
     }
 
     fn pane_snapshot(&self) -> PaneState {
@@ -271,7 +283,6 @@ impl super::App {
         let new_id = self.panes.split_active(orientation);
         self.panes.inactive.insert(old_id, snapshot);
         self.panes.active = new_id;
-        self.sync_settings_focus(new_id);
         new_id
     }
 
@@ -316,7 +327,6 @@ impl super::App {
             // reloading from storage; restore this pane's own caret
             // and scroll position.
             self.panes.active = id;
-            self.sync_settings_focus(id);
             self.doc.place_cursor(incoming.cursor, false);
             self.caret_after = incoming.caret_after;
             self.desired_column = None;
@@ -370,7 +380,6 @@ impl super::App {
         self.caret_after = incoming.caret_after;
         self.source_blocks = incoming.source_blocks;
         self.panes.active = id;
-        self.sync_settings_focus(id);
         self.desired_column = None;
         self.scroll_spring = None;
         self.scroll_vel_ema = 0.0;
@@ -506,13 +515,6 @@ impl super::App {
                 }
             }
         }
-        self.sync_settings_focus(target);
-        if self.settings_pane == Some(old) {
-            self.settings_pane = None;
-            self.settings_open = false;
-            self.settings_alpha_spring = None;
-            self.settings_y_spring = None;
-        }
         self.panes.inactive.remove(&old);
         true
     }
@@ -522,12 +524,6 @@ impl super::App {
         let keep = self.panes.active;
         self.panes.inactive.clear();
         self.panes.tree.only(keep);
-        if self.settings_pane.is_some_and(|id| id != keep) {
-            self.settings_pane = None;
-            self.settings_open = false;
-            self.settings_alpha_spring = None;
-            self.settings_y_spring = None;
-        }
     }
 }
 
@@ -611,61 +607,121 @@ impl SplitNode {
         result
     }
 
-    pub(crate) fn divider_hit(&self, x: f32, y: f32, rx: f32, ry: f32, w: f32, h: f32) -> bool {
-        match self {
-            Self::Leaf(_) => false,
-            Self::Split {
-                orientation,
-                children,
-                weights,
-            } => {
-                let extent = if *orientation == SplitOrientation::Vertical {
-                    w
-                } else {
-                    h
-                };
-                let extents = child_extents(*orientation, children, weights, extent);
-                let mut cursor = 0.0;
-                for (i, child_extent) in extents.iter().copied().enumerate() {
-                    let child_start = cursor;
-                    cursor += child_extent;
-                    let hit = match orientation {
-                        SplitOrientation::Vertical => {
-                            (x - (rx + cursor)).abs() <= 6.0 && y >= ry && y <= ry + h
-                        }
-                        SplitOrientation::Horizontal => {
-                            (y - (ry + cursor)).abs() <= 6.0 && x >= rx && x <= rx + w
-                        }
-                    };
-                    if i + 1 < children.len() && hit {
-                        return true;
-                    }
-                    let child_rect = match orientation {
-                        SplitOrientation::Vertical => (rx + child_start, ry, child_extent, h),
-                        SplitOrientation::Horizontal => (rx, ry + child_start, w, child_extent),
-                    };
-                    if children[i].divider_hit(
-                        x,
-                        y,
-                        child_rect.0,
-                        child_rect.1,
-                        child_rect.2,
-                        child_rect.3,
-                    ) {
-                        return true;
-                    }
-                }
-                false
-            }
-        }
-    }
-
-    pub(crate) fn drag_divider(
-        &mut self,
+    /// Finds the divider under `(x, y)` and returns its stable identity
+    /// plus the pointer's offset from the boundary along its axis.
+    pub(crate) fn divider_at(
+        &self,
         x: f32,
         y: f32,
-        dx: f32,
-        dy: f32,
+        rx: f32,
+        ry: f32,
+        w: f32,
+        h: f32,
+    ) -> Option<DividerHit> {
+        self.divider_at_impl(x, y, rx, ry, w, h, &mut Vec::new())
+    }
+
+    fn divider_at_impl(
+        &self,
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+        w: f32,
+        h: f32,
+        path: &mut Vec<usize>,
+    ) -> Option<DividerHit> {
+        let Self::Split {
+            orientation,
+            children,
+            weights,
+        } = self
+        else {
+            return None;
+        };
+        let extent = if *orientation == SplitOrientation::Vertical {
+            w
+        } else {
+            h
+        };
+        let extents = child_extents(*orientation, children, weights, extent);
+        let mut cursor = 0.0;
+        for (i, child_extent) in extents.iter().copied().enumerate() {
+            let child_start = cursor;
+            cursor += child_extent;
+            let in_band = match orientation {
+                SplitOrientation::Vertical => y >= ry && y <= ry + h,
+                SplitOrientation::Horizontal => x >= rx && x <= rx + w,
+            };
+            let offset = match orientation {
+                SplitOrientation::Vertical => x - (rx + cursor),
+                SplitOrientation::Horizontal => y - (ry + cursor),
+            };
+            if i + 1 < children.len() && in_band && offset.abs() <= DIVIDER_HIT_HALF {
+                return Some(DividerHit {
+                    divider: DividerRef {
+                        path: path.clone(),
+                        boundary: i,
+                    },
+                    grab_offset: offset,
+                    orientation: *orientation,
+                });
+            }
+            let child_rect = match orientation {
+                SplitOrientation::Vertical => (rx + child_start, ry, child_extent, h),
+                SplitOrientation::Horizontal => (rx, ry + child_start, w, child_extent),
+            };
+            path.push(i);
+            let hit = children[i].divider_at_impl(
+                x,
+                y,
+                child_rect.0,
+                child_rect.1,
+                child_rect.2,
+                child_rect.3,
+                path,
+            );
+            path.pop();
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        None
+    }
+
+    /// Moves a captured divider so it follows `(x, y)` minus
+    /// `grab_offset`, respecting the minimum extent of both children.
+    pub(crate) fn drag_divider_to(
+        &mut self,
+        divider: &DividerRef,
+        grab_offset: f32,
+        x: f32,
+        y: f32,
+        rx: f32,
+        ry: f32,
+        w: f32,
+        h: f32,
+    ) -> bool {
+        self.drag_divider_to_impl(
+            &divider.path,
+            divider.boundary,
+            grab_offset,
+            x,
+            y,
+            rx,
+            ry,
+            w,
+            h,
+        )
+    }
+
+    fn drag_divider_to_impl(
+        &mut self,
+        path: &[usize],
+        boundary: usize,
+        grab_offset: f32,
+        x: f32,
+        y: f32,
         rx: f32,
         ry: f32,
         w: f32,
@@ -679,69 +735,74 @@ impl SplitNode {
         else {
             return false;
         };
+        if path.is_empty() {
+            let extent = if *orientation == SplitOrientation::Vertical {
+                w
+            } else {
+                h
+            };
+            if extent <= 0.0 || boundary + 1 >= children.len() {
+                return false;
+            }
+            if weights.len() < children.len() {
+                weights.resize(children.len(), 1.0);
+            }
+            let origin = if *orientation == SplitOrientation::Vertical {
+                rx
+            } else {
+                ry
+            };
+            let pointer = if *orientation == SplitOrientation::Vertical {
+                x
+            } else {
+                y
+            };
+            let extents = child_extents(*orientation, children, weights, extent);
+            let pair = weights[boundary] + weights[boundary + 1];
+            let pair_extent = extents[boundary] + extents[boundary + 1];
+            let left_min = children[boundary].minimum_extent(*orientation);
+            let right_min = children[boundary + 1].minimum_extent(*orientation);
+            let pair_slack = pair_extent - left_min - right_min;
+            if pair_slack <= 0.0 || pair <= 0.0 {
+                return false;
+            }
+            // Convert the desired pixel extent back into the weight
+            // scale used by `child_extents` (minimums + slack * weights).
+            let desired = (pointer - grab_offset - origin).clamp(left_min, pair_extent - right_min);
+            let first = ((desired - left_min) / pair_slack * pair).clamp(0.0, pair);
+            weights[boundary] = first;
+            weights[boundary + 1] = pair - first;
+            return true;
+        }
+        let Some(&child_index) = path.first() else {
+            return false;
+        };
         let extent = if *orientation == SplitOrientation::Vertical {
             w
         } else {
             h
         };
-        if extent <= 0.0 {
-            return false;
-        }
-        let total: f32 = (0..children.len())
-            .map(|i| weights.get(i).copied().unwrap_or(1.0).max(0.001))
-            .sum();
         let extents = child_extents(*orientation, children, weights, extent);
-        let mut cursor = 0.0;
-        for (i, child_extent) in extents.iter().copied().enumerate() {
-            let child_start = cursor;
-            cursor += child_extent;
-            let hit = match orientation {
-                SplitOrientation::Vertical => {
-                    (x - (rx + cursor)).abs() <= 10.0 && y >= ry && y <= ry + h
-                }
-                SplitOrientation::Horizontal => {
-                    (y - (ry + cursor)).abs() <= 10.0 && x >= rx && x <= rx + w
-                }
-            };
-            if i + 1 < children.len() && hit {
-                let delta = if *orientation == SplitOrientation::Vertical {
-                    dx
-                } else {
-                    dy
-                };
-                let pair = weights[i] + weights[i + 1];
-                let fraction = (delta / extent).clamp(-0.2, 0.2);
-                let left_min = children[i].minimum_extent(*orientation) / extent * total;
-                let right_min = children[i + 1].minimum_extent(*orientation) / extent * total;
-                let lower = (pair * 0.1).max(left_min);
-                let upper = (pair * 0.9).min(pair - right_min);
-                let first = if lower <= upper {
-                    (weights[i] + fraction * total).clamp(lower, upper)
-                } else {
-                    (weights[i] + fraction * total).clamp(pair * 0.1, pair * 0.9)
-                };
-                weights[i] = first;
-                weights[i + 1] = pair - first;
-                return true;
-            }
-            let child_rect = match orientation {
-                SplitOrientation::Vertical => (rx + child_start, ry, child_extent, h),
-                SplitOrientation::Horizontal => (rx, ry + child_start, w, child_extent),
-            };
-            if children[i].drag_divider(
-                x,
-                y,
-                dx,
-                dy,
-                child_rect.0,
-                child_rect.1,
-                child_rect.2,
-                child_rect.3,
-            ) {
-                return true;
-            }
-        }
-        false
+        let start: f32 = extents.iter().take(child_index).sum();
+        let child_extent = extents.get(child_index).copied().unwrap_or(0.0);
+        let child_rect = match orientation {
+            SplitOrientation::Vertical => (rx + start, ry, child_extent, h),
+            SplitOrientation::Horizontal => (rx, ry + start, w, child_extent),
+        };
+        let Some(child) = children.get_mut(child_index) else {
+            return false;
+        };
+        child.drag_divider_to_impl(
+            &path[1..],
+            boundary,
+            grab_offset,
+            x,
+            y,
+            child_rect.0,
+            child_rect.1,
+            child_rect.2,
+            child_rect.3,
+        )
     }
 
     fn layout_into(&self, x: f32, y: f32, width: f32, height: f32, out: &mut Vec<PaneRect>) {
@@ -859,8 +920,13 @@ fn child_extents(
     if children.is_empty() {
         return Vec::new();
     }
-    let weight_at = |i: usize| weights.get(i).copied().unwrap_or(1.0).max(0.001);
+    let weight_at = |i: usize| weights.get(i).copied().unwrap_or(1.0).max(0.0);
     let total: f32 = (0..children.len()).map(weight_at).sum();
+    let total = if total > 0.0 {
+        total
+    } else {
+        children.len() as f32
+    };
     let mins: Vec<f32> = children
         .iter()
         .map(|child| child.minimum_extent(orientation))
@@ -906,9 +972,80 @@ mod tests {
     fn divider_drag_keeps_leaf_panes_above_minimum_extent() {
         let mut tree = SplitNode::leaf(PaneId(1));
         tree.split(PaneId(1), PaneId(2), SplitOrientation::Vertical);
-        assert!(tree.drag_divider(500.0, 100.0, 900.0, 0.0, 0.0, 0.0, 1000.0, 600.0));
+        let hit = tree
+            .divider_at(500.0, 100.0, 0.0, 0.0, 1000.0, 600.0)
+            .unwrap();
+        assert!(tree.drag_divider_to(
+            &hit.divider,
+            hit.grab_offset,
+            900.0,
+            100.0,
+            0.0,
+            0.0,
+            1000.0,
+            600.0
+        ));
         let rects = tree.layout(0.0, 0.0, 1000.0, 600.0);
         assert!(rects.iter().all(|rect| rect.width >= MIN_PANE_EXTENT));
+        assert!((rects[0].width + rects[1].width - 1000.0).abs() < 0.01);
+        // Dragging far past the limit still respects the minimum.
+        assert!(tree.drag_divider_to(
+            &hit.divider,
+            hit.grab_offset,
+            2000.0,
+            100.0,
+            0.0,
+            0.0,
+            1000.0,
+            600.0
+        ));
+        let rects = tree.layout(0.0, 0.0, 1000.0, 600.0);
+        assert_eq!(rects[1].width, MIN_PANE_EXTENT);
+    }
+
+    #[test]
+    fn divider_drag_follows_pointer_continuously() {
+        let mut tree = SplitNode::leaf(PaneId(1));
+        tree.split(PaneId(1), PaneId(2), SplitOrientation::Vertical);
+        // Grab 3px off-center: the offset must be preserved throughout.
+        let hit = tree
+            .divider_at(503.0, 100.0, 0.0, 0.0, 1000.0, 600.0)
+            .unwrap();
+        assert_eq!(hit.grab_offset, 3.0);
+        for step in 0..=30 {
+            let x = 503.0 + step as f32 * 10.0;
+            assert!(tree.drag_divider_to(
+                &hit.divider,
+                hit.grab_offset,
+                x,
+                100.0,
+                0.0,
+                0.0,
+                1000.0,
+                600.0
+            ));
+            let rects = tree.layout(0.0, 0.0, 1000.0, 600.0);
+            let expected = (x - 3.0).min(1000.0 - MIN_PANE_EXTENT);
+            assert!(
+                (rects[0].width - expected).abs() < 0.01,
+                "step {step}: divider at {}, expected {}",
+                rects[0].width,
+                expected
+            );
+        }
+        // Reversing direction tracks just as smoothly.
+        assert!(tree.drag_divider_to(
+            &hit.divider,
+            hit.grab_offset,
+            400.0,
+            100.0,
+            0.0,
+            0.0,
+            1000.0,
+            600.0
+        ));
+        let rects = tree.layout(0.0, 0.0, 1000.0, 600.0);
+        assert!((rects[0].width - 397.0).abs() < 0.01);
     }
 
     #[test]
@@ -927,10 +1064,22 @@ mod tests {
         let mut tree = SplitNode::leaf(PaneId(1));
         tree.split(PaneId(1), PaneId(2), SplitOrientation::Vertical);
         tree.split(PaneId(2), PaneId(3), SplitOrientation::Horizontal);
-        assert!(tree.divider_hit(600.0, 300.0, 0.0, 0.0, 800.0, 600.0));
-        assert!(tree.drag_divider(600.0, 300.0, 0.0, 20.0, 0.0, 0.0, 800.0, 600.0));
+        let hit = tree
+            .divider_at(600.0, 300.0, 0.0, 0.0, 800.0, 600.0)
+            .unwrap();
+        assert!(tree.drag_divider_to(
+            &hit.divider,
+            hit.grab_offset,
+            600.0,
+            320.0,
+            0.0,
+            0.0,
+            800.0,
+            600.0
+        ));
         let rects = tree.layout(0.0, 0.0, 800.0, 600.0);
-        assert!(rects[1].height > rects[2].height);
+        assert!((rects[1].height - 320.0).abs() < 0.01);
+        assert!((rects[2].height - 280.0).abs() < 0.01);
         assert!((rects[0].width + rects[1].width - 800.0).abs() < 0.01);
     }
 
